@@ -41,6 +41,33 @@ test.afterAll(async () => {
   if (srv) await srv.stop();
 });
 
+// 追踪指定工作区的 /api/files/search 200 响应，避免打开会话后在工作区索引尚未就绪时抢拍 DOM
+function trackWorkspaceIndexReady(page, workspaceName) {
+  let readyCount = 0;
+  const expectedName = String(workspaceName || '').toLowerCase();
+  const onResponse = (res) => {
+    if (!urlMatchesPath(res.url(), '/api/files/search') || res.status() !== 200) return;
+    try {
+      const cwdParam = (new URL(res.url()).searchParams.get('cwd') || '').toLowerCase();
+      if (!expectedName || cwdParam.includes(expectedName)) {
+        readyCount += 1;
+      }
+    } catch {
+      /* 忽略非标准 URL */
+    }
+  };
+  page.on('response', onResponse);
+  return {
+    waitReady: async (minCount = 1, timeout = 15_000) => {
+      await expect.poll(
+        () => readyCount >= minCount,
+        { timeout, message: `工作区「${workspaceName}」文件索引 /api/files/search 须返回 200（期望 >= ${minCount} 次）` },
+      ).toBe(true);
+    },
+    dispose: () => page.off('response', onResponse),
+  };
+}
+
 test('B09 含空格工作区绝对路径、相对含空格、成对括号、外层括号与中文邻接多路径识别', async ({ page }) => {
   const ws = srv.createWorkspace('r354 ws space', { initGit: true, inHome: true, exactName: true });
   const files = [
@@ -78,30 +105,38 @@ test('B09 含空格工作区绝对路径、相对含空格、成对括号、外�
     ],
   });
 
-  await bootApp(page, srv.base, { cleanStorage: true });
-  await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B09_START' });
+  const indexTracker = trackWorkspaceIndexReady(page, ws.name);
+  try {
+    await bootApp(page, srv.base, { cleanStorage: true });
+    await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B09_START' });
+    await indexTracker.waitReady(1);
 
-  const linkTexts = await page.locator('.markdown-content [data-link-kind="local-file"]').evaluateAll(
-    (els) => els.map((e) => (e.textContent || '').trim()),
-  );
+    const expected = [
+      'my notes.md',
+      'my notes.md',
+      'v1.2 notes.md',
+      'Screenshot (1).png',
+      'page.tsx',
+      '[id].tsx',
+      'a.md',
+      '报告.md',
+      'a.md',
+      'b.md',
+    ];
+    let linkTexts = [];
+    await expect(async () => {
+      linkTexts = await page.locator('.markdown-content [data-link-kind="local-file"]').evaluateAll(
+        (els) => els.map((e) => (e.textContent || '').trim()),
+      );
+      expect(linkTexts, `全部 10 处含空格/括号/中文邻接路径均须精准折叠识别，实测：${JSON.stringify(linkTexts)}`).toEqual(expected);
+    }).toPass({ timeout: 10_000 });
 
-  const expected = [
-    'my notes.md',
-    'my notes.md',
-    'v1.2 notes.md',
-    'Screenshot (1).png',
-    'page.tsx',
-    '[id].tsx',
-    'a.md',
-    '报告.md',
-    'a.md',
-    'b.md',
-  ];
-  expect(linkTexts, `全部 10 处含空格/括号/中文邻接路径均须精准折叠识别，实测：${JSON.stringify(linkTexts)}`).toEqual(expected);
-
-  // 中文词尾「即可」「和」及外层括号绝不被吞入任何链接文本
-  for (const t of linkTexts) {
-    expect(t).not.toMatch(/即可|和|^\(见|\)$/);
+    // 中文词尾「即可」「和」及外层括号绝不被吞入任何链接文本
+    for (const t of linkTexts) {
+      expect(t).not.toMatch(/即可|和|^\(见|\)$/);
+    }
+  } finally {
+    indexTracker.dispose();
   }
 
   // 抽样点击验证真实打开右侧面板
@@ -315,46 +350,60 @@ test('B11 互斥优先级、本轮唯一触达优先、惯例无扩展名短名�
     }));
   }, marker);
 
-  await bootApp(page, srv.base, { cleanStorage: true });
-  await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B11_TURN2' });
+  const indexTracker = trackWorkspaceIndexReady(page, ws.name);
+  try {
+    await bootApp(page, srv.base, { cleanStorage: true });
+    await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B11_TURN2' });
+    await indexTracker.waitReady(1);
 
-  // 1) 完整态校验
-  const fullT1 = await collectTurnLinks('B11_TURN1');
-  const fullT1Texts = fullT1.map((x) => x.text);
-  expect(fullT1Texts, '完整态真实无扩展名 a/b 须点亮').toContain('b');
-  expect(fullT1Texts, '完整态唯一扩展名短名 Screenshot (1).png 须点亮').toContain('Screenshot (1).png');
-  expect(fullT1Texts, '完整态唯一扩展名短名 App.jsx 须点亮').toContain('App.jsx');
-  const makeLinks = fullT1.filter((x) => x.text === 'Makefile');
-  expect(makeLinks.length, `裸文本 Makefile 须保持纯文本、仅反引号 \`Makefile\` 点亮（共 1 处），实测 ${JSON.stringify(makeLinks)}`).toBe(1);
-  expect(makeLinks[0].title, '反引号 Makefile 须指向唯一 build/Makefile').toContain('build/Makefile');
-  expect(fullT1.filter((x) => x.text === 'index.ts'), '第 1 轮未触达的重名 index.ts 须拒绝不猜').toEqual([]);
+    // 1) 完整态校验（等待索引就绪并完成 React 渲染后在同一快照下严格校验全部正反向断言）
+    await expect(async () => {
+      const fullT1 = await collectTurnLinks('B11_TURN1');
+      const fullT1Texts = fullT1.map((x) => x.text);
+      expect(fullT1Texts, '完整态真实无扩展名 a/b 须点亮').toContain('b');
+      expect(fullT1Texts, '完整态唯一扩展名短名 Screenshot (1).png 须点亮').toContain('Screenshot (1).png');
+      expect(fullT1Texts, '完整态唯一扩展名短名 App.jsx 须点亮').toContain('App.jsx');
+      const makeLinks = fullT1.filter((x) => x.text === 'Makefile');
+      expect(makeLinks.length, `裸文本 Makefile 须保持纯文本、仅反引号 \`Makefile\` 点亮（共 1 处），实测 ${JSON.stringify(makeLinks)}`).toBe(1);
+      expect(makeLinks[0].title, '反引号 Makefile 须指向唯一 build/Makefile').toContain('build/Makefile');
+      expect(fullT1.filter((x) => x.text === 'index.ts'), '第 1 轮未触达的重名 index.ts 须拒绝不猜').toEqual([]);
 
-  const fullT2 = await collectTurnLinks('B11_TURN2');
-  expect(fullT2.length, '第 2 轮本轮唯一触达重名短名 index.ts 须优先点亮').toBe(1);
-  expect(fullT2[0].text).toBe('index.ts');
-  expect(fullT2[0].title, '本轮触达 index.ts 须解析到 pkg2/index.ts').toContain('pkg2/index.ts');
+      const fullT2 = await collectTurnLinks('B11_TURN2');
+      expect(fullT2.length, '第 2 轮本轮唯一触达重名短名 index.ts 须优先点亮').toBe(1);
+      expect(fullT2[0].text).toBe('index.ts');
+      expect(fullT2[0].title, '本轮触达 index.ts 须解析到 pkg2/index.ts').toContain('pkg2/index.ts');
+    }).toPass({ timeout: 10_000 });
 
-  // 2) 截断态（files 仅收录 a/b 与 docs/my notes.md，truncated: true）
-  await page.route((u) => urlMatchesPath(u.toString(), '/api/files/search'), (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({ files: ['a/b', 'docs/my notes.md'], truncated: true }),
-  }));
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B11_TURN2' });
-  await page.waitForTimeout(250);
+    // 2) 截断态（files 仅收录 a/b 与 docs/my notes.md，truncated: true）
+    let truncSearchServed = 0;
+    await page.route((u) => urlMatchesPath(u.toString(), '/api/files/search'), (route) => {
+      truncSearchServed += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ files: ['a/b', 'docs/my notes.md'], truncated: true }),
+      });
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B11_TURN2' });
+    await expect.poll(() => truncSearchServed >= 1, { timeout: 15_000, message: '截断态须触发 /api/files/search 路由响应' }).toBe(true);
 
-  const truncT1 = await collectTurnLinks('B11_TURN1');
-  const truncT1Texts = truncT1.map((x) => x.text);
-  expect(truncT1Texts, '截断态已收录含空格 docs/my notes.md 须点亮').toContain('my notes.md');
-  expect(truncT1Texts, '截断态未收录无空格合规显式路径 src/deep/new.ts 须降级点亮').toContain('new.ts');
-  expect(truncT1Texts, '截断态未触达短名 App.jsx 须保持纯文本').not.toContain('App.jsx');
-  expect(truncT1Texts, '截断态未触达短名 Screenshot (1).png 须保持纯文本').not.toContain('Screenshot (1).png');
-  expect(truncT1.some((x) => x.text === 'my' || /\/my$/.test(x.title)), `截断态未收录含空格绝对路径 ${absRootSpaced} 须整段拒绝，绝不截断成 /my 点亮：${JSON.stringify(truncT1)}`).toBe(false);
+    await expect(async () => {
+      const truncT1 = await collectTurnLinks('B11_TURN1');
+      const truncT1Texts = truncT1.map((x) => x.text);
+      expect(truncT1Texts, '截断态已收录含空格 docs/my notes.md 须点亮').toContain('my notes.md');
+      expect(truncT1Texts, '截断态未收录无空格合规显式路径 src/deep/new.ts 须降级点亮').toContain('new.ts');
+      expect(truncT1Texts, '截断态未触达短名 App.jsx 须保持纯文本').not.toContain('App.jsx');
+      expect(truncT1Texts, '截断态未触达短名 Screenshot (1).png 须保持纯文本').not.toContain('Screenshot (1).png');
+      expect(truncT1.some((x) => x.text === 'my' || /\/my$/.test(x.title)), `截断态未收录含空格绝对路径 ${absRootSpaced} 须整段拒绝，绝不截断成 /my 点亮：${JSON.stringify(truncT1)}`).toBe(false);
 
-  const truncT2 = await collectTurnLinks('B11_TURN2');
-  expect(truncT2.length, '截断态下第 2 轮本轮唯一触达 index.ts 仍须不受截断影响优先点亮').toBe(1);
-  expect(truncT2[0].title).toContain('pkg2/index.ts');
+      const truncT2 = await collectTurnLinks('B11_TURN2');
+      expect(truncT2.length, '截断态下第 2 轮本轮唯一触达 index.ts 仍须不受截断影响优先点亮').toBe(1);
+      expect(truncT2[0].title).toContain('pkg2/index.ts');
+    }).toPass({ timeout: 10_000 });
+  } finally {
+    indexTracker.dispose();
+  }
 
   // 3) 截断态点击降级点亮但磁盘不存在的 src/deep/missing-ghost.ts -> 清晰「文件不存在」可读提示，页面不报错
   const ghostLink = page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^missing-ghost\.ts$/ }).first();
@@ -402,8 +451,14 @@ test('B12 句中裸 file:// 协议识别与整行无空格内联大图 vs 含空
     ],
   });
 
-  await bootApp(page, srv.base, { cleanStorage: true });
-  await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B12_START' });
+  const indexTracker = trackWorkspaceIndexReady(page, ws.name);
+  try {
+    await bootApp(page, srv.base, { cleanStorage: true });
+    await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B12_START' });
+    await indexTracker.waitReady(1);
+  } finally {
+    indexTracker.dispose();
+  }
 
   // 1) 整行独立无空格图片路径继续以内联大图渲染
   const soloImg = page.locator('.markdown-content img, [data-testid="inline-media-image"] img').first();
@@ -633,76 +688,88 @@ test('B15 最外层块级体量熔断（512 跨边界 / 16384 字符 / 64 链接
     ],
   });
 
-  await bootApp(page, srv.base, { cleanStorage: true });
-  await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'CASE4_TOUCHED_501' });
+  const indexTracker = trackWorkspaceIndexReady(page, ws.name);
+  try {
+    await bootApp(page, srv.base, { cleanStorage: true });
+    await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'CASE4_TOUCHED_501' });
+    await indexTracker.waitReady(1);
 
-  const inspectBlocks = async () => page.evaluate(() => {
-    const bubbles = [...document.querySelectorAll('[data-cgui="message-assistant"]')];
-    const b1 = bubbles.find((b) => (b.textContent || '').includes('CASE1_LONG_CANDIDATE'));
-    const b2 = bubbles.find((b) => (b.textContent || '').includes('CASE4_TOUCHED_501'));
-    if (!b1 || !b2) return null;
+    const inspectBlocks = async () => page.evaluate(() => {
+      const bubbles = [...document.querySelectorAll('[data-cgui="message-assistant"]')];
+      const b1 = bubbles.find((b) => (b.textContent || '').includes('CASE1_LONG_CANDIDATE'));
+      const b2 = bubbles.find((b) => (b.textContent || '').includes('CASE4_TOUCHED_501'));
+      if (!b1 || !b2) return null;
 
-    const findBlock = (root, tag, needle) => [...root.querySelectorAll(tag)].find((el) => (el.textContent || '').includes(needle));
-    const countLocal = (el) => (el ? el.querySelectorAll('[data-link-kind="local-file"]').length : -1);
+      const findBlock = (root, tag, needle) => [...root.querySelectorAll(tag)].find((el) => (el.textContent || '').includes(needle));
+      const countLocal = (el) => (el ? el.querySelectorAll('[data-link-kind="local-file"]').length : -1);
 
-    const pCase1 = findBlock(b1, 'p', 'CASE1_LONG_CANDIDATE');
-    const pCase2 = findBlock(b1, 'p', 'CASE2_PARA');
-    const bqCase2 = findBlock(b1, 'blockquote', 'CASE2_QUOTE_1');
-    const pCase3 = findBlock(b1, 'p', 'CASE3_MIXED');
-    const bqCase3 = findBlock(b1, 'blockquote', 'CASE3_Q1');
-    const bqCase3Ps = bqCase3 ? [...bqCase3.querySelectorAll('p')] : [];
-    const pCase4 = findBlock(b1, 'p', 'CASE4_SPACED_LIMIT');
+      const pCase1 = findBlock(b1, 'p', 'CASE1_LONG_CANDIDATE');
+      const pCase2 = findBlock(b1, 'p', 'CASE2_PARA');
+      const bqCase2 = findBlock(b1, 'blockquote', 'CASE2_QUOTE_1');
+      const pCase3 = findBlock(b1, 'p', 'CASE3_MIXED');
+      const bqCase3 = findBlock(b1, 'blockquote', 'CASE3_Q1');
+      const bqCase3Ps = bqCase3 ? [...bqCase3.querySelectorAll('p')] : [];
+      const pCase4 = findBlock(b1, 'p', 'CASE4_SPACED_LIMIT');
 
-    const c4Links = pCase4 ? [...pCase4.querySelectorAll('[data-link-kind="local-file"]')].map((e) => ({
-      text: (e.textContent || '').trim(),
-      inCode: Boolean(e.closest('code') || e.querySelector('code')),
-    })) : [];
-    const b2Links = [...b2.querySelectorAll('[data-link-kind="local-file"]')].map((e) => (e.textContent || '').trim());
+      const c4Links = pCase4 ? [...pCase4.querySelectorAll('[data-link-kind="local-file"]')].map((e) => ({
+        text: (e.textContent || '').trim(),
+        inCode: Boolean(e.closest('code') || e.querySelector('code')),
+      })) : [];
+      const b2Links = [...b2.querySelectorAll('[data-link-kind="local-file"]')].map((e) => (e.textContent || '').trim());
 
-    return {
-      case1Links: countLocal(pCase1),
-      case2ParaLinks: countLocal(pCase2),
-      case2QuoteLinks: countLocal(bqCase2),
-      case3ParaLinks: countLocal(pCase3),
-      case3QuoteTotal: countLocal(bqCase3),
-      case3QuoteP1: countLocal(bqCase3Ps[0]),
-      case3QuoteP2: countLocal(bqCase3Ps[1]),
-      c4Links,
-      b2Links,
+      return {
+        case1Links: countLocal(pCase1),
+        case2ParaLinks: countLocal(pCase2),
+        case2QuoteLinks: countLocal(bqCase2),
+        case3ParaLinks: countLocal(pCase3),
+        case3QuoteTotal: countLocal(bqCase3),
+        case3QuoteP1: countLocal(bqCase3Ps[0]),
+        case3QuoteP2: countLocal(bqCase3Ps[1]),
+        c4Links,
+        b2Links,
+      };
+    });
+
+    const assertBlockSnapshot = (snap, phaseLabel) => {
+      expect(snap, `[${phaseLabel}] 须定位 B15 各块级测试样例`).toBeTruthy();
+
+      // ① 513 字符前缀 + 空格 + notes.md 整段纯文本，尾段 notes.md 绝不被二次点亮
+      expect(snap.case1Links, `[${phaseLabel}] 跨 512 字符边界超长候选整段保持纯文本，尾段 notes.md 绝不二次点亮`).toBe(0);
+
+      // ② 超 16,384 字符整段与整个引用块保持纯文本
+      expect(snap.case2ParaLinks, `[${phaseLabel}] 普通+加粗累计超 16,384 字符整段须保持纯文本`).toBe(0);
+      expect(snap.case2QuoteLinks, `[${phaseLabel}] 两段累计超 16,384 字符整个引用块须保持纯文本`).toBe(0);
+
+      // ③ 单块累计严格 64 处上限（跨嵌套子段落共享外层同一上限）
+      expect(snap.case3ParaLinks, `[${phaseLabel}] 普通 35+加粗 25+斜体 10 混合格式段落须严格仅前 64 处点亮`).toBe(64);
+      expect(snap.case3QuoteTotal, `[${phaseLabel}] 嵌套两子段落引用块合计须严格 64 处点亮`).toBe(64);
+      expect(snap.case3QuoteP1, `[${phaseLabel}] 引用块第 1 子段落应点亮全部 35 处`).toBe(35);
+      expect(snap.case3QuoteP2, `[${phaseLabel}] 引用块第 2 子段落应仅点亮剩余 29 处（最后 6 处纯文本）`).toBe(29);
+
+      // ④ 600 个含空格文件第 500 vs 第 501 条边界
+      const c4_500 = snap.c4Links.filter((x) => x.text === 'f0500 notes.md');
+      const c4_501 = snap.c4Links.filter((x) => x.text === 'f0501 notes.md');
+      expect(c4_500.length, `[${phaseLabel}] 裸文本第 500 条 f0500 notes.md 须点亮`).toBe(1);
+      expect(c4_501.length, `[${phaseLabel}] 未触达第 501 条仅反引号点亮（裸文本保持纯文本），共应为 1 处，实测：${JSON.stringify(snap.c4Links)}`).toBe(1);
+      expect(snap.b2Links, `[${phaseLabel}] 第 2 轮本轮触达 f0501 notes.md 后裸文本须正常点亮`).toContain('f0501 notes.md');
     };
-  });
 
-  const snap1 = await inspectBlocks();
-  expect(snap1, '须定位 B15 各块级测试样例').toBeTruthy();
+    // 等待 603 文件完整索引返回并完成前端重渲染后再校验完整快照
+    let snap1 = null;
+    await expect(async () => {
+      snap1 = await inspectBlocks();
+      assertBlockSnapshot(snap1, '初始渲染');
+    }).toPass({ timeout: 10_000 });
 
-  // ① 513 字符前缀 + 空格 + notes.md 整段纯文本，尾段 notes.md 绝不被二次点亮
-  expect(snap1.case1Links, '跨 512 字符边界超长候选整段保持纯文本，尾段 notes.md 绝不二次点亮').toBe(0);
-
-  // ② 超 16,384 字符整段与整个引用块保持纯文本
-  expect(snap1.case2ParaLinks, '普通+加粗累计超 16,384 字符整段须保持纯文本').toBe(0);
-  expect(snap1.case2QuoteLinks, '两段累计超 16,384 字符整个引用块须保持纯文本').toBe(0);
-
-  // ③ 单块累计严格 64 处上限（跨嵌套子段落共享外层同一上限）
-  expect(snap1.case3ParaLinks, '普通 35+加粗 25+斜体 10 混合格式段落须严格仅前 64 处点亮').toBe(64);
-  expect(snap1.case3QuoteTotal, '嵌套两子段落引用块合计须严格 64 处点亮').toBe(64);
-  expect(snap1.case3QuoteP1, '引用块第 1 子段落应点亮全部 35 处').toBe(35);
-  expect(snap1.case3QuoteP2, '引用块第 2 子段落应仅点亮剩余 29 处（最后 6 处纯文本）').toBe(29);
-
-  // 触发重渲染后再次核验 64 处上限与分布严格一致
-  await switchDensity(page, '宽松');
-  await switchDensity(page, '标准');
-  const snap2 = await inspectBlocks();
-  expect(snap2.case3ParaLinks, '重渲染后混合格式段落仍须严格为 64 处').toBe(64);
-  expect(snap2.case3QuoteTotal, '重渲染后嵌套引用块仍须严格为 64 处').toBe(64);
-  expect(snap2.case3QuoteP1).toBe(35);
-  expect(snap2.case3QuoteP2).toBe(29);
-
-  // ④ 600 个含空格文件第 500 vs 第 501 条边界
-  const c4_500 = snap1.c4Links.filter((x) => x.text === 'f0500 notes.md');
-  const c4_501 = snap1.c4Links.filter((x) => x.text === 'f0501 notes.md');
-  expect(c4_500.length, '裸文本第 500 条 f0500 notes.md 须点亮').toBe(1);
-  expect(c4_501.length, `未触达第 501 条仅反引号点亮（裸文本保持纯文本），共应为 1 处，实测：${JSON.stringify(snap1.c4Links)}`).toBe(1);
-  expect(snap1.b2Links, '第 2 轮本轮触达 f0501 notes.md 后裸文本须正常点亮').toContain('f0501 notes.md');
+    // 触发重渲染后再次核验 64 处上限、分布与第 500/501 含空格边界严格一致
+    await switchDensity(page, '宽松');
+    await switchDensity(page, '标准');
+    const snap2 = await inspectBlocks();
+    assertBlockSnapshot(snap2, '重渲染后');
+    expect(snap2, '重渲染后全部块级体量与含空格边界结果须与初始就绪快照严格一致').toEqual(snap1);
+  } finally {
+    indexTracker.dispose();
+  }
 });
 
 test('B16 公网受限态 Fail-Closed、未确认→本机→受限→本机连续切换与迟到旧响应隔离', async ({ page }) => {
