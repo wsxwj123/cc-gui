@@ -99,23 +99,57 @@ check('R355-04: 可批注 Diff 行 .tc-dl.tc-dl-annotatable 使用 3 列网格�
   assert.match(css, /\.tc-dl\.tc-dl-annotatable\s*\{\s*grid-template-columns:\s*auto\s+18px\s+1fr\s*;\s*\}/, '缺少 3 列网格定义');
 });
 
-check('R355-05: FileChangesPanel 剥除前导 ./、按三级路径精确降级且按界面倒序仅最顶一条触发滚动', () => {
+check('R355-05: FileChangesPanel 剥除前导 ./、带目录未命中禁跨目录误展、且按界面倒序仅最顶一条触发滚动', () => {
   const src = read('client/src/components/FileChangesPanel.jsx');
   const fnBlock = src.slice(src.indexOf('const applyPendingFocus'), src.indexOf("window.addEventListener('cgui:changes-focus'"));
   assert.match(fnBlock, /replace\(\/\^\(\?:\\\.\\\/\)\+\/,\s*''\)/, 'norm 须剥除前导 ./');
+  assert.match(fnBlock, /const hasDirHint = targetFp\.includes\('\/'\) \|\| targetRel\.includes\('\/'\);/, '须检测调用方是否携带目录路径');
   assert.match(fnBlock, /if\s*\(targetFp\)\s*\{\s*hits\s*=\s*fileItems\.filter\(/, '第 1 级须按绝对路径 targetFp 精确匹配');
   assert.match(fnBlock, /if\s*\(hits\.length === 0 && targetRel\)/, '第 2 级须按相对路径 targetRel 降级');
   assert.match(fnBlock, /if\s*\(hits\.length === 0 && targetName\)/, '第 3 级须按文件名 targetName 兜底');
+  assert.match(fnBlock, /if\s*\(hasDirHint\)\s*return cf === targetName;/, '带目录目标未命中时严禁用 endsWith 跨目录误展');
   assert.match(fnBlock, /groupByTurn\(hits\)\[0\]\?\.items\?\.\[0\]/, '跨多回合须按 groupByTurn 倒序选界面最顶一条滚动');
   assert.match(fnBlock, /scroll:\s*key === topScrollKey/, '同文件多条命中仅最顶一条触发 scrollIntoView');
   assert.match(src, /if\s*\(forceExpandScroll\)\s*\{\s*try\s*\{\s*itemRef\.current\?\.scrollIntoView/, 'ChangeItem 须按 forceExpandScroll 控制是否滚动');
+
+  // 行为级核验：带目录目标 a/index.js 在列表仅含 b/index.js 时绝不跨目录误展；仅给裸文件名 index.js 时允许匹配
+  const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '').toLowerCase();
+  const runMatch = (target, files) => {
+    const targetFp = norm(target.filePath);
+    const targetRel = norm(target.relPath);
+    const targetName = String(target.fileName || '').trim().toLowerCase();
+    const hasDirHint = targetFp.includes('/') || targetRel.includes('/');
+    let hits = [];
+    if (targetFp) hits = files.filter((f) => norm(f) === targetFp);
+    if (hits.length === 0 && targetRel) hits = files.filter((f) => { const cf = norm(f); return cf === targetRel || cf.endsWith(`/${targetRel}`); });
+    if (hits.length === 0 && targetName) {
+      hits = files.filter((f) => {
+        const cf = norm(f);
+        if (hasDirHint) return cf === targetName;
+        return cf === targetName || cf.endsWith(`/${targetName}`);
+      });
+    }
+    return hits;
+  };
+  assert.deepEqual(
+    runMatch({ filePath: '/ws/a/index.js', relPath: 'a/index.js', fileName: 'index.js' }, ['/ws/b/index.js']),
+    [],
+    '带目录目标 a/index.js 在列表仅含 b/index.js 时绝不得跨目录误展',
+  );
+  assert.deepEqual(
+    runMatch({ filePath: '', relPath: '', fileName: 'index.js' }, ['/ws/b/index.js']),
+    ['/ws/b/index.js'],
+    '仅传裸文件名 index.js 时仍可按尾名兜底匹配',
+  );
 });
 
-check('R355-06: ArtifactPreview 页内锚点垫片单行注入、遵守减动效、优先 <a name> 与 raw 回退且绝不放宽沙箱/CSP', () => {
+check('R355-06: ArtifactPreview 页内锚点垫片单行注入、trim href、取消前 rAF、遵守减动效、优先 <a name> 且绝不放宽沙箱/CSP', () => {
   const src = read('client/src/components/ArtifactPreview.jsx');
   const m = src.match(/const ANCHOR_NAV_SHIM = `([^`]+)`;/);
   assert.ok(m, '缺少 ANCHOR_NAV_SHIM');
   assert.equal(m[1].includes('\n'), false, 'ANCHOR_NAV_SHIM 必须为单行，不得引入换行偏移');
+  assert.match(m[1], /var topRaf=0;[\s\S]*cancelAnimationFrame\(topRaf\)/, 'smoothTop 连点须取消前一个 rAF 动画');
+  assert.match(m[1], /\(a\.getAttribute\('href'\)\|\|''\)\.trim\(\)/, '须兼容前导空白 href');
   assert.match(m[1], /prefers-reduced-motion:\s*reduce/, '须尊重 prefers-reduced-motion');
   assert.match(m[1], /behavior:isReduced\(\)\?'auto':'smooth'/, '减动效模式下 scrollIntoView 须使用 auto');
   assert.match(m[1], /getElementById\(id\)\|\|\(id!==raw\?document\.getElementById\(raw\):null\)/, 'decoded 未命中时须回退 getElementById(raw)');
@@ -145,13 +179,15 @@ check('R355-08: HomeState 与 ChatInput 统一 Fail-Closed/readonly 门禁，Cha
   assert.match(chatInput, /if \(fillUploadFiles && !targetKey\)/, 'ChatInput onFill 须强制 uploadFiles 携带 targetKey 防广播');
   assert.match(chatInput, /if \(Number\.isInteger\(detail\.targetTabIndex\)\)\s*\{\s*if \(detail\.targetTabIndex !== tabIndex\) return;/, 'ChatInput onFill 须按 targetTabIndex 静默跳过非目标同 permKey 窗格');
   assert.match(chatInput, /const activeIdx = useStore\.getState\(\)\.activeTabIndex \?\? 0;\s*if \(activeIdx !== tabIndex\) return;/, 'ChatInput onFill 未传 targetTabIndex 时须按 activeTabIndex 静默隔离非聚焦窗格');
-  assert.match(chatInput, /\}, \[permKey, sessionId, tabIndex, coveredBySubagent, disabled, rcLocked\]\);/, 'ChatInput onFill useEffect 须依赖 tabIndex 防分屏重排陈旧');
+  assert.match(chatInput, /if \(claimMode && fillChips && \(detail\.requireEditable \|\| \(!t && !fillAttach && !fillUploadFiles\)\)\)\s*\{\s*detail\.onHandled\?\.\(\{\s*ok:\s*false,\s*reason:\s*'claim-mode'\s*\}\);/, 'ChatInput claimMode 下拒绝写入芯片并回执 claim-mode');
+  assert.match(chatInput, /\}, \[permKey, sessionId, tabIndex, claimMode, coveredBySubagent, disabled, rcLocked\]\);/, 'ChatInput onFill useEffect 须依赖 tabIndex 与 claimMode');
   assert.match(chatInput, /const writeBlocked = !stNow\.remoteAuth\?\.resolved \|\| stNow\.remoteAccessProfile === 'readonly-approve';/, 'ChatInput 须统一 Fail-Closed/readonly-approve 门禁口径');
   assert.match(chatInput, /if \(\(detail\.requireEditable \|\| fillUploadFiles\) && \(coveredBySubagent \|\| disabled \|\| rcLocked \|\| writeBlocked\)\)/, 'ChatInput onFill 须拦截 locked/只读/未落定态');
 
-  const homeFillStart = app.indexOf('if ((useStore.getState().activeTabIndex || 0) !== tabIndex) return;');
-  assert.ok(homeFillStart > 0, 'HomeState onFill 入口须校验 activeTabIndex === tabIndex 防多空窗格重复消费');
+  const homeFillStart = app.indexOf('if (Number.isInteger(tabIndex)) {');
+  assert.ok(homeFillStart > 0, 'HomeState onFill 入口须优先按 targetTabIndex 校验并回退 activeTabIndex === tabIndex');
   const homeFill = app.slice(homeFillStart, app.indexOf('}, [tabIndex]);', homeFillStart) + 15);
+  assert.match(homeFill, /if \(Number\.isInteger\(detail\.targetTabIndex\)\)\s*\{\s*if \(detail\.targetTabIndex !== tabIndex\) return;/, 'HomeState onFill 须优先按 detail.targetTabIndex 隔离');
   assert.match(homeFill, /const writeBlocked = !stNow\.remoteAuth\?\.resolved \|\| stNow\.remoteAccessProfile === 'readonly-approve';/, 'HomeState 须与 ChatInput 使用一致的 Fail-Closed/readonly-approve 门禁口径');
   assert.equal(/isLocal !== true/.test(homeFill), false, 'HomeState onFill 不得误杀公网可写档（lan-parity/standard）');
   assert.match(homeFill, /reason:\s*stNow\.remoteAccessProfile === 'readonly-approve' \? 'readonly' : 'auth-unresolved'/, 'HomeState onFill 须回执 readonly / auth-unresolved');
@@ -178,6 +214,8 @@ check('R355-09/10/11: 分屏均分、同会话刷新保专开标记、分屏打�
   assert.match(store, /writePaneWeightsForCount\(next,\s*eq\)/, 'setPaneCount equalWeights 须同步写入 writePaneWeightsForCount');
   assert.match(store, /const sessionChanged = !session \|\| \(prev\?\.sessionId \|\| null\) !== \(session\?\.sessionId \|\| null\);/, 'setPaneSession 仅在会话真正变化或清空时清除专开标记');
   assert.match(store, /visible\.findIndex\(\(p,\s*idx\)[\s\S]{0,180}viewingAgentByTab\?\.\[idx\][\s\S]{0,120}subagentSplitPaneIds/, 'openSessionInSplit 查找 existingIdx 须跳过子代理窗格');
+  const fillCompBlock = store.slice(store.indexOf('fillSessionComposer:'), store.indexOf('const dispatchOnce =', store.indexOf('fillSessionComposer:')));
+  assert.match(fillCompBlock, /subagentSplitPaneIds\?\.\[pid\]/, 'fillSessionComposer 查找 existingIdx 须跳过专开子代理分屏');
 
   assert.match(sidebar, /st\.setViewingAgent\(activeTabIndex,\s*null\)/, '侧栏 handleSelect 分屏选中母会话须清除子代理视图');
   assert.match(sidebar, /panes\.slice\(0,\s*paneCount\)\.findIndex\(\(p,\s*idx\)[\s\S]{0,180}viewingAgentByTab\?\.\[idx\][\s\S]{0,120}subagentSplitPaneIds/, 'UnifiedSidebar handleOpenSplit 查找 existingIdx 须跳过子代理窗格');
@@ -186,6 +224,8 @@ check('R355-09/10/11: 分屏均分、同会话刷新保专开标记、分屏打�
   const guardBlock = app.slice(app.indexOf('async function closePaneGuarded'), app.indexOf('function SplitMain('));
   assert.equal(/runningCwds/.test(guardBlock), false, 'closePaneGuarded 不得再按 runningCwds 判忙');
   assert.match(guardBlock, /isSessionLiveRunning/, 'closePaneGuarded 须按 sessionId 调用 isSessionLiveRunning');
+  assert.match(guardBlock, /if \(isSubagentSplit && \(hasOtherVisibleHost \|\| !hasPendingPermForSid\)\)/, '专开子代理分屏仅在母会话可见或无待处理授权时免确认直关');
+  assert.match(guardBlock, /hasOrphanPendingPerm/, '新建草稿首轮无 sessionId 且存在孤儿待处理授权时须触发确认');
   assert.match(guardBlock, /idx >= 0 && idx < \(st2\.paneCount \|\| 1\)/, 'closePaneGuarded await 后须校验 idx < paneCount 防越界');
   assert.match(app, /st\.subagentSplitPaneIds\?\.\[curPaneId\][\s\S]{0,120}st\.closePane\(tabIndex\)/, 'SubagentView onBack 须一次性关闭专开子代理分屏');
 });

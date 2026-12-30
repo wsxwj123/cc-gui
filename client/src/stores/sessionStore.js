@@ -6636,7 +6636,12 @@ export const useStore = create((set, get) => ({
     const st = get();
     const sidLow = sid.toLowerCase();
     const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
-    const existingIdx = st.paneSessions.slice(0, curCount).findIndex((p) => p?.sessionId?.toLowerCase() === sidLow);
+    const existingIdx = st.paneSessions.slice(0, curCount).findIndex((p, idx) => {
+      if (p?.sessionId?.toLowerCase() !== sidLow) return false;
+      const pid = st.paneIds?.[idx];
+      if (pid && st.subagentSplitPaneIds?.[pid]) return false;
+      return true;
+    });
 
     if (existingIdx >= 0) {
       st.setViewingAgent(existingIdx, null);

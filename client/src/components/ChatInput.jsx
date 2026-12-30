@@ -747,6 +747,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         });
         return;
       }
+      if (claimMode && fillChips && (detail.requireEditable || (!t && !fillAttach && !fillUploadFiles))) {
+        detail.onHandled?.({ ok: false, reason: 'claim-mode' });
+        return;
+      }
       // append 模式(文件浏览器右键"添加到上下文"):在现有草稿末尾追加,不覆盖。
       // 纯附件回填(t 为空,如截图热键)不动文本框 —— 否则 setText('') 会清掉用户已写的草稿。
       if (detail.append) setText((prev) => (prev && !/\s$/.test(prev) ? prev + ' ' : prev) + t);
@@ -789,7 +793,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     };
     window.addEventListener('cgui:composer-fill', onFill);
     return () => window.removeEventListener('cgui:composer-fill', onFill);
-  }, [permKey, sessionId, tabIndex, coveredBySubagent, disabled, rcLocked]);
+  }, [permKey, sessionId, tabIndex, claimMode, coveredBySubagent, disabled, rcLocked]);
 
   // 空闲态双击 Esc 清空输入框(对齐 CLI 的 "double tap esc to clear input")。判定和
   // 「清掉的文本」都在 SessionDetail 手里(它按 targetKey 定位窗格),这里只负责清;

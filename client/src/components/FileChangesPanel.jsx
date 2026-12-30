@@ -592,6 +592,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     const targetFp = norm(target.filePath);
     const targetRel = norm(target.relPath);
     const targetName = String(target.fileName || '').trim().toLowerCase();
+    const hasDirHint = targetFp.includes('/') || targetRel.includes('/');
     const fileItems = list.filter((c) => c && c.type !== 'bash' && c.file);
     let hits = [];
     if (targetFp) {
@@ -606,6 +607,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     if (hits.length === 0 && targetName) {
       hits = fileItems.filter((c) => {
         const cf = norm(c.file);
+        if (hasDirHint) return cf === targetName;
         return cf === targetName || cf.endsWith(`/${targetName}`);
       });
     }

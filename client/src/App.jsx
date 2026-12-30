@@ -2438,15 +2438,12 @@ async function closePaneGuarded(i) {
   // 所以这里不再早退;只是关掉后不会剩下别的窗格而已。
   const solo = (st.paneCount || 1) <= 1;
   const paneId = st.paneIds?.[i];           // 稳定身份,await 期间 index 可能左移
-  if (!solo && paneId && st.subagentSplitPaneIds?.[paneId]) {
-    st.closePane(i);
-    return;
-  }
   const sess = st.paneSessions?.[i];
   const sid = sess?.sessionId || null;
   const sidLow = sid ? String(sid).toLowerCase() : '';
   const visibleCount = Math.max(1, Math.min(6, st.paneCount || 1));
-  const hasOtherVisibleHost = Boolean(sidLow) && (st.paneSessions || []).slice(0, visibleCount).some((other, idx) => {
+  const visiblePanes = (st.paneSessions || []).slice(0, visibleCount);
+  const hasOtherVisibleHost = Boolean(sidLow) && visiblePanes.some((other, idx) => {
     if (idx === i || !other?.sessionId) return false;
     if (String(other.sessionId).toLowerCase() !== sidLow) return false;
     if (st.viewingAgentByTab?.[idx]) return false;
@@ -2454,10 +2451,19 @@ async function closePaneGuarded(i) {
     if (otherPid && st.subagentSplitPaneIds?.[otherPid]) return false;
     return true;
   });
-  const busy = Boolean(sid) && !hasOtherVisibleHost && (
-    Boolean(st.isSessionLiveRunning?.(sid))
-    || (st.pendingPermissions || []).some((p) => p?.sessionId && String(p.sessionId).toLowerCase() === sidLow)
-  );
+  const hasPendingPermForSid = Boolean(sidLow)
+    && (st.pendingPermissions || []).some((p) => p?.sessionId && String(p.sessionId).toLowerCase() === sidLow);
+  const isSubagentSplit = Boolean(!solo && paneId && st.subagentSplitPaneIds?.[paneId]);
+  if (isSubagentSplit && (hasOtherVisibleHost || !hasPendingPermForSid)) {
+    st.closePane(i);
+    return;
+  }
+  const hasOtherEmptyPane = !sid && visiblePanes.some((other, idx) => idx !== i && !other?.sessionId);
+  const hasOrphanPendingPerm = !sid && !hasOtherEmptyPane
+    && (st.pendingPermissions || []).some((p) => !p?.sessionId);
+  const busy = (Boolean(sid) && !hasOtherVisibleHost && (
+    Boolean(st.isSessionLiveRunning?.(sid)) || hasPendingPermForSid
+  )) || hasOrphanPendingPerm;
   if (!busy) { st.closePane(i); return; }   // 不忙:同步直接关,无 await 无竞态
   if (!(await confirmDialog(
     '该窗格的会话正在运行或等待授权。关闭窗格后，它的授权请求将无处显示、会话可能卡在等待（进程不会被杀）。关闭后可在左侧会话列表重新打开它继续。确定关闭？',
@@ -3877,8 +3883,14 @@ function HomeState({ tabIndex = 0 }) {
   // 文字、附件的合并口径与 ChatInput 的 onFill 一致;首页附件按 id 作键、按 id 重试,没有 id 的补一个。
   useEffect(() => {
     const onFill = (e) => {
-      if ((useStore.getState().activeTabIndex || 0) !== tabIndex) return;
       const detail = e?.detail || {};
+      if (Number.isInteger(tabIndex)) {
+        if (Number.isInteger(detail.targetTabIndex)) {
+          if (detail.targetTabIndex !== tabIndex) return;
+        } else if ((useStore.getState().activeTabIndex || 0) !== tabIndex) {
+          return;
+        }
+      }
       const fillText = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
       const fillChips = Array.isArray(detail.chips) ? detail.chips : null;
