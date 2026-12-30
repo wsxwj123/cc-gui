@@ -1,5 +1,6 @@
 import React, { useContext, useEffect, useMemo, useState, useRef } from 'react';
 import { Bot, Columns2, GitBranch, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle, Activity } from './Icon.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import RequestTraceSection from './RequestTraceSection.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { formatTaskProgressUsage, sanitizeProgressText } from '../utils/streamProgress.js';
@@ -217,12 +218,20 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
       </div>
       {/* 权限档独占一行:面板窄(~300px),与说明文字并排会把说明挤成四行 */}
       <div className="mb-2">
-        <select value={permMode} onChange={(e) => setPermMode(e.target.value)} disabled={dispatching}
-          className="w-full text-[length:var(--fs-ui)] leading-[1.2] font-body bg-canvas-warm border border-canvas-deep rounded px-1.5 py-1 text-ink focus:border-accent outline-none">
-          <option value="acceptEdits">自动执行文件编辑（acceptEdits）</option>
-          <option value="default">逐项确认（default）</option>
-          <option value="plan">规划（plan）</option>
-        </select>
+        <UiSelect
+          data-testid="bg-agent-perm-select"
+          aria-label="后台代理权限模式"
+          size="sm"
+          value={permMode}
+          onChange={setPermMode}
+          disabled={dispatching}
+          options={[
+            { value: 'acceptEdits', label: '自动执行文件编辑（acceptEdits）' },
+            { value: 'default', label: '逐项确认（default）' },
+            { value: 'plan', label: '规划（plan）' },
+          ]}
+          className="w-full"
+        />
         <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug mt-1">
           {permMode === 'acceptEdits'
             ? '文件编辑自动执行。删除类命令执行前以权限卡出现在界面上，标记为「后台代理」，5 分钟内未应答按拒绝；其余请求仍会询问（询问期间代理处于等待状态）。'

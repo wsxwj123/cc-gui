@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
+import { readUiSelectOptions, selectUiOption } from '../ui-select-helper.mjs';
 
 const BACKEND_URL = process.env.R300_BACKEND_URL || 'http://127.0.0.1:6830';
 const UI_CTL = process.env.R300_UI_CTL || '';
@@ -146,8 +147,9 @@ test.describe('r300-automations 前端 WebKit 黑盒验收', () => {
     await form.getByTestId('automation-input-name').fill('UI可视化定时巡检');
     const cwdSel = form.getByTestId('automation-select-cwd');
     const cwdTag = await cwdSel.evaluate((el) => el.tagName);
-    if (cwdTag === 'SELECT') {
-      await cwdSel.selectOption({ value: WS_GIT });
+    const cwdRole = await cwdSel.getAttribute('role');
+    if (cwdTag === 'SELECT' || cwdRole === 'combobox') {
+      await selectUiOption(page, cwdSel, { value: WS_GIT });
     } else {
       await cwdSel.fill(WS_GIT);
     }
@@ -156,10 +158,11 @@ test.describe('r300-automations 前端 WebKit 黑盒验收', () => {
     const presetEl = form.getByTestId('automation-schedule-preset');
     await expect(presetEl, '应提供可视化日程预设控件').toBeVisible({ timeout: 5_000 });
     const presetTag = await presetEl.evaluate((el) => el.tagName);
-    if (presetTag === 'SELECT') {
-      const opts = await presetEl.locator('option').evaluateAll((list) => list.map((o) => ({ v: o.value, t: o.textContent || '' })));
-      const workday = opts.find((o) => /工作日|weekday/i.test(o.t) || /weekday/i.test(o.v)) || opts[0];
-      await presetEl.selectOption(workday.v);
+    const presetRole = await presetEl.getAttribute('role');
+    if (presetTag === 'SELECT' || presetRole === 'combobox') {
+      const opts = await readUiSelectOptions(page, presetEl);
+      const workday = opts.find((o) => /工作日|weekday/i.test(o.text) || /weekday/i.test(o.value)) || opts[0];
+      await selectUiOption(page, presetEl, { value: workday.value });
     } else {
       const btn = presetEl.getByRole('button', { name: /工作日|每天/ }).first();
       if (await btn.count()) await btn.click();

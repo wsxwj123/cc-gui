@@ -36,7 +36,8 @@ const TYPING_TAGS = new Set(['TEXTAREA', 'INPUT', 'SELECT']);
 // 参数是元素(也接受 { tagName } 这样的轻量对象,便于单测/只有标签名的调用方)。
 export function isEditableTarget(el) {
   if (!el) return false;
-  return TYPING_TAGS.has(String(el.tagName || '').toUpperCase()) || !!el.isContentEditable;
+  if (TYPING_TAGS.has(String(el.tagName || '').toUpperCase()) || !!el.isContentEditable) return true;
+  return typeof el.getAttribute === 'function' && el.getAttribute('role') === 'combobox';
 }
 
 // 「这一击 Enter 该归焦点所在的控件自己吗」(r147 K3):按钮 / 链接 / [role=button] 自带 Enter 激活

@@ -75,12 +75,15 @@ export async function openImagePanel(page) {
 }
 export const imageBaseInput = (page) => imagePanel(page).getByPlaceholder('https://api.example.com/v1').first();
 export const imageKeyInput = (page) => imagePanel(page).getByPlaceholder(/^sk-/).first();
+import { findUiSelectByOption, selectUiOption } from '../../ui-select-helper.mjs';
+
 export const imageFetchModelsButton = (page) => imagePanel(page).getByRole('button', { name: /拉取模型/ }).first();
 export async function openImageProviderEdit(page, id) {
   await openImagePanel(page);
-  const sel = imagePanel(page).locator('select').filter({ has: page.locator(`option[value="${id}"]`) }).first();
+  const sel = await findUiSelectByOption(page, imagePanel(page), { value: id });
+  expect(sel, `生图页的提供方下拉里应有 ${id}`).toBeTruthy();
   await expect(sel, `生图页的提供方下拉里应有 ${id}`).toBeVisible({ timeout: 10_000 });
-  await sel.selectOption(id);
+  await selectUiOption(page, sel, { value: id });
   await imagePanel(page).locator('button[title="编辑"]').first().click({ force: true });
   await expect(imageFetchModelsButton(page), '应进入编辑表单(有「拉取模型」)').toBeVisible({ timeout: 10_000 });
 }

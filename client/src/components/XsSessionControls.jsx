@@ -3,6 +3,7 @@
 // 异步续体只用触发那一刻的会话 id(按钮所在窗格显示的会话),不读"当前选中会话"。
 import React, { useEffect, useState } from 'react';
 import { X } from './Icon.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import {
   isXsId, useXsEnabled, useXsInboundMode, useXsInboundError, useXsAutoPaused, useXsAutoLimit,
@@ -18,8 +19,7 @@ export const XsInboundSelect = React.memo(function XsInboundSelect({ sessionId =
   const mode = useXsInboundMode(on ? sessionId : null);
   useEffect(() => (on ? watchXsInbound(sessionId) : undefined), [on, sessionId]);
   if (!on) return null;
-  const onChange = async (e) => {
-    const next = e.target.value;
+  const onChange = async (next) => {
     if (next === mode || (next !== 'card' && next !== 'auto')) return; // 受控下拉框:没确认前显示仍是原值
     if (next === 'auto') {
       const yes = await confirmDialog(XS_INBOUND_CONFIRM_TEXT, {
@@ -34,11 +34,18 @@ export const XsInboundSelect = React.memo(function XsInboundSelect({ sessionId =
       title="这个会话收到其它会话发来的消息时怎么处理">
       <span>收到跨会话消息时：</span>
       {/* r151k:服务端默认自动处理(未显式设置 → auto)。取到值前下拉是禁用态,这里只是占位。 */}
-      <select data-testid="xs-inbound-select" value={mode || 'auto'} disabled={!mode} onChange={onChange}
-        className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[0.75rem] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
-        <option value="card">等你确认</option>
-        <option value="auto">自动处理</option>
-      </select>
+      <UiSelect
+        data-testid="xs-inbound-select"
+        size="sm"
+        value={mode || 'auto'}
+        disabled={!mode}
+        onChange={onChange}
+        options={[
+          { value: 'card', label: '等你确认' },
+          { value: 'auto', label: '自动处理' },
+        ]}
+        className="bg-canvas"
+      />
     </label>
   );
 });

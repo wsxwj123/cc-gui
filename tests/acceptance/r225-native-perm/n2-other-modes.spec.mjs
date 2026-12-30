@@ -1,5 +1,6 @@
 // r225 「放任」「不打扰」档、提问、中途切档、「始终允许」不切档:行为清单第 8–13 条(第 14 条由已有单元测试与第三方自动档套件覆盖,本套件不写)。
 import { test, expect } from '@playwright/test';
+import { UI_SELECT_SELECTOR, selectUiOption } from '../ui-select-helper.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,7 +124,7 @@ test('N13 逐步确认_选始终允许并点允许_档位不变_之后mkdir仍�
   const w = await scene(page, 'n13', { mode: 'default' });
   await startTurn(page, [{ name: 'Write', input: { file_path: path.join(w.cwd, 'w1.txt'), content: 'hi' } }, bash('mkdir d1')]);
   const card = await expectNormalCard(page, '逐步确认档的 Write');
-  await card.locator('select').selectOption({ label: '始终允许（写入权限规则）' });
+  await selectUiOption(page, card.locator(UI_SELECT_SELECTOR).first(), { label: '始终允许（写入权限规则）' });
   await clickAllow(card);
   await expect.poll(() => w.exists('w1.txt'), { timeout: 30_000, message: '允许后 Write 应已执行' }).toBe(true);
   const k = await waitCard(page, 45_000);
@@ -159,7 +160,7 @@ async function expectNoWhitespaceRule(page, what) {
     expect((await loc.innerText()).includes('始终允许'), `${what}:没有「始终允许」选项时整张卡也不应出现「始终允许」,选项:${JSON.stringify(opts)}`).toBe(false);
     return;
   }
-  await loc.locator('select').selectOption({ label: always });
+  await selectUiOption(page, loc.locator(UI_SELECT_SELECTOR).first(), { label: always });
   const rule = await previewRule(loc);
   expect(rule.length > 0 && !/\s/.test(rule), `${what}:规则文字里不应含任何空白字符,实际:${JSON.stringify(rule)}`).toBe(true);
 }
@@ -195,7 +196,7 @@ test('W3 逐步确认_Write正常路径_提供始终允许_规则正好是Edit(/
   const card = await expectNormalCard(page, '路径正常的 Write');
   const opts = await rememberOptions(card);
   expect(opts, '「记住」下拉里应有「始终允许（写入权限规则）」').toContain('始终允许（写入权限规则）');
-  await card.locator('select').selectOption({ label: '始终允许（写入权限规则）' });
+  await selectUiOption(page, card.locator(UI_SELECT_SELECTOR).first(), { label: '始终允许（写入权限规则）' });
   expect(await previewRule(card), '规则文字应正好是 Edit(/ + 工作区真实路径 + /note.txt)').toBe('Edit(/' + real + '/note.txt)');
   await denyCurrent(page);
   await awaitResults(page, w.t0, 1);

@@ -1,6 +1,7 @@
 // r353-weather-quotas-and-fast-pages 纯黑盒 UI 验收（U01–U09，共 9 条，兼容 Chromium + WebKit）
 // 严格依据 .devflow/BRIEF-r353.md 与 .devflow/INTERFACE-r353.md（R6 终审封板版），零内部模块导入。
 import os from 'node:os';
+import { findUiSelectByOption, readUiSelectValue, selectUiOption } from '../ui-select-helper.mjs';
 import {
   startIsolatedServer,
   startTunnelEdgeProxy,
@@ -498,8 +499,9 @@ test('U08 [M4-选中 google-imagen 预设与手动切 imagen：实时 :predict U
 
   // 1) 点选 google-imagen 预设 -> 协议切为 imagen，image-final-url 实时显示 :predict 尾段且随模型名更新
   await picker.locator('[data-preset-id="google-imagen"]').first().click();
-  const protocolSelect = page.locator('select').filter({ has: page.locator('option[value="imagen"]') }).first();
-  await expect(protocolSelect, '协议下拉须包含并选中 imagen 选项').toHaveValue('imagen');
+  const protocolSelect = await findUiSelectByOption(page, page, { value: 'imagen' });
+  expect(protocolSelect, '协议下拉须包含并选中 imagen 选项').toBeTruthy();
+  await expect.poll(() => readUiSelectValue(protocolSelect), { message: '协议下拉须包含并选中 imagen 选项' }).toBe('imagen');
 
   const finalUrl = page.getByTestId('image-final-url').first();
   await expect(finalUrl, '表单须展示实时地址预览 image-final-url').toBeVisible({ timeout: 8_000 });
@@ -510,14 +512,14 @@ test('U08 [M4-选中 google-imagen 预设与手动切 imagen：实时 :predict U
   await expect(finalUrl, '修改模型名后 :predict 预览须即时同步').toContainText('/models/imagen-4.0-ultra-generate-001:predict');
 
   // 2) 手动切至 openai 写入像素尺寸 1024x1024，再手动切回 imagen -> 尺寸自动重置为默认合法宽高比 1:1
-  await protocolSelect.selectOption('openai');
+  await selectUiOption(page, protocolSelect, { value: 'openai' });
   const sizeInputOrSelect = page.locator('input[placeholder*="1024"], input[name="size"], select[name="size"]').first();
   if (await sizeInputOrSelect.count() > 0 && await sizeInputOrSelect.isVisible()) {
     const tag = await sizeInputOrSelect.evaluate((el) => el.tagName.toLowerCase());
     if (tag === 'input') await sizeInputOrSelect.fill('1024x1024');
   }
 
-  await protocolSelect.selectOption('imagen');
+  await selectUiOption(page, protocolSelect, { value: 'imagen' });
   // 校验页面展示或选中了 1:1 比例芯片/值，且不再保留非法的 1024x1024
   const formText = await page.locator('[data-cgui-panel], form').first().innerText();
   expect(formText, '切回 imagen 后须提供标准宽高比选项 1:1 与 16:9').toMatch(/1:1/);

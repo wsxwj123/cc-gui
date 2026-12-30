@@ -82,7 +82,7 @@ test('探路 P2 界面:面板坞按钮 / 生图面板里的表单长什么样', 
       });
       console.log('[P2] 点"添加"之后 =', JSON.stringify(facts2, null, 1));
       const formHtml = await page.evaluate(() => {
-        const sel = document.querySelector('select');
+        const sel = document.querySelector('select, [role="combobox"]');
         let host = sel; for (let i = 0; i < 6 && host?.parentElement; i += 1) host = host.parentElement;
         return host ? host.outerHTML.replace(/\s+/g, ' ').slice(0, 6000) : '(没有 select)';
       });
@@ -109,7 +109,7 @@ test('探路 P4 生图页预览区 / 清空 / 任务列表条目 / history delet
       const panel = [...document.querySelectorAll('[data-cgui-panel]')].find((el) => /生图（自定义生图 provider）/.test(el.innerText || ''));
       if (!panel) return { label, panel: null };
       const imgs = [...panel.querySelectorAll('img')].map((el) => ({ src: (el.getAttribute('src') || '').slice(0, 140), testid: el.getAttribute('data-testid'), alt: el.alt, visible: vis(el), w: Math.round(el.getBoundingClientRect().width) }));
-      const selects = [...panel.querySelectorAll('select')].filter(vis).map((el) => ({ value: el.value, options: [...el.options].map((o) => ({ v: o.value.slice(0, 40), t: o.textContent.trim().slice(0, 30) })) }));
+      const selects = [...panel.querySelectorAll('select, [role="combobox"]')].filter(vis).map((el) => ({ value: el.tagName === 'SELECT' ? el.value : (el.getAttribute('data-value') ?? ''), options: el.tagName === 'SELECT' ? [...el.options].map((o) => ({ v: o.value.slice(0, 40), t: o.textContent.trim().slice(0, 30) })) : undefined }));
       const buttons = [...panel.querySelectorAll('button')].filter(vis).map((el) => ({ text: (el.innerText || '').trim().slice(0, 16), title: el.getAttribute('title'), testid: el.getAttribute('data-testid') })).filter((b) => b.text || b.title);
       const ls = Object.fromEntries(Object.keys(localStorage).filter((k) => /image|preview|dismiss|生图/i.test(k)).map((k) => [k, String(localStorage.getItem(k)).slice(0, 80)]));
       const textareaVisible = !!panel.querySelector('textarea') && vis(panel.querySelector('textarea'));

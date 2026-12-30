@@ -48,10 +48,10 @@ const S = (over = {}) => ({ sessionId: 's1', firstPrompt: 'hi', archived: false,
 
 // t3 ⋯ 菜单顶对齐
 {
-  const sel = readFileSync(new URL('../../client/src/components/SessionSelectors.jsx', import.meta.url), 'utf8');
+  const sel = readFileSync(new URL('../../client/src/components/AnchoredPopover.jsx', import.meta.url), 'utf8');
   assert.match(sel, /topAlignRef = null/, 't3: 扩参默认 null(向后兼容)');
   assert.match(sel, /if \(rowEl\) top = rowEl\.getBoundingClientRect\(\)\.top;/, 't3: 顶缘与行顶缘齐平(哨兵锚)');
-  assert.match(sel, /\[open, drop, align, gapProp, clampSelector, topAlignRef, bump\]/, 't3: deps 含新参');
+  assert.match(sel, /\[open, drop, align, gapProp, clampSelector, topAlignRef,/, 't3: deps 含新参');
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /topAlignRef=\{rowRef\}/, 't3: 会话行菜单接线');
   const sb = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx', import.meta.url), 'utf8');

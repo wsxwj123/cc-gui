@@ -73,7 +73,7 @@ test('探路 P4 生图 provider:已有条目的编辑入口 / 拉取模型弹窗
   const panel = imagePanel(page);
   const btns = await panel.locator('button').evaluateAll((els) => els.filter((e) => e.getClientRects().length).map((e) => ({ text: (e.innerText || '').trim().slice(0, 30), title: e.getAttribute('title') })));
   dump('生图面板·可见按钮', btns);
-  const selects = await panel.locator('select').evaluateAll((els) => els.filter((e) => e.getClientRects().length).map((e) => ({ value: e.value, options: [...e.options].map((o) => ({ v: o.value.slice(0, 40), t: o.textContent.trim().slice(0, 30) })) })));
+  const selects = await panel.locator('select, [role="combobox"]').evaluateAll((els) => els.filter((e) => e.getClientRects().length).map((e) => ({ value: e.tagName === 'SELECT' ? e.value : (e.getAttribute('data-value') ?? ''), options: e.tagName === 'SELECT' ? [...e.options].map((o) => ({ v: o.value.slice(0, 40), t: o.textContent.trim().slice(0, 30) })) : undefined })));
   dump('生图面板·select', selects);
   const edit = panel.locator('button[title*="编辑"]').first();
   dump('含「编辑」title 的按钮数', await edit.count());

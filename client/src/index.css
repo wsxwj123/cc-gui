@@ -4521,9 +4521,13 @@ html[data-cgui-mac-overlay="1"][data-density="compact"] {
 .cgui-cds-soft {
   transition: background-color 0.12s ease, color 0.12s ease;
 }
-.cgui-cds-soft:hover {
+.cgui-cds-soft:hover,
+.cgui-cds-soft[data-highlighted="true"] {
   background-color: var(--cgui-sidebar-hover);
   color: var(--color-ink);
+}
+[data-cgui-select-listbox="1"] .cgui-cds-soft:not([data-highlighted="true"]):not([aria-selected="true"]):hover {
+  background-color: transparent;
 }
 .cgui-cds-soft[data-active="true"],
 .cgui-cds-soft[aria-selected="true"],

@@ -78,7 +78,9 @@ export function GuideTour({ open, onClose, modal = true }) {
     if (!open) return undefined;
     const onGuideKeydown = (e) => {
       if (isImeKeydown(e)) return;
+      if (document.querySelector('[data-cgui-popover-open="1"], [data-cgui-select-listbox="1"], [data-cgui-confirm], [data-cgui-submodal="1"], [data-cgui-settings-modal="1"]')) return;
       if (e.key === 'Escape') {
+        if (e.repeat) return;
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();

@@ -176,6 +176,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/SettingsPanel.jsx', what: '设置页独立分支自动前缀输入框(r352 M10)', anchor: 'data-testid="settings-wt-prefix-input"', action: 'commitPrefix()' },
   { file: 'client/src/components/McpForm.jsx', what: 'MCP Filesystem 目录绝对路径手动输入框(r360)', anchor: 'data-testid="mcp-fs-dir-input"', action: 'addManualFsDir()' },
   { file: 'client/src/components/ChatInput.jsx', what: '对话主输入框(composer-input, r361a)', within: 'function ChatInput(', anchor: 'const handleKeyDown = (e) =>', mode: 'fn', action: 'handleSend({' },
+  { file: 'client/src/components/UiSelect.jsx', what: '全站统一下拉控件键盘交互(r370)', within: 'export function UiSelect(', anchor: 'const handleKeyDown = (e) =>', mode: 'fn', action: 'commitSelect(' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -194,7 +195,7 @@ for (const site of K2_CALL_SITES) {
 
 // K5:三处带输入框的浮层,Esc 捕获监听在关闭前先过输入法判定(原生事件写法)
 const K5_LISTENERS = [
-  { file: 'client/src/components/SessionSelectors.jsx', what: '锚定弹层 AnchoredPopover(模型 / Provider 选择,~:159)', within: 'export function AnchoredPopover(', anchor: 'const onEsc = (e) =>', action: "onRequestClose?.('escape')" },
+  { file: 'client/src/components/AnchoredPopover.jsx', what: '锚定弹层 AnchoredPopover(模型 / Provider / UiSelect)', within: 'export function AnchoredPopover(', anchor: 'const onEsc = (e) =>', action: "onRequestCloseRef.current?.('escape')" },
   { file: 'client/src/components/SessionSelectors.jsx', what: '复合模型二级子菜单 Esc 退回一级(r325 模块 10)', within: 'export function ModelSelector(', anchor: 'const onSubmenuKey = (e) =>', action: 'closeSubmenu(' },
   { file: 'client/src/components/SettingsModalShell.jsx', what: '居中悬浮设置中心 Esc 单层退场(r349, 取代原 ProviderManagerModal)', within: 'export function SettingsModalShell(', anchor: 'const onSettingsModalKeydown = (e) =>', action: 'tryCloseRef.current?.()' },
   { file: 'client/src/components/ModelPickModal.jsx', what: '模型勾选弹窗(~:44)', anchor: 'const onKey = (e) =>', action: "setQuery('')" },

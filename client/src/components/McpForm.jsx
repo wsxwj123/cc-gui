@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   X, Plus, Trash2, RefreshCw, ExternalLink, ArrowLeft, Search, ChevronRight,
@@ -19,6 +19,7 @@ import { pickDirectory } from '../utils/pickDirectory.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { useStore } from '../stores/sessionStore.js';
+import { UiSelect } from './UiSelect.jsx';
 
 // r229:编辑现有服务器时的工具清单(GET /api/mcp/:name/tools,接口文件 2.3)。
 const TOOL_STATUS_TEXT = {
@@ -124,6 +125,10 @@ const SCOPES = [
 const HEADER_KEY_RE = /^[!#$%&'*+.^_`|~A-Za-z0-9-]+$/;
 
 export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false }) {
+  const selectIdPrefix = useId();
+  const templateSelectId = `${selectIdPrefix}-template`;
+  const transportSelectId = `${selectIdPrefix}-transport`;
+  const scopeSelectId = `${selectIdPrefix}-scope`;
   const remoteAuth = useStore((s) => s.remoteAuth);
   const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
   const isEdit = !!editing;
@@ -206,8 +211,8 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
 
   useEffect(() => {
     const onEsc = (e) => {
-      if (e.key !== 'Escape' || isImeKeydown(e)) return;
-      if (document.querySelector('[data-cgui-confirm]')) return;
+      if (e.key !== 'Escape' || e.repeat || isImeKeydown(e)) return;
+      if (document.querySelector('[data-cgui-confirm], [data-cgui-popover-open="1"]')) return;
       e.preventDefault();
       e.stopPropagation();
       onClose?.();
@@ -687,12 +692,13 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
             {/* 快速模板(仅新增态) */}
             {!isEdit && (
               <div className="space-y-1.5">
-                <div className={labelCls}>快速模板 · 可选</div>
-                <select
+                <label htmlFor={templateSelectId} className={`${labelCls} block cursor-pointer`}>快速模板 · 可选</label>
+                <UiSelect
+                  id={templateSelectId}
                   data-testid="mcp-template-select"
+                  aria-label="快速模板"
                   value={selectedTemplateId || ''}
-                  onChange={(e) => {
-                    const val = e.target.value;
+                  onChange={(val) => {
                     if (!val) {
                       setSelectedTemplateId(null);
                       setTplMeta(null);
@@ -705,16 +711,22 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
                     }
                     applyTemplate(val);
                   }}
-                  className={inputCls}
-                >
-                  <option value="">— 选常用 MCP 自动填写 —</option>
-                  <optgroup label="选了即用(无需配置)">
-                    {BUILTIN_MCP_SERVERS.filter((m) => !m.needsSetup).map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-                  </optgroup>
-                  <optgroup label="需配置后才能用">
-                    {BUILTIN_MCP_SERVERS.filter((m) => m.needsSetup).map((m) => <option key={m.id} value={m.id}>{m.name}{m.setupTag ? ` · ${m.setupTag}` : ''}</option>)}
-                  </optgroup>
-                </select>
+                  options={[
+                    { value: '', label: '— 选常用 MCP 自动填写 —' },
+                    {
+                      label: '选了即用(无需配置)',
+                      options: BUILTIN_MCP_SERVERS.filter((m) => !m.needsSetup).map((m) => ({ value: m.id, label: m.name })),
+                    },
+                    {
+                      label: '需配置后才能用',
+                      options: BUILTIN_MCP_SERVERS.filter((m) => m.needsSetup).map((m) => ({
+                        value: m.id,
+                        label: `${m.name}${m.setupTag ? ` · ${m.setupTag}` : ''}`,
+                      })),
+                    },
+                  ]}
+                  className="w-full"
+                />
                 {tplMeta && (
                   <div data-testid="mcp-template-guide" className={`${hintCls} leading-snug`}>
                     {[tplMeta.setupGuide || tplMeta.note].filter(Boolean).join(' ')}
@@ -916,10 +928,16 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
 
             {/* 类型 */}
             <div className="space-y-1.5">
-              <div className={labelCls}>类型</div>
-              <select value={transport} onChange={(e) => setTransport(e.target.value)} className={inputCls}>
-                {TRANSPORTS.map((t) => <option key={t.v} value={t.v}>{t.label}</option>)}
-              </select>
+              <label htmlFor={transportSelectId} className={`${labelCls} block cursor-pointer`}>类型</label>
+              <UiSelect
+                id={transportSelectId}
+                data-testid="mcp-transport-select"
+                aria-label="MCP 传输类型"
+                value={transport}
+                onChange={setTransport}
+                options={TRANSPORTS.map((t) => ({ value: t.v, label: t.label }))}
+                className="w-full"
+              />
             </div>
 
             {/* 名称 + ID */}
@@ -969,10 +987,16 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
             {/* scope + 自动执行 */}
             <div className="grid grid-cols-2 gap-3 items-start">
               <div className="space-y-1.5">
-                <div className={labelCls}>作用域 (scope)</div>
-                <select value={scope} onChange={(e) => setScope(e.target.value)} className={inputCls}>
-                  {SCOPES.map((s) => <option key={s.v} value={s.v}>{s.label}</option>)}
-                </select>
+                <label htmlFor={scopeSelectId} className={`${labelCls} block cursor-pointer`}>作用域 (scope)</label>
+                <UiSelect
+                  id={scopeSelectId}
+                  data-testid="mcp-scope-select"
+                  aria-label="MCP 作用域"
+                  value={scope}
+                  onChange={setScope}
+                  options={SCOPES.map((s) => ({ value: s.v, label: s.label }))}
+                  className="w-full"
+                />
               </div>
               <label className="flex items-center gap-2 pt-7 cursor-pointer select-none">
                 <input type="checkbox" checked={autoApprove} onChange={(e) => setAutoApprove(e.target.checked)} className="accent-accent" />

@@ -30,6 +30,7 @@ import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { ChatWorkspaceProvider } from './ChatLinkPopover.jsx';
 import { DiffViewer } from './DiffViewer.jsx';
 import { PreviewBody } from './ArtifactPreview.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import {
   doesArtifactDockOwnCommentBar,
   inlineCommentSessionKey,
@@ -1532,8 +1533,8 @@ export function ArtifactsPanel() {
     setViewMode(defaultViewModeFor(item, vMeta));
   }, []);
 
-  const handleVersionChange = useCallback((e) => {
-    const v = Number(e.target.value);
+  const handleVersionChange = useCallback((nextVal) => {
+    const v = Number(nextVal);
     if (!Number.isInteger(v) || v < 1) return;
     setSelectedVersion(v);
   }, []);
@@ -2116,14 +2117,13 @@ export function ArtifactsPanel() {
                       {activeArtifact.title}
                     </span>
                     {activeVersions.length > 0 && (
-                      <select
+                      <UiSelect
                         data-testid="artifact-version-select"
                         aria-label="选择产物版本"
+                        size="sm"
                         value={effectiveVersionNum || 1}
                         onChange={handleVersionChange}
-                        className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink-soft focus:outline-none focus:border-accent shrink-0"
-                      >
-                        {activeVersions.map((v) => {
+                        options={activeVersions.map((v) => {
                           const opLabel = OP_LABELS[v.op] || v.op || '';
                           const extras = [];
                           if (opLabel) extras.push(opLabel);
@@ -2131,13 +2131,13 @@ export function ArtifactsPanel() {
                           if (v.approved === true) extras.push('已批准');
                           if (v.snapshotQuality === 'patch-only') extras.push('仅差异');
                           if (v.snapshotQuality === 'streaming') extras.push('流式中');
-                          return (
-                            <option key={v.version} value={v.version}>
-                              {`v${v.version}${extras.length ? ` · ${extras.join(' · ')}` : ''}`}
-                            </option>
-                          );
+                          return {
+                            value: v.version,
+                            label: `v${v.version}${extras.length ? ` · ${extras.join(' · ')}` : ''}`,
+                          };
                         })}
-                      </select>
+                        className="h-6 bg-canvas font-mono text-ink-soft shrink-0"
+                      />
                     )}
                     {activeArtifact.versionsTruncated && (
                       <span
@@ -2343,22 +2343,21 @@ export function ArtifactsPanel() {
                 <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm/30 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
                   <div className="flex items-center gap-1.5">
                     <span className="text-ink-muted">基线版本：</span>
-                    <select
+                    <UiSelect
                       data-testid="artifact-diff-base-select"
                       aria-label="选择对比基线版本"
+                      size="sm"
                       value={diffBaseVersion || 1}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
+                      onChange={(nextVal) => {
+                        const v = Number(nextVal);
                         if (Number.isInteger(v) && v >= 1) setDiffBaseVersion(v);
                       }}
-                      className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink-soft focus:outline-none focus:border-accent"
-                    >
-                      {activeVersions.map((v) => (
-                        <option key={v.version} value={v.version}>
-                          {`v${v.version}${v.version === effectiveVersionNum ? '（当前）' : ''}`}
-                        </option>
-                      ))}
-                    </select>
+                      options={activeVersions.map((v) => ({
+                        value: v.version,
+                        label: `v${v.version}${v.version === effectiveVersionNum ? '（当前）' : ''}`,
+                      }))}
+                      className="h-6 bg-canvas font-mono text-ink-soft"
+                    />
                     <span className="text-ink-faint font-mono">
                       → v{effectiveVersionNum}
                     </span>

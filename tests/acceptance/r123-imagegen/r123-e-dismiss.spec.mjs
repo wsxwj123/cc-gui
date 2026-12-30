@@ -7,7 +7,7 @@ import { createFakeUpstream } from './helpers/fake-upstream.mjs';
 import { PNG_B64 } from './helpers/images.mjs';
 import {
   boot, reloadApp, openImagePanel, openTaskList, imagePanel,
-  previewShot, clearButton, imageTab, promptBox, generateButton, providerSelect, readDismissKey, presetDismissKey,
+  previewShot, clearButton, imageTab, promptBox, generateButton, pickProvider, readDismissKey, presetDismissKey,
 } from './helpers/ui.mjs';
 
 test.describe('E 清空预览的持久化', () => {
@@ -65,7 +65,7 @@ test.describe('E 清空预览的持久化', () => {
     const jobId = await makeDone(mark('e4-old'));
     await dismissAndReload(page, jobId);
     const newMark = mark('e4-new');
-    await providerSelect(page, provider.id).selectOption(provider.id);
+    await pickProvider(page, provider.id);
     await promptBox(page).fill(newMark);
     await generateButton(page).click();
     await expect(previewShot(page), '新任务完成后预览区应可见').toBeVisible({ timeout: 30_000 });

@@ -10,6 +10,7 @@
 // 期望值一律问契约 §10.8 点名的纯函数 `matchPresetByBaseURL`（导出在 `server/utils/builtin-providers.js`），
 // 不写死预设表里的名字与地址、也不按实现反推；只在**契约自己列出的 id**（§10.4 的 ZHIPU_CN_PRESETS）上钉一条。
 import { test, expect } from '@playwright/test';
+import { UI_SELECT_SELECTOR, selectUiOption } from '../ui-select-helper.mjs';
 import {
   getRuntime, requireUI, EnvironmentBlocked, presetMatch,
   createCustomProvider, listCustomProviders,
@@ -142,7 +143,7 @@ async function modelsField(page) {
 }
 
 async function templateSelect(page) {
-  const field = formRoot(page).locator('select').first();
+  const field = formRoot(page).locator(UI_SELECT_SELECTOR).first();
   if (await field.count()) return field;
   throw new EnvironmentBlocked('表单里找不到「内置模板」下拉（§10.8 抑制②要它）—— 见 README');
 }
@@ -349,9 +350,9 @@ test('PA-705 抑制②：从内置模板下拉选预设后直接保存 → 不�
   await openProviderForm(page);
   const select = await templateSelect(page);
   try {
-    await select.selectOption({ label: template.name });
+    await selectUiOption(page, select, { label: template.name });
   } catch {
-    await select.selectOption(template.id);
+    await selectUiOption(page, select, { value: template.id });
   }
   await (await apiKeyField(page)).fill(API_KEY_VALUE);
   await (await modelsField(page)).fill(MODEL_VALUE); // 选模板会清空模型框，保存前补上（否则表单拦着不发请求）

@@ -183,12 +183,15 @@ export const checkedIds = async (page) => (await pickSnapshot(page)).filter((r) 
 // ---------------------------------------------------------------------------
 // 生图 provider:选中某条 → 「编辑」→ 表单里的「拉取模型」/「保存」
 // ---------------------------------------------------------------------------
-export const imageProviderSelect = (page, id) => imagePanel(page).locator('select').filter({ has: page.locator(`option[value="${id}"]`) }).first();
+import { findUiSelectByOption, selectUiOption } from '../../ui-select-helper.mjs';
+
+export const imageProviderSelect = (page, id) => findUiSelectByOption(page, imagePanel(page), { value: id });
 export async function openImageProviderEdit(page, id) {
   await openImagePanel(page);
-  const sel = imageProviderSelect(page, id);
+  const sel = await imageProviderSelect(page, id);
+  expect(sel, `生图页的提供方下拉里应有 ${id}`).toBeTruthy();
   await expect(sel, `生图页的提供方下拉里应有 ${id}`).toBeVisible({ timeout: 10_000 });
-  await sel.selectOption(id);
+  await selectUiOption(page, sel, { value: id });
   await imagePanel(page).locator('button[title="编辑"]').first().click({ force: true });
   await expect(imageFetchModelsButton(page), '应进入编辑表单(有「拉取模型」)').toBeVisible({ timeout: 10_000 });
 }

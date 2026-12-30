@@ -3,7 +3,7 @@
 import { test, expect } from '@playwright/test';
 import { req, createProvider, generate, waitTerminal, newSaveDir, cancelIfRunning, listProviders, FAKE_KEY } from './helpers/api.mjs';
 import { createFakeUpstream } from './helpers/fake-upstream.mjs';
-import { boot, openImagePanel, openNewProviderForm, baseInput, modelInput, protocolSelect, finalUrl, addV1Button } from './helpers/ui.mjs';
+import { boot, openImagePanel, openNewProviderForm, baseInput, modelInput, pickProtocol, finalUrl, addV1Button } from './helpers/ui.mjs';
 
 let up;
 test.beforeAll(async () => { up = createFakeUpstream(); await up.listen(); });
@@ -102,20 +102,20 @@ test.describe('B4 预览与一键补 /v1', () => {
   test.beforeEach(async ({ page }) => { await boot(page); await openImagePanel(page); await openNewProviderForm(page); });
 
   test('B4-1 openai 协议:基址输入框下方 image-final-url 显示 {base}/images/generations', async ({ page }) => {
-    await protocolSelect(page).selectOption('openai');
+    await pickProtocol(page, 'openai');
     await baseInput(page).fill('https://api.example.com/v1');
     await expect(finalUrl(page)).toHaveText('https://api.example.com/v1/images/generations');
   });
 
   test('B4-2 切到 chat 协议:预览即时变成 {base}/chat/completions', async ({ page }) => {
     await baseInput(page).fill('https://api.example.com/v1');
-    await protocolSelect(page).selectOption('chat');
+    await pickProtocol(page, 'chat');
     await expect(finalUrl(page)).toHaveText('https://api.example.com/v1/chat/completions');
   });
 
   test('B4-3 gemini 协议:预览为 {base}/models/{model}:generateContent,改模型即时跟着变', async ({ page }) => {
     await baseInput(page).fill('https://g.example.com/v1beta');
-    await protocolSelect(page).selectOption('gemini');
+    await pickProtocol(page, 'gemini');
     await modelInput(page).fill('gemini-2.5-flash-image');
     await expect(finalUrl(page)).toHaveText('https://g.example.com/v1beta/models/gemini-2.5-flash-image:generateContent');
     await modelInput(page).fill('imagen-4');
@@ -123,7 +123,7 @@ test.describe('B4 预览与一键补 /v1', () => {
   });
 
   test('B4-4 改基址预览即时变化:先 a.example 后 b.example', async ({ page }) => {
-    await protocolSelect(page).selectOption('openai');
+    await pickProtocol(page, 'openai');
     await baseInput(page).fill('https://a.example.com/v1');
     await expect(finalUrl(page)).toHaveText('https://a.example.com/v1/images/generations');
     await baseInput(page).fill('https://b.example.com/v2');
@@ -131,7 +131,7 @@ test.describe('B4 预览与一键补 /v1', () => {
   });
 
   test('B4-5 openai + 基址无 /v数字 段:出现「补 /v1」按钮,点击后输入框值末尾追加 /v1、按钮消失、预览跟着变', async ({ page }) => {
-    await protocolSelect(page).selectOption('openai');
+    await pickProtocol(page, 'openai');
     await baseInput(page).fill('https://api.example.com');
     await expect(addV1Button(page)).toBeVisible();
     await addV1Button(page).click();
@@ -141,27 +141,27 @@ test.describe('B4 预览与一键补 /v1', () => {
   });
 
   test('B4-6 chat + 基址无 /v数字 段:也出现「补 /v1」按钮', async ({ page }) => {
-    await protocolSelect(page).selectOption('chat');
+    await pickProtocol(page, 'chat');
     await baseInput(page).fill('https://api.example.com');
     await expect(addV1Button(page)).toBeVisible();
   });
 
   test('B4-7【反向】基址已含 /v1:不出现「补 /v1」按钮', async ({ page }) => {
-    await protocolSelect(page).selectOption('openai');
+    await pickProtocol(page, 'openai');
     await baseInput(page).fill('https://api.example.com/v1');
     await expect(finalUrl(page)).toHaveText('https://api.example.com/v1/images/generations');
     await expect(addV1Button(page)).toHaveCount(0);
   });
 
   test('B4-8【反向】基址已含 /v1beta:不出现「补 /v1」按钮', async ({ page }) => {
-    await protocolSelect(page).selectOption('openai');
+    await pickProtocol(page, 'openai');
     await baseInput(page).fill('https://api.example.com/v1beta');
     await expect(finalUrl(page)).toHaveText('https://api.example.com/v1beta/images/generations');
     await expect(addV1Button(page)).toHaveCount(0);
   });
 
   test('B4-9【反向】「补 /v1」不静默改写:没点按钮时输入框值保持用户输入', async ({ page }) => {
-    await protocolSelect(page).selectOption('openai');
+    await pickProtocol(page, 'openai');
     await baseInput(page).fill('https://api.example.com');
     await expect(addV1Button(page)).toBeVisible();
     await page.waitForTimeout(800);

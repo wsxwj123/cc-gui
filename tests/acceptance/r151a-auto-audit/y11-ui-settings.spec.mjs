@@ -14,23 +14,19 @@ test.afterEach(async () => { for (const [p, c] of Object.entries(saved)) if (c !
 
 const toggle = (page) => page.getByTestId('third-party-auto-toggle');
 const modelSelect = (page) => page.getByTestId('auto-audit-model-select');
-/** 读审核模型下拉的选项:原生 <select> 读 option;否则点开读 role=option。 */
+import { readUiSelectOptions, readUiSelectValue, selectUiOption } from '../ui-select-helper.mjs';
+
+/** 读审核模型下拉的选项（兼容原生 <select> 与自定义 role="combobox"）。 */
 async function selectOptions(page) {
   const sel = modelSelect(page);
   await expect(sel).toBeVisible({ timeout: 10_000 });
-  if (await sel.evaluate((e) => e.tagName === 'SELECT')) {
-    return sel.evaluate((e) => [...e.options].map((o) => ({ value: o.value, text: o.textContent.trim(), disabled: o.disabled })));
-  }
-  await sel.click();
-  return page.locator('[role="option"]').evaluateAll((els) => els.map((o) => ({ value: o.getAttribute('data-value') ?? o.getAttribute('value'), text: (o.innerText || '').trim(), disabled: o.getAttribute('aria-disabled') === 'true' || o.hasAttribute('disabled') })));
+  return readUiSelectOptions(page, sel);
 }
 async function pickModel(page, value) {
   const sel = modelSelect(page);
-  if (await sel.evaluate((e) => e.tagName === 'SELECT')) { await sel.selectOption(value); return; }
-  await sel.click();
-  await page.locator('[role="option"]').filter({ hasText: value }).first().click();
+  await selectUiOption(page, sel, { value });
 }
-const selectedValue = (page) => modelSelect(page).evaluate((e) => (e.tagName === 'SELECT' ? e.value : (e.getAttribute('data-value') ?? e.textContent.trim())));
+const selectedValue = (page) => readUiSelectValue(modelSelect(page));
 
 async function openAt(page, setup) {
   await setup();
