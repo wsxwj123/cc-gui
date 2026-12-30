@@ -264,7 +264,7 @@ export function isLiteralHomeTildeSensitivePath(rawPath, {
   if (typeof rawPath !== 'string' || !/^~[\\/]/.test(rawPath)) return false;
   const isWin = plat === 'win32';
   const pathMod = isWin ? path.win32 : path.posix;
-  const rawRest = rawPath.slice(2);
+  const rawRest = rawPath.replace(/^~[\\/]+/, '');
   // POSIX 上收到 `~\.SSH\id.png` 等混合反斜杠变形时，统一转 `/` 后折叠，确保跨平台敏感拦截无死角
   const rest = isWin ? rawRest : rawRest.replace(/\\/g, '/');
   const roots = [];

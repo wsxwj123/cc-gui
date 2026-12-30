@@ -228,10 +228,18 @@ export function transferActiveLightboxToTurns(sourceKey, rawTargetKeys = []) {
 
     // 确认存在需写入目标后再对本地位图执行单次 acquire（整笔事务仅持有 1 份共享计数）
     if (snap && snap.srcKind === 'local' && snap.streamUrl && !snap.isSvg) {
-      tx.acquiredStreamUrl = snap.streamUrl;
-      void acquireInlineMediaBlob(snap.streamUrl, {
+      const streamUrl = snap.streamUrl;
+      const authScopeKey = tx.acquiredAuthScope;
+      void acquireInlineMediaBlob(streamUrl, {
         isSvg: false,
-        authScopeKey: tx.acquiredAuthScope,
+        authScopeKey,
+      }).then((res) => {
+        if (!res?.ok || !res.isObjectUrl) return;
+        if (tx.released) {
+          releaseInlineMediaBlob(streamUrl, { authScopeKey });
+          return;
+        }
+        tx.acquiredStreamUrl = streamUrl;
       });
     }
 
@@ -610,7 +618,7 @@ function useTurnViewportReveal(isActive, hasUnprobed) {
 // ── 公共子组件：视频与音频原生播放器（限宽 + var(--app-h) 限高禁裸 vh + 绝不自动播放） ──
 const MEDIA_ERROR_RETRY_DELAYS = [500, 1500];
 
-function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot, sessionId = '', inMarkdown = true }) {
+function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot, sessionId = '', inMarkdown = true, isRestricted = false }) {
   const videoRef = useRef(null);
   const disposedRef = useRef(false);
   const retryTimerRef = useRef(0);
@@ -666,9 +674,9 @@ function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot, sessionId 
       <span className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep/60 text-[length:var(--fs-meta)] text-ink-soft min-w-0">
         <span className="flex items-center gap-1.5 min-w-0">
           {audioOnlyWebm ? <Music size={14} className="text-accent shrink-0" /> : <Film size={14} className="text-accent shrink-0" />}
-          <span className="truncate font-mono" title={path || fileName}>{fileName}</span>
+          <span className="truncate font-mono" title={isRestricted ? fileName : (path || fileName)}>{fileName}</span>
         </span>
-        {path && (
+        {path && !isRestricted && (
           <button
             type="button"
             data-testid="inline-media-open-file"
@@ -705,7 +713,7 @@ function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot, sessionId 
   );
 }
 
-function InlineMediaAudio({ streamUrl, fileName, path, workspaceRoot, sessionId = '', inMarkdown = true }) {
+function InlineMediaAudio({ streamUrl, fileName, path, workspaceRoot, sessionId = '', inMarkdown = true, isRestricted = false }) {
   const audioRef = useRef(null);
   const disposedRef = useRef(false);
   const retryTimerRef = useRef(0);
@@ -748,9 +756,9 @@ function InlineMediaAudio({ streamUrl, fileName, path, workspaceRoot, sessionId 
       <span className="flex items-center justify-between gap-2 text-[length:var(--fs-meta)] text-ink-soft min-w-0">
         <span className="flex items-center gap-1.5 min-w-0">
           <Music size={14} className="text-accent shrink-0" />
-          <span className="truncate font-mono" title={path || fileName}>{fileName}</span>
+          <span className="truncate font-mono" title={isRestricted ? fileName : (path || fileName)}>{fileName}</span>
         </span>
-        {path && (
+        {path && !isRestricted && (
           <button
             type="button"
             data-testid="inline-media-open-file"
@@ -1551,6 +1559,7 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
         path={target.path}
         workspaceRoot={target.workspaceRoot}
         sessionId={ctx.sessionId}
+        isRestricted={Boolean(ctx.isRestricted)}
       />
     );
   }
@@ -1563,6 +1572,7 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
         path={target.path}
         workspaceRoot={target.workspaceRoot}
         sessionId={ctx.sessionId}
+        isRestricted={Boolean(ctx.isRestricted)}
       />
     );
   }
@@ -1854,6 +1864,9 @@ export function WorkGroupMediaStrip({ groupKey, expanded = false }) {
           fallbackSrc: fbSrc,
         });
       } else if (probe?.status === 'failed' && c.fallbackImage) {
+        if (probe.httpStatus === 415 || probe.code === 'MEDIA_CONTENT_MISMATCH' || probe.code === 'LOCAL_ONLY') {
+          continue;
+        }
         const fb = c.fallbackImage;
         const memKey = `mem:${fb.fingerprint}`;
         if (promoted && promoted.has(memKey)) continue;
@@ -2215,6 +2228,9 @@ export function ChatInlineMediaGallery({
       } else if (probe.status === 'ok') {
         anyToolDeliveryValid = true;
       } else if (probe.status === 'failed' && c.fallbackImage) {
+        if (probe.httpStatus === 415 || probe.code === 'MEDIA_CONTENT_MISMATCH' || probe.code === 'LOCAL_ONLY') {
+          continue;
+        }
         const fb = c.fallbackImage;
         const src = fb.src || (fb.isSvg && fb.rawSvg ? buildStaticSvgDataUrl(fb.rawSvg) : null);
         if (src) anyToolDeliveryValid = true;
@@ -2467,6 +2483,7 @@ export function ChatInlineMediaGallery({
             workspaceRoot={item.workspaceRoot}
             sessionId={sessionId}
             inMarkdown={false}
+            isRestricted={isRestricted}
           />
         ) : (
           <InlineMediaAudio
@@ -2477,6 +2494,7 @@ export function ChatInlineMediaGallery({
             workspaceRoot={item.workspaceRoot}
             sessionId={sessionId}
             inMarkdown={false}
+            isRestricted={isRestricted}
           />
         )
       ))}

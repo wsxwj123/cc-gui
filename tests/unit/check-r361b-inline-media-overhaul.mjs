@@ -42,6 +42,7 @@ import {
   extractTurnGalleryItems,
   extractWorkGroupMediaItems,
   hasUnexpandedShellPlaceholder,
+  invalidateInlineMediaCache,
   isSensitiveTildeMediaPath,
   normalizeMediaDedupeKey,
   parseChatMediaTarget,
@@ -787,6 +788,326 @@ try {
     // 2) useTurnViewportReveal 零高/零宽容器防护与首帧 rAF 错开滚底
     assert.match(src, /rect\.width <= 0 \|\| rect\.height <= 0/, 'checkRect 须过滤零宽/零高未布局节点');
     assert.match(src, /armRafId = window\.requestAnimationFrame\(/, 'useTurnViewportReveal 须延后 1 帧挂接 IO 避开首帧 scrollTop=0');
+  });
+
+  // ── 6. R1 安全审计返修专项白盒单测（5 项重要 + 3 项建议） ──────────────────────
+  await test('安全审计[重要-4]: isLiteralHomeTildeSensitivePath 与公网阶段 1 拦截 ~// 与 ~\\\\ 连续斜杠变形', async () => {
+    const fakeHome = path.join(tmpBaseReal, 'home-tilde-dup');
+    const ws = path.join(tmpBaseReal, 'ws-tilde-dup');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(ws, { recursive: true });
+
+    const posixVariants = [
+      '~//.ssh/id.png',
+      '~///.ssh/id.png',
+      '~\\.ssh\\id.png',
+      '~\\\\.ssh\\id.png',
+      '~\\/.ssh/id.png',
+      '~///foo/../.aws/creds.png',
+      '~//.claude.json',
+    ];
+    for (const p of posixVariants) {
+      assert.equal(isLiteralHomeTildeSensitivePath(p, { home: fakeHome, platform: 'darwin' }), true, `darwin 须拦截: ${p}`);
+      const res = await resolveInlineMediaRequest(p, {
+        hasWithin: true,
+        rawWithin: ws,
+        isLocal: false,
+        home: fakeHome,
+        uploadDir: '',
+        activeWorkspacesFn: () => [ws],
+        savePathsFn: async () => [],
+        checkRegisteredWorkspaceRootFn: async () => ({ ok: true, real: ws, lexical: ws, workspaceReal: ws }),
+        ensureHomeRealFn: async () => ({ real: fakeHome, timedOut: false }),
+      });
+      assert.equal(res.ok, false, `公网受限态须拦截: ${p}`);
+      assert.equal(res.status, 403, `状态码须为 403 而非 400: ${p}`);
+      assert.equal(res.isLocalOnly, true, `必须命中 403 LOCAL_ONLY: ${p}`);
+    }
+
+    assert.equal(isLiteralHomeTildeSensitivePath('~\\\\.ssh\\id.png', { home: 'C:\\Users\\tester', platform: 'win32' }), true);
+    assert.equal(isLiteralHomeTildeSensitivePath('~//.gnupg/sec.png', { home: 'C:\\Users\\tester', platform: 'win32' }), true);
+    assert.equal(isLiteralHomeTildeSensitivePath('~//pictures/ok.png', { home: fakeHome, platform: 'darwin' }), false);
+  });
+
+  await test('安全审计[重要-5]: touchesWithinRootViaAncestors 超时 Fail-Closed 短路 504 绝不跌入通道 ④/⑤', async () => {
+    const fakeHome = path.join(tmpBaseReal, 'home-touch-timeout');
+    const ws = path.join(tmpBaseReal, 'ws-touch-timeout');
+    const tmpTargetDir = path.join(tmpBaseReal, 'tmp-touch-timeout');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(tmpTargetDir, { recursive: true });
+    const targetPng = path.join(tmpTargetDir, 'leak.png');
+    fs.writeFileSync(targetPng, VALID_PNG);
+
+    resetSessionMediaRegistryForTests();
+    await registerSessionMediaPath(SID_A, targetPng, { cwd: ws, home: fakeHome });
+
+    // 构造慢 lstatFn：前 1 次（touchesWithinRootViaAncestors 首段探测）超时挂起，后续通道立即正常返回
+    let lstatCalls = 0;
+    const flakeyLstat = async (p) => {
+      lstatCalls += 1;
+      if (lstatCalls === 1) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      return fs.promises.lstat(p);
+    };
+
+    const res = await resolveInlineMediaRequest(targetPng, {
+      hasWithin: true,
+      rawWithin: ws,
+      rawSessionId: SID_A,
+      isLocal: true,
+      home: fakeHome,
+      uploadDir: '',
+      timeoutMs: 30,
+      lstatFn: flakeyLstat,
+      tmpdirFn: () => tmpTargetDir,
+      activeWorkspacesFn: () => [ws],
+      savePathsFn: async () => [],
+      checkRegisteredWorkspaceRootFn: async () => ({ ok: true, real: ws, lexical: ws, workspaceReal: ws }),
+      ensureHomeRealFn: async () => ({ real: fakeHome, timedOut: false }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 504);
+    assert.equal(res.code, 'MEDIA_TIMEOUT');
+  });
+
+  await test('安全审计[建议-1]: 共享临时根 $HOME 下 ENOTDIR 归 403 且通道 ⑤ 未授权 ENOTDIR 归 403 零状态码差分', async () => {
+    const sharedRoot = path.join(tmpBaseReal, 'shared-enotdir');
+    const fakeHome = path.join(sharedRoot, 'home-enotdir');
+    const ws = path.join(tmpBaseReal, 'ws-enotdir');
+    const extDir = path.join(tmpBaseReal, 'ext-enotdir');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(extDir, { recursive: true });
+
+    const homePlainFile = path.join(fakeHome, 'exist.txt');
+    const extPlainFile = path.join(extDir, 'exist.txt');
+    fs.writeFileSync(homePlainFile, 'secret');
+    fs.writeFileSync(extPlainFile, 'external');
+
+    const common = {
+      hasWithin: true,
+      rawWithin: ws,
+      rawSessionId: SID_A,
+      isLocal: true,
+      home: fakeHome,
+      uploadDir: '',
+      tmpdirFn: () => sharedRoot,
+      activeWorkspacesFn: () => [ws],
+      savePathsFn: async () => [],
+      checkRegisteredWorkspaceRootFn: async () => ({ ok: true, real: ws, lexical: ws, workspaceReal: ws }),
+      ensureHomeRealFn: async () => ({ real: fakeHome, timedOut: false }),
+    };
+
+    // 1) 共享临时根内位于 $HOME 的普通文件继续拼接子路径 -> 命中 resolvedReal 在 $HOME 内，跳过共享临时根最终返 403（绝非 400）
+    const rHomeNotDir = await resolveInlineMediaRequest(path.join(homePlainFile, 'sub.png'), common);
+    assert.equal(rHomeNotDir.ok, false);
+    assert.equal(rHomeNotDir.status, 403);
+    assert.equal(rHomeNotDir.code, 'MEDIA_FORBIDDEN');
+
+    // 2) 宿主机外部未授权普通文件继续拼接子路径 -> 通道 ⑤ invalid 落回最终 403 MEDIA_FORBIDDEN（与不存在路径无 400/403 差分）
+    const rExtNotDir = await resolveInlineMediaRequest(path.join(extPlainFile, 'sub.png'), common);
+    assert.equal(rExtNotDir.ok, false);
+    assert.equal(rExtNotDir.status, 403);
+    assert.equal(rExtNotDir.code, 'MEDIA_FORBIDDEN');
+
+    const rExtMissing = await resolveInlineMediaRequest(path.join(extDir, 'nonexist.txt', 'sub.png'), common);
+    assert.equal(rExtMissing.ok, false);
+    assert.equal(rExtMissing.status, 403);
+    assert.equal(rExtMissing.code, 'MEDIA_FORBIDDEN');
+  });
+
+  await test('安全审计[重要-2]: acquireInlineMediaBlob 加载 SVG 不滞留 blobRefPool、失效后刷新且受 200 LRU 约束', async () => {
+    clearInlineMediaCaches();
+    syncInlineMediaAuthScope('scope-svg-audit');
+    let version = 1;
+    const fetchCounts = new Map();
+    const mockFetch = async (u) => {
+      fetchCounts.set(u, (fetchCounts.get(u) || 0) + 1);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Content-Type': 'image/svg+xml' }),
+        text: async () => `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><title>v${version}</title></svg>`,
+      };
+    };
+
+    const mockSanitizeSvg = (raw) => `data:image/svg+xml;base64,${Buffer.from(raw, 'utf8').toString('base64')}`;
+
+    try {
+      const svgUrl = '/api/files/inline-media?path=%2Ftmp%2Fchart-audit.svg';
+      const svgOpts = { isSvg: true, fetchFn: mockFetch, sanitizeSvg: mockSanitizeSvg, authScopeKey: 'scope-svg-audit' };
+      // 1) 并发两次加载同一 SVG：仅利用 blobRefPool 做单飞去重，fetchCount === 1
+      const [r1, r2] = await Promise.all([
+        acquireInlineMediaBlob(svgUrl, svgOpts),
+        acquireInlineMediaBlob(svgUrl, svgOpts),
+      ]);
+      assert.equal(r1.ok, true);
+      assert.equal(r1.isSvg, true);
+      assert.equal(r1.isObjectUrl, false);
+      assert.equal(r1.src, r2.src);
+      assert.equal(fetchCounts.get(svgUrl), 1);
+
+      // 2) 命中 svgDataUrlCache 不重复 fetch
+      const rCached = await acquireInlineMediaBlob(svgUrl, svgOpts);
+      assert.equal(rCached.src, r1.src);
+      assert.equal(fetchCounts.get(svgUrl), 1);
+
+      // 3) invalidateInlineMediaCache 后必须重新 fetch 拿到 v2（证明未滞留在 blobRefPool 绕过失效钩子）
+      version = 2;
+      invalidateInlineMediaCache(svgUrl);
+      const rRefreshed = await acquireInlineMediaBlob(svgUrl, svgOpts);
+      assert.equal(rRefreshed.ok, true);
+      assert.equal(fetchCounts.get(svgUrl), 2);
+      assert.notEqual(rRefreshed.src, r1.src);
+
+      // 4) 连续加载 205 个不同 SVG（超 200 LRU 上界）后，首个 SVG 必被淘汰并触发重新 fetch（证明无界 blobRefPool 未滞留）
+      const firstUrl = '/api/files/inline-media?path=%2Ftmp%2Fsvg-lru-0.svg';
+      for (let i = 0; i < 205; i += 1) {
+        const u = `/api/files/inline-media?path=%2Ftmp%2Fsvg-lru-${i}.svg`;
+        const res = await acquireInlineMediaBlob(u, svgOpts);
+        assert.equal(res.ok, true);
+      }
+      assert.equal(fetchCounts.get(firstUrl), 1);
+      await acquireInlineMediaBlob(firstUrl, svgOpts);
+      assert.equal(fetchCounts.get(firstUrl), 2, '超 200 LRU 后首个 SVG 不应滞留在 blobRefPool');
+    } finally {
+      clearInlineMediaCaches();
+    }
+  });
+
+  await test('安全审计[建议-2]: registerSessionMediaPath 拦截 Windows 无盘符根相对路径 + fileWatermarks 128 项 LRU 上界', async () => {
+    resetSessionMediaRegistryForTests();
+    const winCwd = 'C:\\work\\proj';
+    const winHome = 'C:\\Users\\tester';
+    const okStat = { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false };
+    const noopRp = async (p) => ({ real: p, timedOut: false });
+    const noopLstat = async () => okStat;
+
+    // 1) Windows 无盘符根相对路径 `\foo.png` 与 `/foo.png` 绝不能跳出 cwd 落至 C:\foo.png
+    const rWinBs = await registerSessionMediaPath(SID_A, '\\foo.png', {
+      cwd: winCwd,
+      platform: 'win32',
+      home: winHome,
+      realpathOutcomeFn: noopRp,
+      lstatFn: noopLstat,
+    });
+    const rWinSl = await registerSessionMediaPath(SID_A, '/foo.png', {
+      cwd: winCwd,
+      platform: 'win32',
+      home: winHome,
+      realpathOutcomeFn: noopRp,
+      lstatFn: noopLstat,
+    });
+    assert.equal(rWinBs, false, 'win32 下 \\foo.png 必须被拦截');
+    assert.equal(rWinSl, false, 'win32 下 /foo.png 必须被拦截');
+
+    // 合法相对路径仍正常入表
+    const rWinRel = await registerSessionMediaPath(SID_A, 'charts\\ok.png', {
+      cwd: winCwd,
+      platform: 'win32',
+      home: winHome,
+      realpathOutcomeFn: noopRp,
+      lstatFn: noopLstat,
+    });
+    assert.equal(rWinRel, true);
+    assert.equal(hasSessionMediaExpectedReal(SID_A, normalizeRealPathForMatch('C:\\work\\proj\\charts\\ok.png', 'win32')), true);
+
+    // 2) fileWatermarks 128 项 LRU 上界验证：写入 135 项水印后，最旧项已被淘汰而最新项仍在缓存
+    resetSessionMediaRegistryForTests();
+    const wmDir = path.join(tmpBaseReal, 'wm-lru');
+    const wmProjDir = path.join(wmDir, 'projects', 'p-wm');
+    fs.mkdirSync(wmProjDir, { recursive: true });
+    const oldOutPng = path.join(wmDir, 'old-rescan.png');
+    const newOutPng = path.join(wmDir, 'new-cached.png');
+    fs.writeFileSync(oldOutPng, VALID_PNG);
+    fs.writeFileSync(newOutPng, VALID_PNG);
+
+    const oldJsonl = path.join(wmProjDir, `${SID_A}.jsonl`);
+    const lineOld = JSON.stringify({
+      type: 'assistant',
+      cwd: wmDir,
+      message: { content: [{ type: 'tool_use', id: 'tu-old', name: 'SendUserFile', input: { file_path: oldOutPng } }] },
+    });
+    const lineOldRes = JSON.stringify({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu-old', is_error: false, content: 'ok' }] },
+    });
+    fs.writeFileSync(oldJsonl, `${lineOld}\n${lineOldRes}\n`, 'utf8');
+    const oldSt = fs.statSync(oldJsonl);
+
+    // 先以相同 mtimeMs/size 将 oldJsonl 写入水印（不带交付），再写入 134 份其他文件把 oldJsonl 挤出 128 项 LRU
+    hydrateSessionMediaFromRecords(SID_A, [], { filePath: oldJsonl, fileStat: oldSt, isSubagent: true });
+    for (let i = 1; i <= 134; i += 1) {
+      hydrateSessionMediaFromRecords(SID_A, [], {
+        filePath: path.join(wmProjDir, `sub-${i}.jsonl`),
+        fileStat: { mtimeMs: 1000 + i, size: 64 },
+        isSubagent: true,
+      });
+    }
+    // 此时 oldJsonl 水印已被淘汰，ensureSessionMediaHydrated 即使见到相同 mtimeMs/size 也会重新扫描并登记 oldOutPng
+    await ensureSessionMediaHydrated(SID_A, {
+      findSessionFileFn: async () => oldJsonl,
+      home: path.join(tmpBaseReal, 'home-wm'),
+    });
+    assert.equal(
+      hasSessionMediaExpectedReal(SID_A, normalizeRealPathForMatch(oldOutPng)),
+      true,
+      '超出 128 LRU 被淘汰的最旧 fileWatermark 应触发重新扫描',
+    );
+
+    // 对仍在 128 LRU 内的最新文件写入空记录水印（完全相同 mtimeMs/size），验证命中水印直接跳过不重扫
+    const sidRecent = '33333333-3333-4333-8333-333333333333';
+    const recentJsonl = path.join(wmProjDir, `${sidRecent}.jsonl`);
+    const lineNew = JSON.stringify({
+      type: 'assistant',
+      cwd: wmDir,
+      message: { content: [{ type: 'tool_use', id: 'tu-new', name: 'SendUserFile', input: { file_path: newOutPng } }] },
+    });
+    const lineNewRes = JSON.stringify({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu-new', is_error: false, content: 'ok' }] },
+    });
+    fs.writeFileSync(recentJsonl, `${lineNew}\n${lineNewRes}\n`, 'utf8');
+    const recentSt = fs.statSync(recentJsonl);
+    hydrateSessionMediaFromRecords(sidRecent, [], { filePath: recentJsonl, fileStat: recentSt, isSubagent: true });
+    await ensureSessionMediaHydrated(sidRecent, {
+      findSessionFileFn: async () => recentJsonl,
+      home: path.join(tmpBaseReal, 'home-wm'),
+    });
+    assert.equal(
+      hasSessionMediaExpectedReal(sidRecent, normalizeRealPathForMatch(newOutPng)),
+      false,
+      '仍在 128 LRU 内的水印命中同 mtimeMs/size 时应跳过重复扫描',
+    );
+  });
+
+  await test('安全审计[重要-1/重要-3/建议-3]: fallbackImage 拦 415/LOCAL_ONLY、音视频受限态脱敏、灯箱交接确认 isObjectUrl', () => {
+    const src = fs.readFileSync(path.resolve('client/src/components/ChatInlineMedia.jsx'), 'utf8');
+
+    // [重要-1] WorkGroupMediaStrip readyItems + ChatInlineMediaGallery deliveryVerdict + resolvedItems 共 3 处均须拦截 415/MEDIA_CONTENT_MISMATCH/LOCAL_ONLY
+    const guardMatches = src.match(/probe\.httpStatus === 415 \|\| probe\.code === 'MEDIA_CONTENT_MISMATCH' \|\| probe\.code === 'LOCAL_ONLY'/g) || [];
+    assert.equal(guardMatches.length, 3, `fallbackImage 拦截 415/LOCAL_ONLY 必须覆盖 3 处（实测 ${guardMatches.length} 处）`);
+
+    // [重要-3] InlineMediaVideo & InlineMediaAudio 接收 isRestricted，title 脱敏且受限态隐藏打开本地文件按钮，两处调用方均透传
+    assert.match(src, /function InlineMediaVideo\(\{[^}]*isRestricted = false[^}]*\}\)/);
+    assert.match(src, /function InlineMediaAudio\(\{[^}]*isRestricted = false[^}]*\}\)/);
+    const titleMatches = src.match(/title=\{isRestricted \? fileName : \(path \|\| fileName\)\}/g) || [];
+    assert.equal(titleMatches.length, 2, 'Video 与 Audio 标题均须在受限态脱敏为 fileName');
+    const openBtnMatches = src.match(/\{path && !isRestricted && \(/g) || [];
+    assert.equal(openBtnMatches.length, 2, 'Video 与 Audio 在右侧文件面板打开按钮均须在受限态隐藏');
+    assert.match(src, /<InlineMediaVideo[\s\S]{0,220}isRestricted=\{Boolean\(ctx\.isRestricted\)\}/);
+    assert.match(src, /<InlineMediaAudio[\s\S]{0,220}isRestricted=\{Boolean\(ctx\.isRestricted\)\}/);
+    assert.match(src, /<InlineMediaVideo[\s\S]{0,260}isRestricted=\{isRestricted\}/);
+    assert.match(src, /<InlineMediaAudio[\s\S]{0,260}isRestricted=\{isRestricted\}/);
+
+    // [建议-3] transferActiveLightboxToTurns 确认 res?.ok && res.isObjectUrl 后再标记 acquiredStreamUrl，已释放时当场配对 release
+    assert.match(
+      src,
+      /acquireInlineMediaBlob\(streamUrl,\s*\{[\s\S]{0,120}\}\)\.then\(\(res\) => \{[\s\S]{0,180}if \(!res\?\.ok \|\| !res\.isObjectUrl\) return;[\s\S]{0,160}if \(tx\.released\) \{[\s\S]{0,120}releaseInlineMediaBlob\(streamUrl/,
+      'transferActiveLightboxToTurns 须确认 res?.ok && res.isObjectUrl 并处理提前 released 配对释放',
+    );
   });
 
   console.log(`\n全部通过 (${passed}/${passed})`);

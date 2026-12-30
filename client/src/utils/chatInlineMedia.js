@@ -2520,7 +2520,7 @@ export async function acquireInlineMediaBlob(streamUrl, {
 
   const key = scopedCacheKey(streamUrl, scope);
   let entry = blobRefPool.get(key);
-  if (entry && entry.status === 'ready' && entry.src) {
+  if (entry && entry.status === 'ready' && entry.isObjectUrl && entry.src) {
     if (entry.revokeTimer) {
       clearTimeout(entry.revokeTimer);
       entry.revokeTimer = null;
@@ -2564,13 +2564,12 @@ export async function acquireInlineMediaBlob(streamUrl, {
         entry.isSvg = Boolean(res.isSvg);
         entry.isObjectUrl = Boolean(res.isObjectUrl);
         entry.controller = null;
-        if (entry.refCount <= 0) {
-          // 全部等待方均在加载完成前取消/释放：若位图立即排入宽限或回收
-          if (entry.isObjectUrl) {
-            releaseInlineMediaBlob(streamUrl, { authScopeKey: scope, graceMs: 0 });
-          } else {
-            blobRefPool.delete(key);
-          }
+        if (entry.isSvg || !entry.isObjectUrl) {
+          // SVG / 非 objectURL 仅利用 blobRefPool 做并发单飞去重，成品唯一驻留受 200 LRU 与失效钩子管控的 svgDataUrlCache
+          blobRefPool.delete(key);
+        } else if (entry.refCount <= 0) {
+          // 全部等待方均在加载完成前取消/释放：位图立即排入宽限或回收
+          releaseInlineMediaBlob(streamUrl, { authScopeKey: scope, graceMs: 0 });
         }
         return res;
       }

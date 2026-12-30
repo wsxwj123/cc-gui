@@ -1521,7 +1521,7 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
       const errCode = lstRes.error?.code;
       if (errCode === 'ENOTDIR') {
         if (!inside(cur, rootReal) || !inside(next, rootReal)) return { status: 'outside', hopsVisited };
-        return { status: 'invalid', reason: 'not-dir', hopsVisited };
+        return { status: 'invalid', reason: 'not-dir', resolvedReal: cur, hopsVisited };
       }
       if (errCode === 'ENOENT') {
         if (!onTrack(cur) || !onTrack(next)) return { status: 'outside', hopsVisited };
@@ -1638,7 +1638,7 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
     }
     if (queue.length > 0 && !st.isDirectory()) {
       if (!inside(resolvedNext, rootReal)) return { status: 'outside', resolvedReal: resolvedNext, hopsVisited };
-      return { status: 'invalid', reason: 'not-dir', hopsVisited };
+      return { status: 'invalid', reason: 'not-dir', resolvedReal: resolvedNext, hopsVisited };
     }
     cur = resolvedNext;
     lastStat = st;
@@ -2442,6 +2442,9 @@ export async function resolveInlineMediaRequest(rawPath, {
     if (touchInfo.touched) {
       return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径试图逃逸工作区范围，拒绝访问' };
     }
+    if (touchInfo.timedOut) {
+      return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '解析工作区范围超时，请稍后重试' };
+    }
   }
 
   // ② 本机上传附件目录 UPLOAD_DIR（命中存在或根内 ENOENT 立即短路）
@@ -2551,9 +2554,8 @@ export async function resolveInlineMediaRequest(rawPath, {
     });
     if (single.status === 'timeout') {
       hadTimeout = true;
-    } else if (single.status === 'invalid') {
-      return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '目标路径无效' };
     } else if (single.status === 'found' || single.status === 'leaf_enoent') {
+      // 未授权路径的 invalid 与 forbidden 统一落回最终 403 MEDIA_FORBIDDEN，消除存在性状态码差分
       const matchTarget = single.status === 'found'
         ? single.real
         : pathMod.join(single.parentReal, single.baseName);

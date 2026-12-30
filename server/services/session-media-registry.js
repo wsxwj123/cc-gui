@@ -41,6 +41,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const MAX_SESSIONS = 64;
 const MAX_FILES_PER_SESSION = 256;
 const MAX_PENDING_TOOL_USES = 512;
+const MAX_FILE_WATERMARKS = 128;
 const MAX_FILE_PATH_CACHE = 256;
 const MAX_NEG_CACHE = 128;
 const NEG_CACHE_TTL_MS = 30_000;
@@ -136,6 +137,20 @@ function setPendingToolUse(pendingMap, toolUseId, payload) {
     if (oldest !== undefined) pendingMap.delete(oldest);
   }
   pendingMap.set(toolUseId, payload);
+}
+
+function setFileWatermark(entry, filePath, watermark) {
+  if (!entry || typeof filePath !== 'string' || !filePath) return;
+  if (entry.fileWatermarks.has(filePath)) {
+    entry.fileWatermarks.delete(filePath);
+  } else {
+    while (entry.fileWatermarks.size >= MAX_FILE_WATERMARKS) {
+      const oldest = entry.fileWatermarks.keys().next().value;
+      if (oldest === undefined) break;
+      entry.fileWatermarks.delete(oldest);
+    }
+  }
+  entry.fileWatermarks.set(filePath, watermark);
 }
 
 export function rememberSessionFilePath(sessionId, filePath) {
@@ -352,6 +367,8 @@ export async function registerSessionMediaPath(sessionId, rawPath, {
   const pathMod = isWin ? path.win32 : path.posix;
   let absPath = trimmed;
   if (!isPlatformAbsPath(trimmed, plat)) {
+    // 拦截无盘符根相对路径（如 Windows `\foo.png` 或 `/foo.png`），防止 path.win32.resolve(cwd, ...) 跳出 cwd 落至盘符根
+    if (/^[\\/]/.test(trimmed)) return false;
     if (typeof cwd !== 'string' || !cwd || !isPlatformAbsPath(cwd, plat) || hasDotDotRawSegment(cwd)) {
       return false;
     }
@@ -581,7 +598,7 @@ export function hydrateSessionMediaFromRecords(sessionId, records, {
   }
   const { deliveries, lastCwd, remainingPending } = extractClosedDeliveriesFromRecords(records, null, null);
   if (filePath && fileStat && Number.isFinite(fileStat.size)) {
-    entry.fileWatermarks.set(filePath, {
+    setFileWatermark(entry, filePath, {
       mtimeMs: Number(fileStat.mtimeMs) || 0,
       size: fileStat.size,
       endOffset: fileStat.size,
@@ -624,6 +641,7 @@ async function scanSingleJsonlFileIncremental(sessionId, entry, filePath, {
 
   const prev = entry.fileWatermarks.get(filePath);
   if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+    setFileWatermark(entry, filePath, prev);
     return;
   }
 
@@ -674,7 +692,7 @@ async function scanSingleJsonlFileIncremental(sessionId, entry, filePath, {
   }
 
   const { deliveries, lastCwd, remainingPending } = extractClosedDeliveriesFromRecords(collected, initialCwd, seedPending);
-  entry.fileWatermarks.set(filePath, {
+  setFileWatermark(entry, filePath, {
     mtimeMs: st.mtimeMs,
     size: st.size,
     endOffset,
