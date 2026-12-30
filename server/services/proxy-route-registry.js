@@ -963,12 +963,24 @@ export function registerIsolatedRoute({
     apiKeys: Array.isArray(upstream.apiKeys) ? upstream.apiKeys.map((k) => (k && typeof k === 'object' ? { ...k } : k)) : [],
     modelWindows: (upstream.modelWindows && typeof upstream.modelWindows === 'object') ? { ...upstream.modelWindows } : null,
   };
+  const FORBIDDEN_CUSTOM_HEADERS = new Set([
+    'host',
+    'authorization',
+    'x-api-key',
+    'x-goog-api-key',
+    'content-length',
+    'transfer-encoding',
+    'connection',
+  ]);
+  const HEADER_CTRL_RE = /[\r\n\0]/;
+  const HEADER_NAME_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-z]+$/;
   const normCustomHeaders = {};
   if (customHeaders && typeof customHeaders === 'object' && !Array.isArray(customHeaders)) {
     for (const [k, v] of Object.entries(customHeaders)) {
       if (typeof k !== 'string' || typeof v !== 'string') continue;
+      if (HEADER_CTRL_RE.test(k) || HEADER_CTRL_RE.test(v)) continue;
       const kl = k.trim().toLowerCase();
-      if (!kl || kl === 'host' || kl === 'authorization' || kl === 'x-api-key' || kl === 'content-length') continue;
+      if (!kl || !HEADER_NAME_TOKEN_RE.test(kl) || FORBIDDEN_CUSTOM_HEADERS.has(kl)) continue;
       normCustomHeaders[kl] = v;
     }
   }

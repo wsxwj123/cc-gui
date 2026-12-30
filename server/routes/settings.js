@@ -3874,6 +3874,8 @@ router.put('/auto-audit/model', (req, res) => serializeProviderOp(async () => {
     try { await writeProviderOverridesAtomic(map); } catch {
       return auditModelError(res, 500, 'STORAGE_WRITE_FAILED', '保存失败，请重试');
     }
+    // r376 (R2-重要2): tierModels.sonnet 落盘变更同步推进 providerRevision 并吊销已绑定该服务商的旧隔离路由与槽位
+    notifyCustomProviderChanged(providerId);
     const r = await rerunSwitchIfActive(providerId);
     const status = await computeAutoAuditStatus();
     broadcast({ type: 'auto-audit', status });

@@ -121,6 +121,9 @@ export function SessionProviderSelector({
       const d = await r.json().catch(() => null);
       if (r.ok && d?.ok) {
         useStore.getState().setSessionProviderState(cacheKey, d);
+        window.dispatchEvent(new CustomEvent('cgui:session-provider-changed', {
+          detail: { sessionId: isDraft ? null : targetId, draftId: isDraft ? targetId : null },
+        }));
         setOpen(false);
         return;
       }

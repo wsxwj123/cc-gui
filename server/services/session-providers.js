@@ -437,7 +437,7 @@ export function computeDescriptorSnapshotHash(keyBuf, descriptor) {
     models: Array.isArray(descriptor.models) ? descriptor.models : [],
     defaultModel: descriptor.defaultModel || null,
     contextWindow: descriptor.contextWindow ?? null,
-    modelWindows: normalizeSortedRecordEntries(descriptor.modelWindows),
+    // r376 (R2-重要2): 剔除模型目录探测缓存 modelWindows（best-effort 写盘，不属用户修改凭据/端点/模型配置），避免打开模型列表误触发既有会话 409 失效
     customHeaders: normalizeCustomHeadersObject(descriptor.customHeaders),
     tierModels: normalizeSortedRecordEntries(descriptor.tierModels),
   };
@@ -683,9 +683,9 @@ async function persistSessionProvidersStore(nextData, { storePath = getSessionPr
     serializable.drafts[k] = { ...v };
   }
   await atomicWriteJson(storePath, serializable, { mode: 0o600, dirMode: 0o700, platform });
-  // 本进程写盘成功后直接同步刷新内存缓存
+  // r376 (R2-重要1): 本进程写盘成功后严格基于已过滤 FORBIDDEN_KEYS 的 serializable 克隆刷新内存缓存，杜绝内存与磁盘分裂
   const st = await fsp.stat(storePath);
-  const stored = cloneStoreData(nextData);
+  const stored = cloneStoreData(serializable);
   storeState = 'ok';
   storeCache = {
     path: storePath,
@@ -1403,7 +1403,7 @@ export async function resolveGlobalEffectiveState(keyBuf) {
 // ── 外部业务 API（GET / PUT / 迁移 / 删除 / 运行时上下文解析） ────────────────────
 
 export function validateSessionBindingId(id) {
-  return typeof id === 'string' && SESSION_BINDING_ID_RE.test(id);
+  return typeof id === 'string' && !FORBIDDEN_KEYS.has(id) && SESSION_BINDING_ID_RE.test(id);
 }
 
 function formatEffectiveOut(eff) {
@@ -1664,59 +1664,68 @@ export async function setSessionProviderBinding(sessionId, body) {
   await readSessionProvidersStore();
 
   const lockKey = `${draft ? 'draft' : 'session'}:${sessionId}`;
-  return withSessionBindingLock(lockKey, async () => {
-    // 忙碌检查：运行中主回合、草稿发送中、或不可中断旁路任务（btw/context/compact-segment）
+  const assertNotBusy = () => {
+    // 忙碌检查：运行中主回合、冷启短占位、草稿发送中、或不可中断旁路任务（btw/context/compact-segment）
     if (draft) {
       if (isDraftInFlight(sessionId)) {
         throw new SessionProviderError(409, 'SESSION_BUSY', '草稿首条消息正在发送中，暂不可切换服务商');
       }
+    } else if (slotBridge.isSessionBusy(sessionId) || hasActiveSideTask(sessionId)) {
+      throw new SessionProviderError(409, 'SESSION_BUSY', '当前会话正在执行任务，请等待结束后再切换服务商');
+    }
+  };
+
+  // r376 (R2-重要3): 两段短临界区锁——① 先在短锁内初检忙碌（快速拒绝已忙会话），② 锁外执行耗时外部 IO / DNS 校验，
+  // ③ 重新进入短临界区二次复核忙碌与草稿状态并写盘，彻底闭合与主会话冷启/旁路任务并发 TOCTOU 竞态且零长持锁。
+  await withSessionBindingLock(lockKey, () => {
+    assertNotBusy();
+  });
+
+  // 预解析目标服务商（在写锁与会话锁外完成外部 IO / DNS 校验）
+  let targetDescriptor = null;
+  let resolvedModel = null;
+  let nextFp = null;
+  let nextSnapshotHash = null;
+
+  if (providerId !== null) {
+    if (providerId === BUILTIN_OFFICIAL_ID) {
+      // 先判环境支持性，再判本机登录态
+      const offCheck = await checkOfficialTargetAvailability();
+      if (!offCheck.ok) {
+        throw new SessionProviderError(offCheck.status, offCheck.code, offCheck.error);
+      }
+      targetDescriptor = {
+        found: true,
+        valid: true,
+        id: BUILTIN_OFFICIAL_ID,
+        source: 'official',
+        name: 'Claude 官方',
+        protocol: 'official',
+        isOfficial: true,
+        models: [],
+        defaultModel: null,
+      };
+      resolvedModel = resolveTargetModelForDescriptor(targetDescriptor, model);
+      nextFp = computeDescriptorProviderFp(keyBuf, targetDescriptor);
+      nextSnapshotHash = computeDescriptorSnapshotHash(keyBuf, targetDescriptor);
     } else {
-      if (slotBridge.isSessionBusy(sessionId) || hasActiveSideTask(sessionId)) {
-        throw new SessionProviderError(409, 'SESSION_BUSY', '当前会话正在执行任务，请等待结束后再切换服务商');
+      const desc = await resolveProviderDescriptor(providerId, { checkDns: true });
+      if (!desc.found) {
+        throw new SessionProviderError(404, 'PROVIDER_NOT_FOUND', '指定的服务商不存在');
       }
-    }
-
-    // 预解析目标服务商（在写锁外先完成外部 IO / DNS 校验）
-    let targetDescriptor = null;
-    let resolvedModel = null;
-    let nextFp = null;
-    let nextSnapshotHash = null;
-
-    if (providerId !== null) {
-      if (providerId === BUILTIN_OFFICIAL_ID) {
-        // 先判环境支持性，再判本机登录态
-        const offCheck = await checkOfficialTargetAvailability();
-        if (!offCheck.ok) {
-          throw new SessionProviderError(offCheck.status, offCheck.code, offCheck.error);
-        }
-        targetDescriptor = {
-          found: true,
-          valid: true,
-          id: BUILTIN_OFFICIAL_ID,
-          source: 'official',
-          name: 'Claude 官方',
-          protocol: 'official',
-          isOfficial: true,
-          models: [],
-          defaultModel: null,
-        };
-        resolvedModel = resolveTargetModelForDescriptor(targetDescriptor, model);
-        nextFp = computeDescriptorProviderFp(keyBuf, targetDescriptor);
-        nextSnapshotHash = computeDescriptorSnapshotHash(keyBuf, targetDescriptor);
-      } else {
-        const desc = await resolveProviderDescriptor(providerId, { checkDns: true });
-        if (!desc.found) {
-          throw new SessionProviderError(404, 'PROVIDER_NOT_FOUND', '指定的服务商不存在');
-        }
-        if (!desc.valid) {
-          throw new SessionProviderError(409, 'SESSION_PROVIDER_UNAVAILABLE', desc.error || '指定的服务商不可用');
-        }
-        targetDescriptor = desc;
-        resolvedModel = resolveTargetModelForDescriptor(desc, model);
-        nextFp = computeDescriptorProviderFp(keyBuf, desc);
-        nextSnapshotHash = computeDescriptorSnapshotHash(keyBuf, desc);
+      if (!desc.valid) {
+        throw new SessionProviderError(409, 'SESSION_PROVIDER_UNAVAILABLE', desc.error || '指定的服务商不可用');
       }
+      targetDescriptor = desc;
+      resolvedModel = resolveTargetModelForDescriptor(desc, model);
+      nextFp = computeDescriptorProviderFp(keyBuf, desc);
+      nextSnapshotHash = computeDescriptorSnapshotHash(keyBuf, desc);
     }
+  }
+
+  return withSessionBindingLock(lockKey, async () => {
+    // 二次复核忙碌态：防止锁外等待 DNS / IO 期间主会话冷启或旁路任务抢先进锁占位
+    assertNotBusy();
 
     return withStoreWriteLock(async () => {
       const store = await readSessionProvidersStore();

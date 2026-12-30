@@ -2431,8 +2431,19 @@ export async function abortAllChatSlotsForShutdown() {
   }
 }
 
+function killSideChildAsync(proc) {
+  if (!proc || proc.killed) return;
+  if (Number.isSafeInteger(proc.pid) && proc.pid > 0) {
+    void killTreeByPidAsync(proc.pid).catch(() => {});
+  } else {
+    try { proc.kill('SIGTERM'); } catch {}
+  }
+}
+
 /**
  * r376: 为不可中断旁路一次性子进程（btw 回落 / context 慢路径 / compact-segment）准备单会话隔离路由与旁路忙碌锁。
+ * R2-重要3: 将「解析 resolveSessionRuntimeContext + 登记 beginSideTask 占位」包入 withSessionBindingLock 短临界区，
+ * 绝不跨耗时代理启动/子进程长运行持锁，且任意失败路径立即释放占位并回滚路由与临时文件。
  */
 export async function prepareIsolatedSideTaskEnv({ sessionId = null, model = null, kind = 'side', onRevoked = null } = {}) {
   const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
@@ -2445,10 +2456,26 @@ export async function prepareIsolatedSideTaskEnv({ sessionId = null, model = nul
       routeId: null,
       tmpFile: null,
       taskHandle: null,
+      isRevoked: () => false,
       cleanup: async () => {},
     };
   }
-  const runtimeCtx = await resolveSessionRuntimeContext({ sessionId: sid, requestedModel: model || null });
+  let runtimeCtx = null;
+  let aborted = false;
+  let taskHandle = null;
+
+  await withSessionBindingLock(`session:${sid}`, async () => {
+    runtimeCtx = await resolveSessionRuntimeContext({ sessionId: sid, requestedModel: model || null });
+    taskHandle = beginSideTask(sid, {
+      kind,
+      routeId: null,
+      abort: (reason) => {
+        aborted = true;
+        try { onRevoked?.(reason || ROUTE_REVOKED_ERROR_MESSAGE); } catch {}
+      },
+    });
+  });
+
   let routeId = null;
   let tmpFile = null;
   let envOverlay = null;
@@ -2466,71 +2493,70 @@ export async function prepareIsolatedSideTaskEnv({ sessionId = null, model = nul
     }
   };
 
+  const failAndRelease = async (err) => {
+    try { taskHandle?.end(); } catch {}
+    await rollback();
+    throw err;
+  };
+
   if (runtimeCtx.mode === 'session') {
-    if (!runtimeCtx.isOfficial) {
-      const started = await ensureProxyStarted(runtimeCtx.descriptor.protocol);
-      if (!started.ok) {
-        throw Object.assign(new Error(started.error), { status: started.status, code: started.code, name: 'SessionProviderError' });
-      }
-      if (getProviderRevision(runtimeCtx.providerId) !== runtimeCtx.expectedRevision) {
-        throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', name: 'SessionProviderError' });
-      }
-      const reg = registerIsolatedRoute({
-        protocol: runtimeCtx.descriptor.protocol,
-        boundPort: started.port,
-        providerId: runtimeCtx.providerId,
-        providerFp: runtimeCtx.providerFp,
-        upstream: runtimeCtx.upstreamForProxy,
-        customHeaders: runtimeCtx.customHeaders,
-        kind: 'oneshot',
-        sessionId: sid,
-      });
-      if (!reg.ok) {
-        throw Object.assign(new Error(reg.error), { status: reg.status, code: reg.code, name: 'SessionProviderError' });
-      }
-      routeId = reg.routeId;
-      envOverlay = buildSessionProviderEnvOverlay({
-        runtimeCtx,
-        proxyBaseUrl: reg.proxyBaseUrl,
-        reqSecret: reg.reqSecret,
-        model: model || runtimeCtx.model,
-        promptCacheOn: false,
-      });
-    } else {
-      envOverlay = buildSessionProviderEnvOverlay({
-        runtimeCtx,
-        model: model || runtimeCtx.model,
-        promptCacheOn: false,
-      });
-    }
     try {
+      if (!runtimeCtx.isOfficial) {
+        const started = await ensureProxyStarted(runtimeCtx.descriptor.protocol);
+        if (!started.ok) {
+          throw Object.assign(new Error(started.error), { status: started.status, code: started.code, name: 'SessionProviderError' });
+        }
+        if (getProviderRevision(runtimeCtx.providerId) !== runtimeCtx.expectedRevision) {
+          throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', name: 'SessionProviderError' });
+        }
+        const reg = registerIsolatedRoute({
+          protocol: runtimeCtx.descriptor.protocol,
+          boundPort: started.port,
+          providerId: runtimeCtx.providerId,
+          providerFp: runtimeCtx.providerFp,
+          upstream: runtimeCtx.upstreamForProxy,
+          customHeaders: runtimeCtx.customHeaders,
+          kind: 'oneshot',
+          sessionId: sid,
+        });
+        if (!reg.ok) {
+          throw Object.assign(new Error(reg.error), { status: reg.status, code: reg.code, name: 'SessionProviderError' });
+        }
+        routeId = reg.routeId;
+        taskHandle?.setRouteId(routeId);
+        envOverlay = buildSessionProviderEnvOverlay({
+          runtimeCtx,
+          proxyBaseUrl: reg.proxyBaseUrl,
+          reqSecret: reg.reqSecret,
+          model: model || runtimeCtx.model,
+          promptCacheOn: false,
+        });
+      } else {
+        envOverlay = buildSessionProviderEnvOverlay({
+          runtimeCtx,
+          model: model || runtimeCtx.model,
+          promptCacheOn: false,
+        });
+      }
       tmpFile = await writePrivateTmpSettingsFile({ env: envOverlay });
       extraArgs.push('--settings', tmpFile);
+      if (
+        aborted
+        || taskHandle?.isRevoked?.()
+        || (!runtimeCtx.isOfficial && getProviderRevision(runtimeCtx.providerId) !== runtimeCtx.expectedRevision)
+      ) {
+        throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', name: 'SessionProviderError' });
+      }
     } catch (err) {
-      await rollback();
-      throw err;
-    }
-    if (!runtimeCtx.isOfficial && getProviderRevision(runtimeCtx.providerId) !== runtimeCtx.expectedRevision) {
-      await rollback();
-      throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', name: 'SessionProviderError' });
+      await failAndRelease(err);
     }
   }
-
-  let aborted = false;
-  const taskHandle = beginSideTask(sid, {
-    kind,
-    routeId,
-    abort: (reason) => {
-      aborted = true;
-      try { onRevoked?.(reason || ROUTE_REVOKED_ERROR_MESSAGE); } catch {}
-    },
-  });
 
   let cleaned = false;
   const cleanup = async () => {
     if (cleaned) return;
     cleaned = true;
-    try { taskHandle.end(); } catch {}
+    try { taskHandle?.end(); } catch {}
     await rollback();
   };
 
@@ -11142,11 +11168,7 @@ router.post('/chat/btw', async (req, res) => {
       kind: 'btw',
       onRevoked: () => {
         btwRevoked = true;
-        if (proc?.pid) {
-          void killTreeByPidAsync(proc.pid).catch(() => {});
-        } else {
-          try { if (proc) killProcessTree(proc); } catch {}
-        }
+        killSideChildAsync(proc);
       },
     });
   } catch (err) {
@@ -11209,7 +11231,7 @@ router.post('/chat/btw', async (req, res) => {
     if (done) return;
     done = true;
     clearTimeout(timer);
-    try { killProcessTree(proc); } catch {}
+    killSideChildAsync(proc);
     void btwSideEnv.cleanup();
     if (res.writableEnded || res.destroyed) return;
     if (btwRevoked || btwSideEnv.isRevoked()) {
@@ -11617,11 +11639,7 @@ router.get('/context/:sessionId', async (req, res) => {
       kind: 'context',
       onRevoked: () => {
         ctxRevoked = true;
-        if (proc?.pid) {
-          void killTreeByPidAsync(proc.pid).catch(() => {});
-        } else {
-          try { if (proc) killProcessTree(proc); } catch {}
-        }
+        killSideChildAsync(proc);
       },
     });
   } catch (err) {
@@ -11681,7 +11699,7 @@ router.get('/context/:sessionId', async (req, res) => {
   const finish = (payload, code = 200) => {
     if (done) return; done = true;
     clearTimeout(timer);
-    try { killProcessTree(proc); } catch {}
+    killSideChildAsync(proc);
     cleanupFork();
     void ctxSideEnv.cleanup();
     if (!res.headersSent) {
@@ -11697,7 +11715,7 @@ router.get('/context/:sessionId', async (req, res) => {
     if (done || res.writableEnded) return;
     done = true;
     clearTimeout(timer);
-    try { killProcessTree(proc); } catch {}
+    killSideChildAsync(proc);
     cleanupFork();
     void ctxSideEnv.cleanup();
   };

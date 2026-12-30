@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// r376-session-provider-isolation 全面白盒单测（覆盖封板设计方案 §7.2 全部 10 项必测维度 + 安全/双终审加固 7 项，共 17 项）。
+// r376-session-provider-isolation 全面白盒单测（覆盖封板设计方案 §7.2 全部 10 项必测维度 + R1/R2 双终审安全加固 10 项，共 20 项）。
 // 严格隔离临时目录与 127.0.0.1:0 随机端口，绝不触碰宿主 ~/.claude-gui/、~/.claude/settings.json 与受保护端口。
 // Run: node tests/unit/check-r376-session-provider-isolation.mjs
 import assert from 'node:assert/strict';
@@ -88,7 +88,7 @@ function rawHttpRequest({ port, method = 'POST', rawPath, rawHeaders = [], body 
   });
 }
 
-console.log('r376-session-provider-isolation 白盒单测（§7.2 10 项 + 安全/R1 加固 7 项，共 17 项）');
+console.log('r376-session-provider-isolation 白盒单测（§7.2 10 项 + R1/R2 安全加固 10 项，共 20 项）');
 
 try {
   // ── 维度 1：零全局污染 & 29 键单源受控覆写层 ──────────────────────────────────
@@ -1061,7 +1061,8 @@ try {
     // S2: compact-segment / btw / context 的 onRevoked 均使用异步进程树终止 killTreeByPidAsync
     const histSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'session-history.js'), 'utf8');
     assert.match(histSrc, /killTreeByPidAsync\(proc\.pid\)/, 'S2: compact-segment onRevoked 须使用 killTreeByPidAsync');
-    assert.ok((chatSrc.match(/killTreeByPidAsync\(proc\.pid\)/g) || []).length >= 2, 'S2: btw 与 context onRevoked 须使用 killTreeByPidAsync');
+    assert.match(chatSrc, /function killSideChildAsync\(proc\)[\s\S]{0,200}killTreeByPidAsync\(proc\.pid\)/, 'S2: chat.js killSideChildAsync 须经 killTreeByPidAsync 异步杀树');
+    assert.ok((chatSrc.match(/killSideChildAsync\(proc\)/g) || []).length >= 5, 'S2: btw 与 context 旁路清理均须调用 killSideChildAsync(proc)');
 
     // S3: 混合大小写绑定 + 小写 sessionId 删除同步清理绑定与残留孤儿路由
     const mixedSid = 'Sid-MixedCase-S3-99';
@@ -1128,6 +1129,153 @@ try {
       dismissedFp: 'fp-session-Z',
     });
     assert.equal(afterDismiss.mismatch, false);
+  });
+
+  // ── 维度 18（R2-重要1 + R2-建议2）：原型保留键拦截、缓存基于 serializable 刷新与自定义头安全过滤 ──
+  await check('18. [R2-重要1/建议2] 拦截 __proto__/constructor/prototype 绑定 ID、持久化缓存不分裂与 x-goog-api-key/CRLF 头过滤', async () => {
+    for (const badKey of ['__proto__', 'constructor', 'prototype']) {
+      assert.equal(sessionProviders.validateSessionBindingId(badKey), false, `validateSessionBindingId 须拒绝 ${badKey}`);
+      await assert.rejects(
+        sessionProviders.getSessionProviderBinding(badKey),
+        (e) => e?.status === 400 && e?.code === 'INVALID_PROVIDER_BINDING',
+        `GET ${badKey} 须返 400 INVALID_PROVIDER_BINDING`,
+      );
+      await assert.rejects(
+        sessionProviders.setSessionProviderBinding(badKey, { providerId: null }),
+        (e) => e?.status === 400 && e?.code === 'INVALID_PROVIDER_BINDING',
+        `PUT ${badKey} 须返 400 INVALID_PROVIDER_BINDING`,
+      );
+      await assert.rejects(
+        sessionProviders.setSessionProviderBinding(badKey, { providerId: null, draft: true }),
+        (e) => e?.status === 400 && e?.code === 'INVALID_PROVIDER_BINDING',
+        `PUT draft ${badKey} 须返 400 INVALID_PROVIDER_BINDING`,
+      );
+    }
+
+    const spSrc = fs.readFileSync(path.join(ROOT, 'server', 'services', 'session-providers.js'), 'utf8');
+    assert.match(spSrc, /const stored = cloneStoreData\(serializable\);/, 'persistSessionProvidersStore 须基于已过滤的 serializable 克隆刷新缓存');
+
+    // R2-建议2: registerIsolatedRoute 拦截 x-goog-api-key、控制字符（\r/\n/\0）与非法头名
+    registry.resetProxyRouteRegistryForTest();
+    const reg = registry.registerIsolatedRoute({
+      protocol: 'gemini',
+      boundPort: 8790,
+      providerId: 'r2-hdr-test',
+      providerFp: 'fp-r2-hdr',
+      upstream: { baseURL: 'http://127.0.0.1:19997', authToken: 'sk-r2-hdr-secret' },
+      customHeaders: {
+        'X-Goog-Api-Key': 'should-drop-google-key',
+        Authorization: 'Bearer should-drop',
+        'X-Api-Key': 'should-drop-api-key',
+        Host: 'evil.example',
+        'Content-Length': '999',
+        'Transfer-Encoding': 'chunked',
+        Connection: 'keep-alive',
+        'X-Bad-CRLF-Val': 'ok\r\nX-Injected: 1',
+        'X-Bad-NUL-Val': 'ok\0bad',
+        'X-Bad\r\nName': 'val',
+        'Bad Name With Space': 'val',
+        'X-Custom-Safe': 'safe-value-123',
+      },
+      kind: 'session',
+      sessionId: 'sid-r2-hdr',
+    });
+    assert.equal(reg.ok, true);
+    const savedHeaders = reg.entry.customHeaders;
+    assert.deepEqual(savedHeaders, { 'x-custom-safe': 'safe-value-123' }, '仅允许合法安全自定义头，须拦截 x-goog-api-key 及控制字符');
+    registry.revokeRouteById(reg.routeId);
+  });
+
+  // ── 维度 19（R2-重要2）：PUT /api/auto-audit/model 吊销联动与 modelWindows 探测缓存不误触发 409 ──
+  await check('19. [R2-重要2] PUT /api/auto-audit/model 触发变更吊销，modelWindows 探测缓存不误使既有绑定失效', async () => {
+    const settingsSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'settings.js'), 'utf8');
+    const auditIdx = settingsSrc.indexOf("router.put('/auto-audit/model'");
+    const writeIdx = settingsSrc.indexOf('await writeProviderOverridesAtomic(map);', auditIdx);
+    const notifyIdx = settingsSrc.indexOf('notifyCustomProviderChanged(providerId);', writeIdx);
+    const rerunIdx = settingsSrc.indexOf('const r = await rerunSwitchIfActive(providerId);', writeIdx);
+    assert.ok(auditIdx > 0 && writeIdx > auditIdx && notifyIdx > writeIdx && notifyIdx < rerunIdx, 'PUT /api/auto-audit/model 写盘后须同步调用 notifyCustomProviderChanged(providerId)');
+
+    const keyBuf = await sessionProviders.loadOrCreateProviderFpKey();
+    const baseDesc = {
+      source: 'custom',
+      id: 'r2-snap-1',
+      protocol: 'anthropic',
+      normalizedBaseURL: 'http://127.0.0.1:19998',
+      providerKind: 'anthropic',
+      keyPoolStrategy: 'failover',
+      allKeySlots: [{ key: 'sk-r2-snap-key', enabled: true }],
+      models: ['m-a', 'm-b'],
+      defaultModel: 'm-a',
+      contextWindow: null,
+      modelWindows: {},
+      customHeaders: null,
+      tierModels: { sonnet: 'm-a' },
+    };
+    const h0 = sessionProviders.computeDescriptorSnapshotHash(keyBuf, baseDesc);
+    const hAfterProbe = sessionProviders.computeDescriptorSnapshotHash(keyBuf, {
+      ...baseDesc,
+      modelWindows: { 'm-a': 200000, 'm-b': 128000 },
+    });
+    assert.equal(hAfterProbe, h0, 'persistModelWindows 更新探测缓存不得改变 configSnapshotHash');
+
+    const hAfterAuditChange = sessionProviders.computeDescriptorSnapshotHash(keyBuf, {
+      ...baseDesc,
+      tierModels: { sonnet: 'm-b' },
+    });
+    assert.notEqual(hAfterAuditChange, h0, '修改 tierModels.sonnet（自动审核模型）必变 configSnapshotHash');
+  });
+
+  // ── 维度 20（R2-重要3 + R2-建议1/3）：PUT 与旁路任务并发 TOCTOU 闭合、异步清理进程树与冷会话窗口透传 ──
+  await check('20. [R2-重要3/建议1/3] PUT 两段短锁与 prepareIsolatedSideTaskEnv 严格互斥零 TOCTOU、旁路异步杀树与窗口透传', async () => {
+    registry.resetProxyRouteRegistryForTest();
+    sessionProviders.resetSessionProvidersMemoryStateForTest();
+    const chatMod = await import('../../server/routes/chat.js');
+    const guiDir = path.join(TEST_HOME, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true });
+    fs.writeFileSync(path.join(guiDir, 'custom-providers.json'), JSON.stringify([
+      { id: 'r2-race-p1', name: 'R2 Race P1', type: 'anthropic', baseURL: 'http://127.0.0.1:19991', apiKey: 'sk-r2-1', models: ['m1'], defaultModel: 'm1' },
+      { id: 'r2-race-p2', name: 'R2 Race P2', type: 'anthropic', baseURL: 'http://127.0.0.1:19992', apiKey: 'sk-r2-2', models: ['m2'], defaultModel: 'm2' },
+    ], null, 2), 'utf8');
+    sessionProviders.registerSessionSlotBridge({
+      isSessionBusy: () => false,
+      hasLiveOrIdleSlot: () => false,
+      closeIdleSlotsForSession: () => {},
+    });
+
+    const sidRace = 'sid-r2-side-race';
+    await sessionProviders.setSessionProviderBinding(sidRace, { providerId: 'r2-race-p1' });
+
+    // 启动一次性旁路环境（其内部在 withSessionBindingLock 内解析并登记 beginSideTask 占位）
+    // 同时并发触发 PUT 改绑 p2：旁路抢先进锁登记占位后，PUT 进第二段锁二次复核必返 409 SESSION_BUSY 且原绑定不变
+    const sideEnv = await chatMod.prepareIsolatedSideTaskEnv({ sessionId: sidRace, model: 'm1', kind: 'btw' });
+    try {
+      assert.equal(sideEnv.mode, 'session');
+      assert.equal(sideEnv.runtimeCtx.providerId, 'r2-race-p1');
+      await assert.rejects(
+        sessionProviders.setSessionProviderBinding(sidRace, { providerId: 'r2-race-p2' }),
+        (e) => e?.status === 409 && e?.code === 'SESSION_BUSY',
+        '旁路任务占位期间并发 PUT 改绑须在锁内复核拦截返 409 SESSION_BUSY',
+      );
+      const cur = await sessionProviders.getSessionProviderBinding(sidRace);
+      assert.equal(cur.binding?.providerId, 'r2-race-p1', '被 409 拒绝后原绑定不得被覆盖');
+    } finally {
+      await sideEnv.cleanup();
+    }
+
+    // 旁路清理释放占位后，PUT 改绑立即成功
+    const afterCleanupPut = await sessionProviders.setSessionProviderBinding(sidRace, { providerId: 'r2-race-p2' });
+    assert.equal(afterCleanupPut.ok, true);
+    assert.equal(afterCleanupPut.binding?.providerId, 'r2-race-p2');
+
+    // 静态验证两段短锁结构、旁路异步杀进程树、与前端 useResolvedWindow 透传 sessionId/draftId
+    const spSrc = fs.readFileSync(path.join(ROOT, 'server', 'services', 'session-providers.js'), 'utf8');
+    assert.ok((spSrc.match(/assertNotBusy\(\);/g) || []).length >= 2, 'setSessionProviderBinding 须在锁外校验前后两段短锁均复核 assertNotBusy()');
+    const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+    assert.match(chatSrc, /await withSessionBindingLock\(`session:\$\{sid\}`, async \(\) => \{/, 'prepareIsolatedSideTaskEnv 须在短临界区锁内解析并登记 beginSideTask');
+    assert.ok((chatSrc.match(/killSideChildAsync\(proc\);/g) || []).length >= 5, 'btw 与 context 旁路 onRevoked/finish/abandon 均须采用异步 killSideChildAsync(proc)');
+    const appSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'App.jsx'), 'utf8');
+    assert.match(appSrc, /function useResolvedWindow\(model, \{ sessionId = null, draftId = null \} = \{\}\)/, 'useResolvedWindow 须支持透传 sessionId/draftId');
+    assert.match(appSrc, /cgui:session-provider-refresh/, 'useResolvedWindow 须监听 cgui:session-provider-refresh 刷新窗口缓存');
   });
 } finally {
   registry.resetProxyRouteRegistryForTest();

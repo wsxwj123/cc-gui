@@ -1451,51 +1451,73 @@ function winSourceLabel(meta) {
   return byOrigin || '后端解析';
 }
 if (typeof window !== 'undefined') {
-  window.addEventListener('cgui:provider-change', () => { resolvedWindowCache.clear(); resolvedWindowMeta.clear(); });
+  const clearResolvedWindows = () => { resolvedWindowCache.clear(); resolvedWindowMeta.clear(); };
+  window.addEventListener('cgui:provider-change', clearResolvedWindows);
+  window.addEventListener('cgui:session-provider-refresh', clearResolvedWindows);
+  window.addEventListener('cgui:session-provider-changed', clearResolvedWindows);
 }
-function useResolvedWindow(model) {
-  const [win, setWin] = useState(() => (model && resolvedWindowCache.has(model) ? resolvedWindowCache.get(model) : undefined));
+function useResolvedWindow(model, { sessionId = null, draftId = null } = {}) {
+  const cacheKey = model
+    ? (sessionId ? `session:${sessionId}|${model}` : (draftId ? `draft:${draftId}|${model}` : model))
+    : '';
+  const [win, setWin] = useState(() => (cacheKey && resolvedWindowCache.has(cacheKey) ? resolvedWindowCache.get(cacheKey) : undefined));
   // provider 切换计数:同名模型跨 provider(如两家都叫 gpt-5 且被 pin)时 model 字符串不变、
   // effect 不重跑 → 清缓存也拿不到新值(判官建议2)。epoch 入 deps 强制重取。
   const [pvEpoch, setPvEpoch] = useState(0);
   useEffect(() => {
     const bump = () => setPvEpoch((n) => n + 1);
     window.addEventListener('cgui:provider-change', bump);
-    return () => window.removeEventListener('cgui:provider-change', bump);
+    window.addEventListener('cgui:session-provider-refresh', bump);
+    window.addEventListener('cgui:session-provider-changed', bump);
+    return () => {
+      window.removeEventListener('cgui:provider-change', bump);
+      window.removeEventListener('cgui:session-provider-refresh', bump);
+      window.removeEventListener('cgui:session-provider-changed', bump);
+    };
   }, []);
   // R8-6:CLI 自报窗口(result.modelUsage)落缓存后即时刷新正在显示的分母 —— 缓存命中
   // 路径不再 refetch,没有这个监听的话新值要等 model 变化/重挂载才生效。
   useEffect(() => {
     const onCliWin = (e) => {
       const m = e?.detail?.model;
-      if (m && m === model && resolvedWindowCache.has(model)) setWin(resolvedWindowCache.get(model));
+      if (m && m === model) {
+        if (cacheKey && resolvedWindowCache.has(cacheKey)) setWin(resolvedWindowCache.get(cacheKey));
+        else if (resolvedWindowCache.has(model)) setWin(resolvedWindowCache.get(model));
+      }
     };
     window.addEventListener('cgui:model-window-cli', onCliWin);
     return () => window.removeEventListener('cgui:model-window-cli', onCliWin);
-  }, [model]);
+  }, [model, cacheKey]);
   useEffect(() => {
-    if (!model) { setWin(undefined); return; }
-    if (resolvedWindowCache.has(model)) { setWin(resolvedWindowCache.get(model)); return; }
+    if (!model || !cacheKey) { setWin(undefined); return; }
+    if (resolvedWindowCache.has(cacheKey)) { setWin(resolvedWindowCache.get(cacheKey)); return; }
     let dead = false;
-    fetch(`/api/model-window?model=${encodeURIComponent(model)}`)
+    const qs = new URLSearchParams({ model });
+    if (sessionId) qs.set('sessionId', sessionId);
+    else if (draftId) qs.set('draftId', draftId);
+    fetch(`/api/model-window?${qs.toString()}`)
       .then((r) => r.json())
       .then((d) => {
+        if (d?.unavailable === true) {
+          if (!dead) setWin(undefined);
+          return;
+        }
         // r103:provider 解析值优先于 CLI 自报(CLI 对第三方恒 200K,见 resolvedWindowMeta
         // 上方注释),但【解析为 null 时不清掉已有的 cli/linked 值】—— 官方模型后端恒返 null,
         // 清掉就把准确的 CLI 自报值抹了。已有更高优先级来源(linked)也保持不动。
         // r113:只送自己知道的那两槽,优先级与钳位整体由 reconcileBadgeWindow 重算。
-        const prevMeta = resolvedWindowMeta.get(model);
+        const prevMeta = resolvedWindowMeta.get(cacheKey) || resolvedWindowMeta.get(model);
         const picked = reconcileBadgeWindow(prevMeta, {
           provider: Number.isFinite(d?.window) ? d.window : null,
           providerOrigin: d?.source ?? null,
         }, model);
-        resolvedWindowCache.set(model, picked.window);
-        resolvedWindowMeta.set(model, picked);
-        if (!dead) setWin(resolvedWindowCache.get(model));
+        resolvedWindowCache.set(cacheKey, picked.window);
+        resolvedWindowMeta.set(cacheKey, picked);
+        if (!dead) setWin(resolvedWindowCache.get(cacheKey));
       })
       .catch(() => { if (!dead) setWin(undefined); });
     return () => { dead = true; };
-  }, [model, pvEpoch]);
+  }, [model, cacheKey, sessionId, draftId, pvEpoch]);
   return win;
 }
 
@@ -6778,8 +6800,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     || (modelGuard(globalModel) ? globalModel : null);
   const currentModel = (context1mFlag && resolvedModelBase && !/\[1m\]/i.test(resolvedModelBase))
     ? resolvedModelBase + '[1m]' : resolvedModelBase;
-  // 徽章分母:后端解析的真实窗口(与压缩联动同源;官方/无解析=null 走本地兜底表)。
-  const resolvedWindow = useResolvedWindow(currentModel);
+  // 徽章分母:后端解析的真实窗口(与压缩联动同源;官方/无解析=null 走本地兜底表; r376 透传单会话 sessionId/draftId)。
+  const resolvedWindow = useResolvedWindow(currentModel, {
+    sessionId: selectedSession?.draft ? null : (selectedSession?.sessionId || null),
+    draftId: selectedSession?.draft ? (selectedSession?.draftId || null) : null,
+  });
   // Desktop/CLI 1M 会话首开继承:jsonl 的 model 永远是裸 id(API 回包不带 [1m],1M 只是
   // 请求侧 beta 后缀),历史解析恢复不出 1M → 徽章分母/下一条发送都按 200K 走,爆红
   // 389k/200k(194%) 且发送真会超窗(用户实报:Desktop 用 opus 1M 跑的会话在 GUI 打开即爆红)。
