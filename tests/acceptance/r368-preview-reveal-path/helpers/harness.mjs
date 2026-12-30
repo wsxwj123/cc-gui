@@ -314,16 +314,15 @@ export async function bootApp(page, baseUrl, { mockRestricted = false } = {}) {
   await page.route('**/api/version-check*', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));
   await page.route('**/api/claude-version-check*', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));
   if (mockRestricted) {
-    await page.route('**/api/auth/status*', (route) => route.fulfill({
+    await page.route('**/api/auth-status*', (route) => route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        ok: true,
         isLocal: false,
-        authenticated: true,
         viaTunnel: true,
+        required: false,
+        authed: true,
         accessProfile: 'readonly-approve',
-        needsPassword: false,
       }),
     }));
   }

@@ -53,8 +53,7 @@ test.describe('r368 任意文件预览统一「打开所在路径」按钮（P1-
       await row.waitFor({ state: 'visible', timeout: 10_000 });
       await row.click();
 
-      const revealBtn = page.getByTestId('file-preview-reveal-btn').first()
-        .or(page.getByRole('button', { name: /打开所在路径/ }).first());
+      const revealBtn = page.getByTestId('file-preview-reveal-btn').first();
       await expect(revealBtn, `预览 ${item.name} 必须显示「打开所在路径」按钮`).toBeVisible({ timeout: 8_000 });
 
       const prevCount = revealCalls.length;
