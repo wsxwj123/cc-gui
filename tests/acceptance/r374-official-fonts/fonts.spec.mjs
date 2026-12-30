@@ -8,11 +8,13 @@ const BASE = process.env.R374_BASE_URL || 'http://127.0.0.1:6750';
 const LOCAL_URL = new URL(BASE);
 const LOCAL_HOST = LOCAL_URL.host;
 const LOCAL_ORIGIN = LOCAL_URL.origin;
+const ESCAPED_LOCAL_HOST = LOCAL_HOST.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const ESCAPED_LOCAL_ORIGIN = LOCAL_ORIGIN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // WebKit 在页面 reload()/导航中止在途同源 /api/ 轮询请求时，会将网络取消上报为 pageerror；
-// 仅在 WebKit 且严格匹配当前同源 127.0.0.1:<port>/api/<path> 取消文案时过滤，其余异常一律保留。
+// Playwright 拆解 WebKit 异常时可能把 http: 归入 err.name，使 err.message 以 /<host>/api/... 开头。
+// 仅在 WebKit 且严格匹配当前同源 127.0.0.1:<port>/api/<非字体路径> 取消文案时过滤，其余异常一律保留。
 const WEBKIT_SAME_ORIGIN_API_ABORT_RE = new RegExp(
-  `^(?:(?:Fetch API|XMLHttpRequest) cannot load )?${ESCAPED_LOCAL_ORIGIN}\\/api\\/[A-Za-z0-9._~/%-]+(?:\\?[A-Za-z0-9._~=&%-]*)? due to access control checks\\.?$`,
+  `^(?:(?:Fetch API|XMLHttpRequest) cannot load )?(?:${ESCAPED_LOCAL_ORIGIN}|\\/${ESCAPED_LOCAL_HOST})\\/api\\/(?!fonts\\b|system-fonts\\b)[A-Za-z0-9._~/%-]+(?:\\?[A-Za-z0-9._~=&%-]*)? due to access control checks\\.?$`,
   'i',
 );
 const IS_LOOPBACK_IPV4_ORIGIN = /^https?:\/\/127\.0\.0\.1:\d+$/i.test(LOCAL_ORIGIN);
