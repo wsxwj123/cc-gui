@@ -5,6 +5,7 @@ import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust, cancelWorkspaceTrust
 import { useStreamProgressStore } from './stores/streamProgressStore.js';
 import { sanitizeProgressText, formatTaskProgressUsage } from './utils/streamProgress.js';
 import { isRecentlyDeleted } from './utils/sessionDelete.js';
+import { resolveHomeBranchLabel } from './utils/homeBranchLabel.js';
 
 // Stable empty array reference for zustand selectors — prevents React error
 // #185 (Maximum update depth exceeded) caused by returning fresh `[]` on
@@ -4508,6 +4509,13 @@ function HomeState({ tabIndex = 0 }) {
 
   const isHomeNotGit = Boolean(homeGitSummary && homeGitSummary.isGitRepo === false && !isCurrentWorktree);
   const effectiveIsolate = Boolean(isolateWorktree && !isCurrentWorktree && !isHomeRestricted && !isHomeNotGit);
+  const homeBranchDisplay = resolveHomeBranchLabel({
+    isCurrentWorktree,
+    effectiveIsolate,
+    isHomeRestricted,
+    homeGitSummary,
+    homeGitProbing,
+  });
 
   const handleHomeShellScroll = useCallback(() => {
     if (floorSpacerRef.current <= 0) return;
@@ -4761,16 +4769,10 @@ function HomeState({ tabIndex = 0 }) {
                   aria-haspopup="dialog"
                   aria-expanded={wtMenuOpen}
                   aria-pressed={effectiveIsolate}
-                  aria-label={isCurrentWorktree ? '已在独立分支' : (effectiveIsolate ? '独立分支' : '本地直改')}
+                  aria-label={homeBranchDisplay.ariaLabel}
                   disabled={isCurrentWorktree || isHomeRestricted || wtCreating}
                   onClick={() => { setWtError(''); setWtMenuOpen((v) => !v); }}
-                  title={
-                    isCurrentWorktree
-                      ? '当前目录已在独立分支工作树中，无需重复隔离'
-                      : isHomeRestricted
-                        ? '公网受限模式仅允许本地直改'
-                        : (effectiveIsolate ? '在独立分支工作树中隔离运行' : '在当前目录直接修改')
-                  }
+                  title={homeBranchDisplay.title}
                   className={`shrink-0 h-[28px] px-1.5 rounded-md border text-[length:var(--fs-ui)] leading-[1.2] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     effectiveIsolate
                       ? 'border-accent bg-accent/12 text-accent'
@@ -4778,8 +4780,8 @@ function HomeState({ tabIndex = 0 }) {
                   }`}
                 >
                   <GitBranch size={14} className="shrink-0" />
-                  <span className="ctrl-label cgui-worktree-label whitespace-nowrap">
-                    {isCurrentWorktree ? '已在独立分支' : (effectiveIsolate ? '独立分支' : '本地直改')}
+                  <span className="ctrl-label cgui-worktree-label min-w-0 max-w-[140px] truncate whitespace-nowrap">
+                    {homeBranchDisplay.label}
                   </span>
                   {!isCurrentWorktree && <ChevronDown size={14} className="ctrl-caret opacity-70 shrink-0" />}
                 </button>
@@ -4804,17 +4806,19 @@ function HomeState({ tabIndex = 0 }) {
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body">
-                      <span>本地直改</span>
+                      <span className="min-w-0 truncate" title={homeBranchDisplay.localOptionTitle}>
+                        {homeBranchDisplay.localOptionTitle}
+                      </span>
                       {!effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
                     </div>
                     <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body mt-0.5 truncate">
-                      当前目录直接修改{homeGitSummary?.branch ? `（${homeGitSummary.branch}）` : (homeGitProbing ? '（探测分支中…）' : '')}
+                      本地直改 · 当前目录直接修改{!homeBranchDisplay.branchName && homeGitProbing ? '（探测分支中…）' : ''}
                     </div>
                   </button>
                   <button
                     type="button"
                     data-testid="home-wt-mode-worktree"
-                    onClick={() => { homeUserPickedModeRef.current = true; setIsolateWorktree(true); }}
+                    onClick={() => { homeUserPickedModeRef.current = true; setIsolateWorktree(true); setWtMenuOpen(false); }}
                     className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
                       effectiveIsolate
                         ? 'border-accent bg-accent/10 text-ink'
