@@ -155,10 +155,17 @@ test('SB-T48 代理历史 HTTP：唯一根 schema，owner 带母身份，view.bl
   const history = await readMessages(request, baseURL, agent.agentSessionId, agent.parentProjectHash);
 
   expect(history.status, `agent history body: ${JSON.stringify(history.body)?.slice(0, 200)}`).toBe(200);
-  // r151l 只追加分页/统计字段：原四键（messages/owner/usageTotals/view）仍在，根 schema 兼容。
+  // r151l 追加分页/统计字段，r364 追加版本/锚点/全回合索引字段（子代理视图返回空索引）：原四键（messages/owner/usageTotals/view）仍在，根 schema 兼容。
   expect(Object.keys(history.body).sort(), 'agent history keeps the one documented root schema').toEqual([
-    'beforeCursor', 'hasMore', 'historyStats', 'messages', 'owner', 'total', 'usageTotals', 'view',
+    'anchorMode', 'beforeCursor', 'hasMore', 'hasNewer', 'historyStats', 'historyVersion',
+    'messages', 'owner', 'total', 'turnIndex', 'turnIndexTotal', 'turnIndexTruncated', 'usageTotals', 'view',
   ]);
+  expect(history.body.turnIndex, 'agent history turnIndex is empty array').toEqual([]);
+  expect(history.body.turnIndexTotal, 'agent history turnIndexTotal is 0').toBe(0);
+  expect(history.body.turnIndexTruncated, 'agent history turnIndexTruncated is false').toBe(false);
+  expect(history.body.anchorMode, 'agent history anchorMode is false').toBe(false);
+  expect(history.body.hasNewer, 'agent history hasNewer is false').toBe(false);
+  expect(typeof history.body.historyVersion, 'agent history historyVersion is string').toBe('string');
   expect(typeof history.body.hasMore, 'agent history hasMore is boolean').toBe('boolean');
   expect(typeof history.body.total, 'agent history total is a number').toBe('number');
   expect(typeof history.body.historyStats, 'agent history historyStats is an object').toBe('object');
