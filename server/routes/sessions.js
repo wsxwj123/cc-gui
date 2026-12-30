@@ -627,9 +627,27 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
     if (!paging.ok) {
       return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: paging.error });
     }
-    // r364: 严格先完成目标定位与归属校验（404 / 409），再计算指纹判定条件请求 304。
-    const prepared = await prepareSessionHistory(req.params.sessionId, projectHash, paging);
+    // r207 / r364: 将 prepareSessionHistory 与 getSessionMessages 统一纳入断连 signal 与进展超时边界，
+    // 防止慢磁盘指纹枚举或非普通文件挂死。先完成目标定位与归属校验（404 / 409），再判定条件请求 304。
+    const timeout = new Promise((resolve) => {
+      deadline = startHistoryReadDeadline(() => {
+        timedOut = true;
+        resolve({ timedOut: true });
+        stopReading.abort();
+      });
+    });
+    const prepared = await Promise.race([
+      prepareSessionHistory(req.params.sessionId, projectHash, {
+        ...paging,
+        signal: stopReading.signal,
+        onProgress: (event) => deadline?.progress(event),
+      }),
+      timeout,
+    ]);
     if (disconnected) return;
+    if (timedOut || prepared?.timedOut) {
+      return res.status(504).json({ ok: false, code: 'HISTORY_READ_TIMEOUT', error: '读取会话历史超时' });
+    }
     if (prepared?.notFound) {
       return res.status(404).json({ ok: false, code: 'SESSION_NOT_FOUND', error: '会话不存在' });
     }
@@ -642,15 +660,6 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
       return res.status(304).end();
     }
 
-    // r207:超时按进展算(规则见 utils/history-read-deadline.js):普通文件连续 15 秒没有进展才 504、
-    // 总时长 120 秒兜底;非普通文件维持 15 秒硬超时。
-    const timeout = new Promise((resolve) => {
-      deadline = startHistoryReadDeadline(() => {
-        timedOut = true;
-        resolve({ timedOut: true });
-        stopReading.abort();
-      });
-    });
     const result = await Promise.race([
       getSessionMessages(req.params.sessionId, projectHash, {
         limit: paging.limit,

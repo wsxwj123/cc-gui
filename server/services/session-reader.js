@@ -2413,10 +2413,16 @@ export function matchesIfNoneMatch(headerValue, etag) {
 
 /** 供路由层先做定位与指纹/ETag 判定（404/409 先于 304），未命中 304 再传给 getSessionMessages 复用。 */
 export async function prepareSessionHistory(sessionId, projectHash, paging = {}) {
+  const signal = paging?.signal;
+  const onProgress = typeof paging?.onProgress === 'function' ? paging.onProgress : null;
+  signal?.throwIfAborted();
   const loc = await locateSessionFile(sessionId, projectHash);
+  signal?.throwIfAborted();
   if (!loc) return { notFound: true };
   if (loc.conflict) return { conflict: true };
+  onProgress?.({ step: 'prepare' });
   const fp = await computeHistoryFingerprint(loc, sessionId, projectHash);
+  signal?.throwIfAborted();
   const historyVersion = computeHistoryVersion(fp.contentSig, paging);
   const etag = `W/"${historyVersion}"`;
   return {
@@ -2460,32 +2466,44 @@ function putParsedCache(contentSig, entry) {
 /**
  * 订阅计数型解析在途去重（键严格仅绑定 contentSig）：
  * - 入口先判 reqSignal?.aborted（不增 refCount、不挂监听）；
+ * - 维护 progressListeners 集合向所有活跃订阅者广播进度并在取消/完成时注销，防首端断连或慢解析致后来者误 504；
  * - 每订阅者局部 released 幂等释放锁；
  * - refCount 归零时先验身份删键再 controller.abort()；
- * - finally 验身份删键。
+ * - finally 验身份删键并清空监听集合。
  */
-export function subscribeParsedInflight(key, reqSignal, runner) {
+export function subscribeParsedInflight(key, reqSignal, runner, onProgress = null) {
   if (reqSignal?.aborted) {
     return Promise.reject(makeAbortError());
   }
+  const progressFn = typeof onProgress === 'function' ? onProgress : null;
   let entry = parsedInflight.get(key);
   if (!entry) {
     const controller = new AbortController();
-    entry = { controller, refCount: 0, promise: null };
+    const progressListeners = new Set();
+    if (progressFn) progressListeners.add(progressFn);
+    const emitProgress = (ev) => {
+      for (const fn of [...progressListeners]) {
+        try { fn(ev); } catch {}
+      }
+    };
+    entry = { controller, refCount: 0, promise: null, progressListeners };
     parsedInflight.set(key, entry);
     let started;
     try {
-      started = Promise.resolve(runner(controller.signal));
+      started = Promise.resolve(runner(controller.signal, emitProgress));
     } catch (err) {
       started = Promise.reject(err);
     }
     const run = started.finally(() => {
+      entry.progressListeners.clear();
       if (parsedInflight.get(key) === entry) {
         parsedInflight.delete(key);
       }
     });
     run.catch(() => {});
     entry.promise = run;
+  } else if (progressFn) {
+    entry.progressListeners.add(progressFn);
   }
 
   entry.refCount += 1;
@@ -2496,6 +2514,7 @@ export function subscribeParsedInflight(key, reqSignal, runner) {
     const release = (isAbort) => {
       if (released) return;
       released = true;
+      if (progressFn) entry.progressListeners.delete(progressFn);
       if (reqSignal && onAbort) {
         try { reqSignal.removeEventListener('abort', onAbort); } catch {}
         onAbort = null;
@@ -2623,7 +2642,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   }
 
   // 2. 解析执行器（完整解析并按 64 MiB 分层缓存；或对 > 64 MiB 命中轻量元缓存时跳过重算统计与索引）
-  const parseFull = async (readSignal, metaCached = null) => {
+  const parseFull = async (readSignal, metaCached = null, reportProgress = null) => {
+    const notifyProgress = typeof reportProgress === 'function' ? reportProgress : onProgress;
     let bytesRead = 0;
     let rawRecords;
     if (regularFile) {
@@ -2633,7 +2653,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         skipTypes: skipMainFileLine,
         signal: readSignal,
         onRecord: (record) => { rawRecords.push(record); },
-        onProgress: (bytes) => { bytesRead = bytes; onProgress?.({ step: 'read', bytes }); },
+        onProgress: (bytes) => { bytesRead = bytes; notifyProgress?.({ step: 'read', bytes }); },
       });
     } else {
       rawRecords = await parseJsonl(filePath, { signal: readSignal });
@@ -2646,7 +2666,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       shownRawRecords = branchFilter(rawRecords, { sdkMessages, rewindPoint: wellFormedRewindPoint(sessionId) }).records;
       readSignal?.throwIfAborted();
     }
-    onProgress?.({ step: 'sidecar', bytes: bytesRead });
+    notifyProgress?.({ step: 'sidecar', bytes: bytesRead });
     const records = dedupReplayedRecords(rawRecords);
     const shownRecords = shownRawRecords === rawRecords ? records : dedupReplayedRecords(shownRawRecords);
     hydrateSessionMediaFromRecords(loc.parentSessionId || sessionId, records, {
@@ -2659,7 +2679,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       ? await loadTurnMetrics(sessionId).catch(() => null)
       : null;
     readSignal?.throwIfAborted();
-    onProgress?.({ step: 'assemble', bytes: bytesRead });
+    notifyProgress?.({ step: 'assemble', bytes: bytesRead });
 
     const assembleView = (records) => {
   // Collect all tool results first, keyed by tool_use_id
@@ -3169,16 +3189,16 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   const shownResult = shown || whole;
   const finalMessages = shownResult.finalMessages;
 
-  onProgress?.({ step: 'subagents', bytes: bytesRead });
+  notifyProgress?.({ step: 'subagents', bytes: bytesRead });
   try {
     const agents = await readSessionSubagentUsage(projectHash, sessionId, {
-      onProgress: onProgress && ((bytes) => onProgress({ step: 'subagents', bytes: bytesRead + bytes })),
+      onProgress: notifyProgress && ((bytes) => notifyProgress({ step: 'subagents', bytes: bytesRead + bytes })),
     });
     attachSubagentUsage(finalMessages, agents, shownResult.workflowCalls);
     if (whole && whole !== shownResult) attachSubagentUsage(whole.finalMessages, agents, whole.workflowCalls);
   } catch { /* 子代理用量读不出来 = 这条会话没有金额可显示,历史照常返回 */ }
   readSignal?.throwIfAborted();
-  onProgress?.({ step: 'page' });
+  notifyProgress?.({ step: 'page' });
 
   let usageTotals;
   let historyStats;
@@ -3256,11 +3276,21 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
 
   let parsed;
   if (!regularFile) {
-    parsed = await parseFull(signal, null);
+    parsed = await parseFull(signal, null, onProgress);
   } else if (cached && cached.kind === 'meta') {
-    parsed = await subscribeParsedInflight(contentSig, signal, (sharedSignal) => parseFull(sharedSignal, cached));
+    parsed = await subscribeParsedInflight(
+      contentSig,
+      signal,
+      (sharedSignal, emitProgress) => parseFull(sharedSignal, cached, emitProgress),
+      onProgress,
+    );
   } else {
-    parsed = await subscribeParsedInflight(contentSig, signal, (sharedSignal) => parseFull(sharedSignal, null));
+    parsed = await subscribeParsedInflight(
+      contentSig,
+      signal,
+      (sharedSignal, emitProgress) => parseFull(sharedSignal, null, emitProgress),
+      onProgress,
+    );
   }
   signal?.throwIfAborted();
 

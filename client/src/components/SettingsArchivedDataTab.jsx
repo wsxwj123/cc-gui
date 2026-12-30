@@ -111,6 +111,8 @@ export function SettingsArchivedDataTab({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `恢复失败 (HTTP ${res.status})`);
+      // r364: 恢复归档会话成功后同步失效该会话的内存历史缓存与滚位记忆
+      useStore.getState().invalidateSessionHistoryCache?.(item.sessionId, item.projectHash || null);
       setArchivedItems((prev) => {
         const next = prev.filter((x) => x.sessionId !== item.sessionId);
         setSwrValue(ARCHIVED_SWR_KEY, next);

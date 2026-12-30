@@ -4,14 +4,17 @@
 // Run: node tests/unit/check-r364-session-lru-and-full-scrubber.mjs
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, utimesSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, rmSync, symlinkSync, utimesSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 
+import { openRegularStream } from '../../server/utils/jsonl-parser.js';
 import {
   isRoundPrompt,
   extractMessagePlainText,
+  normalizeSingleLine,
   utf8ByteLength,
   buildTurnIndex,
   estimateValueBytes,
@@ -721,6 +724,393 @@ await test('5.3 回归: 纯图用户消息计入 turnIndex 占位文案 & projec
     _resetSearchStateForTest();
     rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+// ── 6. R1 独立裁判与安全审计全量回归测试 ───────────────────────────────────────
+await test('6.1 R1 致命 #1: macOS hiddenProjects 大小写变体拦截 + realpath/basename 二次核验', async () => {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const tmpHome = mkdtempSync(join(tmpdir(), 'r364-r1-case-'));
+  process.env.HOME = tmpHome;
+  process.env.USERPROFILE = tmpHome;
+  _resetSearchStateForTest();
+  _setSearchRuntimeHooksForTest({ platform: 'darwin' });
+
+  const projDir = join(tmpHome, '.claude', 'projects', '-Users-Alice-SecretProj');
+  const prefsDir = join(tmpHome, '.claude-gui');
+  mkdirSync(projDir, { recursive: true });
+  mkdirSync(prefsDir, { recursive: true });
+  writeFileSync(join(projDir, 'sess-secret.jsonl'), `${JSON.stringify({
+    type: 'user',
+    timestamp: '2026-12-30T01:00:00.000Z',
+    message: { content: 'r1CaseLeakToken999' },
+  })}\n`);
+  writeFileSync(join(prefsDir, 'prefs.json'), JSON.stringify({
+    hiddenProjects: ['-Users-Alice-SecretProj'],
+  }));
+
+  const searchRouter = (await import('../../server/routes/search.js')).default;
+  const app = express();
+  app.use('/api', searchRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1) loadHiddenProjectsStrict 在 darwin 下统一小写化
+    const hiddenDarwin = await loadHiddenProjectsStrict(join(prefsDir, 'prefs.json'), 'darwin');
+    assert.equal(hiddenDarwin.has('-users-alice-secretproj'), true, 'darwin 下 hiddenProjects 须统一小写');
+
+    // 2) 小写变体 projectHash 必须被拦截返回空 hits
+    const rLower = await fetch(`${base}/api/search?q=r1CaseLeakToken999&projectHash=-users-alice-secretproj`);
+    assert.equal(rLower.status, 200);
+    assert.deepEqual((await rLower.json()).hits, [], 'macOS 下小写变体 projectHash 绝不可绕过 hiddenProjects');
+
+    // 3) 混合大小写变体与全局搜索同样不可泄露隐藏项目
+    const rMixed = await fetch(`${base}/api/search?q=r1CaseLeakToken999&projectHash=-USERS-alice-secretproj`);
+    assert.equal(rMixed.status, 200);
+    assert.deepEqual((await rMixed.json()).hits, []);
+    const rAll = await fetch(`${base}/api/search?q=r1CaseLeakToken999`);
+    assert.equal(rAll.status, 200);
+    assert.deepEqual((await rAll.json()).hits, []);
+  } finally {
+    await new Promise((r) => server.close(r));
+    _setSearchRuntimeHooksForTest({ platform: process.platform });
+    process.env.HOME = prevHome;
+    process.env.USERPROFILE = prevUserProfile;
+    _resetSearchStateForTest();
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('6.2 R1 重要 #3: buildTurnIndex 优先 displayText 防路径/信封泄露 + 控制符过滤', () => {
+  assert.equal(normalizeSingleLine('ab\x00\x07\x1b[31m\x7fcd', 80), 'ab[31mcd', '非空白 ASCII 控制符须被剔除');
+
+  const msgs = [
+    // displayText 为空串（纯图片附件）→ 直接回落占位，绝不回退读含绝对路径的 text
+    {
+      type: 'user',
+      uuid: 'u-disp-empty',
+      timestamp: '2026-12-30T01:00:00.000Z',
+      text: '请查看这些附件\n\n附件:\n@/Users/alice/private/secret.png',
+      displayText: '',
+    },
+    // displayText 非空 → 严格优先 displayText，不泄 @绝对路径 与上下文信封
+    {
+      type: 'user',
+      uuid: 'u-disp-ok',
+      timestamp: '2026-12-30T01:01:00.000Z',
+      text: '<<<CGUI_CTX_V1>>>\n{"path":"/Users/alice/work/main.js"}\n<<<END_CGUI_CTX_V1>>>\n帮我检查\n\n附件:\n@/Users/alice/a.png',
+      displayText: '帮我检查\x07这段代码',
+    },
+    // 旧记录无 displayText → 自动剥离 CGUI_CTX_V1 信封与附件路径段
+    {
+      type: 'user',
+      uuid: 'u-legacy',
+      timestamp: '2026-12-30T01:02:00.000Z',
+      text: '<<<CGUI_CTX_V1>>>\n{"file":"/Users/bob/secret.env"}\n<<<END_CGUI_CTX_V1>>>\n重构分页逻辑\n\n附件:\n@/Users/bob/doc.pdf',
+    },
+    // 旧记录无 displayText 且仅为默认附件句 + @路径 → 回落占位不泄路径
+    {
+      type: 'user',
+      uuid: 'u-legacy-only-att',
+      timestamp: '2026-12-30T01:03:00.000Z',
+      text: '请查看这些附件\n\n附件:\n@/Users/bob/only.png',
+    },
+  ];
+  const res = buildTurnIndex(msgs);
+  assert.equal(res.turnIndex.length, 4);
+  assert.equal(res.turnIndex[0].text, '[图片/附件]');
+  assert.ok(!res.turnIndex[0].text.includes('/Users/alice'));
+  assert.equal(res.turnIndex[1].text, '帮我检查这段代码');
+  assert.ok(!res.turnIndex[1].text.includes('/Users/alice'));
+  assert.equal(res.turnIndex[2].text, '重构分页逻辑');
+  assert.ok(!res.turnIndex[2].text.includes('/Users/bob') && !res.turnIndex[2].text.includes('CGUI_CTX_V1'));
+  assert.equal(res.turnIndex[3].text, '[图片/附件]');
+  assert.ok(!res.turnIndex[3].text.includes('/Users/bob'));
+});
+
+await test('6.3 R1 重要 #5: subscribeParsedInflight 多订阅者进度广播与单端取消注销', async () => {
+  _resetParsedSessionCacheForTest();
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const p1Events = [];
+  const p2Events = [];
+  let emitRef = null;
+  let finishRef = null;
+  let sharedAborted = false;
+
+  const sub1 = subscribeParsedInflight('sig-progress-broadcast', c1.signal, (sig, emit) => {
+    emitRef = emit;
+    sig.addEventListener('abort', () => { sharedAborted = true; });
+    return new Promise((resolve) => { finishRef = resolve; });
+  }, (ev) => p1Events.push(ev));
+
+  const sub2 = subscribeParsedInflight('sig-progress-broadcast', c2.signal, () => {
+    throw new Error('should reuse inflight');
+  }, (ev) => p2Events.push(ev));
+
+  // 首个事件同时广播给 sub1 和 sub2
+  emitRef({ step: 'read', bytes: 65536 });
+  assert.equal(p1Events.length, 1);
+  assert.equal(p2Events.length, 1);
+
+  // 取消 sub1：sub1 注销进度监听且立即拒绝，底层任务不中止，sub2 继续收到后续进度
+  c1.abort();
+  await assert.rejects(sub1, (e) => e?.name === 'AbortError');
+  assert.equal(sharedAborted, false, '仍有 sub2 活跃时不得中止共享解析');
+
+  emitRef({ step: 'assemble', bytes: 131072 });
+  assert.equal(p1Events.length, 1, '已取消的 sub1 不得再收到后续进度');
+  assert.equal(p2Events.length, 2, '活跃的 sub2 须继续收到后续进度防误 504');
+
+  finishRef({ ok: true });
+  assert.deepEqual(await sub2, { ok: true });
+});
+
+await test('6.4 R1 重要 #7 & 建议: openRegularStream O_NOFOLLOW 拒软链、2s 桶内追加实时更新 mtimeMs、仅扫 user/assistant 与 Windows 拒 .cmd', async () => {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const tmpHome = mkdtempSync(join(tmpdir(), 'r364-r1-mtime-'));
+  process.env.HOME = tmpHome;
+  process.env.USERPROFILE = tmpHome;
+  _resetSearchStateForTest();
+
+  const projDir = join(tmpHome, '.claude', 'projects', '-proj-live');
+  mkdirSync(projDir, { recursive: true });
+  const oldFile = join(projDir, 'sess-older.jsonl');
+  const newFile = join(projDir, 'sess-newer.jsonl');
+  const targetOutside = join(tmpHome, 'real-outside.jsonl');
+  const symFile = join(projDir, 'sess-sym.jsonl');
+
+  writeFileSync(oldFile, [
+    JSON.stringify({ type: 'system', message: { content: 'systemNoiseToken88' } }),
+    JSON.stringify({ type: 'user', timestamp: '2026-12-29T00:00:00.000Z', message: { content: 'liveMtimeNeedle old' } }),
+  ].join('\n') + '\n');
+  writeFileSync(newFile, `${JSON.stringify({
+    type: 'user', timestamp: '2026-12-30T00:00:00.000Z', message: { content: 'liveMtimeNeedle new' },
+  })}\n`);
+  writeFileSync(targetOutside, `${JSON.stringify({ type: 'user', message: { content: 'liveMtimeNeedle sym' } })}\n`);
+  const tOld = new Date('2026-12-29T00:00:00.000Z');
+  const tNew = new Date('2026-12-30T00:00:00.000Z');
+  utimesSync(oldFile, tOld, tOld);
+  utimesSync(newFile, tNew, tNew);
+
+  if (process.platform !== 'win32') {
+    symlinkSync(targetOutside, symFile);
+    await assert.rejects(
+      () => openRegularStream(symFile),
+      (err) => err?.code === 'ELOOP',
+      'POSIX 下 openRegularStream 必须经 O_NOFOLLOW 拒绝符号链接',
+    );
+  }
+
+  // scanSessionFileForSearch 仅接受 user / assistant 正文，忽略 system 类型行
+  const sysHits = await scanSessionFileForSearch(
+    { projectHash: '-proj-live', sessionId: 'sess-older', filePath: oldFile, mtimeMs: tOld.getTime() },
+    'systemNoiseToken88',
+    new AbortController().signal,
+  );
+  assert.deepEqual(sysHits, [], 'scanSessionFileForSearch 不得将 system 行当作正文命中');
+
+  const searchRouter = (await import('../../server/routes/search.js')).default;
+  const app = express();
+  app.use('/api', searchRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 第一次查询灌入 2s 目录桶缓存：此时 sess-newer 排第 1
+    const r1 = await fetch(`${base}/api/search?q=liveMtimeNeedle`);
+    assert.equal(r1.status, 200);
+    const d1 = await r1.json();
+    assert.equal(d1.hits[0].sessionId, 'sess-newer');
+
+    // 在 2s 目录缓存窗口内直接追加已有文件 sess-older 并推进其 mtime（父目录 mtime 未变）
+    appendFileSync(oldFile, `${JSON.stringify({
+      type: 'assistant', timestamp: '2026-12-30T08:00:00.000Z', message: { content: 'liveMtimeNeedle freshly appended' },
+    })}\n`);
+    const tFresh = new Date('2026-12-30T08:00:00.000Z');
+    utimesSync(oldFile, tFresh, tFresh);
+
+    const r2 = await fetch(`${base}/api/search?q=liveMtimeNeedle`);
+    assert.equal(r2.status, 200);
+    const d2 = await r2.json();
+    assert.equal(d2.hits[0].sessionId, 'sess-older', '2s 目录缓存期内已有 .jsonl 追加后须实时 lstat 更新 mtimeMs 并重排');
+    assert.equal(d2.hits[0].mtimeMs, tFresh.getTime());
+
+    // Windows 下 resolveTool 返回 .cmd 垫片时须安全降级纯流式扫描（不执行 .cmd）
+    let spawnCalled = 0;
+    _setSearchRuntimeHooksForTest({
+      platform: 'win32',
+      resolveToolFn: () => ({ installed: true, path: 'C:\\Tools\\rg.cmd' }),
+      spawnFn: () => { spawnCalled += 1; throw new Error('must not spawn .cmd'); },
+    });
+    const rWin = await fetch(`${base}/api/search?q=liveMtimeNeedle`);
+    assert.equal(rWin.status, 200);
+    assert.equal(spawnCalled, 0, 'Windows 下不得执行 .cmd/.bat rg 垫片');
+    assert.ok((await rWin.json()).hits.length >= 2);
+  } finally {
+    await new Promise((r) => server.close(r));
+    _setSearchRuntimeHooksForTest({ platform: process.platform, resolveToolFn: undefined, spawnFn: undefined });
+    process.env.HOME = prevHome;
+    process.env.USERPROFILE = prevUserProfile;
+    _resetSearchStateForTest();
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('6.5 R1 致命 #2 & 重要 #4: 前端 403 全局清空全 6 窗格+中止他窗在途+派发对账事件，四分支 403/404 与 exitAnchorToTail cache:no-store', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevWindow = globalThis.window;
+  const dispatchedEvents = [];
+  if (!globalThis.window) {
+    globalThis.window = {
+      dispatchEvent: (ev) => { dispatchedEvents.push(ev?.type || ''); return true; },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+  } else {
+    const origDispatch = globalThis.window.dispatchEvent?.bind(globalThis.window);
+    globalThis.window.dispatchEvent = (ev) => {
+      dispatchedEvents.push(ev?.type || '');
+      return origDispatch ? origDispatch(ev) : true;
+    };
+  }
+
+  const fetchCalls = [];
+  let responder = null;
+  globalThis.fetch = (url, init = {}) => {
+    const rec = { url: String(url), init, signal: init.signal };
+    fetchCalls.push(rec);
+    return responder(rec);
+  };
+
+  try {
+    const { useStore } = await import('../../client/src/stores/sessionStore.js');
+    const { sessionHistoryCache } = await import('../../client/src/utils/sessionHistoryCache.js');
+    const st = () => useStore.getState();
+
+    // 切到 local 域解封缓存
+    st().setRemoteAuth({ isLocal: true, viaTunnel: false, required: false, accessProfile: null, resolved: true });
+    const seedCache = (sid) => {
+      sessionHistoryCache.put('ph', sid, {
+        messages: [{ type: 'user', uuid: `u-${sid}`, text: sid }],
+        paging: { sessionId: sid, hasMore: true, beforeCursor: 10, loaded: 1, total: 11, loading: false, capped: false, anchorMode: false, hasNewer: false },
+        tailVersion: `v-${sid}`,
+        tailRequestLimit: 120,
+      });
+      sessionHistoryCache.setScroll('p0', sid, { scrollTop: 50, atBottom: false });
+    };
+
+    // (A) fetchMessages 403 -> 清空全部已缓存会话与滚位、递增 scopeEpoch、中止 pane1 在途请求、清空全 6 窗格、派发 cgui:reconcile-auth
+    seedCache('s1');
+    seedCache('s2');
+    seedCache('s3');
+    st().setPaneSession(0, { sessionId: 's1', projectHash: 'ph' });
+    st().setPaneSession(1, { sessionId: 's2', projectHash: 'ph' });
+    st().setPaneMessages(0, [{ type: 'user', uuid: 'u-s1', text: 'old-s1' }], 's1');
+    st().setPaneMessages(1, [{ type: 'user', uuid: 'u-s2', text: 'old-s2' }], 's2');
+
+    const epochBefore403 = sessionHistoryCache.getScopeEpoch();
+    let pane1Signal = null;
+    responder = (rec) => {
+      if (rec.url.includes('/s2/messages')) {
+        pane1Signal = rec.signal;
+        return new Promise((_, reject) => {
+          rec.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+        });
+      }
+      return Promise.resolve({
+        ok: false,
+        status: 403,
+        body: { cancel: () => Promise.resolve() },
+        json: async () => ({ ok: false, code: 'TUNNEL_SCOPE_RESTRICTED' }),
+      });
+    };
+
+    const pPane1 = st().fetchMessages('s2', 'ph', { tab: 1, forceReload: true });
+    const okPane0 = await st().fetchMessages('s1', 'ph', { tab: 0, forceReload: true });
+    await pPane1;
+
+    assert.equal(okPane0, false);
+    assert.equal(sessionHistoryCache.getScopeEpoch(), epochBefore403 + 1, '403 须递增 scopeEpoch');
+    assert.equal(sessionHistoryCache.getStats().entries, 0, '403 须清空全部缓存会话（含 s2/s3）');
+    assert.equal(sessionHistoryCache.getStats().scrollEntries, 0, '403 须清空全部滚位记忆');
+    assert.equal(pane1Signal?.aborted, true, '403 须中止其余窗格在途请求');
+    assert.deepEqual(st().paneMessages[0], [], '403 须清空当前窗格消息');
+    assert.deepEqual(st().paneMessages[1], [], '403 须清空其余窗格消息');
+    assert.equal(st().historyLoadByTab[0]?.failed, 'forbidden');
+    assert.ok(dispatchedEvents.includes('cgui:reconcile-auth'), '403 须触发 cgui:reconcile-auth 对账事件');
+
+    // (B) loadOlderMessages 404 -> 精准驱逐目标会话缓存并清空本窗格旧消息（保留其它会话缓存）
+    seedCache('s-older');
+    seedCache('s-keep');
+    st().setPaneSession(0, { sessionId: 's-older', projectHash: 'ph' });
+    st().setPaneMessages(0, [{ type: 'user', uuid: 'u-old', text: 'old' }], 's-older');
+    st().setHistoryPaging(0, { sessionId: 's-older', hasMore: true, beforeCursor: 10, loaded: 1, total: 11, loading: false, capped: false, anchorMode: false, hasNewer: false });
+    responder = () => Promise.resolve({ ok: false, status: 404, body: { cancel: () => Promise.resolve() }, json: async () => ({}) });
+    await st().loadOlderMessages('s-older', 'ph', { tab: 0 });
+    assert.equal(sessionHistoryCache.peek('ph', 's-older'), null, 'loadOlder 404 须驱逐目标会话缓存');
+    assert.ok(sessionHistoryCache.peek('ph', 's-keep'), 'loadOlder 404 不应误删其它会话缓存');
+    assert.deepEqual(st().paneMessages[0], [], 'loadOlder 404 须清空当前窗格旧消息');
+    assert.equal(st().historyLoadByTab[0]?.failed, 'not_found');
+
+    // (C) jumpToHistoryTurn 403 -> 全局清空全部缓存并递增 scopeEpoch
+    seedCache('s-jump');
+    seedCache('s-keep2');
+    st().setPaneSession(0, { sessionId: 's-jump', projectHash: 'ph' });
+    st().setPaneMessages(0, [{ type: 'user', uuid: 'u-tail', text: 'tail' }], 's-jump');
+    st().setHistoryPaging(0, { sessionId: 's-jump', hasMore: true, beforeCursor: 100, loaded: 1, total: 101, loading: false, capped: false, anchorMode: false, hasNewer: false });
+    const epochBeforeJump403 = sessionHistoryCache.getScopeEpoch();
+    responder = () => Promise.resolve({ ok: false, status: 403, body: { cancel: () => Promise.resolve() }, json: async () => ({}) });
+    await st().jumpToHistoryTurn('s-jump', 'ph', { uuid: 'u-early-1', msgIndex: 0 }, { tab: 0 });
+    assert.equal(sessionHistoryCache.getScopeEpoch(), epochBeforeJump403 + 1, 'jump 403 须递增 scopeEpoch');
+    assert.equal(sessionHistoryCache.getStats().entries, 0, 'jump 403 须清空全部缓存');
+    assert.deepEqual(st().paneMessages[0], []);
+
+    // (D) exitAnchorToTail 必须传 cache:'no-store'，且 404/403 正确清理
+    seedCache('s-anchor');
+    st().setPaneSession(0, { sessionId: 's-anchor', projectHash: 'ph' });
+    st().setPaneMessages(0, [{ type: 'user', uuid: 'u-a', text: 'anchor' }], 's-anchor');
+    fetchCalls.length = 0;
+    responder = () => Promise.resolve({ ok: false, status: 404, body: { cancel: () => Promise.resolve() }, json: async () => ({}) });
+    const exitRes = await st().exitAnchorToTail('s-anchor', 'ph', { tab: 0 });
+    assert.equal(exitRes.ok, false);
+    assert.equal(fetchCalls[0]?.init?.cache, 'no-store', 'exitAnchorToTail 必须显式携带 cache: "no-store"');
+    assert.equal(sessionHistoryCache.peek('ph', 's-anchor'), null, 'exitAnchorToTail 404 须驱逐目标会话缓存');
+    assert.deepEqual(st().paneMessages[0], [], 'exitAnchorToTail 404 须清空当前窗格旧消息');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+await test('6.6 R1 重要 #6 & 建议源码守卫: anchorMode 改写 forceReload、恢复归档清缓存、subagents 标脏与零 render 写盘副作用', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const appSrc = readFileSync(join(repoRoot, 'client/src/App.jsx'), 'utf8');
+  const archivedSrc = readFileSync(join(repoRoot, 'client/src/components/SettingsArchivedDataTab.jsx'), 'utf8');
+  const wsSrc = readFileSync(join(repoRoot, 'client/src/hooks/useWebSocket.js'), 'utf8');
+  const agentViewSrc = readFileSync(join(repoRoot, 'client/src/utils/agentView.js'), 'utf8');
+
+  // 6 处历史改写后刷新必须带 forceReload: true
+  const forceReloadMatches = appSrc.match(/fetchMessagesForTab\([^)]*forceReload:\s*true/g) || [];
+  assert.ok(forceReloadMatches.length >= 7, `历史改写/修复/清理刷新均须携带 forceReload: true，实际=${forceReloadMatches.length}`);
+  assert.match(appSrc, /limit=\$\{HISTORY_PAGE_SIZE\}&includeTurnIndex=0/, '轮末落盘核对须传 includeTurnIndex=0');
+  assert.ok(!appSrc.includes('prevScrollSnapRef'), '不得在 React render 体内保留同步写 sessionHistoryCache.setScroll 副作用');
+
+  // 恢复归档清缓存
+  assert.match(archivedSrc, /invalidateSessionHistoryCache\?\.\(item\.sessionId,\s*item\.projectHash \|\| null\)/, '恢复归档后须失效内存缓存');
+
+  // subagents/<agent>.jsonl 变动同步标脏母会话
+  assert.match(wsSrc, /segs\[segs\.length - 2\] === 'subagents'/, 'WS file-change 收到子代理文件变更须同步标脏母会话');
+
+  // 子代理视图读取显式省略 turnIndex
+  assert.match(agentViewSrc, /includeTurnIndex=0/, 'fetchAgentHistory 须传 includeTurnIndex=0');
 });
 
 console.log(`\ncheck-r364-session-lru-and-full-scrubber: ${passed} passed, 0 failed`);

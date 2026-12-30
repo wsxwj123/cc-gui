@@ -6,6 +6,8 @@
 //   3. 结构化单源内存体积估算 estimateValueBytes（按 UTF-16 str.length * 2 计堆占用，depth <= 16、
 //      nodes <= 200_000、WeakSet 判环，超预算或触顶 Fail-Safe 返回 budgetBytes + 1）。
 
+import { parseAttachmentPrompt, ATTACHMENT_DEFAULT_TEXT } from './attachment-prompt-format.js';
+
 export const TURN_INDEX_MAX_ITEMS = 1000;
 export const TURN_INDEX_MAX_BYTES = 512 * 1024;
 export const TURN_INDEX_TEXT_MAX_LEN = 120;
@@ -16,6 +18,41 @@ export const ESTIMATE_MAX_NODES = 200_000;
 
 const INTERRUPT_MARKER_RE = /^\s*\[Request interrupted/;
 const SYSTEM_TAG_HEAD_RE = /^\s*<(?:local-command-(?:caveat|stdout|stderr)|command-(?:name|message|args)|task-notification|agent-message|cgui-tool-retry)\b/;
+const NON_WHITESPACE_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+const CTX_ENVELOPE_START = '<<<CGUI_CTX_V1>>>';
+const CTX_ENVELOPE_END = '<<<END_CGUI_CTX_V1>>>';
+
+/** 剥离用户消息中的 CGUI_CTX_V1 结构化上下文信封，避免绝对路径或内部元数据泄漏至 turnIndex 摘要。 */
+function stripContextEnvelope(raw) {
+  if (typeof raw !== 'string' || !raw || !raw.includes(CTX_ENVELOPE_START)) return raw || '';
+  let out = raw;
+  let guard = 0;
+  while (guard < 8) {
+    guard += 1;
+    const startIdx = out.indexOf(CTX_ENVELOPE_START);
+    if (startIdx === -1) break;
+    const endIdx = out.indexOf(CTX_ENVELOPE_END, startIdx + CTX_ENVELOPE_START.length);
+    if (endIdx === -1) {
+      out = out.slice(0, startIdx);
+      break;
+    }
+    const afterEnd = endIdx + CTX_ENVELOPE_END.length;
+    out = `${out.slice(0, startIdx)}\n${out.slice(afterEnd)}`;
+  }
+  return out;
+}
+
+/** 针对未挂 displayText 的旧记录剥离上下文信封与 parseAttachmentPrompt 附件路径段。 */
+function stripLegacyPromptArtifacts(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  let cleaned = stripContextEnvelope(raw);
+  const parsed = parseAttachmentPrompt(cleaned);
+  if (parsed) {
+    const body = String(parsed.text || '').trim();
+    cleaned = body === ATTACHMENT_DEFAULT_TEXT ? '' : body;
+  }
+  return cleaned;
+}
 
 /** 安全提取任意消息对象中的纯文本（兼容 string 与混合内容块数组）。 */
 export function extractMessagePlainText(message) {
@@ -94,10 +131,11 @@ export function utf8ByteLength(str) {
   return bytes;
 }
 
-/** 将多行/多空白文本归一化为单行并截断至 maxLen 字符（不劈断 UTF-16 代理对）。 */
+/** 将多行/多空白文本归一化为单行、剔除非空白 ASCII 控制符并截断至 maxLen 字符（不劈断 UTF-16 代理对）。 */
 export function normalizeSingleLine(raw, maxLen) {
   if (typeof raw !== 'string' || !raw) return '';
-  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  const sanitized = raw.replace(NON_WHITESPACE_CTRL_RE, '');
+  const collapsed = sanitized.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
   const cap = Number.isFinite(maxLen) && maxLen > 0 ? Math.floor(maxLen) : 120;
   if (collapsed.length <= cap) return collapsed;
@@ -190,9 +228,12 @@ export function buildTurnIndex(finalMessages, {
     const uuid = typeof m.uuid === 'string' && m.uuid ? m.uuid : '';
     if (!uuid) continue;
 
-    let title = normalizeSingleLine(extractMessagePlainText(m), textMaxLen);
-    if (!title && typeof m.displayText === 'string' && m.displayText.trim()) {
-      title = normalizeSingleLine(m.displayText, textMaxLen);
+    let title = '';
+    if (typeof m.displayText === 'string') {
+      // r364: 存在 displayText 时严格优先采信；为空串（纯图片/附件消息）直接回落占位文案，绝不回退读含 @路径/信封的 m.text
+      title = normalizeSingleLine(stripContextEnvelope(m.displayText), textMaxLen);
+    } else {
+      title = normalizeSingleLine(stripLegacyPromptArtifacts(extractMessagePlainText(m)), textMaxLen);
     }
     if (!title) {
       title = '[图片/附件]';

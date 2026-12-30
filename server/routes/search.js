@@ -3,7 +3,7 @@ import { Router } from 'express';
 import { spawn } from 'node:child_process';
 import { readdir, readFile, lstat, realpath, access } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { parsePrefsJson } from '../utils/prefs-json.js';
 import { resolveTool } from '../utils/bundled-tools.js';
@@ -78,7 +78,8 @@ function safeProjectId(s) {
 
 function normalizeProjectKey(name, platform = process.platform) {
   const s = String(name || '');
-  return platform === 'win32' ? s.toLowerCase() : s;
+  // 对齐 server/utils/safe-path.js sameProjectDirName：macOS(APFS) 与 Windows(NTFS) 目录名大小写不敏感
+  return (platform === 'win32' || platform === 'darwin') ? s.toLowerCase() : s;
 }
 
 function isoFromMs(ms) {
@@ -426,6 +427,7 @@ export async function scanSessionFileForSearch(cand, q, signal) {
       }
 
       if (obj.isMeta || obj.isCompactSummary) return undefined;
+      if (obj.type !== 'user' && obj.type !== 'assistant') return undefined;
 
       const rawText = extractSearchableContent(obj);
       if (!rawText) return undefined;
@@ -695,53 +697,86 @@ async function enumerateSearchCandidates({
     }
     if (!isPathWithinRoot(rootReal, projPath, platform)) continue;
 
-    const bucket = dirCacheState.byProject.get(dirName);
+    // 经 realpath 解析磁盘真实目录名并再次以规范化口径核验不在 hiddenSet 中，彻底封堵大小写/别名绕过
+    let projReal;
+    try {
+      projReal = await realpath(projPath);
+    } catch {
+      dirCacheState.byProject.delete(dirName);
+      continue;
+    }
+    if (!isPathWithinRoot(rootReal, projReal, platform)) {
+      dirCacheState.byProject.delete(dirName);
+      continue;
+    }
+    const actualDirName = basename(projReal);
+    if (
+      !safeProjectId(actualDirName)
+      || hiddenSet.has(normalizeProjectKey(actualDirName, platform))
+      || hiddenSet.has(normalizeProjectKey(dirName, platform))
+    ) {
+      continue;
+    }
+
+    const bucketKey = actualDirName;
+    const bucket = dirCacheState.byProject.get(bucketKey);
     const bucketFresh = bucket
       && bucket.mtimeMs === projSt.mtimeMs
       && (now - bucket.cachedAt) < SEARCH_DIR_CACHE_TTL_MS;
 
-    let files;
+    // 2s 目录桶仅缓存 .jsonl 文件名清单（父目录 mtime 未变跳过 readdir）；
+    // 单个候选文件始终实时轻量 lstat 复核非软链与最新 mtimeMs/size，避免 2s 内已有文件追加写丢新 mtime 或软链 TOCTOU。
+    let jsonlNames;
     if (bucketFresh) {
-      files = bucket.files;
+      jsonlNames = bucket.fileNames;
     } else {
       let names;
       try {
-        names = await readdir(projPath);
+        names = await readdir(projReal);
       } catch {
         continue;
       }
-      files = [];
+      jsonlNames = [];
       for (const file of names) {
-        if (!file.endsWith('.jsonl')) continue;
-        const filePath = join(projPath, file);
+        if (file.endsWith('.jsonl')) jsonlNames.push(file);
+      }
+      dirCacheState.byProject.set(bucketKey, {
+        mtimeMs: projSt.mtimeMs,
+        cachedAt: now,
+        fileNames: jsonlNames,
+      });
+    }
+
+    const dirCandidates = new Array(jsonlNames.length);
+    await runPool(
+      jsonlNames.map((file, idx) => ({ file, idx })),
+      16,
+      signal,
+      async ({ file, idx }) => {
+        const filePath = join(projReal, file);
         let st;
         try {
           st = await lstat(filePath);
         } catch {
-          continue;
+          return;
         }
         // 双层 lstat 拒软链与非普通文件
-        if (st.isSymbolicLink() || !st.isFile()) continue;
-        if (!isPathWithinRoot(rootReal, filePath, platform)) continue;
-        const relPath = `${dirName}/${file}`;
-        files.push({
-          projectHash: dirName,
+        if (st.isSymbolicLink() || !st.isFile()) return;
+        if (!isPathWithinRoot(rootReal, filePath, platform)) return;
+        const relPath = `${actualDirName}/${file}`;
+        dirCandidates[idx] = {
+          projectHash: actualDirName,
           sessionId: file.slice(0, -'.jsonl'.length),
           filePath,
           relPath,
           normRel: normalizeRelKey(relPath, { platform }),
           st,
           mtimeMs: st.mtimeMs,
-        });
-      }
-      dirCacheState.byProject.set(dirName, {
-        mtimeMs: projSt.mtimeMs,
-        cachedAt: now,
-        files,
-      });
-    }
-    for (let i = 0; i < files.length; i += 1) {
-      candidates.push(files[i]);
+        };
+      },
+    );
+    for (let i = 0; i < dirCandidates.length; i += 1) {
+      if (dirCandidates[i]) candidates.push(dirCandidates[i]);
     }
   }
 
@@ -793,6 +828,9 @@ function killChildProcess(child, platform = process.platform) {
     try { child.kill('SIGKILL'); } catch {}
   }, 200);
   t.unref?.();
+  const clearKillTimer = () => clearTimeout(t);
+  child.once?.('exit', clearKillTimer);
+  child.once?.('close', clearKillTimer);
 }
 
 /**
@@ -1166,8 +1204,10 @@ router.get('/search', async (req, res) => {
       }
     }
 
-    const rgInfo = runtimeHooks.resolveToolFn('rg');
-    const rgPath = rgInfo?.installed && rgInfo.path ? rgInfo.path : null;
+    const rgInfo = runtimeHooks.resolveToolFn('rg', { platform });
+    const rawRgPath = rgInfo?.installed && typeof rgInfo.path === 'string' && rgInfo.path ? rgInfo.path : null;
+    // Windows 下仅接受 .exe 原生可执行文件，避开 .cmd/.bat 垫片
+    const rgPath = rawRgPath && (platform !== 'win32' || /\.exe$/i.test(rawRgPath)) ? rawRgPath : null;
     const { rgPattern } = resolveRgSearchPattern(q);
     const batches = buildSearchBatches(candidates);
 

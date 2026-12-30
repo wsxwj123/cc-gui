@@ -56,6 +56,13 @@ export function createSessionHistoryCache({
     totalBytes = 0;
   }
 
+  /** 权限撤销（403）全局收口：原子递增 scopeEpoch 并清空全部快照与窗格滚位，拦截所有旧代次在途响应回写。 */
+  function revokeAll() {
+    scopeEpoch += 1;
+    clearAll();
+    return scopeEpoch;
+  }
+
   function handleScopeChange(nextScope, prevScope = currentScope) {
     const next = typeof nextScope === 'string' && nextScope ? nextScope : 'pending';
     const prev = typeof prevScope === 'string' && prevScope ? prevScope : currentScope;
@@ -248,6 +255,7 @@ export function createSessionHistoryCache({
     markDirty,
     invalidateSession,
     clearAll,
+    revokeAll,
     getScroll,
     setScroll,
     deleteScroll,

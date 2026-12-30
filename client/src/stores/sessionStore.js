@@ -286,6 +286,69 @@ function invalidateAllThreeLanesPatch(cur, tab) {
   };
 }
 
+// r364: 统一 403 全局权限撤销清理（覆盖 fetchMessages / loadOlderMessages / jumpToHistoryTurn / exitAnchorToTail 四条路径）：
+// 清空全部最多 15 条已缓存会话与 64 条窗格滚位、递增 scopeEpoch、中止全 6 窗格三线在途请求、清空全 6 窗格旧数据，
+// 并将触发 403 的当前窗格置为 failed:'forbidden'，同步派发 cgui:reconcile-auth 触发 /api/auth-status 对账。
+function applyForbiddenRevocationInStore(get, set, tab, sessionId) {
+  const idx = historyTabIndex(tab);
+  sessionHistoryCache.revokeAll();
+  const st = get();
+  let reqSeqs = st.historyReqSeqByTab;
+  let jumpSeqs = st.historyJumpSeqByTab;
+  for (let i = 0; i < HISTORY_PANE_SLOTS; i += 1) {
+    reqSeqs = invalidateHistoryRequests(reqSeqs, i);
+    jumpSeqs = resetHistoryJumpSeq(jumpSeqs, i);
+  }
+  const nextSids = [null, null, null, null, null, null];
+  const nextLoad = [null, null, null, null, null, null];
+  if (sessionId) {
+    nextSids[idx] = sessionId;
+    nextLoad[idx] = { sessionId, failed: 'forbidden' };
+  }
+  set({
+    paneMessages: [[], [], [], [], [], []],
+    messages: [],
+    paneMessagesSid: nextSids,
+    paneTurnIndexByTab: [null, null, null, null, null, null],
+    historyPagingByTab: [null, null, null, null, null, null],
+    historyLoadByTab: nextLoad,
+    historyJumpStateByTab: [null, null, null, null, null, null],
+    historyReqSeqByTab: reqSeqs,
+    historyJumpSeqByTab: jumpSeqs,
+    usageTotalsBySession: {},
+    historyStatsBySession: {},
+    loading: false,
+  });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try { window.dispatchEvent(new CustomEvent('cgui:reconcile-auth')); } catch {}
+  }
+}
+
+// r364: 统一 404 外部删除收口（四条历史读取路径共用）：精准驱逐该会话缓存与滚位并清空当前窗格旧消息。
+function applySessionNotFoundInStore(get, set, tab, sessionId, projectHash) {
+  const idx = historyTabIndex(tab);
+  sessionHistoryCache.invalidateSession(sessionId, projectHash);
+  const curSt = get();
+  const nextMsgs = [...curSt.paneMessages];
+  nextMsgs[idx] = [];
+  const nextSids = [...curSt.paneMessagesSid];
+  nextSids[idx] = sessionId;
+  const nextPaging = [...(curSt.historyPagingByTab || [null, null, null, null, null, null])];
+  nextPaging[idx] = null;
+  const errPatch = {
+    paneMessages: nextMsgs,
+    paneMessagesSid: nextSids,
+    historyPagingByTab: nextPaging,
+    paneTurnIndexByTab: withPaneTurnIndex(curSt, idx, null),
+    historyLoadByTab: withHistoryLoad(curSt, idx, { sessionId, failed: 'not_found' }),
+  };
+  if (idx === 0) {
+    errPatch.messages = [];
+    errPatch.loading = false;
+  }
+  set(errPatch);
+}
+
 function buildCacheHydrationPatch(cur, tab, session) {
   const sid = session?.sessionId || null;
   const ph = session?.projectHash || null;
@@ -5268,6 +5331,8 @@ export const useStore = create((set, get) => ({
     if (!claimed) return { outcome: 'stale', item: null };
     const uuid = claimed.delivery.uuid;
     const effort = get().getEffortFor(sessionKey);
+    // r364: 排队栏并入写操作发前标脏该会话内存缓存，防后续切走切回命中过期 304
+    get().markSessionHistoryDirty?.(sessionKey);
     const res = await requestSteer({ sessionId: sessionKey, uuid, content: claimed.text, ...(effort ? { effort } : {}) });
     const outcome = decideAfterSteer(res);
     const expect = { uuid, state: 'sending' };
@@ -5297,6 +5362,8 @@ export const useStore = create((set, get) => ({
     pageWithdrawing.add(oldUuid);
     try {
       const effort = get().getEffortFor(sessionKey);
+      // r364: 已交付排队条目提升为立即并入发前标脏该会话内存缓存
+      get().markSessionHistoryDirty?.(sessionKey);
       const res = await requestPromote({ sessionId: sessionKey, uuid: oldUuid, newUuid, content: before.text, ...(effort ? { effort } : {}) });
       const outcome = decideAfterPromote(res);
       if (outcome === 'ambiguous') {
@@ -6165,32 +6232,17 @@ export const useStore = create((set, get) => ({
         return true;
       }
 
-      // 403 / 404：立即驱逐旧缓存与滚表并清空本窗格旧消息，切入空态/受限态
-      if (res.status === 403 || res.status === 404) {
+      // 403 全局权限撤销（清空全部缓存、递增 scopeEpoch、中止全 6 窗格三线并触发 /api/auth-status 对账）
+      if (res.status === 403) {
         discardHistoryResponse(res, ctrl);
-        sessionHistoryCache.invalidateSession(sessionId, projectHash);
-        const curSt = get();
-        const nextMsgs = [...curSt.paneMessages];
-        nextMsgs[tab] = [];
-        const nextSids = [...curSt.paneMessagesSid];
-        nextSids[tab] = sessionId;
-        const nextPaging = [...(curSt.historyPagingByTab || [null, null, null, null, null, null])];
-        nextPaging[tab] = null;
-        const errPatch = {
-          paneMessages: nextMsgs,
-          paneMessagesSid: nextSids,
-          historyPagingByTab: nextPaging,
-          paneTurnIndexByTab: withPaneTurnIndex(curSt, tab, null),
-          historyLoadByTab: withHistoryLoad(curSt, tab, {
-            sessionId,
-            failed: res.status === 403 ? 'forbidden' : 'not_found',
-          }),
-        };
-        if (tab === 0) {
-          errPatch.messages = [];
-          errPatch.loading = false;
-        }
-        set(errPatch);
+        applyForbiddenRevocationInStore(get, set, tab, sessionId);
+        return false;
+      }
+
+      // 404 外部删除：精准驱逐旧缓存与滚表并清空本窗格旧消息
+      if (res.status === 404) {
+        discardHistoryResponse(res, ctrl);
+        applySessionNotFoundInStore(get, set, tab, sessionId, projectHash);
         return false;
       }
 
@@ -6353,7 +6405,21 @@ export const useStore = create((set, get) => ({
         `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&includeTurnIndex=0`,
         { signal: ctrl.signal, cache: 'no-store' },
       );
-      if (!stillCurrent() || !res.ok) {
+      if (!stillCurrent()) {
+        discardHistoryResponse(res, ctrl);
+        return fail();
+      }
+      if (res.status === 403) {
+        discardHistoryResponse(res, ctrl);
+        applyForbiddenRevocationInStore(get, set, tab, sessionId);
+        return false;
+      }
+      if (res.status === 404) {
+        discardHistoryResponse(res, ctrl);
+        applySessionNotFoundInStore(get, set, tab, sessionId, projectHash);
+        return false;
+      }
+      if (!res.ok) {
         discardHistoryResponse(res, ctrl);
         return fail();
       }
@@ -6567,7 +6633,21 @@ export const useStore = create((set, get) => ({
 
     const fetchJsonWithGuard = async (url) => {
       const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
-      if (!stillJumpCurrent() || !res.ok) {
+      if (!stillJumpCurrent()) {
+        discardHistoryResponse(res, ctrl);
+        return null;
+      }
+      if (res.status === 403) {
+        discardHistoryResponse(res, ctrl);
+        applyForbiddenRevocationInStore(get, set, tab, sessionId);
+        return null;
+      }
+      if (res.status === 404) {
+        discardHistoryResponse(res, ctrl);
+        applySessionNotFoundInStore(get, set, tab, sessionId, projectHash);
+        return null;
+      }
+      if (!res.ok) {
         discardHistoryResponse(res, ctrl);
         return null;
       }
@@ -6708,11 +6788,21 @@ export const useStore = create((set, get) => ({
     try {
       const res = await fetch(
         `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
-        { signal: ctrl.signal },
+        { signal: ctrl.signal, cache: 'no-store' },
       );
       if (!stillJumpCurrent()) {
         discardHistoryResponse(res, ctrl);
         return { ok: false, error: '请求已取消' };
+      }
+      if (res.status === 403) {
+        discardHistoryResponse(res, ctrl);
+        applyForbiddenRevocationInStore(get, set, tab, sessionId);
+        return { ok: false, reason: 'forbidden', error: '当前访问权限受限，无法返回最新对话' };
+      }
+      if (res.status === 404) {
+        discardHistoryResponse(res, ctrl);
+        applySessionNotFoundInStore(get, set, tab, sessionId, projectHash);
+        return { ok: false, reason: 'not_found', error: '目标会话已不存在' };
       }
       if (!res.ok) {
         discardHistoryResponse(res, ctrl);

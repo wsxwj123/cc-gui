@@ -143,7 +143,9 @@ function readAbortedError() {
 // 信息:不是普通文件 → 关句柄、抛 code 'EISDIR'(目录)或 'ENOTREG'(命名管道、设备文件、套接字等),一个字节都不读;是普通文件
 // → 只读到打开时的长度(边写边长的文件也有尽头)。空文件返回 null(没有可读的行)。返回的流关闭时一并关句柄。
 export async function openRegularStream(filePath) {
-  const fh = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK || 0));
+  // r364: POSIX 下追加 O_NOFOLLOW 在 open 阶段原子拒收符号链接，彻底消除 lstat->open TOCTOU。
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK || 0) | (constants.O_NOFOLLOW || 0);
+  const fh = await open(filePath, flags);
   let st;
   try {
     st = await fh.stat();

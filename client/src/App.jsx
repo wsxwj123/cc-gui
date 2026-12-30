@@ -7501,9 +7501,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
   useEffect(() => {
     if (!paneIsActive || showAgentView) return undefined;
+    const NAV_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', ' ', 'Spacebar', 'Home', 'End']);
     const onReadingKey = (event) => {
       const target = event.target;
       if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
+      if (NAV_KEYS.has(event.key)) cancelMemScrollSettleRef.current?.();
       if (keyRequestsReading(event.key)) markScrollReading();
     };
     window.addEventListener('keydown', onReadingKey);
@@ -8000,8 +8002,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return undefined;
   }, [isHidden, writeProgrammaticScroll, captureReadingAnchor]);
 
-  const memScrollSettleRef = useRef({ raf1: 0, raf2: 0, guardRaf: 0 });
-  // r364 + r340: 切回已缓存长会话后的 500ms 锚点收敛锁 —— 防止 Chromium 在恢复后由
+  const memScrollSettleRef = useRef({ raf1: 0, raf2: 0, guardRaf: 0, captureRaf1: 0, captureRaf2: 0 });
+  // r364 + r340: 切回已缓存长会话后的 600ms 锚点收敛锁 —— 防止 Chromium 在恢复后由
   // content-visibility: auto proximity 解冻或原生 overflow-anchor 改写 scrollTop 顶跑锚点。
   // 一旦用户主动滚轮/指针/触摸/按键/进度条或切换会话，立即清锁绝不抢滚。
   const memScrollAnchorLockRef = useRef(null);
@@ -8020,8 +8022,62 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       cancelAnimationFrame(memScrollSettleRef.current.guardRaf);
       memScrollSettleRef.current.guardRaf = 0;
     }
+    if (memScrollSettleRef.current.captureRaf1) {
+      cancelAnimationFrame(memScrollSettleRef.current.captureRaf1);
+      memScrollSettleRef.current.captureRaf1 = 0;
+    }
+    if (memScrollSettleRef.current.captureRaf2) {
+      cancelAnimationFrame(memScrollSettleRef.current.captureRaf2);
+      memScrollSettleRef.current.captureRaf2 = 0;
+    }
   }, []);
   cancelMemScrollSettleRef.current = cancelMemScrollSettle;
+  const scrollSnapMetaRef = useRef(null);
+  scrollSnapMetaRef.current = {
+    ownerKey: scrollOwnerKey,
+    paneId,
+    sid: selectedSession?.sessionId || null,
+    isAnchorMode,
+    mountFromResolved,
+    finalizedMessages,
+  };
+  const writeMemScrollSnapshot = useCallback((node, { refreshAnchor = false } = {}) => {
+    const meta = scrollSnapMetaRef.current;
+    if (
+      !node
+      || !node.isConnected
+      || !(node.clientHeight > 0)
+      || !meta?.sid
+      || !meta?.paneId
+      || meta.isAnchorMode
+      || scrollRestoredRef.current !== meta.ownerKey
+    ) {
+      return;
+    }
+    if (refreshAnchor && userScrolledAwayRef.current) {
+      captureReadingAnchor(node);
+    }
+    const anchorEl = readingAnchorRef.current?.el || null;
+    const anchorUuid = anchorEl?.getAttribute?.('data-turn-uuid') || anchorEl?.getAttribute?.('data-message-id') || null;
+    const anchorOffsetTop = Number.isFinite(readingAnchorRef.current?.viewOffset)
+      ? readingAnchorRef.current.viewOffset
+      : 0;
+    const msgs = meta.finalizedMessages;
+    const len = msgs.length;
+    sessionHistoryCache.setScroll(meta.paneId, meta.sid, {
+      scrollTop: node.scrollTop,
+      atBottom: !userScrolledAwayRef.current,
+      anchorUuid,
+      anchorOffsetTop,
+      mountFrom: meta.mountFromResolved,
+      listSignature: {
+        len,
+        firstKey: len > 0 ? historyMessageKey(msgs[0]) : '',
+        lastKey: len > 0 ? historyMessageKey(msgs[len - 1]) : '',
+      },
+      anchorMode: false,
+    });
+  }, [captureReadingAnchor]);
   const realignLockedAnchor = useCallback((node) => {
     const lock = memScrollAnchorLockRef.current;
     if (!lock || !node || !node.isConnected || !userScrolledAwayRef.current) return false;
@@ -8108,29 +8164,28 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (userScrolledAwayRef.current) captureReadingAnchor(containerRef.current);
     else readingAnchorRef.current = null;
     persistScrollState(containerRef.current);
-    // r364: 同步记录窗格专属纯内存滚位快照（仅在当前会话已完成恢复且非 anchorMode 时写盘，防止切会话过渡事件覆写旧位置）
-    const curSid = selectedSession?.sessionId;
-    if (curSid && paneId && !isAnchorMode && scrollRestoredRef.current === scrollOwnerKey) {
-      const anchorEl = readingAnchorRef.current?.el || null;
-      const anchorUuid = anchorEl?.getAttribute?.('data-turn-uuid') || anchorEl?.getAttribute?.('data-message-id') || null;
-      const anchorOffsetTop = Number.isFinite(readingAnchorRef.current?.viewOffset)
-        ? readingAnchorRef.current.viewOffset
-        : 0;
-      const len = finalizedMessages.length;
-      sessionHistoryCache.setScroll(paneId, curSid, {
-        scrollTop,
-        atBottom: !userScrolledAwayRef.current,
-        anchorUuid,
-        anchorOffsetTop,
-        mountFrom: mountFromResolved,
-        listSignature: {
-          len,
-          firstKey: len > 0 ? historyMessageKey(finalizedMessages[0]) : '',
-          lastKey: len > 0 ? historyMessageKey(finalizedMessages[len - 1]) : '',
-        },
-        anchorMode: false,
-      });
+    // r364: 同步记录纯内存滚位快照，并延迟 2 帧在 content-visibility: auto 解冻绘制后再复采精确锚点偏移
+    // （全流程仅在事件/rAF 副作用中写盘，严禁在 React render 体内执行 setScroll 副作用）
+    writeMemScrollSnapshot(containerRef.current);
+    if (memScrollSettleRef.current.captureRaf1) {
+      cancelAnimationFrame(memScrollSettleRef.current.captureRaf1);
+      memScrollSettleRef.current.captureRaf1 = 0;
     }
+    if (memScrollSettleRef.current.captureRaf2) {
+      cancelAnimationFrame(memScrollSettleRef.current.captureRaf2);
+      memScrollSettleRef.current.captureRaf2 = 0;
+    }
+    const captureOwner = scrollOwnerKey;
+    memScrollSettleRef.current.captureRaf1 = requestAnimationFrame(() => {
+      memScrollSettleRef.current.captureRaf1 = 0;
+      if (scrollRestoredRef.current !== captureOwner) return;
+      writeMemScrollSnapshot(containerRef.current, { refreshAnchor: true });
+      memScrollSettleRef.current.captureRaf2 = requestAnimationFrame(() => {
+        memScrollSettleRef.current.captureRaf2 = 0;
+        if (scrollRestoredRef.current !== captureOwner) return;
+        writeMemScrollSnapshot(containerRef.current, { refreshAnchor: true });
+      });
+    });
   };
   const handleScrollWheel = (event) => {
     cancelMemScrollSettle();
@@ -8142,49 +8197,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (event.clientX >= rect.right - 16) markScrollReading();
   };
 
-  // r364: 切会话离开前（render 阶段旧 DOM 尚未被 React 替换）补拍旧会话纯内存滚位；
-  // 切回时在 useLayoutEffect 中同步零闪烁还原（atBottom 优先 -> listSignature -> anchorUuid）。
-  const prevScrollSnapRef = useRef(null);
-  if (prevScrollSnapRef.current && prevScrollSnapRef.current.ownerKey !== scrollOwnerKey) {
-    const prev = prevScrollSnapRef.current;
-    prevScrollSnapRef.current = null;
-    const prevNode = containerRef.current;
-    if (
-      prev.sid
-      && prev.paneId
-      && !prev.isAnchorMode
-      && prev.finalizedMessages.length > 0
-      && prevNode
-      && prevNode.isConnected
-      && prevNode.clientHeight > 0
-      && scrollRestoredRef.current === prev.ownerKey
-    ) {
-      const len = prev.finalizedMessages.length;
-      // r364: 切离前始终基于当前已绘制完成的旧 DOM 现采锚点与视口偏移，
-      // 避免复用 handleScroll 同步阶段在 content-visibility: auto 尚未解冻前记下的陈旧 viewOffset。
-      if (userScrolledAwayRef.current) {
-        captureReadingAnchor(prevNode);
-      }
-      const anchorEl = readingAnchorRef.current?.el || null;
-      const anchorUuid = anchorEl?.getAttribute?.('data-turn-uuid') || anchorEl?.getAttribute?.('data-message-id') || null;
-      const anchorOffsetTop = Number.isFinite(readingAnchorRef.current?.viewOffset)
-        ? readingAnchorRef.current.viewOffset
-        : 0;
-      sessionHistoryCache.setScroll(prev.paneId, prev.sid, {
-        scrollTop: prevNode.scrollTop,
-        atBottom: !userScrolledAwayRef.current,
-        anchorUuid,
-        anchorOffsetTop,
-        mountFrom: prev.mountFromResolved,
-        listSignature: {
-          len,
-          firstKey: historyMessageKey(prev.finalizedMessages[0]),
-          lastKey: historyMessageKey(prev.finalizedMessages[len - 1]),
-        },
-        anchorMode: false,
-      });
-    }
-  }
+  // r364: 切回已缓存会话时在 useLayoutEffect 中同步零闪烁还原纯内存滚位（atBottom 优先 -> anchorUuid -> scrollTop）。
   useLayoutEffect(() => {
     const sid = selectedSession?.sessionId || null;
     const el = containerRef.current;
@@ -8308,6 +8321,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           settleFrames += 1;
           if (stableFrames < 3 && settleFrames < 16) {
             memScrollSettleRef.current.raf1 = requestAnimationFrame(stepSettle);
+          } else {
+            writeMemScrollSnapshot(node, { refreshAnchor: true });
           }
         };
         memScrollSettleRef.current.raf1 = requestAnimationFrame(stepSettle);
@@ -8323,16 +8338,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     ) {
       realignLockedAnchor(el);
     }
-
-    prevScrollSnapRef.current = {
-      ownerKey: scrollOwnerKey,
-      paneId,
-      sid,
-      isAnchorMode,
-      mountFromResolved,
-      finalizedMessages,
-    };
-  }, [scrollOwnerKey, scrollPersistKey, messagesOwned, isAnchorMode, finalizedMessages, mountFromResolved, mountWindowEnabled, paneId, selectedSession?.sessionId, writeProgrammaticScroll, captureReadingAnchor, relativeOffsetTop, cancelMemScrollSettle, realignLockedAnchor]);
+  }, [scrollOwnerKey, scrollPersistKey, messagesOwned, isAnchorMode, finalizedMessages, mountFromResolved, mountWindowEnabled, paneId, selectedSession?.sessionId, writeProgrammaticScroll, captureReadingAnchor, relativeOffsetTop, cancelMemScrollSettle, realignLockedAnchor, writeMemScrollSnapshot]);
 
   // Restore the saved scroll position when messages first load (or session changes).
   // Only runs once per "session messages loaded" — autoScroll/streaming effect
@@ -8396,14 +8402,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!userScrolledAwayRef.current) {
       const target = Math.max(0, node.scrollHeight - node.clientHeight);
       if (Math.abs(target - node.scrollTop) >= 1) writeProgrammaticScroll(node, target, 'follow');
+      writeMemScrollSnapshot(node);
     } else {
-      realignLockedAnchor(node);
+      const adjusted = realignLockedAnchor(node);
+      if (!adjusted && !memScrollAnchorLockRef.current) {
+        writeMemScrollSnapshot(node, { refreshAnchor: true });
+      }
     }
     setAutoScroll(!shouldShowReturnToBottom({
       reading: userScrolledAwayRef.current,
       distFromBottom: node.scrollHeight - node.scrollTop - node.clientHeight,
     }));
-  }, [writeProgrammaticScroll, realignLockedAnchor]);
+  }, [writeProgrammaticScroll, realignLockedAnchor, writeMemScrollSnapshot]);
 
   // #4 关右侧面板(监控/文件/…)后会话区空白、往上滑才找得回内容。
   // 关面板 = 本容器变宽 → 每条消息重新折行变矮 → 全文总高缩短。Blink/Gecko 有 scroll
@@ -12100,8 +12110,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           let peeked = [];
           peekedHasMore = false;
           try {
-            // r207:带 limit 只取最后一页 —— 核对只看最后一个回合与本回合的并入条目;超大会话每轮结束不再整份拉回。
-            const r = await fetch(`/api/sessions/${finalizeSid}/messages?projectHash=${encodeURIComponent(finalizePh)}&limit=${HISTORY_PAGE_SIZE}`);
+            // r207 / r364: 带 limit 只取最后一页且传 includeTurnIndex=0 跳过全回合索引载荷 —— 核对只看最后一个回合与本回合的并入条目。
+            const r = await fetch(`/api/sessions/${finalizeSid}/messages?projectHash=${encodeURIComponent(finalizePh)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=0`, { cache: 'no-store' });
             // 该端点直接返回数组(res.json(messages)),不是 {messages:[]}。原来取 .messages
             // 永远是 undefined→peeked 恒为 []→roundLanded 恒 false→每轮空跑满 12 次(~2.4s)
             // 才回退,尾部落盘检测形同虚设。兼容两种形态。
@@ -13283,7 +13293,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // r182 / r188:锚点及之后被压成摘要 → 只删停止时刻不早于锚点的留存副本并记墓碑(同 truncateUi)。
           for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) dropRetainedSince(k, rbCutTs);
         }
-        try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
+        try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true, forceReload: true }); } catch {}
         setProviderSwitchNotice({ text: direction === 'before' ? '已把此前对话压缩为摘要,上下文占用已降低。' : '已回退并把后续对话保留为摘要。' });
       } catch (e) {
         setProviderSwitchNotice({ text: '压缩失败:' + e.message });
@@ -13554,7 +13564,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) { dropUserStash(k); dropStashedLocalNotices(k); }
       const where = placeBackForOwner();
       setProviderSwitchNotice({ text: rollbackFollowupFailedText({ where, fileNote: rbFileNote }) });
-      try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
+      try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true, forceReload: true }); } catch {}
       return;
     }
 
@@ -13579,7 +13589,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     //    the now-stale sessionId 404s and blanks the (correctly draft) pane —
     //    that 404→empty is exactly the "回滚后所有消息消失" the user hit.
     if (!sessionWasReset && sel?.sessionId && projectHash) {
-      try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
+      try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true, forceReload: true }); } catch {}
     }
     // r146c:拉历史期间切走 —— 不重发,本来要重发的内容同样留给本会话(原来直接 return,改后的文字就丢了)。
     if (rbEndNote && !stillHere()) diskNotes.push(rbEndNote);
@@ -13786,7 +13796,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const s = getLocalSession();
       if (s?.sessionId && s?.projectHash) {
         useStore.getState().invalidateSessionHistoryCache?.(s.sessionId, s.projectHash);
-        fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true });
+        fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true, forceReload: true });
       }
       // 接口 3.1.4:成功句后接文件这一步的结果句(已还原 / 未改动;有跳过的文件时带跳过句)。
       // r246(R245-1):回到的是第一个检查点(会话转成了新草稿)→ 同一个结果框把开头句换成写明已新建会话、原会话保留的那句,
@@ -13992,7 +14002,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
-        try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
+        try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true, forceReload: true }); } catch {}
 
         // Bug8:同 handleRollback —— forceSend 绕门 + 发前轮询等停止落地。
         // r99-②:传了 continuePrompt 就【不注入重试哨兵】—— `tool="X"` 那句是明确的
@@ -14012,7 +14022,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         confirmDialog(opts.contentRisk ? '回退失败：' + err.message : '工具局部重做失败：' + err.message);
         setRetryActiveUuid(null);  // 关指示器,避免失败后一直转
         // 乐观截断已改了显示;失败则刷新回真实状态,避免停在半截视图。
-        try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
+        try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true, forceReload: true }); } catch {}
       } finally {
         if (!rtHandedOff && rollbackBusyRef.current === rtBusy) rollbackBusyRef.current = null;
       }
@@ -19865,17 +19875,22 @@ export default function App() {
       if (document.visibilityState === 'hidden' || document.hidden) return;
       reconcileAuthStatus({ isBoot: false });
     };
+    const onForceReconcile = () => {
+      reconcileAuthStatus({ isBoot: false });
+    };
 
     reconcileAuthStatus({ isBoot: true });
     window.addEventListener('focus', onForegroundReconcile);
     window.addEventListener('pageshow', onForegroundReconcile);
     window.addEventListener('online', onForegroundReconcile);
+    window.addEventListener('cgui:reconcile-auth', onForceReconcile);
     document.addEventListener('visibilitychange', onForegroundReconcile);
     return () => {
       alive = false;
       window.removeEventListener('focus', onForegroundReconcile);
       window.removeEventListener('pageshow', onForegroundReconcile);
       window.removeEventListener('online', onForegroundReconcile);
+      window.removeEventListener('cgui:reconcile-auth', onForceReconcile);
       document.removeEventListener('visibilitychange', onForegroundReconcile);
     };
   }, []);
