@@ -113,7 +113,8 @@ await t('5a 留在本会话的黄字:第一句 → 原因 → 放回输入框 �
 await t('5b 中途切走留给原会话的提示:第一句之后接原因(只在裁剪失败时)', () => {
   assert.ok(RB.includes("'回退过程中切换了会话：会话记录裁剪失败（磁盘历史未改动），原定的重发没有发出。',\n        trimOk ? '' : trimReason,"));
   // r228:notes 在文件已还原而对话提交失败时多一句「工作区文件已还原…」,trimOk / trimReason 的写法不变。
-  assert.ok(RB.includes("trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });"));
+  // r361a R5:await cleanupRolledBackTailQueue 期间切窗需将 sessionWasReset 并入 wiped，与其余出口保持一致。
+  assert.ok(RB.includes("trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway || sessionWasReset });"));
 });
 await t('5c 记下失败结果:接口回的失败与请求抛的异常两条路都记', () => {
   assert.ok(RB.includes('if (!tr.ok) { trimFailed = true; trimFailure = tr; }'));
