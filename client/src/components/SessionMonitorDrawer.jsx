@@ -155,21 +155,31 @@ function BgCommandRow({ task, now, narrow = false }) {
     >
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[length:var(--fs-meta)] leading-[1.2] font-mono min-w-0">
+          <button
+            type="button"
+            aria-expanded={logOpen}
+            onClick={() => setLogOpen((v) => !v)}
+            className="w-full flex items-center gap-1.5 text-left text-[length:var(--fs-meta)] leading-[1.2] font-mono min-w-0 rounded px-1 py-0.5 -mx-1 hover:bg-canvas/70 transition-colors cursor-pointer"
+            title={task.command || task.description || '点击展开/收起任务详情与日志'}
+          >
+            <ChevronRight size={14} className={`text-ink-faint shrink-0 transition-transform ${logOpen ? 'rotate-90' : ''}`} />
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
             <span data-testid="monitor-bgtask-status" className={`shrink-0 font-medium ${statusToneCls}`}>{statusText}</span>
-            <span className="truncate text-ink-soft min-w-0 flex-1" title={task.command || task.description}>
+            <span className="truncate text-ink-soft min-w-0 flex-1">
               {task.description || task.command || '后台命令'}
             </span>
             <span data-testid="monitor-bgtask-elapsed" className="text-ink-faint shrink-0 tabular-nums">{formatElapsed(elapsed)}</span>
-          </div>
+          </button>
           {stopNote && <div data-testid="monitor-bgtask-note" className="text-[length:var(--fs-meta)] leading-[1.2] text-amber-700 mt-0.5 font-body">{stopNote}</div>}
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {task.outputPath && (
             <button
               type="button"
-              onClick={() => setLogOpen((v) => !v)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setLogOpen((v) => !v);
+              }}
               className="h-6 px-2 rounded border border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors flex items-center gap-1"
               title="展开/收起命令输出日志"
             >
@@ -181,7 +191,10 @@ function BgCommandRow({ task, now, narrow = false }) {
             <button
               type="button"
               data-testid="monitor-bgtask-kill-btn"
-              onClick={handleKill}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleKill();
+              }}
               disabled={stopping}
               className="h-6 px-2 rounded border border-red-300 bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors flex items-center gap-1"
               title="终止此后台命令进程"
@@ -193,12 +206,39 @@ function BgCommandRow({ task, now, narrow = false }) {
         </div>
       </div>
       {logOpen && (
-        <pre
-          ref={preRef}
-          className="max-h-36 overflow-auto rounded border border-canvas-deep bg-canvas px-2 py-1.5 text-[length:var(--fs-meta)] font-mono text-ink-soft whitespace-pre-wrap break-all leading-relaxed"
+        <div
+          data-testid="monitor-bgtask-detail"
+          className="rounded border border-canvas-deep bg-canvas px-2 py-1.5 space-y-1.5 min-w-0"
         >
-          {logText || '（暂无输出或等待写入…）'}
-        </pre>
+          <div className="space-y-0.5 text-[length:var(--fs-meta)] leading-[1.35] font-body text-ink-muted min-w-0">
+            {task.command && (
+              <div className="font-mono text-[length:var(--fs-meta)] leading-[1.35] text-ink break-all">
+                {task.command}
+              </div>
+            )}
+            {task.description && task.description !== task.command && (
+              <div className="text-[length:var(--fs-meta)] leading-[1.35] text-ink-soft break-words">
+                {task.description}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[length:var(--fs-meta)] leading-[1.35] text-ink-faint">
+              <span>状态：{statusText}</span>
+              <span>耗时：{formatElapsed(elapsed)}</span>
+            </div>
+          </div>
+          {task.outputPath ? (
+            <pre
+              ref={preRef}
+              className="max-h-36 overflow-auto rounded border border-canvas-deep/70 bg-canvas-warm px-2 py-1.5 text-[length:var(--fs-meta)] font-mono text-ink-soft whitespace-pre-wrap break-all leading-relaxed"
+            >
+              {logText || '（暂无输出或等待写入…）'}
+            </pre>
+          ) : (
+            <div className="text-[length:var(--fs-meta)] leading-[1.35] font-body text-ink-faint">
+              暂无独立日志文件
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

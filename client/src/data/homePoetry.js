@@ -406,3 +406,33 @@ export function detectLocalSeasonAndTod(date = new Date()) {
   const tod = h >= 5 && h < 12 ? 'morning' : h >= 12 && h < 18 ? 'noon' : 'evening';
   return { season, tod };
 }
+
+export function formatLocalDateKey(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+// 按用户本地自然日（YYYY-MM-DD）确定性选出当日固定诗句：
+// 基于 UTC 日序线性步进 + 列表稳定偏移，保证同一自然日恒返回同一句，
+// 且任意连续自然日按步长 1 轮转（零哈希碰撞，连续 4 天严格覆盖 min(4, n) 句）。
+export function pickDailyPoetry(list, dateKey = formatLocalDateKey()) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || ''));
+  let dayOrdinal = 0;
+  if (m) {
+    dayOrdinal = Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86_400_000);
+  } else {
+    const now = new Date();
+    dayOrdinal = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86_400_000);
+  }
+  const seedStr = String(list[0]?.text || '');
+  let seed = 0;
+  for (let i = 0; i < seedStr.length; i += 1) {
+    seed = ((seed * 31) + seedStr.charCodeAt(i)) % 1_000_003;
+  }
+  const n = list.length;
+  const idx = (((dayOrdinal + seed) % n) + n) % n;
+  return list[idx] || list[0];
+}

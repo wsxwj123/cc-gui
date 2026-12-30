@@ -71,7 +71,19 @@ body[data-cgui-grand-line] [data-cgui="sidebar"] {
   --color-canvas-warm: rgba(232, 175, 60, 0.14);
   --color-canvas-deep: rgba(232, 175, 60, 0.24);
   --cgui-surface-elevated: rgba(60, 40, 28, 0.88);
+  --cgui-sidebar-base-solid: #2e1e15;
+  --cgui-sidebar-hover: rgba(232, 175, 60, 0.14);
+  --cgui-sidebar-hover-solid: #48311b;
+  --cgui-sidebar-active: #55391e;
+  --cgui-sidebar-active-solid: #55391e;
   border-right: 1px solid rgba(200, 141, 34, 0.35);
+}
+:root[data-theme="dark"] body[data-cgui-grand-line] [data-cgui="sidebar"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] [data-cgui="sidebar"] {
+  --cgui-sidebar-base-solid: #1a1412;
+  --cgui-sidebar-hover-solid: #372a18;
+  --cgui-sidebar-active: #47361c;
+  --cgui-sidebar-active-solid: #47361c;
 }
 body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="sidebar-search"] {
   background: rgba(18, 11, 8, 0.55);
@@ -101,12 +113,17 @@ body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"],
 body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="settings-btn"] {
   color: #e6d2ae;
 }
-body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"]:hover {
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"]:hover,
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"]:not(.active):focus-within {
   background: rgba(232, 175, 60, 0.14);
 }
 body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"].active {
-  background: rgba(232, 175, 60, 0.22);
+  background: var(--cgui-sidebar-active-solid);
   color: #fff7e6;
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] .sidebar-item [data-cgui="session-actions"] {
+  background-color: var(--cgui-session-act-bg);
+  background-image: none;
 }
 
 /* 消息与悬赏令双线输入框 */

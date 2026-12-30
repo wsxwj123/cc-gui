@@ -38,12 +38,24 @@ body[data-cgui-ghibli-sky] [data-cgui="topbar-mobile"] {
 }
 body[data-cgui-ghibli-sky] [data-cgui="sidebar"] {
   background: #ebf4fa !important;
+  --cgui-sidebar-base-solid: #ebf4fa;
+  --cgui-sidebar-hover-solid: #dee7ec;
+  --cgui-sidebar-active: #d6dee4;
+  --cgui-sidebar-active-solid: #d6dee4;
   border-right: 1.5px solid var(--gh-outline);
 }
 :root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="sidebar"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="sidebar"] {
   background: #1c253b !important;
+  --cgui-sidebar-base-solid: #1c253b;
+  --cgui-sidebar-hover-solid: #2d354a;
+  --cgui-sidebar-active: #353e55;
+  --cgui-sidebar-active-solid: #353e55;
   border-right: 1.5px solid #0e1422;
+}
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] .sidebar-item [data-cgui="session-actions"] {
+  background-color: var(--cgui-session-act-bg);
+  background-image: none;
 }
 
 /* 绘本 Q 弹卡片按钮（仅作用于快捷面板瓷砖，不误伤「更多」轻按钮） */

@@ -87,15 +87,18 @@ function ChangeItem({
   onAddAnnotation,
   onDeleteAnnotation,
   forceExpandNonce = 0,
+  forceExpandScroll = true,
 }) {
   const [expanded, setExpanded] = useState(false);
   const itemRef = useRef(null);
   useEffect(() => {
     if (forceExpandNonce > 0) {
       setExpanded(true);
-      try { itemRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch {}
+      if (forceExpandScroll) {
+        try { itemRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch {}
+      }
     }
-  }, [forceExpandNonce]);
+  }, [forceExpandNonce, forceExpandScroll]);
   const [busy, setBusy] = useState(null);
   const [reverted, setReverted] = useState(false);
   // AZ13:回滚成功原本只把 hover-only 图标变勾,鼠标移开就看不见 → 用户感知不到成功。
@@ -581,31 +584,54 @@ export function FileChangesPanel({ sessionId, projectHash }) {
 
   useEffect(() => { fetchChanges(); }, [sessionId, projectHash]);
 
-  // r349 M6: 监听回复末尾审查条 cgui:changes-focus，精准定位并展开对应文件 Diff（无逐行 Diff 时给出优雅降级提示）
+  // r349 M6 / r355: 监听回复末尾审查条 cgui:changes-focus，按绝对路径 → 相对路径 → 文件名三级精确降级展开同文件全部修改（仅界面最顶一条触发滚动）
   const applyPendingFocus = useCallback((target, list) => {
     if (!target || !Array.isArray(list)) return;
     if (target.sessionId && sessionId && target.sessionId !== sessionId) return;
-    const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '').toLowerCase();
     const targetFp = norm(target.filePath);
     const targetRel = norm(target.relPath);
     const targetName = String(target.fileName || '').trim().toLowerCase();
-    const hit = list.find((c) => {
-      if (!c || c.type === 'bash' || !c.file) return false;
-      const cf = norm(c.file);
-      if (targetFp && cf === targetFp) return true;
-      if (targetRel && (cf === targetRel || cf.endsWith(`/${targetRel}`))) return true;
-      if (targetName && (cf === targetName || cf.endsWith(`/${targetName}`))) return true;
-      return false;
-    });
+    const hasDirHint = targetFp.includes('/') || targetRel.includes('/');
+    const fileItems = list.filter((c) => c && c.type !== 'bash' && c.file);
+    let hits = [];
+    if (targetFp) {
+      hits = fileItems.filter((c) => norm(c.file) === targetFp);
+    }
+    if (hits.length === 0 && targetRel) {
+      hits = fileItems.filter((c) => {
+        const cf = norm(c.file);
+        if (targetRel.includes('/')) return cf === targetRel || cf.endsWith(`/${targetRel}`);
+        if (targetFp.includes('/')) return cf === targetRel;
+        return cf === targetRel || cf.endsWith(`/${targetRel}`);
+      });
+    }
+    if (hits.length === 0 && targetName && !hasDirHint) {
+      hits = fileItems.filter((c) => {
+        const cf = norm(c.file);
+        return cf === targetName || cf.endsWith(`/${targetName}`);
+      });
+    }
     pendingFocusRef.current = null;
     if (typeof window !== 'undefined') delete window.__cguiPendingChangesFocus;
-    if (!hit) {
+    if (hits.length === 0) {
       setFocusNotice(`未能匹配到「${target.fileName || target.relPath || target.filePath || '目标文件'}」的逐行 Diff（可能已被删除或无可比对快照）`);
       return;
     }
-    const key = reviewKey(hit);
-    setFocusExpandMap((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
-    setFocusNotice(hit.diff ? '' : `「${target.fileName || hit.file}」暂无逐行 Diff，已展开变更摘要`);
+    const topHit = groupByTurn(hits)[0]?.items?.[0] || hits[0];
+    const topScrollKey = reviewKey(topHit);
+    setFocusExpandMap((prev) => {
+      const next = { ...prev };
+      for (const h of hits) {
+        const key = reviewKey(h);
+        const prevEntry = prev[key];
+        const prevSeq = typeof prevEntry === 'number' ? prevEntry : (prevEntry?.seq || 0);
+        next[key] = { seq: prevSeq + 1, scroll: key === topScrollKey };
+      }
+      return next;
+    });
+    const anyDiff = hits.some((h) => Boolean(h.diff));
+    setFocusNotice(anyDiff ? '' : `「${target.fileName || hits[0].file}」暂无逐行 Diff，已展开变更摘要`);
   }, [sessionId]);
 
   useEffect(() => {
@@ -793,7 +819,8 @@ export function FileChangesPanel({ sessionId, projectHash }) {
                 annotations={annotationsByChange.get(cKey) || EMPTY_ANNOTATIONS}
                 onAddAnnotation={(note) => addAnnotation(cKey, change.file, note)}
                 onDeleteAnnotation={deleteAnnotation}
-                forceExpandNonce={focusExpandMap[cKey] || 0}
+                forceExpandNonce={typeof focusExpandMap[cKey] === 'number' ? focusExpandMap[cKey] : (focusExpandMap[cKey]?.seq || 0)}
+                forceExpandScroll={typeof focusExpandMap[cKey] === 'number' ? true : (focusExpandMap[cKey]?.scroll !== false)}
               />
             );
           })}

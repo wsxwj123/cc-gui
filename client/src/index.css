@@ -345,10 +345,13 @@
   --cgui-surface-elevated: #FFFFFF;
   --cgui-surface-opaque-base: #FFFFFF;
   --cgui-surface-opaque: var(--cgui-surface-elevated, #FFFFFF);
-  --cgui-upward-drawer-shadow: 0 -10px 30px rgba(0, 0, 0, 0.10);
+  --cgui-upward-drawer-shadow: 0 -4px 14px -2px rgba(0, 0, 0, 0.10), 0 1px 4px rgba(0, 0, 0, 0.06);
   --cgui-user-bubble-bg: #F3F3F5;
+  --cgui-sidebar-base-solid: var(--color-canvas-warm);
   --cgui-sidebar-hover: rgba(0, 0, 0, 0.055);
+  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 5.5%, var(--cgui-sidebar-base-solid));
   --cgui-sidebar-active: #E4E4E8;
+  --cgui-sidebar-active-solid: var(--cgui-sidebar-active);
   --cgui-card-border: rgba(24, 24, 27, 0.085);
   --cgui-card-shadow: 0 6px 24px rgba(0, 0, 0, 0.048), 0 1px 3px rgba(0, 0, 0, 0.028);
   --cgui-glass-pop-bg: rgba(255, 255, 255, 0.80);
@@ -420,10 +423,13 @@
   --cgui-surface-elevated: #232328;
   --cgui-surface-opaque-base: #232328;
   --cgui-surface-opaque: var(--cgui-surface-elevated, #232328);
-  --cgui-upward-drawer-shadow: 0 -10px 30px rgba(0, 0, 0, 0.35);
+  --cgui-upward-drawer-shadow: 0 -4px 16px -2px rgba(0, 0, 0, 0.34), 0 1px 4px rgba(0, 0, 0, 0.22);
   --cgui-user-bubble-bg: #2B2B32;
+  --cgui-sidebar-base-solid: var(--color-canvas-warm);
   --cgui-sidebar-hover: rgba(255, 255, 255, 0.075);
+  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 7.5%, var(--cgui-sidebar-base-solid));
   --cgui-sidebar-active: #2C2C32;
+  --cgui-sidebar-active-solid: var(--cgui-sidebar-active);
   --cgui-card-border: rgba(255, 255, 255, 0.095);
   --cgui-card-shadow: 0 8px 28px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
   --cgui-glass-pop-bg: rgba(35, 35, 40, 0.78);
@@ -495,8 +501,11 @@
   --cgui-rail-bg: var(--color-canvas-warm);
   --cgui-surface-elevated: var(--color-canvas);
   --cgui-user-bubble-bg: color-mix(in srgb, var(--color-ink) 5%, var(--color-canvas));
+  --cgui-sidebar-base-solid: var(--color-canvas-warm);
   --cgui-sidebar-hover: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
+  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 5.5%, var(--cgui-sidebar-base-solid));
   --cgui-sidebar-active: color-mix(in srgb, var(--color-ink) 9%, var(--cgui-rail-bg));
+  --cgui-sidebar-active-solid: var(--cgui-sidebar-active);
   --cgui-card-border: color-mix(in srgb, var(--color-ink) 9%, transparent);
   --cgui-glass-pop-bg: color-mix(in srgb, var(--cgui-surface-elevated) 84%, transparent);
 }
@@ -545,6 +554,11 @@
   --backdrop-soft: blur(4px);
   --glass-underlay: transparent;
   --glass-border-w: 0.5px;
+}
+/* r355: 浅色玻璃侧栏操作组精确对齐纯白底与 5.5% 悬停合成色（零色差且 alpha = 1） */
+:root[data-cgui-theme="glass-classic"] {
+  --cgui-sidebar-base-solid: #FFFFFF;
+  --cgui-sidebar-hover-solid: #F1F1F1;
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -2581,6 +2595,38 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   display: none;
 }
 @media (min-width: 768px) {
+  /* r355: 侧栏会话行悬停/焦点操作组 100% 不透明实底 + 左侧渐隐过渡遮罩，与 .cgui-cds-soft 行本体实底严格对齐 */
+  .sidebar-item.cgui-cds-soft:not(.active):focus-within {
+    background-color: var(--cgui-sidebar-hover);
+    color: var(--color-ink);
+  }
+  .sidebar-item [data-cgui="session-actions"] {
+    --cgui-session-act-bg: var(--cgui-sidebar-base-solid);
+    background-color: var(--cgui-session-act-bg);
+    border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  }
+  .sidebar-item:not(.active):hover [data-cgui="session-actions"],
+  .sidebar-item:not(.active):focus-within [data-cgui="session-actions"] {
+    --cgui-session-act-bg: var(--cgui-sidebar-hover-solid);
+  }
+  .sidebar-item.active [data-cgui="session-actions"] {
+    --cgui-session-act-bg: var(--cgui-sidebar-active-solid);
+  }
+  /* 第三方自定义皮肤兜底：若皮肤将 --color-canvas-warm 覆写为半透明 rgba，双层不透明底保底绝不击穿 alpha >= 0.99 */
+  :root[data-cgui-skin] .sidebar-item [data-cgui="session-actions"] {
+    background-color: var(--color-canvas, #1a1a1d);
+    background-image: linear-gradient(var(--cgui-session-act-bg), var(--cgui-session-act-bg));
+  }
+  .sidebar-item [data-cgui="session-actions"]::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 100%;
+    width: 24px;
+    pointer-events: none;
+    background: linear-gradient(to right, transparent, var(--cgui-session-act-bg));
+  }
   :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
   :root[data-cgui-theme^="glass-classic"] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
   :root[data-cgui-skin] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
@@ -2731,10 +2777,9 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .cgui-thinking-clamp {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 12;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -4229,6 +4274,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .tc-wd-add { background: var(--cg-add-2); color: inherit; border-radius: 3px; }
 .tc-wd-del { background: var(--cg-del-2); color: inherit; border-radius: 3px; }
 .tc-dl-annotatable { cursor: pointer; transition: background-color .1s; }
+.tc-dl.tc-dl-annotatable { grid-template-columns: auto 18px 1fr; }
 .tc-dl-annotatable:hover { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--color-accent) 60%, transparent); }
 .tc-dl[data-diff-annotated="1"] { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--color-accent) 55%, transparent); }
 .tc-dl[data-diff-selected="1"] {
@@ -4599,27 +4645,53 @@ html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
 }
 .cgui-upward-drawer-stack {
   position: absolute;
-  left: 0;
-  right: 0;
+  left: -16px;
+  right: -16px;
   bottom: 100%;
-  margin-bottom: 6px;
+  margin-bottom: 0;
+  padding: 0;
   z-index: 60;
+  pointer-events: none;
+}
+/* 非空态内层滚动层负责 overflow-y: auto 与 pointer-events: auto（保证溢出滚条可鼠标拖拽），
+   四周透明 padding 承接卡片柔和投影不裁角；空态经 :empty 归零 padding 与 pointer-events 不拦截背景点击。 */
+.cgui-upward-drawer-scroll {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding: 16px 16px 6px 16px;
   max-height: min(
     calc(var(--app-h, 100%) * 0.55),
     max(120px, calc(var(--cgui-scroll-area-h, 360px) - 16px))
   );
   overflow-y: auto;
   overscroll-behavior: contain;
+  pointer-events: auto;
 }
-/* r352 M7: 输入框上方全部向上面板双层纯实色垫底（物理隔绝任何透明皮肤透字，彻底禁 backdrop-filter）+ 顶部浮层投影防黏连 */
-.cgui-upward-drawer-stack > * {
+.cgui-upward-drawer-scroll:empty {
+  padding: 0;
+  pointer-events: none;
+}
+@media (max-width: 767px) {
+  .cgui-upward-drawer-stack {
+    left: -10px;
+    right: -10px;
+  }
+  .cgui-upward-drawer-scroll {
+    padding: 12px 10px 6px 10px;
+  }
+  .cgui-upward-drawer-scroll:empty {
+    padding: 0;
+  }
+}
+/* r352 M7 / r355: 输入框上方全部向上面板双层纯实色垫底（物理隔绝任何透明皮肤透字，彻底禁 backdrop-filter）+ 缓冲区内轻投影不裁角 */
+.cgui-upward-drawer-scroll > * {
+  flex-shrink: 0;
+  pointer-events: auto;
   isolation: isolate;
   background-color: var(--cgui-surface-opaque-base);
   background-image: linear-gradient(var(--cgui-surface-opaque), var(--cgui-surface-opaque));
-  box-shadow: var(--cgui-upward-drawer-shadow, 0 -10px 30px rgba(0, 0, 0, 0.10));
+  box-shadow: var(--cgui-upward-drawer-shadow, 0 -4px 14px -2px rgba(0, 0, 0, 0.10), 0 1px 4px rgba(0, 0, 0, 0.06));
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
   opacity: 1 !important;

@@ -55,6 +55,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   // 停止键也会停到源会话。归属不符时按"数据不可用"处理(走下面的 !agent 早退)。
   const agent = resolveOwnedAgent(useStore((s) => s.activeAgents[agentId]), parentSessionId);
   const showChatAvatar = useStore((s) => s.showChatAvatar);
+  const isDedicatedSplit = useStore((s) => Boolean((s.paneCount || 1) > 1 && paneId && s.subagentSplitPaneIds?.[paneId]));
   // hooks 必须在下面的早退 return 之前(rules-of-hooks)。
   const scrollRef = useRef(null);
   const followBottomRef = useRef(true);
@@ -373,8 +374,8 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
         type="button"
         data-testid="subagent-close-btn"
         onClick={onBack}
-        title="返回母会话"
-        aria-label="返回母会话"
+        title={isDedicatedSplit ? '关闭子代理分屏' : '返回母会话'}
+        aria-label={isDedicatedSplit ? '关闭子代理分屏' : '返回母会话'}
         className="ml-auto w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
       >
         <X size={14} />

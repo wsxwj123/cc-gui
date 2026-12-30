@@ -1004,9 +1004,11 @@ export function UnifiedSidebar() {
     const st = useStore.getState();
     if (splitMode) {
       st.setActiveTabSession(session);
+      st.setViewingAgent(activeTabIndex, null);
       st.fetchMessages(session.sessionId, session.projectHash, { tab: activeTabIndex });
     } else {
       st.setSelectedSession(session);
+      st.setViewingAgent(0, null);
       st.fetchMessages(session.sessionId, session.projectHash);
     }
   };
@@ -1134,7 +1136,7 @@ export function UnifiedSidebar() {
         st.setPaneSession(idx, fork);
         st.fetchMessages(fork.sessionId, fork.projectHash, { tab: idx });
       } else {
-        st.setPaneCount(2);
+        st.setPaneCount(2, { equalWeights: true });
         st.setPaneSession(1, fork);
         st.setActiveTabIndex(1);
         st.fetchMessages(fork.sessionId, fork.projectHash, { tab: 1 });
@@ -1427,7 +1429,13 @@ export function UnifiedSidebar() {
     const st = useStore.getState();
     const paneCount = Math.max(1, Math.min(6, st.paneCount || 1));
     const panes = st.paneSessions || [];
-    const existingIdx = panes.slice(0, paneCount).findIndex((p) => p?.sessionId === sid);
+    const existingIdx = panes.slice(0, paneCount).findIndex((p, idx) => {
+      if (p?.sessionId !== sid) return false;
+      if (st.viewingAgentByTab?.[idx]) return false;
+      const pid = st.paneIds?.[idx];
+      if (pid && st.subagentSplitPaneIds?.[pid]) return false;
+      return true;
+    });
     if (existingIdx >= 0) {
       if (project?.hash) selectProjectIfNeeded(project);
       st.setActiveTabIndex(existingIdx);
@@ -1447,12 +1455,13 @@ export function UnifiedSidebar() {
     } else if (paneCount < 6) {
       targetIdx = paneCount;
       expandedPane = true;
-      st.setPaneCount(paneCount + 1);
+      st.setPaneCount(paneCount + 1, { equalWeights: true });
     } else {
       targetIdx = Math.max(0, Math.min(paneCount - 1, st.activeTabIndex ?? (paneCount - 1)));
     }
     if (project?.hash) selectProjectIfNeeded(project);
     st.setPaneSession(targetIdx, fullSess);
+    st.setViewingAgent(targetIdx, null);
     st.setActiveTabIndex(targetIdx);
     if (fullSess.projectHash) {
       st.fetchMessages(fullSess.sessionId, fullSess.projectHash, { tab: targetIdx });

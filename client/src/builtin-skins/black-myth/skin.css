@@ -55,12 +55,24 @@ body[data-cgui-black-myth] [data-cgui="topbar"] button:hover {
 /* 侧栏与快捷瓷砖鎏金细框 */
 body[data-cgui-black-myth] [data-cgui="sidebar"] {
   background: #ece5d6 !important;
+  --cgui-sidebar-base-solid: #ece5d6;
+  --cgui-sidebar-hover-solid: #dfd8ca;
+  --cgui-sidebar-active: #d7d0c3;
+  --cgui-sidebar-active-solid: #d7d0c3;
   border-right: 1px solid rgba(181, 138, 52, 0.30);
 }
 :root[data-theme="dark"] body[data-cgui-black-myth] [data-cgui="sidebar"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-black-myth] [data-cgui="sidebar"] {
   background: #161310 !important;
+  --cgui-sidebar-base-solid: #161310;
+  --cgui-sidebar-hover-solid: #272522;
+  --cgui-sidebar-active: #302c27;
+  --cgui-sidebar-active-solid: #302c27;
   border-right: 1px solid #2d251b;
+}
+body[data-cgui-black-myth] [data-cgui="sidebar"] .sidebar-item [data-cgui="session-actions"] {
+  background-color: var(--cgui-session-act-bg);
+  background-image: none;
 }
 body[data-cgui-black-myth] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed] {
   background: #fbf8f1;
