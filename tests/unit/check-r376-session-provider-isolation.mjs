@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// r376-session-provider-isolation 全面白盒单测（覆盖封板设计方案 §7.2 全部 10 项必测维度）。
+// r376-session-provider-isolation 全面白盒单测（覆盖封板设计方案 §7.2 全部 10 项必测维度 + 安全/双终审加固 7 项，共 17 项）。
 // 严格隔离临时目录与 127.0.0.1:0 随机端口，绝不触碰宿主 ~/.claude-gui/、~/.claude/settings.json 与受保护端口。
 // Run: node tests/unit/check-r376-session-provider-isolation.mjs
 import assert from 'node:assert/strict';
@@ -88,7 +88,7 @@ function rawHttpRequest({ port, method = 'POST', rawPath, rawHeaders = [], body 
   });
 }
 
-console.log('r376-session-provider-isolation 白盒单测（§7.2 全部 10 项维度）');
+console.log('r376-session-provider-isolation 白盒单测（§7.2 10 项 + 安全/R1 加固 7 项，共 17 项）');
 
 try {
   // ── 维度 1：零全局污染 & 29 键单源受控覆写层 ──────────────────────────────────
@@ -725,6 +725,409 @@ try {
       await sessionProviders.removeTmpSettingsFileWithRetry(tmpFile);
     }
     assert.equal(fs.existsSync(tmpFile), false, '清理后私有临时设置文件须立即删除');
+  });
+
+  // ── 维度 12（M1）：权限切档与挂起卡重裁按会话独立绑定派生 isOfficial ──
+  await check('12. [M1] 权限切档按会话独立绑定派生 isOfficial（第三方 auto 拒 409、官方槽放行 200、损坏/失效返 409）', async () => {
+    const chatMod = await import('../../server/routes/chat.js');
+    const claudeDir = path.join(TEST_HOME, '.claude');
+    const guiDir = path.join(TEST_HOME, '.claude-gui');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(guiDir, { recursive: true });
+    // 全局设为官方、且关闭第三方 auto 总开关
+    fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({ env: {} }), 'utf8');
+    fs.writeFileSync(path.join(guiDir, 'prefs.json'), JSON.stringify({ thirdPartyAuto: false }), 'utf8');
+    fs.writeFileSync(path.join(guiDir, 'custom-providers.json'), JSON.stringify([{
+      id: 'm1-tp-1',
+      name: 'M1 TP',
+      type: 'anthropic',
+      baseURL: 'http://127.0.0.1:19991',
+      apiKey: 'sk-m1-tp-secret',
+      models: ['m1-model'],
+      defaultModel: 'm1-model',
+    }], null, 2), 'utf8');
+
+    sessionProviders.resetSessionProvidersMemoryStateForTest();
+    const sidTp = 'sid-m1-thirdparty';
+    await sessionProviders.setSessionProviderBinding(sidTp, { providerId: 'm1-tp-1' });
+
+    const rTp = await chatMod.resolveSessionIsOfficialForPermissionMode(sidTp, new Map());
+    assert.equal(rTp.ok, true);
+    assert.equal(rTp.isOfficial, false, '全局官方下独立绑定第三方会话的 isOfficial 必须为 false');
+
+    // respondPermissionModeSwitch 切 auto 须因单会话为第三方而返 409 THIRD_PARTY_AUTO_DISABLED
+    let status1 = 200;
+    let body1 = null;
+    const mockRes1 = {
+      status(code) { status1 = code; return this; },
+      json(payload) { body1 = payload; return this; },
+    };
+    await chatMod.respondPermissionModeSwitch(mockRes1, sidTp, 'auto', sidTp.toLowerCase(), new Map(), { sessionIsOfficial: rTp.isOfficial });
+    assert.equal(status1, 409);
+    assert.equal(body1?.code, 'THIRD_PARTY_AUTO_DISABLED');
+
+    // 反例：全局改为第三方，但会话存活官方槽位（providerMode:'session', thirdPartyProvider:false）→ 必须识别为官方并放行 auto
+    fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:19992' } }), 'utf8');
+    const sidOff = 'sid-m1-official-slot';
+    const fakeProcs = new Map([[
+      'proc-m1-off',
+      {
+        runId: 'proc-m1-off',
+        sessionId: sidOff,
+        providerMode: 'session',
+        thirdPartyProvider: false,
+        pumpEnded: false,
+        exitCode: null,
+        closing: false,
+        idle: true,
+        guiMode: 'default',
+        query: { setPermissionMode: async () => ({ mode: 'auto' }) },
+      },
+    ]]);
+    const rOff = await chatMod.resolveSessionIsOfficialForPermissionMode(sidOff, fakeProcs);
+    assert.equal(rOff.ok, true);
+    assert.equal(rOff.isOfficial, true, '全局第三方下存活官方独立绑定槽位必须判定为 isOfficial=true');
+    let status2 = 200;
+    let body2 = null;
+    const mockRes2 = {
+      status(code) { status2 = code; return this; },
+      json(payload) { body2 = payload; return this; },
+    };
+    await chatMod.respondPermissionModeSwitch(mockRes2, sidOff, 'auto', sidOff.toLowerCase(), fakeProcs, { sessionIsOfficial: rOff.isOfficial });
+    assert.equal(status2, 200);
+    assert.equal(body2?.ok, true);
+
+    // 绑定失效（删除服务商）→ 必须返 409 SESSION_PROVIDER_UNAVAILABLE，严禁静默回退全局
+    fs.writeFileSync(path.join(guiDir, 'custom-providers.json'), '[]', 'utf8');
+    const rInvalid = await chatMod.resolveSessionIsOfficialForPermissionMode(sidTp, new Map());
+    assert.equal(rInvalid.ok, false);
+    assert.equal(rInvalid.status, 409);
+    assert.equal(rInvalid.code, 'SESSION_PROVIDER_UNAVAILABLE');
+
+    // 清理并恢复全局官方 settings.json
+    await sessionProviders.deleteSessionProviderBinding(sidTp);
+    fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({ env: {} }), 'utf8');
+  });
+
+  // ── 维度 13（M2）：POST /api/chat 短临界区 withSessionBindingLock + 占位互斥 + 挂载前一致性复核 ──
+  await check('13. [M2] POST /api/chat 接入短临界区 withSessionBindingLock、冷启占位互斥与挂槽前一致性复核', async () => {
+    const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+    assert.match(chatSrc, /withSessionBindingLock\(bindingLockKey,\s*resolveAndReserveBinding\)/, 'chat.js 须在短临界区经 withSessionBindingLock 执行解析与占位');
+    assert.match(chatSrc, /if \(pendingColdStartBindings\.has\(targetSidKey\)\) return true;/, 'isSessionBusy 须实时感知 pendingColdStartBindings 占位');
+    assert.match(chatSrc, /const bindingDrifted = \(/, 'chat.js 须在挂槽前执行绑定一致性与 revision 复核');
+
+    // 行为并发验证：冷启短临界区登记占位期间，并发 PUT /provider 排在同一 withSessionBindingLock 后立即被 409 SESSION_BUSY 拦截
+    const guiDir = path.join(TEST_HOME, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true });
+    fs.writeFileSync(path.join(guiDir, 'custom-providers.json'), JSON.stringify([{
+      id: 'm2-tp-1',
+      name: 'M2 TP',
+      type: 'anthropic',
+      baseURL: 'http://127.0.0.1:19993',
+      apiKey: 'sk-m2-tp-secret',
+      models: ['m2-m1'],
+      defaultModel: 'm2-m1',
+    }], null, 2), 'utf8');
+
+    const sidM2 = 'sid-m2-race';
+    let coldBusy = false;
+    sessionProviders.registerSessionSlotBridge({
+      isSessionBusy: (id) => id === sidM2 && coldBusy,
+      hasLiveOrIdleSlot: () => false,
+      closeIdleSlotsForSession: () => {},
+    });
+    const order = [];
+    let releaseShortLock;
+    const lockGate = new Promise((r) => { releaseShortLock = r; });
+    const coldTask = sessionProviders.withSessionBindingLock(`session:${sidM2}`, async () => {
+      order.push('cold:enter');
+      await lockGate;
+      coldBusy = true;
+      order.push('cold:reserved');
+    });
+    const putTask = sessionProviders.setSessionProviderBinding(sidM2, { providerId: 'm2-tp-1' })
+      .then(() => { order.push('put:ok'); return { ok: true }; })
+      .catch((e) => { order.push(`put:${e.code}`); return { ok: false, status: e.status, code: e.code }; });
+    await new Promise((r) => setTimeout(r, 20));
+    releaseShortLock();
+    const [, putRes] = await Promise.all([coldTask, putTask]);
+    assert.deepEqual(order, ['cold:enter', 'cold:reserved', 'put:SESSION_BUSY']);
+    assert.equal(putRes.ok, false);
+    assert.equal(putRes.status, 409);
+    assert.equal(putRes.code, 'SESSION_BUSY');
+    coldBusy = false;
+  });
+
+  // ── 维度 14（M3）：openai-proxy 分支 A 独立 upstreamNoVision / buildOpenAIRequest 隔离 ──
+  await check('14. [M3] openai-proxy 分支 A 独立 targetUpstream 视觉判定隔离，零读/零污染全局 upstream', async () => {
+    const imgReqBody = {
+      model: 'gpt-4o',
+      stream: false,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '看图' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+        ],
+      }],
+    };
+    // 场景 A：全局为无视觉 DeepSeek，分支 A 为支持视觉的自定义快照 → 分支 A 必须保留 image_url
+    openaiProxy.setOpenAIUpstream({ baseURL: 'https://api.deepseek.com/v1', apiKey: 'sk-global-ds', model: 'deepseek-chat' });
+    assert.equal(openaiProxy.upstreamNoVision('deepseek-chat'), true, '全局 DeepSeek 应判定无视觉');
+    const isoVisionSnap = { baseURL: 'https://vision-isolated.example/v1', model: 'gpt-4o' };
+    assert.equal(openaiProxy.upstreamNoVision('gpt-4o', isoVisionSnap), false, '分支 A 视觉快照必须不受全局 DeepSeek 污染');
+    const reqIsoVision = openaiProxy.buildOpenAIRequest(imgReqBody, isoVisionSnap);
+    const partsA = reqIsoVision.messages[0].content;
+    assert.ok(Array.isArray(partsA) && partsA.some((p) => p.type === 'image_url'), '分支 A 视觉快照请求须保留 image_url');
+
+    // 场景 B：全局为支持视觉网关，分支 A 为无视觉 DeepSeek 快照 → 分支 A 必须剥图且不得污染全局缓存
+    openaiProxy.setOpenAIUpstream({ baseURL: 'https://global-vision.example/v1', apiKey: 'sk-global-vis', model: 'gpt-4o' });
+    assert.equal(openaiProxy.upstreamNoVision('gpt-4o'), false);
+    const isoDeepSeekSnap = { baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat' };
+    const reqIsoDs = openaiProxy.buildOpenAIRequest({ ...imgReqBody, model: 'deepseek-chat' }, isoDeepSeekSnap);
+    const contentB = reqIsoDs.messages[0].content;
+    const flatB = typeof contentB === 'string' ? contentB : JSON.stringify(contentB);
+    assert.ok(flatB.includes('不支持视觉输入'), '分支 A 无视觉快照须剥除图片为占位文本');
+    assert.ok(!flatB.includes('image_url'), '分支 A 无视觉快照不得保留 image_url');
+    assert.equal(openaiProxy.upstreamNoVision('gpt-4o'), false, '分支 A 判定后全局视觉缓存不得被污染');
+
+    // 确认 chat.js 主路径、steer 与 queue 均传入会话级 noVision
+    const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+    assert.match(chatSrc, /planTurnContent\(turnPrompt, \(\) => model, \{ noVision: sessionNoVision \}\)/);
+    assert.match(chatSrc, /preHit\?\.slot\?\.noVisionFn \? \{ noVision: preHit\.slot\.noVisionFn \} : undefined/);
+    assert.match(chatSrc, /busyHit\?\.slot\?\.noVisionFn \? \{ noVision: busyHit\.slot\.noVisionFn \} : undefined/);
+  });
+
+  // ── 维度 15（M4 & S4 & Judge S1）：第三方覆写层自动审核与归因头、promptSuggestions 隔离与 /model-window ──
+  await check('15. [M4/S4/Judge S1] 单会话覆写层独立计算自动审核与归因头、输入预测会话级隔离与 /model-window 显式不可用', async () => {
+    const chatMod = await import('../../server/routes/chat.js');
+    const predictMod = await import('../../server/services/input-predict.js');
+
+    // M4: 第三方 + thirdPartyAutoEnabled=true
+    const ovOn = sessionProviders.buildSessionProviderEnvOverlay({
+      runtimeCtx: { mode: 'session', isOfficial: false, model: 'm-req', descriptor: { defaultModel: 'm-def', tierModels: { sonnet: 'm-sonnet' } } },
+      proxyBaseUrl: 'http://127.0.0.1:8789/p/1234567890abcdef1234567890abcdef',
+      reqSecret: 'sec-m4',
+      model: 'm-req',
+      promptCacheOn: false,
+      thirdPartyAutoEnabled: true,
+    });
+    assert.equal(ovOn.CLAUDE_CODE_ATTRIBUTION_HEADER, '0', '第三方覆写层必须显式写 CLAUDE_CODE_ATTRIBUTION_HEADER=0');
+    assert.equal(ovOn.CLAUDE_CODE_AUTO_MODE_SERVER, '0');
+    assert.equal(ovOn.CLAUDE_CODE_AUTO_MODE_MODEL, 'm-sonnet', '自动审核模型须优先取本会话 descriptor.tierModels.sonnet');
+
+    // M4: 无 sonnet 回退 effModel / defaultModel
+    const ovFallback = sessionProviders.buildSessionProviderEnvOverlay({
+      runtimeCtx: { mode: 'session', isOfficial: false, model: 'm-req', descriptor: { defaultModel: 'm-def' } },
+      proxyBaseUrl: 'http://127.0.0.1:8789/p/1234567890abcdef1234567890abcdef',
+      reqSecret: 'sec-m4',
+      model: 'm-req',
+      thirdPartyAutoEnabled: true,
+    });
+    assert.equal(ovFallback.CLAUDE_CODE_AUTO_MODE_MODEL, 'm-req');
+
+    // M4: 第三方 + thirdPartyAutoEnabled=false
+    const ovOff = sessionProviders.buildSessionProviderEnvOverlay({
+      runtimeCtx: { mode: 'session', isOfficial: false, model: 'm-req', descriptor: { defaultModel: 'm-def', tierModels: { sonnet: 'm-sonnet' } } },
+      proxyBaseUrl: 'http://127.0.0.1:8789/p/1234567890abcdef1234567890abcdef',
+      reqSecret: 'sec-m4',
+      thirdPartyAutoEnabled: false,
+    });
+    assert.equal(ovOff.CLAUDE_CODE_ATTRIBUTION_HEADER, '0');
+    assert.equal(ovOff.CLAUDE_CODE_AUTO_MODE_SERVER, '');
+    assert.equal(ovOff.CLAUDE_CODE_AUTO_MODE_MODEL, '');
+
+    // M4: 独立绑定官方 → 三者全置空串清空第三方残留
+    const ovOfficial = sessionProviders.buildSessionProviderEnvOverlay({
+      runtimeCtx: { mode: 'session', isOfficial: true, model: 'claude-sonnet-4-6' },
+      thirdPartyAutoEnabled: true,
+    });
+    assert.equal(ovOfficial.CLAUDE_CODE_ATTRIBUTION_HEADER, '');
+    assert.equal(ovOfficial.CLAUDE_CODE_AUTO_MODE_SERVER, '');
+    assert.equal(ovOfficial.CLAUDE_CODE_AUTO_MODE_MODEL, '');
+
+    // S4: resolvePromptSuggestions & decideTurnPromptSuggest 接入会话级 isOfficial
+    assert.equal(chatMod.resolvePromptSuggestions('auto', false), false);
+    assert.equal(chatMod.resolvePromptSuggestions('auto', true), true);
+    assert.equal(chatMod.resolvePromptSuggestions(true, false), true);
+    assert.equal(chatMod.resolvePromptSuggestions(false, true), false);
+    const decTpOnGlobalOff = predictMod.decideTurnPromptSuggest('auto', {
+      isOfficialOverride: false,
+      channelInfo: { channel: 'native', isOfficial: true, providerFp: 'fp-global-off' },
+      prefs: { enhanced: false },
+    });
+    assert.equal(decTpOnGlobalOff.suggestOn, false, '全局官方下独立绑定第三方会话默认 auto 档不得开启官方原生预测');
+
+    // Judge S1: /model-window 异常时不回退全局
+    const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+    assert.match(chatSrc, /return res\.json\(\{ window: null, source: null, unavailable: true \}\);/);
+  });
+
+  // ── 维度 16（M5 / M6 / S1 / S2 / S3）：换绑立即关空闲槽、cc-switch 篡改吊销路由、Keychain 隔离、异步进程树与删会话清孤儿路由 ──
+  await check('16. [M5/M6/S1/S2/S3] 换绑立即关空闲槽、cc-switch 篡改即吊销路由、Keychain 隔离、异步进程树与删会话清孤儿路由', async () => {
+    registry.resetProxyRouteRegistryForTest();
+    sessionProviders.resetSessionProvidersMemoryStateForTest();
+    const guiDir = path.join(TEST_HOME, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true });
+    fs.writeFileSync(path.join(guiDir, 'custom-providers.json'), JSON.stringify([
+      { id: 'm5-p1', name: 'M5 P1', type: 'anthropic', baseURL: 'http://127.0.0.1:19994', apiKey: 'sk-m5-1', models: ['m5-1'], defaultModel: 'm5-1' },
+      { id: 'm5-p2', name: 'M5 P2', type: 'anthropic', baseURL: 'http://127.0.0.1:19995', apiKey: 'sk-m5-2', models: ['m5-2'], defaultModel: 'm5-2' },
+    ], null, 2), 'utf8');
+
+    // M5: 换绑与恢复全局落盘后立即调用 closeIdleSlotsForSession，且连续换绑→改密重授→恢复全局 rebuildsProcess 保持准确
+    const closedIdleSids = [];
+    let simulatedIdleLive = true;
+    sessionProviders.registerSessionSlotBridge({
+      isSessionBusy: () => false,
+      hasLiveOrIdleSlot: (sid) => sid === 'sid-m5-idle' && simulatedIdleLive,
+      closeIdleSlotsForSession: (sid) => {
+        closedIdleSids.push(sid);
+        if (sid === 'sid-m5-idle') simulatedIdleLive = false;
+      },
+    });
+    const rBind1 = await sessionProviders.setSessionProviderBinding('sid-m5-idle', { providerId: 'm5-p1' });
+    assert.equal(rBind1.rebuildsProcess, true);
+    assert.deepEqual(closedIdleSids, ['sid-m5-idle'], '换绑落盘后须立即关闭空闲常驻槽位');
+    const rBind2 = await sessionProviders.setSessionProviderBinding('sid-m5-idle', { providerId: 'm5-p2' });
+    assert.equal(rBind2.rebuildsProcess, true);
+    const rGlobal = await sessionProviders.setSessionProviderBinding('sid-m5-idle', { providerId: null });
+    assert.equal(rGlobal.rebuildsProcess, true);
+    assert.equal(closedIdleSids.length, 3, '恢复跟随全局后须再次触发空闲槽关闭');
+
+    // M5 静态校验：btw / context / title 快路径复用槽位前均调用 verifyLiveSlotProviderBinding
+    const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+    const verifyCalls = (chatSrc.match(/verifyLiveSlotProviderBinding\(/g) || []).length;
+    assert.ok(verifyCalls >= 3, `btw/context/title 三处快路径均须调用 verifyLiveSlotProviderBinding，当前=${verifyCalls}`);
+
+    // M6: cc-switch.db 记录密钥篡改后 resolveSessionRuntimeContext 同步吊销原隔离路由
+    const ccDir = path.join(TEST_HOME, '.cc-switch');
+    fs.mkdirSync(ccDir, { recursive: true });
+    const ccDbPath = path.join(ccDir, 'cc-switch.db');
+    const db = new DatabaseSync(ccDbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS providers (
+        id TEXT PRIMARY KEY,
+        app_type TEXT,
+        name TEXT,
+        category TEXT,
+        sort_index INTEGER DEFAULT 0,
+        settings_config TEXT,
+        is_current INTEGER DEFAULT 0
+      );
+      DELETE FROM providers;
+    `);
+    db.prepare('INSERT INTO providers (id, app_type, name, category, sort_index, settings_config, is_current) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('cc-m6-1', 'claude', 'CC M6', 'third_party', 1, JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:19996', ANTHROPIC_AUTH_TOKEN: 'sk-cc-m6-v1', ANTHROPIC_MODEL: 'm-cc' },
+      }), 0);
+    db.close();
+
+    const ccPid = 'cc-m6-1';
+    const ccBind = await sessionProviders.setSessionProviderBinding('sid-m6-cc', { providerId: ccPid });
+    assert.equal(ccBind.ok, true);
+    const ccRoute = registry.registerIsolatedRoute({
+      protocol: 'anthropic',
+      boundPort: 8789,
+      providerId: ccPid,
+      providerFp: ccBind.binding.providerFp,
+      upstream: { baseURL: 'http://127.0.0.1:19996', authToken: 'sk-cc-m6-v1' },
+      kind: 'session',
+      sessionId: 'sid-m6-cc',
+    });
+    assert.equal(ccRoute.ok, true);
+    assert.ok(registry.getRouteById(ccRoute.routeId), '篡改前隔离路由应存活');
+
+    // 篡改 cc-switch.db 记录的密钥使 configSnapshotHash 不匹配
+    const db2 = new DatabaseSync(ccDbPath);
+    db2.prepare('UPDATE providers SET settings_config = ? WHERE id = ?')
+      .run(JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:19996', ANTHROPIC_AUTH_TOKEN: 'sk-cc-m6-v2-changed', ANTHROPIC_MODEL: 'm-cc' },
+      }), 'cc-m6-1');
+    db2.close();
+
+    await assert.rejects(
+      sessionProviders.resolveSessionRuntimeContext({ sessionId: 'sid-m6-cc' }),
+      (e) => e?.status === 409 && e?.code === 'SESSION_PROVIDER_UNAVAILABLE',
+    );
+    assert.equal(registry.getRouteById(ccRoute.routeId), null, 'cc-switch.db 变更失效时须同步吊销原隔离路由');
+
+    // S1: 隔离 HOME 下 readLocalClaudeOAuthToken 不越界查宿主 macOS Keychain
+    const spSrc = fs.readFileSync(path.join(ROOT, 'server', 'services', 'session-providers.js'), 'utf8');
+    assert.match(spSrc, /userInfo\(\)\.homedir/, 'S1: readLocalClaudeOAuthToken 须比对 os.userInfo().homedir');
+    assert.match(spSrc, /CLAUDE_CONFIG_DIR/, 'S1: readLocalClaudeOAuthToken 须排除非默认 CLAUDE_CONFIG_DIR');
+    const tokInIsolatedHome = await sessionProviders.readLocalClaudeOAuthToken();
+    assert.equal(tokInIsolatedHome, '', '隔离 TEST_HOME 无 .credentials.json 时不得越界读取宿主 Keychain');
+
+    // S2: compact-segment / btw / context 的 onRevoked 均使用异步进程树终止 killTreeByPidAsync
+    const histSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'session-history.js'), 'utf8');
+    assert.match(histSrc, /killTreeByPidAsync\(proc\.pid\)/, 'S2: compact-segment onRevoked 须使用 killTreeByPidAsync');
+    assert.ok((chatSrc.match(/killTreeByPidAsync\(proc\.pid\)/g) || []).length >= 2, 'S2: btw 与 context onRevoked 须使用 killTreeByPidAsync');
+
+    // S3: 混合大小写绑定 + 小写 sessionId 删除同步清理绑定与残留孤儿路由
+    const mixedSid = 'Sid-MixedCase-S3-99';
+    await sessionProviders.setSessionProviderBinding(mixedSid, { providerId: 'm5-p1' });
+    const s3Route = registry.registerIsolatedRoute({
+      protocol: 'anthropic',
+      boundPort: 8789,
+      providerId: 'm5-p1',
+      providerFp: 'fp-s3',
+      upstream: { baseURL: 'http://127.0.0.1:19994', authToken: 'sk-m5-1' },
+      kind: 'session',
+      sessionId: mixedSid,
+    });
+    assert.equal(s3Route.ok, true);
+    const delOk = await sessionProviders.deleteSessionProviderBinding(mixedSid.toLowerCase());
+    assert.equal(delOk, true, '小写 sessionId 删除须命中并清理混合大小写绑定记录');
+    assert.equal(registry.getRouteById(s3Route.routeId), null, '删除会话须立即经 revokeRoutesBySession 吊销孤儿隔离路由');
+    const afterDel = await sessionProviders.getSessionProviderBinding(mixedSid);
+    assert.equal(afterDel.mode, 'global');
+  });
+
+  // ── 维度 17（M7）：移除 App.jsx 一刀切短路，独立绑定会话自身换绑触发温和提醒，全局切换不触发 ──
+  await check('17. [M7] 独立绑定会话全局切换不弹提醒，自身换绑指纹变更触发温和提醒且切回/忽略自动消除', async () => {
+    const appSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'App.jsx'), 'utf8');
+    assert.doesNotMatch(
+      appSrc,
+      /if\s*\(\s*sessionProviderBinding\?\.mode\s*===\s*'session'\s*\)\s*return\s*\{\s*mismatch:\s*false\s*\}/,
+      'App.jsx 须移除对 sessionProviderBinding.mode === "session" 的一刀切短路',
+    );
+    const { detectProviderMismatch } = await import('../../client/src/utils/sessionNotices.js');
+    const recordedX = { fp: 'fp-session-X', label: 'Provider X' };
+    // 全局切换为 Y 时，独立绑定会话有效指纹仍为 fp-session-X → 不提醒
+    const afterGlobalSwitch = detectProviderMismatch({
+      hasHistory: true,
+      currentProvider: { providerFp: 'fp-session-X', providerHint: 'custom', label: 'Provider X' },
+      recordedSessionProvider: recordedX,
+      sessionModel: 'claude-sonnet-4-6',
+    });
+    assert.equal(afterGlobalSwitch.mismatch, false, '切换全局服务商时独立绑定会话指纹不变，不得触发提醒');
+
+    // 本会话自身独立绑定改绑到 Z（有效指纹变为 fp-session-Z）→ 弹出温和提醒
+    const afterSelfRebind = detectProviderMismatch({
+      hasHistory: true,
+      currentProvider: { providerFp: 'fp-session-Z', providerHint: 'custom', label: 'Provider Z' },
+      recordedSessionProvider: recordedX,
+      sessionModel: 'claude-sonnet-4-6',
+    });
+    assert.equal(afterSelfRebind.mismatch, true, '独立绑定会话自身改绑为不同服务商须触发温和提醒');
+    assert.equal(afterSelfRebind.reason, 'provider_switched');
+
+    // 改绑回 X 或忽略 fp-session-Z → 自动消除
+    const afterRevert = detectProviderMismatch({
+      hasHistory: true,
+      currentProvider: { providerFp: 'fp-session-X', providerHint: 'custom', label: 'Provider X' },
+      recordedSessionProvider: recordedX,
+      sessionModel: 'claude-sonnet-4-6',
+    });
+    assert.equal(afterRevert.mismatch, false);
+    const afterDismiss = detectProviderMismatch({
+      hasHistory: true,
+      currentProvider: { providerFp: 'fp-session-Z', providerHint: 'custom', label: 'Provider Z' },
+      recordedSessionProvider: recordedX,
+      sessionModel: 'claude-sonnet-4-6',
+      dismissedFp: 'fp-session-Z',
+    });
+    assert.equal(afterDismiss.mismatch, false);
   });
 } finally {
   registry.resetProxyRouteRegistryForTest();

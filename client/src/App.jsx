@@ -6574,8 +6574,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const providerMismatch = useMemo(() => {
     const sid = selectedSession?.sessionId;
     if (!sid || selectedSession?.draft || !messagesOwned) return { mismatch: false };
-    // r376: 独立绑定会话仅以自身绑定指纹为准，不因切换全局默认服务商触发跨环境提醒
-    if (sessionProviderBinding?.mode === 'session') return { mismatch: false };
     const recorded = readSessionProviderRecord(sid);
     const dismissedFp = readDismissedProviderFp(sid);
     return detectProviderMismatch({
@@ -6585,7 +6583,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       sessionModel: rawSessionModel,
       dismissedFp,
     });
-  }, [selectedSession?.sessionId, selectedSession?.draft, messagesOwned, messages.length, sessionProviderBinding?.mode, currentProviderInfo, rawSessionModel, providerNoticeTick]);
+  }, [selectedSession?.sessionId, selectedSession?.draft, messagesOwned, messages.length, currentProviderInfo, rawSessionModel, providerNoticeTick]);
   // r319: 切换会话时重置冲突态并订阅服务端推送的 session-peers 计数
   useEffect(() => {
     const sid = selectedSession?.sessionId;

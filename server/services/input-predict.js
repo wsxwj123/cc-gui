@@ -583,10 +583,21 @@ export function evaluatePromptSuggestTruthTable({
   return { suggestOn: false, runSidecar: false };
 }
 
-/** 供 chat.js 同步判定本回合的 suggestOn 与旁路资格（复用同一配置入口） */
+/** 供 chat.js 同步判定本回合的 suggestOn 与旁路资格（复用同一配置入口；支持单会话 isOfficialOverride 隔离覆写） */
 export function decideTurnPromptSuggest(promptSuggestions, deps = {}) {
   const prefs = deps.prefs || readInputPredictPrefsSync();
-  const channelInfo = deps.channelInfo || resolveInputPredictChannel(deps);
+  const baseChannelInfo = deps.channelInfo || resolveInputPredictChannel(deps);
+  let channelInfo = baseChannelInfo;
+  if (typeof deps.isOfficialOverride === 'boolean' && deps.isOfficialOverride !== baseChannelInfo.isOfficial) {
+    channelInfo = {
+      ...baseChannelInfo,
+      isOfficial: deps.isOfficialOverride,
+      // 单会话绑定第三方时绝不借用全局官方 native 渠道误开原生预测
+      channel: (!deps.isOfficialOverride && baseChannelInfo.channel === 'native')
+        ? 'proxy'
+        : baseChannelInfo.channel,
+    };
+  }
   const open = isCircuitOpen(channelInfo.providerFp, deps.now);
   const decision = evaluatePromptSuggestTruthTable({
     promptSuggestions,

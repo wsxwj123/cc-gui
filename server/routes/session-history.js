@@ -42,6 +42,7 @@ import {
 } from './chat.js';
 import { isSessionProviderError } from '../services/session-providers.js';
 import { ROUTE_REVOKED_ERROR_MESSAGE } from '../services/proxy-route-registry.js';
+import { killTreeByPidAsync } from '../utils/process-tree.js';
 import {
   safeId, sessionFile, projectsRoot, writeJsonlAtomic,
   broadcastSessionFileChange, compactSegmentJsonl,
@@ -725,7 +726,11 @@ async function generateSegmentSummary(segment, model, sessionId = null) {
       kind: 'compact-segment',
       onRevoked: () => {
         revoked = true;
-        try { proc?.kill('SIGKILL'); } catch {}
+        if (proc?.pid) {
+          void killTreeByPidAsync(proc.pid).catch(() => {});
+        } else {
+          try { proc?.kill('SIGTERM'); } catch {}
+        }
       },
     });
   } catch (err) {

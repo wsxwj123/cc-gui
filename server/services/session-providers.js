@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteJson } from '../utils/atomic-json.js';
@@ -18,6 +18,7 @@ import {
   validateAndNormalizeUpstreamURL,
   verifyUpstreamDnsForBinding,
   revokeRoutesByProvider,
+  revokeRoutesBySession,
   revokeAllRoutes,
   revokeRouteById,
   getProviderRevision,
@@ -787,6 +788,14 @@ const inFlightDraftCounts = new Map();
 const activeSideTasks = new Map();
 // 曾经因为服务商变更/删除而失效的活跃/空闲会话（用于重授权时精确返回 rebuildsProcess: true）
 const invalidatedLiveSessions = new Set();
+// r376 (M5): 已存在执行环境且因换绑立即关闭空闲常驻槽位、正待下次发消息按新绑定冷启重建的会话集合
+const pendingRebuildSessions = new Set();
+
+export function markSessionSlotStarted(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return;
+  pendingRebuildSessions.delete(sessionId);
+  pendingRebuildSessions.delete(sessionId.toLowerCase());
+}
 
 let slotBridge = {
   isSessionBusy: () => false,
@@ -1238,22 +1247,29 @@ export async function resolveProviderDescriptor(providerId, { forcedSource = nul
 // ── 全局当前服务商状态与官方 OAuth 判定 ────────────────────────────────────────
 
 export async function readLocalClaudeOAuthToken() {
-  // 先读隔离/当前 HOME 下的 ~/.claude/.credentials.json，再查 macOS Keychain（仅当真实家目录一致时查系统钥匙串）
+  // 先读隔离/当前 HOME 下的 ~/.claude/.credentials.json，再查 macOS Keychain（仅当真实家目录一致且未覆写 CLAUDE_CONFIG_DIR 时查系统钥匙串，防止隔离环境越界）
   try {
     const raw = await fsp.readFile(getCredentialsJsonPath(), 'utf8');
     const tok = JSON.parse(stripBom(raw))?.claudeAiOauth?.accessToken;
     if (typeof tok === 'string' && tok.trim()) return tok.trim();
   } catch {}
   if (process.platform === 'darwin') {
-    try {
-      const { stdout } = await execFileP(
-        'security',
-        ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
-        { timeout: 3000 },
-      );
-      const tok = JSON.parse(stdout)?.claudeAiOauth?.accessToken;
-      if (typeof tok === 'string' && tok.trim()) return tok.trim();
-    } catch {}
+    const customConfigDir = typeof process.env.CLAUDE_CONFIG_DIR === 'string' && process.env.CLAUDE_CONFIG_DIR.trim();
+    let realUserHome = '';
+    try { realUserHome = userInfo().homedir; } catch {}
+    const currentHome = homedir();
+    const sameRealHome = Boolean(realUserHome) && path.resolve(currentHome) === path.resolve(realUserHome);
+    if (!customConfigDir && sameRealHome) {
+      try {
+        const { stdout } = await execFileP(
+          'security',
+          ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+          { timeout: 3000 },
+        );
+        const tok = JSON.parse(stdout)?.claudeAiOauth?.accessToken;
+        if (typeof tok === 'string' && tok.trim()) return tok.trim();
+      } catch {}
+    }
   }
   return '';
 }
@@ -1708,6 +1724,7 @@ export async function setSessionProviderBinding(sessionId, body) {
       const prev = Object.prototype.hasOwnProperty.call(bucket, sessionId) ? bucket[sessionId] : null;
       const hasLive = !draft && slotBridge.hasLiveOrIdleSlot(sessionId);
       const wasInvalidated = !draft && invalidatedLiveSessions.has(sessionId);
+      const hadPendingRebuild = !draft && pendingRebuildSessions.has(sessionId);
 
       // 判定原绑定是否曾因服务商变更/删除处于失效态
       let prevWasInvalid = false;
@@ -1724,9 +1741,16 @@ export async function setSessionProviderBinding(sessionId, body) {
           (draft ? draftsLru : bindingsLru).delete(sessionId);
           await persistSessionProvidersStore(store);
         }
-        const rebuildsProcess = Boolean(!draft && hadBinding && (hasLive || wasInvalidated));
+        const rebuildsProcess = Boolean(!draft && hadBinding && (hasLive || wasInvalidated || hadPendingRebuild));
+        if (!draft && hadBinding) {
+          // r376 (M5): 从独立绑定恢复跟随全局落盘后立即关闭空闲常驻槽位并吊销对应隔离路由
+          try { slotBridge.closeIdleSlotsForSession(sessionId); } catch {}
+        }
         if (!draft && wasInvalidated) {
           invalidatedLiveSessions.delete(sessionId);
+        }
+        if (!draft && hadPendingRebuild) {
+          pendingRebuildSessions.delete(sessionId);
         }
         const globalEff = await resolveGlobalEffectiveState(keyBuf);
         return {
@@ -1772,13 +1796,19 @@ export async function setSessionProviderBinding(sessionId, body) {
       await persistSessionProvidersStore(store);
 
       // rebuildsProcess 精确规则：
-      // 存在活跃/空闲执行环境且实际配置变化，或此前执行环境已因服务商变更失效而显式重新授权绑定 → true；
+      // 存在活跃/空闲执行环境且实际配置变化，或此前执行环境已因服务商变更失效/待重建而重新授权绑定 → true；
       // 冷会话、草稿或未失效同值重复提交 → false。
-      // 空闲槽位留待下次发消息时由 chat.js 热复用守卫（providerMismatchOnSlot）自动关闭并冷启重建，
-      // 避免连续换绑/改密失效重授/恢复全局时过早销毁空闲槽位导致状态机失真。
+      // r376 (M5): 发生有效变更落盘后立即关闭该会话全部空闲常驻槽位并吊销对应隔离路由，防止旁路快路径复用旧服务商。
       const configChanged = !sameBindingValue;
-      const reauthorizedAfterInvalidation = Boolean(!draft && (wasInvalidated || (hasLive && prevWasInvalid)));
-      const rebuildsProcess = Boolean(!draft && ((hasLive && configChanged) || reauthorizedAfterInvalidation));
+      const hasExecutionHistory = hasLive || hadPendingRebuild;
+      const reauthorizedAfterInvalidation = Boolean(!draft && (wasInvalidated || (hasExecutionHistory && prevWasInvalid)));
+      const rebuildsProcess = Boolean(!draft && ((hasExecutionHistory && configChanged) || reauthorizedAfterInvalidation));
+      if (!draft && (configChanged || reauthorizedAfterInvalidation)) {
+        try { slotBridge.closeIdleSlotsForSession(sessionId); } catch {}
+        if (hasLive || hadPendingRebuild) {
+          pendingRebuildSessions.add(sessionId);
+        }
+      }
       if (!draft && wasInvalidated) {
         invalidatedLiveSessions.delete(sessionId);
       }
@@ -1838,11 +1868,19 @@ export async function migrateDraftBindingToSession(draftId, sessionId) {
 }
 
 /**
- * 删除会话时同步清理对应绑定记录（归档不调用此函数，保留绑定）。
+ * 删除会话时同步清理对应绑定记录与残留孤儿隔离路由（归档不调用此函数，保留绑定）。
+ * r376 (S3): 按精确键 + 大小写无关匹配删除，避免会话删盘路径小写化后漏删混合大小写键；同步吊销关联孤儿隔离路由。
  */
 export async function deleteSessionProviderBinding(sessionId) {
   if (!validateSessionBindingId(sessionId)) return false;
-  invalidatedLiveSessions.delete(sessionId);
+  const targetLower = sessionId.toLowerCase();
+  for (const k of [...invalidatedLiveSessions]) {
+    if (k.toLowerCase() === targetLower) invalidatedLiveSessions.delete(k);
+  }
+  for (const k of [...pendingRebuildSessions]) {
+    if (k.toLowerCase() === targetLower) pendingRebuildSessions.delete(k);
+  }
+  try { revokeRoutesBySession(sessionId); } catch {}
   return withSessionBindingLock(`session:${sessionId}`, () => withStoreWriteLock(async () => {
     let store;
     try {
@@ -1850,11 +1888,14 @@ export async function deleteSessionProviderBinding(sessionId) {
     } catch {
       return false;
     }
-    if (!Object.prototype.hasOwnProperty.call(store.bindings, sessionId)) {
+    const matchedKeys = Object.keys(store.bindings).filter((k) => k === sessionId || k.toLowerCase() === targetLower);
+    if (!matchedKeys.length) {
       return false;
     }
-    delete store.bindings[sessionId];
-    bindingsLru.delete(sessionId);
+    for (const k of matchedKeys) {
+      delete store.bindings[k];
+      bindingsLru.delete(k);
+    }
     await persistSessionProvidersStore(store);
     return true;
   }));
@@ -1930,6 +1971,10 @@ export async function resolveSessionRuntimeContext({ sessionId = null, draftId =
 
   const evalRes = await evaluateExistingBinding(keyBuf, binding);
   if (!evalRes.available) {
+    // r376 (M6): cc-switch.db 快照变更/记录删除或第三方配置失效时，同步吊销旧隔离路由并推进双池墓碑
+    if (binding.source !== 'official' && binding.providerId) {
+      revokeRoutesByProvider(binding.providerId);
+    }
     const code = evalRes.code || 'SESSION_PROVIDER_UNAVAILABLE';
     throw new SessionProviderError(409, code, evalRes.unavailableReason || '当前会话绑定的服务商已不可用');
   }
@@ -1938,6 +1983,7 @@ export async function resolveSessionRuntimeContext({ sessionId = null, draftId =
   if (!evalRes.isOfficial && evalRes.descriptor?.urlInfo) {
     const dnsRes = await verifyUpstreamDnsForBinding(evalRes.descriptor.urlInfo);
     if (!dnsRes.ok) {
+      if (binding.providerId) revokeRoutesByProvider(binding.providerId);
       throw new SessionProviderError(409, 'SESSION_PROVIDER_UNAVAILABLE', dnsRes.error || '服务商地址未通过安全校验');
     }
   }
@@ -1990,6 +2036,8 @@ export async function resolveSessionRuntimeContext({ sessionId = null, draftId =
 /**
  * 构建单会话隔离 CLI env 覆写对象：
  * 先将全部 29 个 SESSION_PROVIDER_ENV_KEYS 置 ""，再按目标服务商精准写入。
+ * r376 (M4): 单会话第三方独立计算 CLAUDE_CODE_AUTO_MODE_SERVER / CLAUDE_CODE_AUTO_MODE_MODEL 与 CLAUDE_CODE_ATTRIBUTION_HEADER='0'，
+ * 严禁透传全局 settings.json 派生的自动审核变量；独立绑定官方时三者保持空串清空第三方残留。
  */
 export function buildSessionProviderEnvOverlay({
   runtimeCtx,
@@ -1997,8 +2045,7 @@ export function buildSessionProviderEnvOverlay({
   reqSecret = null,
   model = null,
   promptCacheOn = false,
-  autoModeServer = null,
-  autoModeModel = null,
+  thirdPartyAutoEnabled = false,
 } = {}) {
   const env = {};
   for (const k of SESSION_PROVIDER_ENV_KEYS) {
@@ -2015,6 +2062,7 @@ export function buildSessionProviderEnvOverlay({
   if (proxyBaseUrl) env.ANTHROPIC_BASE_URL = proxyBaseUrl;
   if (reqSecret) env.ANTHROPIC_AUTH_TOKEN = reqSecret;
   env.ANTHROPIC_API_KEY = '';
+  env.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
   if (effModel) env.ANTHROPIC_MODEL = effModel;
 
   const tm = runtimeCtx?.descriptor?.tierModels;
@@ -2028,8 +2076,14 @@ export function buildSessionProviderEnvOverlay({
     env[SNAPSHOT_ENV_KEY] = '1';
     env[TOOL_SEARCH_ENV_KEY] = 'false';
   }
-  if (typeof autoModeServer === 'string' && autoModeServer) env.CLAUDE_CODE_AUTO_MODE_SERVER = autoModeServer;
-  if (typeof autoModeModel === 'string' && autoModeModel) env.CLAUDE_CODE_AUTO_MODE_MODEL = autoModeModel;
+  if (thirdPartyAutoEnabled === true) {
+    env.CLAUDE_CODE_AUTO_MODE_SERVER = '0';
+    const autoModel = (isPlainObject(tm) && typeof tm.sonnet === 'string' && tm.sonnet)
+      || effModel
+      || (typeof runtimeCtx?.descriptor?.defaultModel === 'string' ? runtimeCtx.descriptor.defaultModel : '')
+      || '';
+    if (autoModel) env.CLAUDE_CODE_AUTO_MODE_MODEL = autoModel;
+  }
 
   return env;
 }
@@ -2150,7 +2204,8 @@ export function resetSessionProvidersMemoryStateForTest() {
   inFlightDraftCounts.clear();
   activeSideTasks.clear();
   invalidatedLiveSessions.clear();
+  pendingRebuildSessions.clear();
   sessionBindingLocks.clear();
 }
 
-export { revokeRouteById };
+export { revokeRouteById, revokeRoutesBySession };

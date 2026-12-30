@@ -278,16 +278,23 @@ const DEEPSEEK_MODEL = /deepseek/i;
 // 判定结果按 `${baseURL}|${model}` 缓存(单条即可:同会话内 model 基本不变,变了按新
 // key 重算,正则代价可忽略;setOpenAIUpstream 换上游后 key 自然失效重算)。
 let noVisionCache = { key: null, val: false };
-// r63:优先用本次请求体里的 model(body.model)。顶栏换模型只走 --model(纯前端 store),
-// 不重调 /api/provider/switch → 模块级 upstream.model 停在切换时刻的 models[0],按它
-// 判定与会话实际模型脱钩(该放行的被剥、该剥的放行,双向误判)。requestModel 缺失
-// (旧调用点零参 / body 无 model)时回落 upstream.model,行为与旧版逐字一致。
-export function upstreamNoVision(requestModel) {
-  if (!upstream?.baseURL) return false;
+// r376 (M3): 分支 A 隔离会话专用有界视觉判定缓存（与全局 upstream / noVisionCache 彻底隔离，防并发串台）
+const ISOLATED_NO_VISION_CACHE_MAX = 256;
+const isolatedNoVisionCache = new Map();
+// r63 / r376: 优先用本次请求体里的 model(body.model) 与本次不可变目标快照 targetUpstream。
+// 缺省 targetUpstream 时回落模块级 upstream（保持旧全局调用向后兼容）；传入非全局 targetUpstream 时
+// 零读写全局 upstream 与单条 noVisionCache。
+export function upstreamNoVision(requestModel, targetUpstream = upstream) {
+  if (!targetUpstream?.baseURL) return false;
   const model = (typeof requestModel === 'string' && requestModel.trim())
-    ? requestModel.trim() : (upstream.model || '');
-  const key = `${upstream.baseURL}|${model}`;
-  if (key === noVisionCache.key) return noVisionCache.val;
+    ? requestModel.trim() : (targetUpstream.model || '');
+  const key = `${targetUpstream.baseURL}|${model}`;
+  const isGlobal = targetUpstream === upstream;
+  if (isGlobal) {
+    if (key === noVisionCache.key) return noVisionCache.val;
+  } else if (isolatedNoVisionCache.has(key)) {
+    return isolatedNoVisionCache.get(key);
+  }
   let val;
   // 主判据:模型名能力表(true=有视觉/false=无视觉/null=查无记录)
   const v = lookupVisionCapability(model);
@@ -295,10 +302,18 @@ export function upstreamNoVision(requestModel) {
     val = !v;
   } else {
     // 兜底:模型查无记录 → 旧 baseURL 正则(原样保留,含 opencode+deepseek 系补判)
-    val = NO_VISION_HOSTS.test(upstream.baseURL)
-      || (OPENCODE_HOST.test(upstream.baseURL) && DEEPSEEK_MODEL.test(model));
+    val = NO_VISION_HOSTS.test(targetUpstream.baseURL)
+      || (OPENCODE_HOST.test(targetUpstream.baseURL) && DEEPSEEK_MODEL.test(model));
   }
-  noVisionCache = { key, val };
+  if (isGlobal) {
+    noVisionCache = { key, val };
+  } else {
+    if (isolatedNoVisionCache.size >= ISOLATED_NO_VISION_CACHE_MAX) {
+      const oldest = isolatedNoVisionCache.keys().next().value;
+      if (oldest !== undefined) isolatedNoVisionCache.delete(oldest);
+    }
+    isolatedNoVisionCache.set(key, val);
+  }
   return val;
 }
 
@@ -319,10 +334,10 @@ function imageBlockToPart(block) {
   return null;
 }
 
-// r63:第三参 model = 本次请求体的 model(见 upstreamNoVision 注释);旧双参调用不变。
-export function anthropicToOpenAIMessages(messages, system, model) {
+// r63/r376: 第三参 model = 本次请求体的 model，第四参 targetUpstream = 本次不可变上游快照(缺省回落全局 upstream)。
+export function anthropicToOpenAIMessages(messages, system, model, targetUpstream = upstream) {
   const out = [];
-  const noVision = upstreamNoVision(model);
+  const noVision = upstreamNoVision(model, targetUpstream);
   const sys = systemToText(system);
   if (sys) out.push({ role: 'system', content: sys });
 
@@ -674,11 +689,11 @@ function normalizeOllamaUsage(json) {
 // metadata。DeepSeek 的 chat/completions 确实有 user_id 参数且用于 KVCache 隔离 —— 正因
 // 如此,补上等于给自己建桶,把跨会话共用的那一个缓存桶切碎,命中率只会掉。Anthropic 口的
 // A5(user_id 归一)是为了把已有的多个桶并成一个,方向相反,不要照搬。
-export function buildOpenAIRequest(body) { // export 仅为可单测(r63 接线哨兵)
+export function buildOpenAIRequest(body, targetUpstream = upstream) { // export 仅为可单测(r63/r376 接线哨兵)
   const req = {
     model: body.model,
-    // r63:透传 body.model —— 视觉判定按本次请求实际模型(而非切换时刻的 upstream.model)
-    messages: anthropicToOpenAIMessages(body.messages, body.system, body.model),
+    // r63/r376: 透传 body.model 与本次不可变 targetUpstream —— 分支 A 视觉判定严禁读全局 upstream
+    messages: anthropicToOpenAIMessages(body.messages, body.system, body.model, targetUpstream),
     // r151a:Anthropic 协议缺省就是非流式,只有明确 stream:true 才流式。CLI 主对话请求明确带 true
     // (不受影响);auto 审核等非流式调用不带 stream 字段,旧判定 `!== false` 把它们按流式转发,
     // CLI 收到事件流判"审核不可用"并拒绝(验证 G 的 g2a)。
@@ -2319,7 +2334,7 @@ async function handle(req, clientRes) {
   });
   const upstreamBody = effectiveModel === requestedModel ? body : { ...body, model: effectiveModel };
 
-  const oaReq = buildOpenAIRequest(upstreamBody);
+  const oaReq = buildOpenAIRequest(upstreamBody, up);
   const wantStream = oaReq.stream;
   const ollamaInfo = useOllamaInit ? buildOllamaChatRequest(upstreamBody, up) : null;
   const incomingAe = typeof req.headers['accept-encoding'] === 'string'

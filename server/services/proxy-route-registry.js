@@ -1042,6 +1042,30 @@ export function revokeRoutesByProvider(providerId) {
   return { revision, revokedRouteIds };
 }
 
+/**
+ * r376 (S3): 按 sessionId（大小写无关）兜底吊销关联的全部隔离路由（用于永久删除会话后立即清理残留孤儿路由，不依赖 30min TTL）。
+ */
+export function revokeRoutesBySession(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) return [];
+  const target = sessionId.trim().toLowerCase();
+  const now = Date.now();
+  const revokedRouteIds = [];
+  for (const entry of [...routesById.values()]) {
+    if (typeof entry.sessionId !== 'string' || entry.sessionId.trim().toLowerCase() !== target) continue;
+    revokedRouteIds.push(entry.routeId);
+    deleteRouteEntryInternal(entry, { abortInFlight: true, now });
+  }
+  if (revokedRouteIds.length > 0 && routeRevokeListeners.size > 0) {
+    const idSet = new Set(revokedRouteIds);
+    for (const listener of [...routeRevokeListeners]) {
+      try {
+        listener({ providerId: null, sessionId: target, revision: 0, revokedRouteIds, revokedRouteIdSet: idSet });
+      } catch {}
+    }
+  }
+  return revokedRouteIds;
+}
+
 export function revokeAllRoutes({ clearTombstones = false } = {}) {
   const now = Date.now();
   const revokedRouteIds = [];
