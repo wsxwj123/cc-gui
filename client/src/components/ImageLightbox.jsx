@@ -5,7 +5,8 @@ import { useStore } from '../stores/sessionStore.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { copyText } from '../utils/clipboard.js';
 import { buildStaticSvgDataUrl } from '../utils/svgSanitize.js';
-import { isRevealAllowed, canRevealLocalPath, revealFileOnDisk } from '../utils/revealFile.js';
+import { isRevealAllowed, isTempUploadAttachmentPath } from '../utils/revealFile.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 3.0;
@@ -278,19 +279,19 @@ export function ImageLightbox({
   onQuoteToComposer = null,
   canQuote = true,
   isRestricted = false,
+  onReveal = null,
+  allowReveal = true,
 }) {
   const open = !!src;
   const nav = !!(onPrev || onNext); // 这个调用方接了导航吗 —— 方向键是否归本模态所有的唯一判据
   const remoteAuth = useStore((s) => s.remoteAuth);
   const effectiveRestricted = Boolean(isRestricted || !isRevealAllowed(remoteAuth));
-  const canReveal = !effectiveRestricted && canRevealLocalPath(path, remoteAuth);
+  const blockedTempUpload = !onReveal && isTempUploadAttachmentPath(path);
   const [zoomScale, setZoomScale] = useState(1);
   const [localActualSize, setLocalActualSize] = useState(false);
   const [naturalDim, setNaturalDim] = useState(null);
   const [copiedImg, setCopiedImg] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState('');
-  const [revealing, setRevealing] = useState(false);
-  const revealingRef = useRef(false);
   const noticeTimerRef = useRef(0);
 
   const effectiveActualSize = actualSize !== undefined ? Boolean(actualSize) : localActualSize;
@@ -402,23 +403,22 @@ export function ImageLightbox({
     setZoomScale((prev) => (prev === 1 ? 2 : 1));
   }, []);
 
-  const handleReveal = useCallback(async (e) => {
+  const {
+    canReveal,
+    revealing,
+    triggerReveal,
+  } = useRevealFile(path, {
+    enabled: open && !effectiveRestricted && !blockedTempUpload,
+    allowReveal,
+    customReveal: onReveal,
+    onSuccess: () => flashNotice('已在文件管理器中定位文件'),
+    onError: (msg) => flashNotice(msg || '定位文件失败'),
+  });
+
+  const handleReveal = useCallback((e) => {
     e.stopPropagation();
-    if (!canReveal || !path || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    try {
-      const res = await revealFileOnDisk(path);
-      if (res.ok) {
-        flashNotice('已在文件管理器中定位文件');
-      } else {
-        flashNotice(res.error || '定位文件失败');
-      }
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
-  }, [canReveal, path, flashNotice]);
+    void triggerReveal();
+  }, [triggerReveal]);
 
   if (!src) return null;
   const navBtnCls = 'absolute top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors';
@@ -576,7 +576,7 @@ export function ImageLightbox({
             type="button"
             data-testid="lightbox-reveal-btn"
             disabled={revealing}
-            onClick={(e) => void handleReveal(e)}
+            onClick={handleReveal}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-[0.8125rem] font-body transition-colors"
             title="打开所在路径"
             aria-label="打开所在路径"

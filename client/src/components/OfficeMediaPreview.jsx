@@ -17,11 +17,10 @@ import {
   Music,
   RefreshCw,
 } from './Icon.jsx';
-import { useStore } from '../stores/sessionStore.js';
 import { copyText } from '../utils/clipboard.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
-import { canRevealLocalPath, revealFileOnDisk } from '../utils/revealFile.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import {
   buildRawFileUrl,
   colIndexToLabel,
@@ -53,29 +52,12 @@ function alignTextClass(align) {
 }
 
 function ErrorFallbackCard({ filePath, fileName, title, reason, onRetry, onOpenDefaultApp }) {
-  const remoteAuth = useStore((s) => s.remoteAuth);
-  const canReveal = canRevealLocalPath(filePath, remoteAuth);
-  const [revealing, setRevealing] = useState(false);
-  const [revealErr, setRevealErr] = useState('');
-  const revealingRef = useRef(false);
-
-  useEffect(() => {
-    setRevealErr('');
-  }, [filePath]);
-
-  const handleReveal = useCallback(async () => {
-    if (!canReveal || !filePath || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    setRevealErr('');
-    try {
-      const res = await revealFileOnDisk(filePath);
-      if (!res.ok) setRevealErr(res.error || '定位文件失败');
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
-  }, [canReveal, filePath]);
+  const {
+    canReveal,
+    revealing,
+    revealError,
+    triggerReveal,
+  } = useRevealFile(filePath);
 
   return (
     <div
@@ -124,7 +106,7 @@ function ErrorFallbackCard({ filePath, fileName, title, reason, onRetry, onOpenD
             type="button"
             data-testid="office-error-reveal-btn"
             disabled={revealing}
-            onClick={() => void handleReveal()}
+            onClick={() => void triggerReveal()}
             aria-label="打开所在路径"
             title="打开所在路径"
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[0.75rem] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep disabled:opacity-40 transition-colors"
@@ -134,9 +116,9 @@ function ErrorFallbackCard({ filePath, fileName, title, reason, onRetry, onOpenD
           </button>
         )}
       </div>
-      {revealErr && (
+      {revealError && (
         <div role="alert" className="text-[0.75rem] text-error font-body break-words">
-          {revealErr}
+          {revealError}
         </div>
       )}
     </div>

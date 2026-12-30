@@ -13,7 +13,7 @@ import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
 import { officeMediaKind } from '../utils/officeMedia.js';
-import { canRevealLocalPath, revealFileOnDisk } from '../utils/revealFile.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import { buildInlineMediaUrl, loadInlineMediaBlob } from '../utils/chatInlineMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
@@ -1211,10 +1211,20 @@ function PreviewBody({
   const [savedValue, setSavedValue] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState(null);
-  const [revealing, setRevealing] = useState(false);
-  const revealingRef = useRef(false);
   const lastEditAt = useRef(0);
-  const canReveal = canRevealLocalPath(preview?.path, remoteAuth);
+  const {
+    canReveal,
+    revealing,
+    triggerReveal: handleReveal,
+  } = useRevealFile(preview?.path || null, {
+    onError: async (msg) => {
+      const { confirmDialog } = await import('../utils/confirmDialog.jsx');
+      await confirmDialog(msg || '定位文件失败', {
+        confirmText: '知道了',
+        cancelText: '关闭',
+      });
+    },
+  });
 
   const value = hist.stack[hist.ptr];
   const dirty = editing && value !== savedValue;
@@ -1328,25 +1338,6 @@ function PreviewBody({
     }
   }, [preview.path, value]);
 
-  const handleReveal = useCallback(async () => {
-    if (!canReveal || !preview?.path || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    try {
-      const res = await revealFileOnDisk(preview.path);
-      if (!res.ok) {
-        const { confirmDialog } = await import('../utils/confirmDialog.jsx');
-        await confirmDialog(res.error || '定位文件失败', {
-          confirmText: '知道了',
-          cancelText: '关闭',
-        });
-      }
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
-  }, [canReveal, preview?.path]);
-
   const previewBaseDir = useMemo(
     () => parentDirOfPath(preview?.path || ''),
     [preview?.path],
@@ -1368,8 +1359,26 @@ function PreviewBody({
   }
   if (preview.error) {
     return (
-      <div className="relative flex-1 flex items-center justify-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-red-600 gap-1.5">
-        <AlertCircle size={14} />{preview.error}{closeBtn}
+      <div className="relative flex-1 flex flex-col items-center justify-center gap-2 p-4 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-red-600">
+        <div className="flex items-center justify-center gap-1.5 text-center break-words">
+          <AlertCircle size={14} className="shrink-0" />
+          <span>{preview.error}</span>
+        </div>
+        {canReveal && (
+          <button
+            type="button"
+            data-testid="file-preview-reveal-btn"
+            disabled={revealing}
+            onClick={() => void handleReveal()}
+            aria-label="打开所在路径"
+            title="打开所在路径（在系统文件管理器中定位并选中此文件）"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[length:var(--fs-meta)] leading-[1.2] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep disabled:opacity-40 transition-colors"
+          >
+            <FolderOpen size={14} />
+            <span>打开所在路径</span>
+          </button>
+        )}
+        {closeBtn}
       </div>
     );
   }
@@ -1598,6 +1607,7 @@ function PreviewBody({
               lang={artifactLang}
               code={preview.content || ''}
               coexist
+              hideRevealButton
               filePath={preview.path}
               rootPath={rootPath}
               sessionId={sessionId}

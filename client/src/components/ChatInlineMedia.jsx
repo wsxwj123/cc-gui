@@ -25,6 +25,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Music,
+  PanelRight,
   ShieldAlert,
 } from './Icon.jsx';
 import { ImageLightbox, copyImageToClipboardSync } from './ImageLightbox.jsx';
@@ -39,7 +40,7 @@ import {
 } from '../utils/chatLinks.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { copyText } from '../utils/clipboard.js';
-import { canRevealLocalPath, revealFileOnDisk } from '../utils/revealFile.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import { resolveImageSrc, oversizedImageDataNote } from '../utils/markdownImages.js';
 import { buildStaticSvgDataUrl } from '../utils/svgSanitize.js';
 import {
@@ -620,31 +621,26 @@ function useTurnViewportReveal(isActive, hasUnprobed) {
 const MEDIA_ERROR_RETRY_DELAYS = [500, 1500];
 
 function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot, sessionId = '', inMarkdown = true, isRestricted = false }) {
-  const remoteAuth = useStore((s) => s.remoteAuth);
   const videoRef = useRef(null);
   const disposedRef = useRef(false);
   const retryTimerRef = useRef(0);
-  const revealingRef = useRef(false);
   const [retryCount, setRetryCount] = useState(0);
   const [audioOnlyWebm, setAudioOnlyWebm] = useState(false);
-  const [revealing, setRevealing] = useState(false);
-  const showRevealBtn = Boolean(path && !isRestricted && canRevealLocalPath(path, remoteAuth));
+  const {
+    canReveal: showRevealBtn,
+    revealing,
+    triggerReveal,
+  } = useRevealFile(path, {
+    enabled: Boolean(path && !isRestricted),
+    onError: (msg) => showChatLinkNotice(msg || '定位文件失败', 'warn'),
+  });
 
   const isWebm = /\.webm$/i.test(fileName || path || '');
 
-  const handleReveal = useCallback(async (e) => {
+  const handleReveal = useCallback((e) => {
     e.stopPropagation();
-    if (!showRevealBtn || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    try {
-      const res = await revealFileOnDisk(path);
-      if (!res.ok) showChatLinkNotice(res.error || '定位文件失败', 'warn');
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
-  }, [showRevealBtn, path]);
+    void triggerReveal();
+  }, [triggerReveal]);
 
   useEffect(() => {
     disposedRef.current = false;
@@ -721,7 +717,7 @@ function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot, sessionId 
               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
               title="在右侧文件面板打开"
             >
-              <FolderOpen size={14} />
+              <PanelRight size={14} />
               <span>在右侧文件面板打开</span>
             </button>
           </span>
@@ -749,28 +745,23 @@ function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot, sessionId 
 }
 
 function InlineMediaAudio({ streamUrl, fileName, path, workspaceRoot, sessionId = '', inMarkdown = true, isRestricted = false }) {
-  const remoteAuth = useStore((s) => s.remoteAuth);
   const audioRef = useRef(null);
   const disposedRef = useRef(false);
   const retryTimerRef = useRef(0);
-  const revealingRef = useRef(false);
   const [retryCount, setRetryCount] = useState(0);
-  const [revealing, setRevealing] = useState(false);
-  const showRevealBtn = Boolean(path && !isRestricted && canRevealLocalPath(path, remoteAuth));
+  const {
+    canReveal: showRevealBtn,
+    revealing,
+    triggerReveal,
+  } = useRevealFile(path, {
+    enabled: Boolean(path && !isRestricted),
+    onError: (msg) => showChatLinkNotice(msg || '定位文件失败', 'warn'),
+  });
 
-  const handleReveal = useCallback(async (e) => {
+  const handleReveal = useCallback((e) => {
     e.stopPropagation();
-    if (!showRevealBtn || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    try {
-      const res = await revealFileOnDisk(path);
-      if (!res.ok) showChatLinkNotice(res.error || '定位文件失败', 'warn');
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
-  }, [showRevealBtn, path]);
+    void triggerReveal();
+  }, [triggerReveal]);
 
   useEffect(() => {
     disposedRef.current = false;
@@ -837,7 +828,7 @@ function InlineMediaAudio({ streamUrl, fileName, path, workspaceRoot, sessionId 
               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
               title="在右侧文件面板打开"
             >
-              <FolderOpen size={14} />
+              <PanelRight size={14} />
               <span>在右侧文件面板打开</span>
             </button>
           </span>
@@ -964,27 +955,22 @@ function ImageCardFooterBar({
   isRestricted = false,
   onQuoteToComposer = null,
 }) {
-  const remoteAuth = useStore((s) => s.remoteAuth);
   const [copiedImg, setCopiedImg] = useState(false);
-  const [revealing, setRevealing] = useState(false);
-  const revealingRef = useRef(false);
   const showOpenBtn = Boolean(path && !usedFallback && !isRestricted);
-  const showRevealBtn = Boolean(!isRestricted && !usedFallback && canRevealLocalPath(path, remoteAuth));
+  const {
+    canReveal: showRevealBtn,
+    revealing,
+    triggerReveal,
+  } = useRevealFile(path, {
+    enabled: Boolean(!isRestricted && !usedFallback),
+    onError: (msg) => showChatLinkNotice(msg || '定位文件失败', 'warn'),
+  });
   const label = fileName || '图片';
   const titleText = isRestricted ? label : (path || label);
 
-  const handleReveal = async (e) => {
+  const handleReveal = (e) => {
     e.stopPropagation();
-    if (!showRevealBtn || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    try {
-      const res = await revealFileOnDisk(path);
-      if (!res.ok) showChatLinkNotice(res.error || '定位文件失败', 'warn');
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
+    void triggerReveal();
   };
 
   const handleCardCopy = (e) => {
@@ -1000,20 +986,20 @@ function ImageCardFooterBar({
   };
 
   return (
-    <span className="flex items-center justify-between gap-1 px-1.5 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[length:var(--fs-meta)] text-ink-soft min-w-0">
-      <span className="min-w-0 flex-1 truncate font-mono" title={titleText}>
+    <span className="flex items-center justify-between gap-1 px-1 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[length:var(--fs-meta)] text-ink-soft min-w-0">
+      <span className="min-w-[24px] flex-1 truncate font-mono" title={titleText}>
         {label}
       </span>
-      <span className="inline-flex items-center gap-0.5 shrink-0">
+      <span className="inline-flex items-center gap-0 shrink-0">
         <button
           type="button"
           data-testid="inline-media-copy-btn"
           onClick={handleCardCopy}
           title="复制图片"
           aria-label="复制图片"
-          className="w-5 h-5 inline-flex items-center justify-center rounded text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors shrink-0"
+          className="w-4 h-4 inline-flex items-center justify-center rounded text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors shrink-0"
         >
-          {copiedImg ? <Check size={14} className="text-success" /> : <Copy size={14} />}
+          {copiedImg ? <Check size={12} className="text-success" /> : <Copy size={12} />}
         </button>
         {onQuoteToComposer && (
           <button
@@ -1033,9 +1019,9 @@ function ImageCardFooterBar({
             }}
             title={!canQuote || isRestricted ? '当前会话只读或已归档，不可引用' : '引用到输入框'}
             aria-label="引用到输入框"
-            className="w-5 h-5 inline-flex items-center justify-center rounded text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+            className="w-4 h-4 inline-flex items-center justify-center rounded text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
           >
-            <CornerLeftUp size={14} />
+            <CornerLeftUp size={12} />
           </button>
         )}
         {showOpenBtn && (
@@ -1048,9 +1034,9 @@ function ImageCardFooterBar({
             }}
             title="在右侧文件面板打开"
             aria-label="在右侧文件面板打开"
-            className="w-5 h-5 inline-flex items-center justify-center rounded text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
+            className="w-4 h-4 inline-flex items-center justify-center rounded text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
           >
-            <FolderOpen size={14} />
+            <PanelRight size={12} />
           </button>
         )}
         {showRevealBtn && (
@@ -1058,12 +1044,12 @@ function ImageCardFooterBar({
             type="button"
             data-testid="inline-media-reveal-btn"
             disabled={revealing}
-            onClick={(e) => void handleReveal(e)}
+            onClick={handleReveal}
             title="打开所在路径"
             aria-label="打开所在路径"
-            className="w-5 h-5 inline-flex items-center justify-center rounded text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 transition-colors shrink-0"
+            className="w-4 h-4 inline-flex items-center justify-center rounded text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 transition-colors shrink-0"
           >
-            <FolderOpen size={14} />
+            <FolderOpen size={12} />
           </button>
         )}
       </span>

@@ -5,7 +5,7 @@ import {
   RefreshCw, Layers, Play, Loader2, ShieldAlert, Square, Target, ExternalLink, FolderOpen,
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
-import { canRevealLocalPath, revealFileOnDisk } from '../utils/revealFile.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import { ThemedCopyButton } from './ThemedCopyButton.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { focusedComposerKey } from '../utils/steerQueue.js';
@@ -1629,6 +1629,7 @@ export function ArtifactPreview({
   lang,
   code,
   coexist = false,
+  hideRevealButton = false,
   dockKey,
   filePath = null,
   rootPath = '',
@@ -1676,11 +1677,7 @@ export function ArtifactPreview({
   const [annotateEnabled, setAnnotateEnabled] = useState(false);
   const [openingBrowser, setOpeningBrowser] = useState(false);
   const [openBrowserError, setOpenBrowserError] = useState('');
-  const [revealing, setRevealing] = useState(false);
-  const [revealError, setRevealError] = useState('');
-  const revealingRef = useRef(false);
   const debounced = useDebounced(code, 300);
-  const remoteAuth = useStore((s) => s.remoteAuth);
   const isDocked = useStore((s) => s.artifactDock?.artifactId === artifactId);
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
@@ -1740,25 +1737,12 @@ export function ArtifactPreview({
       setOpeningBrowser(false);
     }
   }, [canOpenLocalInBrowser, openingBrowser, filePath, rootPath, resolvedDisplayName]);
-  const canRevealFile = canRevealLocalPath(filePath, remoteAuth);
-  useEffect(() => {
-    setRevealError('');
-  }, [filePath]);
-  const handleRevealFile = useCallback(async () => {
-    if (!canRevealFile || !filePath || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    setRevealError('');
-    try {
-      const res = await revealFileOnDisk(filePath);
-      if (!res.ok) {
-        setRevealError(res.error || '定位文件失败');
-      }
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
-  }, [canRevealFile, filePath]);
+  const {
+    canReveal: canRevealFile,
+    revealing,
+    revealError,
+    triggerReveal: handleRevealFile,
+  } = useRevealFile(filePath, { enabled: !hideRevealButton });
   const foldInline = isDocked && !coexist; // 会话内代码块停靠才折叠;文件浏览器停靠(coexist)不折叠
 
   // BH-1b: 桌面端点"停靠"开右侧 dock(全局单 dock);移动端无横向空间走全屏遮罩。
@@ -2052,7 +2036,6 @@ function matchDockToSessionArtifact(artifacts, { filePath, langFamily, contentHa
 export function ArtifactDock() {
   const artifactDock = useStore((s) => s.artifactDock);
   const closeArtifactDock = useStore((s) => s.closeArtifactDock);
-  const remoteAuth = useStore((s) => s.remoteAuth);
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const selectedSession = useStore((s) => s.selectedSession);
@@ -2060,9 +2043,6 @@ export function ArtifactDock() {
   const [fullscreen, setFullscreen] = useState(false);
   const [annotateEnabled, setAnnotateEnabled] = useState(false);
   const [openingBrowser, setOpeningBrowser] = useState(false);
-  const [revealing, setRevealing] = useState(false);
-  const [revealError, setRevealError] = useState('');
-  const revealingRef = useRef(false);
   const [iframeKey, setIframeKey] = useState(0);
   const [sessionArtifactsCache, setSessionArtifactsCache] = useState({ key: '', list: null });
   const [width, onDrag] = useResizable({
@@ -2128,24 +2108,13 @@ export function ArtifactDock() {
 
   useEffect(() => {
     setAnnotateEnabled(false);
-    setRevealError('');
   }, [artifactDock?.artifactId, artifactDock?.filePath]);
-  const canRevealDock = canRevealLocalPath(dockFilePath, remoteAuth);
-  const handleRevealDockFile = useCallback(async () => {
-    if (!canRevealDock || !dockFilePath || revealingRef.current) return;
-    revealingRef.current = true;
-    setRevealing(true);
-    setRevealError('');
-    try {
-      const res = await revealFileOnDisk(dockFilePath);
-      if (!res.ok) {
-        setRevealError(res.error || '定位文件失败');
-      }
-    } finally {
-      revealingRef.current = false;
-      setRevealing(false);
-    }
-  }, [canRevealDock, dockFilePath]);
+  const {
+    canReveal: canRevealDock,
+    revealing,
+    revealError,
+    triggerReveal: handleRevealDockFile,
+  } = useRevealFile(dockFilePath);
   const dockLangFamily = artifactDock?.langFamily || normalizeFenceLangFamily(language) || null;
   const dockContentHash = useMemo(
     () => (artifactDock && artifactDock.code === debounced && artifactDock.contentHash

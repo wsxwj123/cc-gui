@@ -1551,6 +1551,25 @@ export default function ImagePanel() {
     }
   };
 
+  // r368: 灯箱内「打开所在路径」复用既有 /api/image/reveal（带 savePath 白名单，支持非 $HOME 生图目录）
+  const revealInLightbox = useCallback(async (file) => {
+    try {
+      const r = await fetch('/api/image/reveal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data?.ok) return { ok: true };
+      const errText = (typeof data?.error === 'string' && data.error.trim())
+        ? data.error.trim()
+        : `定位文件失败（HTTP ${r.status}）`;
+      return { ok: false, error: errText };
+    } catch {
+      return { ok: false, error: '定位文件失败：网络异常' };
+    }
+  }, []);
+
   // 取消生成中的任务:只作用于点名的那一个 jobId。不弹确认 —— 取消可重发,不是破坏性操作。
   /**
    * r84/r94:对某条已完成的 Midjourney 任务发起二次操作。
@@ -2347,6 +2366,7 @@ export default function ImagePanel() {
         src={zoomSrc}
         name={zoomEntry?.prompt || ''}
         path={zoomEntry ? pickedFile(zoomEntry, zoom.index) : ''}
+        onReveal={revealInLightbox}
         onClose={() => { setZoom(null); setActualSize(false); }}
         onPrev={zoomPos > 0 ? () => goShot(-1) : null}
         onNext={zoomPos >= 0 && zoomPos < shots.length - 1 ? () => goShot(1) : null}
