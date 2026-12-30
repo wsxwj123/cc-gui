@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Bot, RefreshCw, Save, Check, Plus, FileText, Download, Package, Trash2, Pencil } from './Icon.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { useMultiSelect, SelModeToggle, BatchBar, SelCheckbox } from './MultiSelect.jsx';
 import { useStore } from '../stores/sessionStore.js';
@@ -382,11 +383,16 @@ export function AgentsPanel() {
             <input value={newName} onChange={(e) => setNewName(e.target.value)}
               placeholder="agent-name"
               className="flex-1 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-mono" />
-            <select value={newModel} onChange={(e) => setNewModel(e.target.value)}
+            <UiSelect
+              data-testid="agent-new-model-select"
+              aria-label="新建子代理模型"
+              size="sm"
+              value={newModel}
+              onChange={setNewModel}
+              options={baseModelOpts.map((m) => ({ value: m, label: m }))}
               title="这个助手默认用哪个模型"
-              className="bg-canvas border border-canvas-deep rounded px-1.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-mono max-w-[140px]">
-              {baseModelOpts.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
+              className="bg-canvas font-mono max-w-[140px]"
+            />
             <button onClick={createNew} className="btn-accent text-[length:var(--fs-ui)] leading-[1.2] px-2 py-1">创建</button>
           </div>
           <p className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">
@@ -503,12 +509,16 @@ export function AgentsPanel() {
               {(editModel !== null || toolTokens) && (
                 <div className="px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm/40 flex flex-wrap items-center gap-1 shrink-0">
                   {editModel !== null && (
-                    <select value={editModel === '' ? 'inherit' : editModel}
-                      onChange={(e) => setContent(withModelValue(content, e.target.value))}
+                    <UiSelect
+                      data-testid="agent-edit-model-select"
+                      aria-label="编辑子代理模型"
+                      size="sm"
+                      value={editModel === '' ? 'inherit' : editModel}
+                      onChange={(v) => setContent(withModelValue(content, v))}
+                      options={editModelOpts.map((m) => ({ value: m, label: m }))}
                       title="该 agent 使用的模型;inherit 表示继承主对话当前模型。自定义模型 id 可在正文 model: 行手输"
-                      className="bg-canvas border border-canvas-deep rounded px-1 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] font-mono max-w-[120px] shrink-0">
-                      {editModelOpts.map((m) => <option key={m} value={m}>{m}</option>)}
-                    </select>
+                      className="bg-canvas font-mono max-w-[120px] shrink-0"
+                    />
                   )}
                   {toolTokens && (
                     <>

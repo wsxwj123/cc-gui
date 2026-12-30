@@ -8,6 +8,7 @@ import {
 } from './Icon.jsx';
 import { ChatWebLinkModePicker } from './ChatWebLinkModePicker.jsx';
 import { BrowserSettingsTab } from './BrowserSettingsTab.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { isTauri } from '../utils/pickDirectory.js';
 import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -2348,16 +2349,18 @@ function EnvEditor({ env, onEnvPatch, saving }) {
           <div key={k} className="px-3 py-2 flex items-center gap-2">
             <span className="text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink-soft shrink-0 max-w-[42%] break-all">{k}</span>
             {ENV_VALUE_OPTIONS[k] ? (
-              <select
+              <UiSelect
+                size="sm"
+                aria-label={`环境变量 ${k}`}
                 value={draft[k] ?? ''}
-                onChange={(e) => { const v = e.target.value; setDraft((d) => ({ ...d, [k]: v })); setErr(''); onEnvPatch?.({ set: { [k]: v } }); }}
+                onChange={(v) => { setDraft((d) => ({ ...d, [k]: v })); setErr(''); onEnvPatch?.({ set: { [k]: v } }); }}
                 disabled={saving}
-                className="flex-1 min-w-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none">
-                {/* 当前值不在预设列表时并入,避免自定义值被吞 */}
-                {(ENV_VALUE_OPTIONS[k].includes(draft[k]) ? ENV_VALUE_OPTIONS[k] : [draft[k], ...ENV_VALUE_OPTIONS[k]]).map((opt) => (
-                  <option key={opt} value={opt}>{opt}</option>
-                ))}
-              </select>
+                options={(ENV_VALUE_OPTIONS[k].includes(draft[k]) ? ENV_VALUE_OPTIONS[k] : [draft[k], ...ENV_VALUE_OPTIONS[k]]).map((opt) => ({
+                  value: opt,
+                  label: String(opt),
+                }))}
+                className="flex-1 min-w-0 font-mono"
+              />
             ) : (
             <input
               type={isSecret(k) && !revealed[k] ? 'password' : 'text'}
@@ -2422,8 +2425,7 @@ function PersistentChatToggle() {
       .catch(() => {});
     return () => { alive = false; };
   }, []);
-  const changeIdle = async (e) => {
-    const value = e.target.value;
+  const changeIdle = async (value) => {
     if (savingIdle || value === (idle || '1h')) return;
     setErr(''); setSavingIdle(true);
     try {
@@ -2452,11 +2454,18 @@ function PersistentChatToggle() {
         </button>
       </div>
       <div className="flex items-center gap-2">
-        <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink font-body shrink-0">空闲回收</span>
-        <select data-testid="keep-alive-idle-select" value={shownIdle} onChange={changeIdle} disabled={savingIdle}
-          className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
-          {KEEP_ALIVE_IDLE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
+        <label htmlFor="cgui-keep-alive-idle-select" className="text-[length:var(--fs-meta)] leading-[1.2] text-ink font-body shrink-0 cursor-pointer">空闲回收</label>
+        <UiSelect
+          id="cgui-keep-alive-idle-select"
+          data-testid="keep-alive-idle-select"
+          aria-label="空闲回收"
+          size="sm"
+          value={shownIdle}
+          onChange={changeIdle}
+          disabled={savingIdle}
+          options={KEEP_ALIVE_IDLE_OPTIONS.map(([value, label]) => ({ value, label }))}
+          className="bg-canvas"
+        />
         <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body min-w-0">
           {shownIdle === 'never' ? '不回收将持续占内存。' : `空闲超 ${keepAliveIdleLabel(shownIdle)} 自动回收。`}
         </span>
@@ -2483,8 +2492,7 @@ function StallTimeoutSelect() {
     return () => { alive = false; };
   }, []);
   const shown = value || '5m';
-  const change = async (e) => {
-    const next = e.target.value;
+  const change = async (next) => {
     if (saving || next === shown) return;
     setErr(''); setSaving(true);
     try {
@@ -2502,13 +2510,20 @@ function StallTimeoutSelect() {
     <div className="settings-group-card space-y-1.5">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5">静默超时<EffectBadge level="immediate" /></div>
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5"><label htmlFor="cgui-stall-timeout-select" className="cursor-pointer">静默超时</label><EffectBadge level="immediate" /></div>
           <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">上游长时间无输出时结束回合或仅提示。</div>
         </div>
-        <select data-testid="stall-timeout-select" value={shown} onChange={change} disabled={saving}
-          className="shrink-0 px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
-          {STALL_TIMEOUT_OPTIONS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
-        </select>
+        <UiSelect
+          id="cgui-stall-timeout-select"
+          data-testid="stall-timeout-select"
+          aria-label="静默超时"
+          size="sm"
+          value={shown}
+          onChange={change}
+          disabled={saving}
+          options={STALL_TIMEOUT_OPTIONS.map(([v, label]) => ({ value: v, label }))}
+          className="shrink-0 bg-canvas"
+        />
       </div>
       {err && <div className="text-[length:var(--fs-meta)] leading-[1.2] text-error font-body">{err}</div>}
     </div>
@@ -3107,16 +3122,20 @@ function AutoCompactWindowSelect({ settings, onSave, saving }) {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5">自动压缩窗口<EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5"><label htmlFor="cgui-auto-compact-window-select" className="cursor-pointer">自动压缩窗口</label><EffectBadge level="immediate" /></div>
         <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">上下文压缩上限，选「默认」按模型自动联动。</div>
       </div>
-      <select
+      <UiSelect
+        id="cgui-auto-compact-window-select"
+        data-testid="auto-compact-window-select"
+        aria-label="自动压缩窗口"
+        size="sm"
         value={current}
-        onChange={(e) => { const v = e.target.value; onSave?.({ autoCompactWindow: v ? Number(v) : null }); }}
+        onChange={(v) => { onSave?.({ autoCompactWindow: v ? Number(v) : null }); }}
         disabled={saving}
-        className="shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none">
-        {opts.map((o) => (<option key={o.value} value={o.value}>{o.label}</option>))}
-      </select>
+        options={opts}
+        className="shrink-0 font-mono bg-canvas-base"
+      />
     </div>
   );
 }
@@ -3946,15 +3965,24 @@ function ThirdPartyAutoSection() {
           审核模型判错可能放行危险操作，且每次审核会增加额外请求消耗。
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body shrink-0">审核模型</span>
-          <select data-testid="auto-audit-model-select" value={shownModel} disabled={modelDisabled || pendingModel !== null}
-            onChange={(e) => pickModel(e.target.value)}
-            className="min-w-0 flex-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body bg-canvas border border-canvas-deep rounded px-2 py-1 disabled:opacity-50">
-            <option value="">跟随默认模型</option>
-            {models.map((m) => (
-              <option key={m} value={m} disabled={unusable.has(m)}>{unusable.has(m) ? `${m}（不可用作审核模型）` : m}</option>
-            ))}
-          </select>
+          <label htmlFor="cgui-auto-audit-model-select" className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body shrink-0 cursor-pointer">审核模型</label>
+          <UiSelect
+            id="cgui-auto-audit-model-select"
+            data-testid="auto-audit-model-select"
+            aria-label="审核模型"
+            value={shownModel}
+            disabled={modelDisabled || pendingModel !== null}
+            onChange={pickModel}
+            options={[
+              { value: '', label: '跟随默认模型' },
+              ...models.map((m) => ({
+                value: m,
+                label: unusable.has(m) ? `${m}（不可用作审核模型）` : m,
+                disabled: unusable.has(m),
+              })),
+            ]}
+            className="min-w-0 flex-1 bg-canvas"
+          />
         </div>
         {status && !official && !providerId && (
           <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">未识别当前 provider，无法设置审核模型。</div>
@@ -4282,16 +4310,20 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
       {/* MCP 参数级规则快捷构造器（仅 deny / ask） */}
       <div className="border border-canvas-deep rounded-lg p-3 bg-canvas-warm/40 space-y-2.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body">MCP 参数级规则快捷构造器（拒绝 / 询问）</div>
-          <select
+          <label htmlFor="cgui-mcp-param-target-select" className="text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body cursor-pointer">MCP 参数级规则快捷构造器（拒绝 / 询问）</label>
+          <UiSelect
+            id="cgui-mcp-param-target-select"
+            data-testid="mcp-param-target-select"
             aria-label="MCP 参数规则目标列表"
+            size="sm"
             value={builderList}
-            onChange={(e) => setBuilderList(e.target.value === 'ask' ? 'ask' : 'deny')}
-            className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep rounded px-2 py-1 text-ink font-body"
-          >
-            <option value="deny">拒绝 (deny)</option>
-            <option value="ask">询问 (ask)</option>
-          </select>
+            onChange={(v) => setBuilderList(v === 'ask' ? 'ask' : 'deny')}
+            options={[
+              { value: 'deny', label: '拒绝 (deny)' },
+              { value: 'ask', label: '询问 (ask)' },
+            ]}
+            className="bg-canvas"
+          />
         </div>
         <div className="grid grid-cols-2 gap-2">
           <div>
@@ -4515,20 +4547,27 @@ function HooksTab({ settings, onSave, saving, saved }) {
   const [newCmd, setNewCmd] = useState('');
   const [newMatcher, setNewMatcher] = useState('');
   const projSavedTimerRef = useRef(null);
+  const projectsInflightRef = useRef(null);
   useEffect(() => () => clearTimeout(projSavedTimerRef.current), []);
 
   // 与侧栏项目列表同一口径:/api/projects 减去 hiddenProjects(用户在侧栏隐藏过的,
   // 如 CLI 在 Temp 等目录跑过留下的 hash 残留)。此前裸取且只在挂载取一次 → 隐藏的
   // Temp 冒出来、面板开着期间新加的项目看不到(用户实报两方向不一致)。
+  // r370: 单飞去重（同时绑定 onFocus 与 onOpenChange 时不并发双发），finally 清空。
   const loadProjects = () => {
-    Promise.all([
+    if (projectsInflightRef.current) return projectsInflightRef.current;
+    const req = Promise.all([
       fetch('/api/projects').then((r) => r.json()).catch(() => []),
       fetch('/api/prefs/hidden-projects').then((r) => r.json()).catch(() => ({ hidden: [] })),
     ]).then(([pd, hd]) => {
       const list = Array.isArray(pd) ? pd : (pd.projects || []);
       const hidden = new Set(Array.isArray(hd?.hidden) ? hd.hidden : []);
       setProjects(list.filter((p) => !hidden.has(p.hash)));
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      projectsInflightRef.current = null;
+    });
+    projectsInflightRef.current = req;
+    return req;
   };
   useEffect(() => { loadProjects(); }, []);
 
@@ -4587,13 +4626,20 @@ function HooksTab({ settings, onSave, saving, saved }) {
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2">
-        <select value={scope} onChange={(e) => setScope(e.target.value)} onFocus={loadProjects}
-          className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-mono">
-          <option value="global">全局 — ~/.claude/settings.json（所有项目生效）</option>
-          {projects.map((p) => (
-            <option key={p.path} value={p.path}>项目 — {p.path}</option>
-          ))}
-        </select>
+        <UiSelect
+          data-testid="hooks-scope-select"
+          aria-label="Hooks 作用域"
+          size="sm"
+          value={scope}
+          onChange={setScope}
+          onFocus={loadProjects}
+          onOpenChange={(isOpen) => { if (isOpen) loadProjects(); }}
+          options={[
+            { value: 'global', label: '全局 — ~/.claude/settings.json（所有项目生效）' },
+            ...projects.map((p) => ({ value: p.path, label: `项目 — ${p.path}` })),
+          ]}
+          className="flex-1 min-w-0 font-mono"
+        />
       </div>
       {scope !== 'global' && (
         <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">

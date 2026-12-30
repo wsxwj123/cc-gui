@@ -6,6 +6,7 @@ import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { isDangerousCommand, respondPermission, respondPermissionDetailed } from '../hooks/useWebSocket.js';
 import { isActivatableTarget, isEditableTarget } from '../utils/escAction.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
+import { UiSelect } from './UiSelect.jsx';
 import { elicitFields, elicitMissing, buildElicitContent, initialElicitValues } from '../utils/elicitSchema.js';
 import {
   isHandled,
@@ -202,7 +203,8 @@ const paneHasKeyboard = (tabIndex) =>
 // 退出后焦点回到页面,再按一次 Esc 才是卡片自己的「拒绝 / 取消」。组字中的 Esc 是取消候选词,不算。
 // 计划卡的修改意见框另有自己的 Esc(收起意见框),在它自己的 onKeyDown 里处理并截断,不会走到这里。
 function exitControlOnEsc(e) {
-  if (e.key !== 'Escape' || isImeReactKeydown(e) || !isEditableTarget(e.target)) return;
+  if (e.key !== 'Escape' || e.repeat || isImeReactKeydown(e) || !isEditableTarget(e.target)) return;
+  if (document.querySelector('[data-cgui-popover-open="1"]')) return;
   e.preventDefault();
   e.stopPropagation();
   e.target.blur?.();
@@ -223,6 +225,8 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
     if (!hydrate) return;
     if (position !== 0) return;
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (!paneHasKeyboard(tabIndex)) return;
       const t = e.target;
       if (isEditableTarget(t)) return; // 口径统一在 utils/escAction.js
@@ -435,6 +439,8 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
     if (!hydrate) return; // BK-1:键盘只在主实例绑,避免子代理视图重复 respond
     if (position !== 0) return;
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (!paneHasKeyboard(tabIndex)) return;
       const t = e.target;
       if (isEditableTarget(t)) return; // 口径统一在 utils/escAction.js
@@ -608,6 +614,8 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
     if (!hydrate) return; // BK-1:键盘只在主实例绑,避免子代理视图重复 respond
     if (position !== 0) return;
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (!paneHasKeyboard(tabIndex)) return;
       const t = e.target;
       if (isEditableTarget(t)) return; // 口径统一在 utils/escAction.js
@@ -722,6 +730,8 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
     if (!hydrate) return; // BK-1:键盘只在主实例绑,避免子代理视图重复 respond
     if (position !== 0) return;
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (!paneHasKeyboard(tabIndex)) return;
       if (isEditableTarget(e.target)) return; // 焦点在表单控件里时交给控件自己处理
       if (e.key === 'Enter') {
@@ -839,6 +849,8 @@ function RefusalDialogCard({ req, onChoose, onCancel, processing, position, hydr
     if (!hydrate) return; // BK-1:键盘只在主实例绑
     if (position !== 0) return;
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (!paneHasKeyboard(tabIndex)) return;
       if (isEditableTarget(e.target)) return;
       if (e.key === 'Enter') {
@@ -953,6 +965,8 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
     if (!hydrate) return;
     if (position !== 0) return;
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (processing) return;
       if (!paneHasKeyboard(tabIndex)) return;
       if (isEditableTarget(e.target)) return;
@@ -1087,6 +1101,8 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
     if (!hydrate) return; // BK-1:键盘只在主实例绑,避免子代理视图重复 respond
     if (position !== 0) return;
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (!paneHasKeyboard(tabIndex)) return;
       // ignore if user is typing in textarea/input
       const t = e.target;
@@ -1165,19 +1181,19 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
         <label className="flex items-center gap-1.5 text-[0.75rem] text-ink-muted mr-auto select-none">
           记住
-          <select
+          <UiSelect
+            data-testid="perm-remember-select"
+            size="sm"
             value={remember}
-            onChange={(e) => setRemember(e.target.value)}
-            className="text-[0.75rem] border border-canvas-deep rounded px-1 py-0.5 bg-canvas text-ink"
+            onChange={setRemember}
+            options={[
+              { value: 'none', label: '仅此次' },
+              ...(req.sessionId != null && !noSession ? [{ value: 'session', label: `本会话内允许 ${req.toolName}` }] : []),
+              ...(!noAlways ? [{ value: 'always', label: '始终允许（写入权限规则）' }] : []),
+            ]}
+            className="bg-canvas"
             title={noAlways ? (req.noAlwaysReason || '该命令/工具在当前模式下不提供永久授权') : '“始终允许”写入 ~/.claude/settings.json 的 permissions.allow，终端 CLI 同样生效'}
-          >
-            <option value="none">仅此次</option>
-            {/* draft(sessionId=null)不写白名单、不补扫(见 whitelistAndAllow)—— 该选项实际
-                只放行当前一条,与"仅此次"无异,照常显示会误导 → 隐藏;会话建立后恢复显示。
-                改文案成"仅本次允许"会与上面"仅此次"重复,故选隐藏。 */}
-            {req.sessionId != null && !noSession && <option value="session">本会话内允许 {req.toolName}</option>}
-            {!noAlways && <option value="always">始终允许（写入权限规则）</option>}
-          </select>
+          />
         </label>
         <button
           disabled={processing}
@@ -1331,23 +1347,22 @@ function SubagentSpawnRow({
 
       <div className="flex items-center flex-wrap gap-2 min-w-0">
         <label className="text-[0.75rem] text-ink-faint font-body shrink-0">模型</label>
-        <select
+        <UiSelect
           data-testid="subagent-model-select"
           aria-label="子代理模型"
+          size="sm"
           value={selectedModel}
           disabled={busy || !modelEditable || isReadonlyTunnel}
-          onChange={(e) => onModelChange(item.id, e.target.value)}
-          className="text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink disabled:opacity-50 min-w-0 max-w-full flex-1 sm:flex-initial sm:max-w-[16rem]"
-        >
-          <option value="">
-            跟随默认{parentModel ? ` (${parentModel})` : ''}
-          </option>
-          {SUBAGENT_MODEL_TIERS.map((tier) => (
-            <option key={tier} value={tier}>
-              {tier}{tierModels[tier] ? ` (${tierModels[tier]})` : ''}
-            </option>
-          ))}
-        </select>
+          onChange={(val) => onModelChange(item.id, val)}
+          options={[
+            { value: '', label: `跟随默认${parentModel ? ` (${parentModel})` : ''}` },
+            ...SUBAGENT_MODEL_TIERS.map((tier) => ({
+              value: tier,
+              label: `${tier}${tierModels[tier] ? ` (${tierModels[tier]})` : ''}`,
+            })),
+          ]}
+          className="font-mono min-w-0 max-w-full flex-1 sm:flex-initial sm:max-w-[16rem]"
+        />
         {!modelEditable && (
           <span
             data-testid="subagent-model-locked-note"
@@ -1692,6 +1707,8 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
     if (!hydrate || position !== 0 || items.length !== 1) return undefined;
     const single = items[0];
     const onKey = (e) => {
+      if (e.repeat) return;
+      if (document.querySelector('[data-cgui-popover-open="1"]')) return;
       if (!paneHasKeyboard(tabIndex)) return;
       if (batchBusyRef.current || busyIdsRef.current.has(single.id) || rejectOpenIdsRef.current.has(single.id)) return;
       const t = e.target;

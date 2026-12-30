@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { Trash2 } from './Icon.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { EFFORT_ORDER, isCatalogSource } from '../utils/effortCaps.js';
 
 // r10-9:Provider 表单里的「思考能力」编辑器 —— 为每个模型声明是否支持思考、支持哪些档。
@@ -11,8 +12,7 @@ import { EFFORT_ORDER, isCatalogSource } from '../utils/effortCaps.js';
 // 行内空对象 {} = 全默认(保存时后端 sanitize 自然丢弃,不落盘)。
 const EFFORT_LABELS = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '极限' };
 
-export function ProviderThinkingEditor({ value, onChange, models, inputCls }) {
-  const [pick, setPick] = useState('');
+export function ProviderThinkingEditor({ value, onChange, models }) {
   // r15-3:只渲染【用户声明】的行。GET /api/providers 开始下发预填后,value 里混着服务端
   // 按目录判定的 catalog 条目(OpenRouter 这类 364 模型的 provider 能有几百条)——全渲染
   // 就是几百行 × 5 个复选框,把表单彻底淹掉,与本组件"只渲染已声明的"设计相悖。
@@ -31,7 +31,6 @@ export function ProviderThinkingEditor({ value, onChange, models, inputCls }) {
     // 目录已判定过的模型:以目录判定为初值转成用户声明(保留原判定再让用户改,
     // 而不是一上来把它重置成全档)。
     onChange({ ...value, [id]: { ...(value?.[id] || {}), source: 'user' } });
-    setPick('');
   };
   const removeRow = (id) => {
     // catalog 条目 delete 不掉:保存后服务端 applyCatalogPrefill 立刻把它补回来
@@ -103,11 +102,17 @@ export function ProviderThinkingEditor({ value, onChange, models, inputCls }) {
         );
       })}
       {undeclared.length > 0 && (
-        <select value={pick} onChange={(e) => addRow(e.target.value)}
-          className={`${inputCls} cursor-pointer font-mono`} title="为某个模型添加思考能力声明">
-          <option value="">— 添加模型的思考声明 —</option>
-          {undeclared.map((m) => (<option key={m} value={m}>{m}</option>))}
-        </select>
+        <UiSelect
+          value=""
+          onChange={(val) => { if (val) addRow(val); }}
+          options={[
+            { value: '', label: '— 添加模型的思考声明 —' },
+            ...undeclared.map((m) => ({ value: m, label: m })),
+          ]}
+          aria-label="添加模型的思考声明"
+          className="w-full font-mono"
+          title="为某个模型添加思考能力声明"
+        />
       )}
     </div>
   );

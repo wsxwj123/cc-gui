@@ -378,6 +378,7 @@ import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils
 import { startXsession, claimXsForSend, xsHoldClaimForRetry, xsAutoTitlePrompt, xsClaimNotSent, xsAutoRetrySkipped, keepLivePeer, anchorLivePeers, placeAnchoredPeers, mergeLivePeersIntoHistory, peerFromXsEvent, peerFromResultEvent, useXsSessionPending, xsSendToolIds, xsSendNotices, rememberXsSendReceipts } from './utils/xsession.js';
 import { PeerMessageBubble } from './components/PeerMessageBubble.jsx';
 import { XsInboundSelect, XsInboundNotice, XsPausedBanner } from './components/XsSessionControls.jsx';
+import { UiSelect } from './components/UiSelect.jsx';
 import ApiErrorActions from './components/ApiErrorActions.jsx';
 import { deriveApiErrorUi, deriveHistoryApiErrorUi, shouldSkipLocalErrorBlock } from './utils/apiErrorActions.js';
 import { isLocalOnlyEntry, dropLocalNoticesOf, isInterruptMarker, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices } from './utils/localNotice.js';
@@ -581,7 +582,7 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
       </button>
       {open && pos && createPortal(
         <>
-          <div ref={popRef} className="glass-popover fixed w-72 max-w-[calc(var(--app-w,100vw)-1rem)] z-[56] py-1 animate-glass-rise"
+          <div ref={popRef} data-cgui-checkpoint-popover="1" className="glass-popover fixed w-72 max-w-[calc(var(--app-w,100vw)-1rem)] z-[56] py-1 animate-glass-rise"
             style={{ top: pos.top, left: pos.left }}>
             <div className="px-3 py-2 flex items-center justify-between border-b border-white/10">
               <span className="text-[length:var(--fs-meta)] leading-[1.2] uppercase tracking-wider text-ink-muted font-body">Checkpoints</span>
@@ -5799,19 +5800,21 @@ function SessionHeaderMore({ children, forceOpenSignal = 0 }) {
     if (!open) return;
     const onDoc = (e) => {
       if (wrapRef.current?.contains(e.target)) return;
-      // Checkpoint 的弹层是 body portal(不在 wrap 内):点它不能收起本组,否则按钮先卸载、
-      // 弹层随之消失,mousedown→click 之间条目点击直接失效。
-      if (e.target?.closest?.('.glass-popover')) return;
-      // r151c:接收设置弹出的确认框(body 上单独挂的根)同理:点它不收起本组,确认后菜单里直接看到新值
-      if (e.target?.closest?.('[data-cgui-confirm]')) return;
+      // r370: 脱钩视觉类名 .glass-popover，统一按语义标记避让锚定弹层/下拉列表/确认框/检查点弹层。
+      if (e.target instanceof Element && e.target.closest('[data-cgui-popover-open="1"], [data-cgui-select-listbox="1"], [data-cgui-confirm], [data-cgui-checkpoint-popover="1"]')) return;
       setOpen(false);
     };
     // R1:window 捕获(同 ThemeToggle,详见那里注释);stopPropagation 仍挡住会话级停止监听。
-    // r151c:组内的接收设置会弹确认框(document 冒泡阶段听 Esc)—— 确认框开着时这次 Esc 归它,本组不抢。
-    const onEsc = (e) => { if (e.key === 'Escape' && !document.querySelector('[data-cgui-confirm]')) { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener('mousedown', onDoc);
+    // r151c/r370: 避让 IME 组字、长按 e.repeat、下拉列表与确认框，确保单层退场。
+    const onEsc = (e) => {
+      if (e.key !== 'Escape' || e.repeat || isImeKeydown(e)) return;
+      if (document.querySelector('[data-cgui-select-listbox="1"], [data-cgui-confirm]')) return;
+      e.stopPropagation();
+      setOpen(false);
+    };
+    document.addEventListener('pointerdown', onDoc);
     window.addEventListener('keydown', onEsc, true);
-    return () => { document.removeEventListener('mousedown', onDoc); window.removeEventListener('keydown', onEsc, true); };
+    return () => { document.removeEventListener('pointerdown', onDoc); window.removeEventListener('keydown', onEsc, true); };
   }, [open]);
   return (
     <span ref={wrapRef} data-cgui="session-menu" data-tour="session-menu" className="inline-flex items-center gap-1">
@@ -18390,13 +18393,19 @@ function OverrideSelect({ label, value, onChange, models }) {
   return (
     <label className="flex items-center gap-2">
       <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body w-14 shrink-0">{label}</span>
-      <select value={value} onChange={(e) => onChange(e.target.value)}
-        className="flex-1 min-w-0 text-[length:var(--fs-ui)] leading-[1.2] font-mono px-1.5 py-1 rounded border border-canvas-deep bg-canvas text-ink">
-        <option value="">（选中模型）</option>
-        {/* 防御:万一某 provider 的 models 是对象数组(如 /api/model 那样),取 .id 转字符串,
-            绝不把对象当 React child 渲染(否则整页白屏,见 api-model 那次)。 */}
-        {models.map((m) => { const s = typeof m === 'string' ? m : (m && m.id) || String(m); return <option key={s} value={s}>{s}</option>; })}
-      </select>
+      <UiSelect
+        size="sm"
+        value={value}
+        onChange={onChange}
+        options={[
+          { value: '', label: '（选中模型）' },
+          ...models.map((m) => {
+            const s = typeof m === 'string' ? m : (m && m.id) || String(m);
+            return { value: s, label: s };
+          }),
+        ]}
+        className="flex-1 min-w-0 font-mono bg-canvas"
+      />
     </label>
   );
 }
@@ -19161,10 +19170,12 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       {!isEdit && (
         <div className="flex items-center gap-2">
           <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 whitespace-nowrap">内置模板</span>
-          <select
-            defaultValue=""
-            onChange={(e) => {
-              const tpl = findBuiltin(e.target.value);
+          <UiSelect
+            data-testid="provider-builtin-template-select"
+            aria-label="内置 Provider 模板"
+            value=""
+            onChange={(val) => {
+              const tpl = findBuiltin(val);
               if (!tpl) return;
               templateRef.current = tpl; // E 项抑制②:刚选完模板,保存时不再提示切到它自己
               setName(tpl.name);
@@ -19174,21 +19185,17 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
               // 模板带保守的上下文窗口预设(取该家主力模型的最小主流窗口,宁小勿大)→ 自动
               // 压缩联动开箱即用;模板没配(聚合类/窗口差异大)则清空=CLI 默认。
               setCtxWindow(tpl.contextWindow ? String(tpl.contextWindow) : '');
-              // 重置 select 自身,让用户能再次选(value 受控就不会卡)
-              e.target.value = '';
             }}
-            className={`${inputCls} flex-1 cursor-pointer`}
+            options={[
+              { value: '', label: '— 选模板自动填充 —' },
+              {
+                label: type === 'gemini' ? 'Gemini 原生' : type === 'anthropic' ? 'Anthropic 兼容' : 'OpenAI 兼容',
+                options: BUILTIN_PROVIDERS.filter((p) => p.type === type).map((p) => ({ value: p.id, label: p.name })),
+              },
+            ]}
+            className="flex-1"
             title="只列与上方所选协议匹配的内置 provider;切换协议后此列表随之变化"
-          >
-            <option value="">— 选模板自动填充 —</option>
-            {/* 只显示与当前所选协议(type)匹配的模板,避免"选了 Anthropic 兼容却点到
-                OpenAI 型 deepseek"这类协议错配(用户实报)。切 segmented 即换这组。 */}
-            <optgroup label={type === 'gemini' ? 'Gemini 原生' : type === 'anthropic' ? 'Anthropic 兼容' : 'OpenAI 兼容'}>
-              {BUILTIN_PROVIDERS.filter((p) => p.type === type).map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </optgroup>
-          </select>
+          />
         </div>
       )}
       {/* r78:名称行左侧是头像按钮,点开下面三段(内置图标 / 上传图片 / URL 或 emoji)。
@@ -19303,18 +19310,30 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
               placeholder="取值路径，如 data.balance"
               value={quotaPath} onChange={(e) => setQuotaPath(e.target.value)} />
             <div className="flex items-center gap-2">
-              <select data-testid="provider-quota-auth" className={`${inputCls} flex-1 cursor-pointer`}
-                value={quotaAuth} onChange={(e) => setQuotaAuth(e.target.value)}>
-                <option value="bearer">Bearer 认证（默认）</option>
-                <option value="raw">不加 Bearer（裸密钥）</option>
-                <option value="none">不带认证头</option>
-              </select>
-              <select data-testid="provider-quota-currency" className={`${inputCls} flex-1 cursor-pointer`}
-                value={quotaCurrency} onChange={(e) => setQuotaCurrency(e.target.value)}>
-                <option value="">不指定币种</option>
-                <option value="CNY">人民币 CNY</option>
-                <option value="USD">美元 USD</option>
-              </select>
+              <UiSelect
+                data-testid="provider-quota-auth"
+                aria-label="额度查询认证方式"
+                value={quotaAuth}
+                onChange={setQuotaAuth}
+                options={[
+                  { value: 'bearer', label: 'Bearer 认证（默认）' },
+                  { value: 'raw', label: '不加 Bearer（裸密钥）' },
+                  { value: 'none', label: '不带认证头' },
+                ]}
+                className="flex-1"
+              />
+              <UiSelect
+                data-testid="provider-quota-currency"
+                aria-label="额度币种"
+                value={quotaCurrency}
+                onChange={setQuotaCurrency}
+                options={[
+                  { value: '', label: '不指定币种' },
+                  { value: 'CNY', label: '人民币 CNY' },
+                  { value: 'USD', label: '美元 USD' },
+                ]}
+                className="flex-1"
+              />
             </div>
             <button type="button" data-testid="provider-quota-test" onClick={testQuotaEndpoint} disabled={!!busy}
               className="px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep text-ink-muted hover:text-ink rounded-lg disabled:opacity-50">
@@ -19341,12 +19360,18 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
           子代理 model-less 解析也回退到它。选项来自上方「模型」框。 */}
       <div className="flex items-center gap-2">
         <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 whitespace-nowrap">默认模型</span>
-        <select value={defaultModel} onChange={(e) => setDefaultModel(e.target.value)}
-          className={`${inputCls} flex-1 cursor-pointer font-mono`}
-          title="切到此 provider 时的默认模型;留空则用模型列表第一个">
-          <option value="">— 列表第一个(不指定)—</option>
-          {parseModels().map((m) => (<option key={m} value={m}>{m}</option>))}
-        </select>
+        <UiSelect
+          data-testid="provider-default-model-select"
+          aria-label="默认模型"
+          value={defaultModel}
+          onChange={setDefaultModel}
+          options={[
+            { value: '', label: '— 列表第一个(不指定)—' },
+            ...parseModels().map((m) => ({ value: m, label: m })),
+          ]}
+          className="flex-1 font-mono"
+          title="切到此 provider 时的默认模型;留空则用模型列表第一个"
+        />
       </div>
       {/* BB6:档位映射 —— 子代理/标题/compact 走 haiku/sonnet/opus/fable 别名,分别映射到该
           provider 的真实模型(简单任务用便宜的、难的用强的)。留空 = 回退默认模型/选中模型。
@@ -19356,11 +19381,18 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         {[['haiku', 'Haiku 档(子代理/标题/便宜)'], ['sonnet', 'Sonnet 档(常规)'], ['opus', 'Opus 档(最强)'], ['fable', 'Fable 档(CLI 第四档,agent 可写 model:fable)']].map(([tier, label]) => (
           <div key={tier} className="flex items-center gap-2">
             <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 w-14 whitespace-nowrap">{tier}</span>
-            <select value={tierModels[tier]} onChange={(e) => setTierModels((s) => ({ ...s, [tier]: e.target.value }))}
-              className={`${inputCls} flex-1 cursor-pointer font-mono`} title={label}>
-              <option value="">— 回退默认模型 —</option>
-              {parseModels().map((m) => (<option key={m} value={m}>{m}</option>))}
-            </select>
+            <UiSelect
+              data-testid={`provider-tier-model-${tier}`}
+              aria-label={`${tier} 档位映射模型`}
+              value={tierModels[tier]}
+              onChange={(val) => setTierModels((s) => ({ ...s, [tier]: val }))}
+              options={[
+                { value: '', label: '— 回退默认模型 —' },
+                ...parseModels().map((m) => ({ value: m, label: m })),
+              ]}
+              className="flex-1 font-mono"
+              title={label}
+            />
           </div>
         ))}
       </div>

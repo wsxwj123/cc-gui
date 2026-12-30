@@ -94,12 +94,12 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   }
   // 版式 C(0.2.479):主题弹层改用通用 AnchoredPopover(portal + 视口钳制),让位改由它的 ignoreOutsideSelector 承担:
   // 外点与 Esc 判定前都先看该选择器是否命中,App.jsx 的主题弹层传入皮肤对话框标记;皮肤对话框自管 Esc 不变。
-  const sel = readFileSync(new URL('../../client/src/components/SessionSelectors.jsx', import.meta.url), 'utf8');
+  const sel = readFileSync(new URL('../../client/src/components/AnchoredPopover.jsx', import.meta.url), 'utf8');
   assert.equal((app.match(/ignoreOutsideSelector=/g) || []).length, 1, 't3-p2: 只有主题弹层传让位选择器一处');
   assert.match(app, /ignoreOutsideSelector="\[data-cgui-skin-dialog\],\s*\[data-cgui-confirm\]"/, 't3-p2: 主题弹层把皮肤对话框与确认框标记一并交给通用弹层让位(删/启皮肤点确认不误关皮肤面板)');
   assert.match(sel, /const isIgnoredOpen = \(\) => !\!\(ignoreOutsideSelector && document\.querySelector\(ignoreOutsideSelector\)\);/, 't3-p2: 通用弹层的让位判定存在');
   assert.match(sel, /const onDown = \(e\) => \{\s*if \(ignoreOutsideSelector && e\.target instanceof Element && e\.target\.closest\(ignoreOutsideSelector\)\) return;/, 't3-p2: 外点判定让位');
-  assert.match(sel, /if \(e\.key === 'Escape' && !isImeKeydown\(e\)\) \{ if \(disableEscapeClose \|\| document\.querySelector\('\[data-cgui-confirm\]'\) \|\| isIgnoredOpen\(\)\) return;/, 't3-p2: Esc 判定让位（含 confirmDialog 栈保护）');
+  assert.match(sel, /if \(e\.key === 'Escape' && !isImeKeydown\(e\)\) \{\s*if \(disableEscapeClose \|\| document\.querySelector\('\[data-cgui-confirm\]'\) \|\| isIgnoredOpen\(\)\) return;/, 't3-p2: Esc 判定让位（含 confirmDialog 栈保护）');
   assert.match(src, /window\.addEventListener\('keydown', onEsc, true\)/, 't3-p2: 对话框自管 Esc(capture+stopPropagation)');
   assert.match(src, /document\.querySelector\('\[data-cgui-confirm\]'\)/, 'r287: 确认框打开时 Esc 让位不误关皮肤对话框');
   // 皮肤区按钮 type 清一色(防 form 隐式 submit,同面板既有口径)

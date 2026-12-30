@@ -11,6 +11,7 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickModal.jsx';
+import { UiSelect } from './UiSelect.jsx';
 // r56/r87 生图参数能力表(utils/imageSizeCaps.js)。r87 起判据是 (上游方言, 模型) 二元 ——
 // apimart 的 size 是宽高比、OpenAI 官方的 size 是像素,同名反义,只看模型名判不了。
 import {
@@ -324,10 +325,16 @@ function MjParamFields({ caps, values, onChange, speed }) {
     return (
       <label key={f} className="space-y-1"><span className={labelCls}>{label}</span>
         {kind === 'enum' ? (
-          <select className={inputCls} disabled={!!off} value={v[f] ?? ''} onChange={(e) => onChange(f, e.target.value)}>
-            <option value="">默认（不指定）</option>
-            {(lim || []).map((q) => <option key={q} value={q}>{q}</option>)}
-          </select>
+          <UiSelect
+            className="w-full"
+            disabled={!!off}
+            value={v[f] ?? ''}
+            onChange={(val) => onChange(f, val)}
+            options={[
+              { value: '', label: '默认（不指定）' },
+              ...(lim || []).map((q) => ({ value: q, label: String(q) })),
+            ]}
+          />
         ) : (
           <input
             className={inputCls}
@@ -369,6 +376,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelsMsg, setModelsMsg] = useState('');
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const setVal = (k) => (val) => setForm((f) => ({ ...f, [k]: val }));
   // r56/r87:命中能力表才有小字说明(未命中 = 走全量候选,不提示)。随「方言 + 模型」实时变。
   const dialect = imageDialect(form);
   const sizeCap = sizeCapFor(dialect, form.model);
@@ -583,11 +591,11 @@ function ProviderForm({ initial, onDone, onCancel }) {
           <input className={inputCls} name="name" value={form.name} onChange={set('name')} placeholder="如 OpenAI 生图 / 火山 Seedream" />
         </label>
         <label className="space-y-1"><span className={labelCls}>协议</span>
-          <select
-            className={inputCls}
+          <UiSelect
+            data-testid="image-protocol-select"
+            className="w-full"
             value={form.protocol}
-            onChange={(e) => {
-              const nextProto = e.target.value;
+            onChange={(nextProto) => {
               setForm((f) => {
                 const next = { ...f, protocol: nextProto };
                 if (nextProto === 'imagen' && !IMAGEN_RATIO_VALUES.includes(String(f.size || '').trim())) {
@@ -596,9 +604,8 @@ function ProviderForm({ initial, onDone, onCancel }) {
                 return next;
               });
             }}
-          >
-            {PROTOCOLS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-          </select>
+            options={PROTOCOLS.map((p) => ({ value: p.id, label: p.label }))}
+          />
         </label>
       </div>
       {form.protocol === 'imagen' && (
@@ -692,13 +699,13 @@ function ProviderForm({ initial, onDone, onCancel }) {
           在两个上游上语义相反,所以参数面板与请求组装都必须按方言分叉。默认按接口地址预选。 */}
       {form.protocol === 'openai' && (
         <label className="space-y-1 block"><span className={labelCls}>上游方言</span>
-          <select
-            className={inputCls}
+          <UiSelect
+            data-testid="image-dialect-select"
+            className="w-full"
             value={form.dialect || 'openai'}
-            onChange={(e) => { setDialectTouched(true); setForm((f) => ({ ...f, dialect: e.target.value })); }}
-          >
-            {IMG_DIALECTS.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
-          </select>
+            onChange={(val) => { setDialectTouched(true); setForm((f) => ({ ...f, dialect: val })); }}
+            options={IMG_DIALECTS.map((d) => ({ value: d.id, label: d.label }))}
+          />
           <span className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug block">
             按接口地址自动预选，可手动改。选错会让尺寸按另一种语义解析：官方语义下填 16:9 不是该上游期望的形态（官方只收像素串）。apimart 以比例为主，同时也接受像素串。
           </span>
@@ -762,14 +769,15 @@ function ProviderForm({ initial, onDone, onCancel }) {
             </div>
           </div>
           <label className="space-y-1 block"><span className={labelCls}>图像数量（sampleCount，1–4 张）</span>
-            <select
-              className={inputCls}
+            <UiSelect
+              className="w-full"
               value={form.n === '' || form.n === null || form.n === undefined ? '' : String(form.n)}
-              onChange={(e) => setForm((f) => ({ ...f, n: e.target.value === '' ? '' : Number(e.target.value) }))}
-            >
-              <option value="">默认（1 张）</option>
-              {IMG_COUNTS.map((c) => <option key={c} value={c}>{c} 张</option>)}
-            </select>
+              onChange={(val) => setForm((f) => ({ ...f, n: val === '' ? '' : Number(val) }))}
+              options={[
+                { value: '', label: '默认（1 张）' },
+                ...IMG_COUNTS.map((c) => ({ value: String(c), label: `${c} 张` })),
+              ]}
+            />
           </label>
         </div>
       ) : mjProto ? (
@@ -861,10 +869,15 @@ function ProviderForm({ initial, onDone, onCancel }) {
           )}
           {has('n') && (
             <label className="space-y-1"><span className={labelCls}>图像数量（n）</span>
-              <select className={inputCls} value={form.n === '' || form.n === null || form.n === undefined ? '' : String(form.n)} onChange={(e) => setForm((f) => ({ ...f, n: e.target.value === '' ? '' : Number(e.target.value) }))}>
-                <option value="">默认（1 张）</option>
-                {IMG_COUNTS.map((c) => <option key={c} value={c}>{c} 张</option>)}
-              </select>
+              <UiSelect
+                className="w-full"
+                value={form.n === '' || form.n === null || form.n === undefined ? '' : String(form.n)}
+                onChange={(val) => setForm((f) => ({ ...f, n: val === '' ? '' : Number(val) }))}
+                options={[
+                  { value: '', label: '默认（1 张）' },
+                  ...IMG_COUNTS.map((c) => ({ value: String(c), label: `${c} 张` })),
+                ]}
+              />
               <span className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug block">
                 一次任务出几张图，费用随张数变化，以出图后的实付为准。多张图分别落盘到保存目录，条目里可逐张切换。
               </span>
@@ -884,34 +897,54 @@ function ProviderForm({ initial, onDone, onCancel }) {
             <div className="grid grid-cols-2 gap-2">
               {has('quality') && (
                 <label className="space-y-1"><span className={labelCls}>质量（quality）</span>
-                  <select className={inputCls} value={form.quality || ''} onChange={set('quality')}>
-                    <option value="">默认（不指定）</option>
-                    {(sizeCap.qualities || []).map((q) => <option key={q} value={q}>{IMG_QUALITY_LABELS[q] || q}</option>)}
-                  </select>
+                  <UiSelect
+                    className="w-full"
+                    value={form.quality || ''}
+                    onChange={setVal('quality')}
+                    options={[
+                      { value: '', label: '默认（不指定）' },
+                      ...(sizeCap.qualities || []).map((q) => ({ value: q, label: IMG_QUALITY_LABELS[q] || q })),
+                    ]}
+                  />
                 </label>
               )}
               {has('outputFormat') && (
                 <label className="space-y-1"><span className={labelCls}>输出格式（output_format）</span>
-                  <select className={inputCls} value={form.outputFormat || ''} onChange={set('outputFormat')}>
-                    <option value="">默认（png）</option>
-                    {(sizeCap.formats || []).map((f) => <option key={f} value={f}>{IMG_FORMAT_LABELS[f] || f}</option>)}
-                  </select>
+                  <UiSelect
+                    className="w-full"
+                    value={form.outputFormat || ''}
+                    onChange={setVal('outputFormat')}
+                    options={[
+                      { value: '', label: '默认（png）' },
+                      ...(sizeCap.formats || []).map((f) => ({ value: f, label: IMG_FORMAT_LABELS[f] || f })),
+                    ]}
+                  />
                 </label>
               )}
               {has('background') && (
                 <label className="space-y-1"><span className={labelCls}>背景（background）</span>
-                  <select className={inputCls} value={form.background || ''} onChange={set('background')}>
-                    <option value="">默认（不指定）</option>
-                    {IMG_BACKGROUNDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                  </select>
+                  <UiSelect
+                    className="w-full"
+                    value={form.background || ''}
+                    onChange={setVal('background')}
+                    options={[
+                      { value: '', label: '默认（不指定）' },
+                      ...IMG_BACKGROUNDS.map(([v, l]) => ({ value: v, label: l })),
+                    ]}
+                  />
                 </label>
               )}
               {has('moderation') && (
                 <label className="space-y-1"><span className={labelCls}>审核强度（moderation）</span>
-                  <select className={inputCls} value={form.moderation || ''} onChange={set('moderation')}>
-                    <option value="">默认（不指定）</option>
-                    {IMG_MODERATIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                  </select>
+                  <UiSelect
+                    className="w-full"
+                    value={form.moderation || ''}
+                    onChange={setVal('moderation')}
+                    options={[
+                      { value: '', label: '默认（不指定）' },
+                      ...IMG_MODERATIONS.map(([v, l]) => ({ value: v, label: l })),
+                    ]}
+                  />
                   <span className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug block">
                     出图时上游模型的内容过滤松紧{has('nsfwCheck') ? '，与「提交前预审」是两件不同的事' : ''}。
                   </span>
@@ -964,19 +997,29 @@ function ProviderForm({ initial, onDone, onCancel }) {
             </div>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1"><span className={labelCls}>版本</span>
-                <select className={inputCls} value={form.mjVersion || ''} onChange={set('mjVersion')}>
-                  {mjGroup.id === 'mj' && <option value="">默认（不指定版本）</option>}
-                  {mjGroup.versions.map((v) => <option key={v} value={v}>{MJ_VERSION_LABEL[v] || `v${v}`}</option>)}
-                </select>
+                <UiSelect
+                  className="w-full"
+                  value={form.mjVersion || ''}
+                  onChange={setVal('mjVersion')}
+                  options={[
+                    ...(mjGroup.id === 'mj' ? [{ value: '', label: '默认（不指定版本）' }] : []),
+                    ...mjGroup.versions.map((v) => ({ value: v, label: MJ_VERSION_LABEL[v] || `v${v}` })),
+                  ]}
+                />
               </label>
               <label className="space-y-1"><span className={labelCls}>速度</span>
                 {/* 8.x 上 turbo 那一项禁选:上游照 turbo 收 2.22 倍的钱、耗时却和 fast 没差。
                     已存 turbo 的 provider 仍原样回填(下面 value 用的就是存的原值)。 */}
-                <select className={inputCls} value={form.mjSpeed || ''} onChange={set('mjSpeed')}>
-                  {MJ_SPEEDS.map((s) => (
-                    <option key={s.id} value={s.id} disabled={s.id === 'turbo' && !!mjCaps.disabled.speedTurbo}>{s.label}</option>
-                  ))}
-                </select>
+                <UiSelect
+                  className="w-full"
+                  value={form.mjSpeed || ''}
+                  onChange={setVal('mjSpeed')}
+                  options={MJ_SPEEDS.map((s) => ({
+                    value: s.id,
+                    label: s.label,
+                    disabled: s.id === 'turbo' && !!mjCaps.disabled.speedTurbo,
+                  }))}
+                />
                 {mjCaps.disabled.speedTurbo && (
                   <span className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug block">{MJ_TURBO_NOTE}</span>
                 )}
@@ -1021,9 +1064,12 @@ function ProviderForm({ initial, onDone, onCancel }) {
           方舟(Seedream)没有,图生图靠 generations 的 image 字段。选错则上游 404/400。 */}
       {form.protocol === 'openai' && (
         <label className="space-y-1 block"><span className={labelCls}>图生图形态（带参考图时使用）</span>
-          <select className={inputCls} value={form.i2iMode || 'edits'} onChange={set('i2iMode')}>
-            {I2I_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-          </select>
+          <UiSelect
+            className="w-full"
+            value={form.i2iMode || 'edits'}
+            onChange={setVal('i2iMode')}
+            options={I2I_MODES.map((m) => ({ value: m.id, label: m.label }))}
+          />
           <span className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug block">
             OpenAI 官方形态发往 /images/edits，参考图以 multipart 上传；方舟形态仍发往 /images/generations，参考图以 image 字段随请求体发送。不带参考图时两者请求一致。
           </span>
@@ -1915,15 +1961,18 @@ export default function ImagePanel() {
       {/* 出图区 */}
       <div className={`space-y-2 ${tab === 'gen' ? '' : 'hidden'}`}>
         <div className="flex items-center gap-2">
-          <select
-            className={`${inputCls} flex-1`}
+          <UiSelect
+            data-testid="image-provider-select"
+            aria-label="生图 Provider"
+            className="flex-1"
             value={selId}
-            onChange={(e) => setSelId(e.target.value)}
+            onChange={setSelId}
             disabled={!providers.length}
-          >
-            {!providers.length && <option value="">还没有生图 provider</option>}
-            {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
+            placeholder="还没有生图 provider"
+            options={providers.length
+              ? providers.map((p) => ({ value: p.id, label: p.name }))
+              : [{ value: '', label: '还没有生图 provider' }]}
+          />
           {/* r125:编辑【当前选中】的 provider。此前只能去下方配置列表逐行找铅笔 —— 条目一多,
               "选中的是哪一条 / 编辑的是哪一条"两处对不上(列表按存储序,与下拉选中无关)。 */}
           <button
@@ -1992,14 +2041,15 @@ export default function ImagePanel() {
                       不写回 provider —— 换张参考图不该去改配置。类型按当前版本的能力显隐。 */}
                   {mjSelected && (
                     <>
-                      <select
-                        className={`${inputCls} w-[104px] shrink-0 py-0.5`}
+                      <UiSelect
+                        size="sm"
+                        aria-label="参考图用途"
+                        className="w-[104px] shrink-0"
                         value={refRole(r)}
-                        onChange={(e) => setRefField(i, { role: e.target.value })}
+                        onChange={(val) => setRefField(i, { role: val })}
+                        options={mjRefRoles.map(([id, label]) => ({ value: id, label }))}
                         title="这张图的用途：垫图随请求发送，角色 / 风格参考编译成 --cref / --oref / --sref"
-                      >
-                        {mjRefRoles.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-                      </select>
+                      />
                       <input
                         className={`${inputCls} w-16 shrink-0 py-0.5 text-center`}
                         inputMode="numeric"

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Trash2, Plus } from './Icon.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 
@@ -24,7 +25,6 @@ const FIELDS = [
 ];
 
 export function ProviderPriceEditor({ value, onChange, models, inputCls }) {
-  const [pick, setPick] = useState('');      // 从模型列表选
   const [manual, setManual] = useState('');  // 手输不在列表里的 id
   const rows = Object.keys(value || {});
   const unpriced = (models || []).filter((m) => !rows.includes(m));
@@ -101,12 +101,17 @@ export function ProviderPriceEditor({ value, onChange, models, inputCls }) {
         </div>
       )}
       <div className="flex items-center gap-1.5">
-        <select value={pick} onChange={(e) => { addRow(e.target.value); setPick(''); }}
-          className={`${inputCls} flex-1 min-w-0 cursor-pointer font-mono !py-1.5 !text-[length:var(--fs-ui)] leading-[1.2]`}
-          title="选一个模型为它填单价。选项来自上方「模型」框；不在列表里的 id 用右侧输入框手输。">
-          <option value="">{unpriced.length ? '— 添加模型计价 —' : '— 模型均已配置 —'}</option>
-          {unpriced.map((m) => (<option key={m} value={m}>{m}</option>))}
-        </select>
+        <UiSelect
+          value=""
+          onChange={(val) => { if (val) addRow(val); }}
+          options={[
+            { value: '', label: unpriced.length ? '— 添加模型计价 —' : '— 模型均已配置 —' },
+            ...unpriced.map((m) => ({ value: m, label: m })),
+          ]}
+          aria-label="添加模型计价"
+          className="flex-1 min-w-0 font-mono"
+          title="选一个模型为它填单价。选项来自上方「模型」框；不在列表里的 id 用右侧输入框手输。"
+        />
         <input value={manual} onChange={(e) => setManual(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) { e.preventDefault(); addRow(manual); setManual(''); } }}
           placeholder="或手输 model id"

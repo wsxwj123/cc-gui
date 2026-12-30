@@ -15,6 +15,7 @@ import {
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { requestOpenSshTerminal } from '../utils/terminalBus.js';
+import { UiSelect } from './UiSelect.jsx';
 
 const EMPTY_FORM = {
   alias: '',
@@ -402,15 +403,16 @@ export default function RemoteHostsSection() {
             </div>
             <label className="space-y-1 min-w-0">
               <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body">主机指纹校验策略</span>
-              <select
+              <UiSelect
                 data-testid="ssh-host-policy-select"
                 value={form.hostKeyPolicy}
-                onChange={(e) => setForm((f) => ({ ...f, hostKeyPolicy: e.target.value }))}
-                className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border border-canvas-deep rounded-md bg-canvas text-ink"
-              >
-                <option value="accept-new">首次自动信任并记录（accept-new · 默认）</option>
-                <option value="strict">严格校验已记录指纹（strict）</option>
-              </select>
+                onChange={(val) => setForm((f) => ({ ...f, hostKeyPolicy: val }))}
+                options={[
+                  { value: 'accept-new', label: '首次自动信任并记录（accept-new · 默认）' },
+                  { value: 'strict', label: '严格校验已记录指纹（strict）' },
+                ]}
+                className="w-full bg-canvas"
+              />
             </label>
           </div>
 

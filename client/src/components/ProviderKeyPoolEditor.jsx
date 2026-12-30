@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Plus, RotateCcw, Trash2 } from './Icon.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 
 const MAX_BACKUP_KEYS = 19;
@@ -120,15 +121,17 @@ export function ProviderKeyPoolEditor({
         <div className="p-2.5 rounded-lg border border-canvas-deep bg-canvas-warm/50 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 whitespace-nowrap">轮换策略</span>
-            <select
+            <UiSelect
               data-testid="provider-key-pool-strategy"
+              aria-label="密钥池轮换策略"
               value={strategy}
-              onChange={(e) => onStrategyChange(e.target.value)}
-              className={`${inputCls} flex-1 min-w-[140px] cursor-pointer !py-1.5 !text-[length:var(--fs-ui)] leading-[var(--lh-ui)]`}
-            >
-              <option value="failover">顺序故障切换（failover）</option>
-              <option value="round_robin">轮询均衡（round_robin）</option>
-            </select>
+              onChange={onStrategyChange}
+              options={[
+                { value: 'failover', label: '顺序故障切换（failover）' },
+                { value: 'round_robin', label: '轮询均衡（round_robin）' },
+              ]}
+              className="flex-1 min-w-[140px]"
+            />
             {isEdit && providerId && hasFault && (
               <button
                 type="button"

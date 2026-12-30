@@ -127,17 +127,20 @@ try {
   // ── 接收设置 ──
   assert.equal(r.render.select(null), '', '没落盘的会话(没有会话 id)不显示');
   let sel = r.render.select(A);
-  assert.match(tagOf(sel, 'xs-inbound-select'), /^<select/, '是 <select>');
+  assert.match(tagOf(sel, 'xs-inbound-select'), /role="combobox"/, '是统一 UiSelect 组合框');
   assert.match(tagOf(sel, 'xs-inbound-select'), /\sdisabled=""/, '还没取到值:不可选');
+  assert.match(tagOf(sel, 'xs-inbound-select'), /data-value="auto"/, '默认占位值为 auto');
   assert.ok(text(sel).includes('收到跨会话消息时：'), '标签文字');
-  assert.match(sel, /<option value="card"[^>]*>等你确认<\/option>/);
-  assert.match(sel, /<option value="auto"[^>]*>自动处理<\/option>/);
+  assert.ok(text(sel).includes('自动处理'), '默认显示文案');
   put(r.useXsStore, { inboundBySession: { [A]: 'auto' } });
   sel = r.render.select(A);
   assert.doesNotMatch(tagOf(sel, 'xs-inbound-select'), /\sdisabled=""/, '取到值后可选');
-  assert.match(sel, /<option value="auto" selected="">自动处理<\/option>/, '选中项随 store(auto)');
+  assert.match(tagOf(sel, 'xs-inbound-select'), /data-value="auto"/, '选中项随 store(auto)');
+  assert.ok(text(sel).includes('自动处理'), '选中项显示文本随 store(auto)');
   put(r.useXsStore, { inboundBySession: { [A]: 'card' } });
-  assert.match(r.render.select(A), /<option value="card" selected="">等你确认<\/option>/, '选中项随 store(card)');
+  sel = r.render.select(A);
+  assert.match(tagOf(sel, 'xs-inbound-select'), /data-value="card"/, '选中项随 store(card)');
+  assert.ok(text(sel).includes('等你确认'), '选中项显示文本随 store(card)');
   console.log('✓ 接收设置:只对会话 id 显示,取到值前不可选,选中项随 store');
 
   // ── 卡片:连锁次数与来源目录名 ──

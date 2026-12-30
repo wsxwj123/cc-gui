@@ -35,12 +35,13 @@ import { clampPopoverX, popoverMaxWidth } from '../../client/src/utils/popover.j
 
 // t2 组件接线:扩参默认向后兼容;容器缺失回落;菜单传参;既有消费点零变化
 {
-  const sel = readFileSync(new URL('../../client/src/components/SessionSelectors.jsx', import.meta.url), 'utf8');
-  assert.match(sel, /gap: gapProp = 8, clampSelector = null/, 't2: 扩参默认值=旧行为(gap 8/无容器)');
+  const sel = readFileSync(new URL('../../client/src/components/AnchoredPopover.jsx', import.meta.url), 'utf8');
+  assert.match(sel, /gap: gapProp = 8,/, 't2: 扩参默认值=旧行为(gap 8)');
+  assert.match(sel, /clampSelector = null/, 't2: 扩参默认值=旧行为(无容器)');
   assert.match(sel, /document\.querySelector\(clampSelector\)\?\.getBoundingClientRect\(\) \|\| null/, 't2: 容器找不到回落 null=纯视口夹紧');
-  assert.match(sel, /left = clampPopoverX\(\{ left, width: m\.width, pad, vw, container \}\);/, 't2: 水平夹紧走纯函数(单一改动点)');
+  assert.match(sel, /left = clampPopoverX\(\{ left, width: effectiveWRect, pad: padX, vw, container \}\);/, 't2: 水平夹紧走纯函数(单一改动点)');
   assert.match(sel, /popoverMaxWidth\(container\.width\)/, 't2: 窄栏宽度上限接线');
-  assert.match(sel, /pos\?\.maxWidth\s*!=\s*null[\s\S]{0,120}var\(--app-w,\s*100vw\)/, 't2: 上限结合 --app-w 缩放不变量计算');
+  assert.match(sel, /pos\?\.maxWidth\s*!=\s*null[\s\S]{0,120}var\(--app-w,\s*100%\)/, 't2: 上限结合 --app-w 缩放不变量计算且零裸 vw');
   assert.match(sel, /maxWidth:\s*(?:pos\.maxWidth|maxWidthStyle)/, 't2: 上限落到弹层 style');
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /gap=\{4\} clampSelector="\.sidebar-flank"/, 't2: ⋯ 菜单=行下 4px+侧栏容器夹紧');

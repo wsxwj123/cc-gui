@@ -9,6 +9,7 @@ import {
 import { useMultiSelect, SelModeToggle, BatchBar, SelCheckbox } from './MultiSelect.jsx';
 import { SkillPreviewModal } from './SkillPreviewModal.jsx';
 import { SkillSecurityAuditModal } from './SkillSecurityAuditModal.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
@@ -1727,17 +1728,20 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                     {label}<span className="ml-1 font-mono opacity-70">{n}</span>
                   </button>
                 ))}
-                <select
+                <UiSelect
                   value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value)}
+                  onChange={setSortBy}
                   data-testid="market-sort"
+                  aria-label="排序依据"
                   title="排序依据"
-                  className="ml-auto bg-canvas border border-canvas-deep rounded-md px-1.5 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted focus:outline-none focus:border-accent/40"
-                >
-                  <option value="name">名称 A→Z</option>
-                  <option value="name-desc">名称 Z→A</option>
-                  <option value="source">按来源</option>
-                </select>
+                  size="sm"
+                  options={[
+                    { value: 'name', label: '名称 A→Z' },
+                    { value: 'name-desc', label: '名称 Z→A' },
+                    { value: 'source', label: '按来源' },
+                  ]}
+                  className="ml-auto bg-canvas text-ink-muted"
+                />
               </div>
 
               {(mq.trim() || instFilter !== 'all') && (

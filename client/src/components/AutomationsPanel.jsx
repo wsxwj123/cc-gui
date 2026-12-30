@@ -33,6 +33,7 @@ import {
 import { useAutomationStore } from '../stores/automationStore.js';
 import { useStore } from '../stores/sessionStore.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { UiSelect } from './UiSelect.jsx';
 import { isTauri, pickDirectory } from '../utils/pickDirectory.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -549,8 +550,8 @@ export function AutomationsPanel({ onOpenSession = null }) {
     void store.fetchRuns(store.runsFilter);
   };
 
-  const handleConcurrencyChange = async (e) => {
-    const val = Number(e.target.value);
+  const handleConcurrencyChange = async (nextVal) => {
+    const val = Number(nextVal);
     if (!Number.isInteger(val) || val < 1 || val > 5) return;
     setNotice(null);
     const r = await useAutomationStore.getState().updateSettings(val);
@@ -963,16 +964,14 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   className="w-full px-2.5 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono bg-canvas-warm border border-canvas-deep text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
                 />
               ) : (
-                <select
+                <UiSelect
                   data-testid="automation-select-cwd"
+                  aria-label="目标工作区"
                   value={formValues.cwd}
-                  onChange={(e) => setFormValues((v) => ({ ...v, cwd: e.target.value }))}
-                  className="w-full px-2 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas-warm border border-canvas-deep text-ink focus:outline-none focus:border-accent"
-                >
-                  {selectCwdOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setFormValues((v) => ({ ...v, cwd: val }))}
+                  options={selectCwdOptions}
+                  className="w-full"
+                />
               )}
               {formValues.cwd && (
                 <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate" title={formValues.cwd}>
@@ -1009,30 +1008,24 @@ export function AutomationsPanel({ onOpenSession = null }) {
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
                   <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">执行频率</span>
-                  <select
+                  <UiSelect
                     data-testid="automation-schedule-preset"
                     value={formValues.preset}
-                    onChange={(e) => handlePresetChange(e.target.value)}
-                    className="w-full px-2 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
-                  >
-                    {SCHEDULE_PRESETS.map((p) => (
-                      <option key={p.id} value={p.id}>{p.label}</option>
-                    ))}
-                  </select>
+                    onChange={handlePresetChange}
+                    options={SCHEDULE_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
+                    className="w-full bg-canvas"
+                  />
                 </label>
 
                 <label className="space-y-1">
                   <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">时区（IANA）</span>
-                  <select
+                  <UiSelect
                     data-testid="automation-select-tz"
                     value={formValues.timezone}
-                    onChange={(e) => setFormValues((v) => ({ ...v, timezone: e.target.value }))}
-                    className="w-full px-2 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
-                  >
-                    {timezoneOptions.map((tz) => (
-                      <option key={tz} value={tz}>{tz}</option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormValues((v) => ({ ...v, timezone: val }))}
+                    options={timezoneOptions.map((tz) => ({ value: tz, label: tz }))}
+                    className="w-full bg-canvas"
+                  />
                 </label>
               </div>
 
@@ -1107,29 +1100,27 @@ export function AutomationsPanel({ onOpenSession = null }) {
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
                   <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">权限模式</span>
-                  <select
+                  <UiSelect
                     data-testid="automation-select-perm"
                     value={formValues.permissionMode}
-                    onChange={(e) => setFormValues((v) => ({ ...v, permissionMode: e.target.value }))}
-                    className="w-full px-2 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
-                  >
-                    {PERMISSION_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
+                    onChange={(val) => setFormValues((v) => ({ ...v, permissionMode: val }))}
+                    options={PERMISSION_OPTIONS}
+                    className="w-full bg-canvas"
+                  />
                 </label>
 
                 <label className="space-y-1">
                   <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">会话模式</span>
-                  <select
+                  <UiSelect
                     data-testid="automation-select-session-mode"
                     value={formValues.sessionMode}
-                    onChange={(e) => setFormValues((v) => ({ ...v, sessionMode: e.target.value }))}
-                    className="w-full px-2 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
-                  >
-                    <option value="new">每次新开独立会话</option>
-                    <option value="reuse">复用上次会话</option>
-                  </select>
+                    onChange={(val) => setFormValues((v) => ({ ...v, sessionMode: val }))}
+                    options={[
+                      { value: 'new', label: '每次新开独立会话' },
+                      { value: 'reuse', label: '复用上次会话' },
+                    ]}
+                    className="w-full bg-canvas"
+                  />
                 </label>
               </div>
 
@@ -1161,28 +1152,30 @@ export function AutomationsPanel({ onOpenSession = null }) {
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
                   <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">执行环境</span>
-                  <select
+                  <UiSelect
                     data-testid="automation-select-env"
                     value={formValues.executionEnv}
-                    onChange={(e) => setFormValues((v) => ({ ...v, executionEnv: e.target.value }))}
-                    className="w-full px-2 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
-                  >
-                    <option value="local">本地工作区</option>
-                    <option value="worktree">Git Worktree 隔离</option>
-                  </select>
+                    onChange={(val) => setFormValues((v) => ({ ...v, executionEnv: val }))}
+                    options={[
+                      { value: 'local', label: '本地工作区' },
+                      { value: 'worktree', label: 'Git Worktree 隔离' },
+                    ]}
+                    className="w-full bg-canvas"
+                  />
                 </label>
 
                 <label className="space-y-1">
                   <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">错过窗口策略</span>
-                  <select
+                  <UiSelect
                     data-testid="automation-select-missed-policy"
                     value={formValues.missedPolicy}
-                    onChange={(e) => setFormValues((v) => ({ ...v, missedPolicy: e.target.value }))}
-                    className="w-full px-2 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
-                  >
-                    <option value="catch_up_once">宽限内至多补跑 1 次</option>
-                    <option value="skip">直接跳过</option>
-                  </select>
+                    onChange={(val) => setFormValues((v) => ({ ...v, missedPolicy: val }))}
+                    options={[
+                      { value: 'catch_up_once', label: '宽限内至多补跑 1 次' },
+                      { value: 'skip', label: '直接跳过' },
+                    ]}
+                    className="w-full bg-canvas"
+                  />
                 </label>
               </div>
 
@@ -1405,17 +1398,15 @@ export function AutomationsPanel({ onOpenSession = null }) {
         <div className="flex items-center gap-1.5 shrink-0">
           <label className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted" title="全局最大并发运行数（1–5）">
             <span>并发</span>
-            <select
+            <UiSelect
               data-testid="automations-concurrency-select"
               aria-label="全局最大并发运行数"
+              size="sm"
               value={maxConcurrentRuns}
               onChange={handleConcurrencyChange}
-              className="h-6 px-1 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-mono tabular-nums text-ink focus:outline-none focus:border-accent"
-            >
-              {[1, 2, 3, 4, 5].map((n) => (
-                <option key={n} value={n}>{n}</option>
-              ))}
-            </select>
+              options={[1, 2, 3, 4, 5].map((n) => ({ value: n, label: String(n) }))}
+              className="h-6 bg-canvas font-mono tabular-nums"
+            />
           </label>
 
           <button
