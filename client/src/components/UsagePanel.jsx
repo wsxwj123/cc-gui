@@ -78,7 +78,7 @@ function BarRow({ label, value, max, color = 'var(--color-accent)' }) {
   const pct = max > 0 ? (value / max) * 100 : 0;
   return (
     <div className="flex items-center gap-3 py-1.5">
-      <span className="text-xs text-ink-muted font-body truncate w-28 shrink-0" title={label}>
+      <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body truncate w-28 shrink-0" title={label}>
         {label}
       </span>
       <div className="flex-1 h-4 bg-canvas-deep rounded-full overflow-hidden">
@@ -87,7 +87,7 @@ function BarRow({ label, value, max, color = 'var(--color-accent)' }) {
           style={{ width: `${Math.max(pct, 1)}%`, background: color }}
         />
       </div>
-      <span className="text-xs text-ink-faint font-mono w-16 text-right shrink-0">
+      <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono w-16 text-right shrink-0">
         {formatNum(value)}
       </span>
     </div>
@@ -201,19 +201,19 @@ function SubscriptionUsageCard() {
 
   return (
     <div>
-      <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">
+      <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">
         订阅额度（官方）
       </h3>
       <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
         {data?.degraded && (
-          <div className="text-[0.75rem] font-body leading-snug" style={{ color: '#d97706' }}>
+          <div className="text-[length:var(--fs-ui)] font-body leading-snug" style={{ color: '#d97706' }}>
             {data.error || '临时失败，显示上次数据'}
           </div>
         )}
         {apiKeyMode ? (
           // 按量计费档:不显示订阅进度条(没有订阅额度可言),但保留卡片外壳与说明行 ——
           // 卡片凭空消失比"没有额度"更难懂。
-          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{API_KEY_NOTE_TEXT}</div>
+          <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">{API_KEY_NOTE_TEXT}</div>
         ) : (
           <>
             {rows.map((r) => {
@@ -221,21 +221,21 @@ function SubscriptionUsageCard() {
               return (
               <div key={r.label} data-full={m.isFull ? 'true' : undefined}>
                 <div className="flex items-baseline justify-between mb-1">
-                  <span className="text-xs text-ink-muted font-body">{r.label}</span>
-                  <span className="text-xs font-mono text-ink">{m.displayText}</span>
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">{r.label}</span>
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink">{m.displayText}</span>
                 </div>
                 <div className="h-2 w-full rounded-full bg-canvas-deep overflow-hidden">
                   <div className="h-full rounded-full transition-all duration-500"
                     style={{ width: `${m.barWidth}%`, background: m.toneColor }} />
                 </div>
-                <div className="text-[0.75rem] text-ink-faint font-body mt-0.5">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mt-0.5">
                   重置：{r.seg.resetText || '—'}{data?.fetchedAt && data.status === 'stale' ? ` · 数据更新于 ${shortTime(data.fetchedAt)}` : ''}
                 </div>
               </div>
               );
             })}
             {!rows.length && (
-              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{unavailableText}</div>
+              <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">{unavailableText}</div>
             )}
           </>
         )}
@@ -244,10 +244,10 @@ function SubscriptionUsageCard() {
             type="button"
             onClick={copyEntry}
             title="复制 /usage 命令，在终端里跑官方 CLI 查看权威读数"
-            className="px-2 py-1 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60 font-body"
+            className="px-2 py-1 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft hover:bg-canvas-deep/60 font-body"
           >{copied ? '已复制 /usage，请贴入终端' : USAGE_ENTRY_TEXT}</button>
           {data?.status && (
-            <span className="text-[0.75rem] text-ink-ghost font-body">
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-body">
               {/* 状态词单独成一个元素:契约 §C.3 的公开文案(可用/过期（显示上次数据）/不可用)是
                   可被逐字取到的锚点,与 code 挤在同一个文本节点里就取不到了(实测)。 */}
               <span>{data.status === 'available' ? '可用' : data.status === 'stale' ? '过期（显示上次数据）' : '不可用'}</span>
@@ -318,16 +318,16 @@ function ProviderQuotaCard() {
   if (loadFailed && (!data || !data.official)) {
     return (
       <div>
-        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">
+        <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">
           {`额度 · ${data?.providerName || '当前 Provider'}`}
         </h3>
-        <div className="text-[0.75rem] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3 flex items-center gap-2">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3 flex items-center gap-2">
           <span className="flex-1">额度查询失败{data?.note ? `：${data.note}` : '（网络异常或服务端错误）'}</span>
           <button
             type="button"
             onClick={load}
-            className="shrink-0 px-2 py-1 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60 flex items-center gap-1"
-          ><RefreshCw size={11} />重试</button>
+            className="shrink-0 px-2 py-1 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft hover:bg-canvas-deep/60 flex items-center gap-1"
+          ><RefreshCw size={14} />重试</button>
         </div>
       </div>
     );
@@ -337,9 +337,9 @@ function ProviderQuotaCard() {
   const title = (
     <div className="flex items-center justify-between gap-2 mb-3">
       <div className="flex items-center gap-2 min-w-0">
-        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body truncate">{heading}</h3>
+        <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body truncate">{heading}</h3>
         {data.debounced && (
-          <span className="text-[length:var(--fs-meta)] text-ink-ghost font-body shrink-0">刚刚已刷新</span>
+          <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-ghost font-body shrink-0">刚刚已刷新</span>
         )}
       </div>
       {!isRestricted && (
@@ -349,9 +349,9 @@ function ProviderQuotaCard() {
           onClick={forceLoad}
           disabled={refreshing}
           title="绕过 60 秒缓存重新查询当前 Provider 额度"
-          className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60 font-body flex items-center gap-1 disabled:opacity-50"
+          className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:bg-canvas-deep/60 font-body flex items-center gap-1 disabled:opacity-50"
         >
-          <RefreshCw size={11} className={refreshing ? 'animate-spin' : ''} />
+          <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
           {refreshing ? '刷新中' : '刷新额度'}
         </button>
       )}
@@ -363,7 +363,7 @@ function ProviderQuotaCard() {
     return (
       <div>
         {title}
-        <div className="text-[0.75rem] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
           <div>{data.note || '暂时查不到该 provider 的额度'}</div>
           {safeConsoleUrl && (
             <a
@@ -371,9 +371,9 @@ function ProviderQuotaCard() {
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => { e.preventDefault(); openExternalUrl(safeConsoleUrl); }}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep text-[0.75rem] text-accent hover:bg-canvas-deep/60 font-body no-underline"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent hover:bg-canvas-deep/60 font-body no-underline"
             >
-              <ExternalLink size={11} />
+              <ExternalLink size={14} />
               {data.consoleLabel || '前往官方控制台查看余额'}
             </a>
           )}
@@ -388,7 +388,7 @@ function ProviderQuotaCard() {
         {/* 有 note 就显示:degraded 回放是"这不是新鲜结果",OpenAI 的 codex 通道则是
             "这是本机账户的额度、与当前 API key 无绑定"(服务端随成功 payload 一起给)。 */}
         {data.note && (
-          <div className="text-[0.75rem] font-body leading-snug" style={{ color: '#d97706' }}>{data.note}</div>
+          <div className="text-[length:var(--fs-ui)] font-body leading-snug" style={{ color: '#d97706' }}>{data.note}</div>
         )}
         {items.map((it, i) => {
           const used = quotaUsedPercent(it);
@@ -396,7 +396,7 @@ function ProviderQuotaCard() {
           return (
             <div key={`${it.label}-${i}`} title={tip || undefined}>
               {/* 方向词(已用/剩余)与周期必须同时出现:三家接口方向不一致,只写数字必被读反 */}
-              <div className="text-xs text-ink-muted font-body mb-1">{quotaItemText(it, data.currency)}</div>
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body mb-1">{quotaItemText(it, data.currency)}</div>
               {used !== null && (
                 <div className="h-2 w-full rounded-full bg-canvas-deep overflow-hidden">
                   <div className="h-full rounded-full transition-all duration-500"
@@ -413,9 +413,9 @@ function ProviderQuotaCard() {
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => { e.preventDefault(); openExternalUrl(safeConsoleUrl); }}
-              className="inline-flex items-center gap-1 text-[0.75rem] text-ink-faint hover:text-accent font-body no-underline"
+              className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint hover:text-accent font-body no-underline"
             >
-              <ExternalLink size={11} />
+              <ExternalLink size={14} />
               {data.consoleLabel || '官方控制台'}
             </a>
           </div>
@@ -486,40 +486,40 @@ function ConfiguredProviderQuotaList() {
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="w-full flex items-center justify-between gap-2 text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint hover:text-ink font-body mb-2"
+        className="w-full flex items-center justify-between gap-2 text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint hover:text-ink font-body mb-2"
       >
         <span className="flex items-center gap-1">
-          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           已配置 Provider 额度
         </span>
-        <span className="text-[length:var(--fs-meta)] normal-case tracking-normal text-ink-ghost">
+        <span className="text-[length:var(--fs-meta)] leading-[1.2] normal-case tracking-normal text-ink-ghost">
           {open ? '点击收起' : '点击展开'}
         </span>
       </button>
       {open && (
         <section className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2.5">
           {isRestricted && (
-            <p className="text-[0.75rem] text-ink-faint font-body">
+            <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               公网受限模式下仅展示只读列表，单个 Provider 余额操作仅在本机可用。
             </p>
           )}
           {loadingList && !providers.length && (
-            <p className="text-[0.75rem] text-ink-faint font-body flex items-center gap-1.5">
-              <RefreshCw size={11} className="animate-spin" />正在加载已配置 Provider…
+            <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body flex items-center gap-1.5">
+              <RefreshCw size={14} className="animate-spin" />正在加载已配置 Provider…
             </p>
           )}
           {listError && (
-            <p className="text-[0.75rem] text-error font-body flex items-center justify-between gap-2">
+            <p className="text-[length:var(--fs-ui)] leading-[1.2] text-error font-body flex items-center justify-between gap-2">
               <span>{listError}</span>
               <button
                 type="button"
                 onClick={fetchList}
-                className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60"
+                className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft hover:bg-canvas-deep/60"
               >重试</button>
             </p>
           )}
           {!loadingList && !listError && !providers.length && (
-            <p className="text-[0.75rem] text-ink-faint font-body">
+            <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               暂无已保存的自定义 Provider。
             </p>
           )}
@@ -542,10 +542,10 @@ function ConfiguredProviderQuotaList() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0 flex items-center gap-1.5">
-                        <span className="text-xs font-medium text-ink font-body truncate" title={p.name || p.id}>
+                        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body truncate" title={p.name || p.id}>
                           {p.name || p.id}
                         </span>
-                        <span className="text-[length:var(--fs-meta)] px-1.5 py-0.5 rounded bg-canvas-deep/70 text-ink-faint font-body shrink-0">
+                        <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 rounded bg-canvas-deep/70 text-ink-faint font-body shrink-0">
                           {catLabel}
                         </span>
                       </div>
@@ -557,9 +557,9 @@ function ConfiguredProviderQuotaList() {
                             rel="noopener noreferrer"
                             onClick={(e) => { e.preventDefault(); openExternalUrl(rowConsoleUrl); }}
                             title="在浏览器中打开官方余额控制台"
-                            className="px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:text-accent hover:bg-canvas-deep/60 font-body inline-flex items-center gap-1 no-underline"
+                            className="px-2 py-0.5 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:text-accent hover:bg-canvas-deep/60 font-body inline-flex items-center gap-1 no-underline"
                           >
-                            <ExternalLink size={11} />控制台
+                            <ExternalLink size={14} />控制台
                           </a>
                         )}
                         {!isRestricted && (
@@ -568,32 +568,32 @@ function ConfiguredProviderQuotaList() {
                             data-testid={`provider-quota-row-btn-${p.id}`}
                             onClick={() => queryRow(p.id)}
                             disabled={st?.loading}
-                            className="px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60 font-body inline-flex items-center gap-1 disabled:opacity-50"
+                            className="px-2 py-0.5 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:bg-canvas-deep/60 font-body inline-flex items-center gap-1 disabled:opacity-50"
                           >
-                            <RefreshCw size={11} className={st?.loading ? 'animate-spin' : ''} />
+                            <RefreshCw size={14} className={st?.loading ? 'animate-spin' : ''} />
                             {st?.loading ? '查询中' : (res ? '刷新' : '查询额度')}
                           </button>
                         )}
                       </div>
                     </div>
                     {st?.error && (
-                      <div className="text-[0.75rem] text-error font-body">额度查询失败：{st.error}</div>
+                      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body">额度查询失败：{st.error}</div>
                     )}
                     {res && !st?.error && (
                       <div className="pl-2 border-l border-canvas-deep space-y-1">
                         {res.debounced && (
-                          <div className="text-[length:var(--fs-meta)] text-ink-ghost font-body">刚刚已刷新</div>
+                          <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-ghost font-body">刚刚已刷新</div>
                         )}
                         {items.length > 0 ? (
                           <>
                             {res.note && (
-                              <div className="text-[0.75rem] font-body leading-snug" style={{ color: '#d97706' }}>{res.note}</div>
+                              <div className="text-[length:var(--fs-ui)] font-body leading-snug" style={{ color: '#d97706' }}>{res.note}</div>
                             )}
                             {items.map((it, i) => {
                               const used = quotaUsedPercent(it);
                               return (
                                 <div key={`${p.id}-${it.label}-${i}`}>
-                                  <div className="text-xs text-ink-muted font-body">{quotaItemText(it, res.currency)}</div>
+                                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">{quotaItemText(it, res.currency)}</div>
                                   {used !== null && (
                                     <div className="h-1.5 w-full rounded-full bg-canvas-deep overflow-hidden mt-0.5">
                                       <div
@@ -607,7 +607,7 @@ function ConfiguredProviderQuotaList() {
                             })}
                           </>
                         ) : (
-                          <div className="text-[0.75rem] text-ink-faint font-body">
+                          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
                             {res.note || (res.official ? '当前为官方订阅模式，请在上方官方订阅卡查看' : '暂无实时余额数据')}
                           </div>
                         )}
@@ -647,22 +647,22 @@ function InsightsReportCard() {
 
   return (
     <div>
-      <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
-        <FileText size={11} />使用报告
+      <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+        <FileText size={14} />使用报告
       </h3>
       <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-        <p className="text-[0.75rem] text-ink-faint font-body leading-snug mb-2.5">
+        <p className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug mb-2.5">
           调用 CLI 的 /insights 分析本机 Claude Code 会话，生成一份 HTML 使用报告。生成需数十秒。
         </p>
         <button
           onClick={generate}
           disabled={loading}
-          className="w-full flex items-center justify-center gap-1.5 py-2 text-xs text-ink-muted hover:text-ink font-body transition-colors bg-canvas border border-canvas-deep rounded-lg disabled:opacity-50"
+          className="w-full flex items-center justify-center gap-1.5 py-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body transition-colors bg-canvas border border-canvas-deep rounded-lg disabled:opacity-50"
         >
-          {loading ? <RefreshCw size={12} className="animate-spin" /> : <FileText size={12} />}
+          {loading ? <RefreshCw size={14} className="animate-spin" /> : <FileText size={14} />}
           {loading ? '生成中…（请稍候）' : '生成使用报告'}
         </button>
-        {error && <div className="mt-2 text-[0.75rem] text-error font-body">{error}</div>}
+        {error && <div className="mt-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body">{error}</div>}
         {html && <ArtifactPreview lang="html" code={html} />}
       </div>
     </div>
@@ -784,8 +784,8 @@ function PricingCard() {
   if (error && !data) {
     return (
       <div>
-        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">价格与来源</h3>
-        <div className="text-[0.75rem] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3">{error}</div>
+        <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">价格与来源</h3>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3">{error}</div>
       </div>
     );
   }
@@ -807,8 +807,8 @@ function PricingCard() {
 
   return (
     <div>
-      <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
-        <RefreshCw size={11} />价格与来源
+      <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+        <RefreshCw size={14} />价格与来源
       </h3>
       <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2.5">
         <div className="flex items-center gap-2">
@@ -817,8 +817,8 @@ function PricingCard() {
               禁用并在下一行写明原因 —— 这种情况按家刷新无从谈起,悄悄回落全预设等于把请求面又拉回 45 家。 */}
           <button onClick={() => refresh(scoped ? 'current' : 'all')} disabled={busy || (current && !scoped)}
             title={current && !scoped ? current.reason : undefined}
-            className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs text-ink-muted hover:text-ink font-body transition-colors bg-canvas border border-canvas-deep rounded-lg disabled:opacity-50">
-            <RefreshCw size={12} className={busy ? 'animate-spin' : ''} />{busy ? '刷新中…' : '刷新价格'}
+            className="flex-1 flex items-center justify-center gap-1.5 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-ink font-body transition-colors bg-canvas border border-canvas-deep rounded-lg disabled:opacity-50">
+            <RefreshCw size={14} className={busy ? 'animate-spin' : ''} />{busy ? '刷新中…' : '刷新价格'}
           </button>
         </div>
         {/* r122(用户 2026-09-21):按钮与折叠项之间原有四行说明(范围 / 价目抓取时间 / 各状态计数 /
@@ -828,7 +828,7 @@ function PricingCard() {
             唯一例外:主按钮因判不出价目身份而禁用时,原因与「刷新全部」出路必须留在折叠外 —— 否则用户
             面对一个点不了的按钮无从下手。 */}
         {current && !scoped && (
-          <div className="text-[0.75rem] text-ink-faint font-body">
+          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
             {current.reason}
             {' · '}
             <button onClick={() => refresh('all')} disabled={busy}
@@ -837,7 +837,7 @@ function PricingCard() {
             </button>
           </div>
         )}
-        {refreshNote && <div className="text-[0.75rem] text-ink-faint font-body">{refreshNote}</div>}
+        {refreshNote && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">{refreshNote}</div>}
         {/* R40:原先这里是默认展开的普通 <div> —— 刷新一次 45 家逐条铺开,太长。改为与同卡片
             另两个折叠块同款的原生 <details>(默认折叠、用户需要时再展开)。
             计数取 refreshEntries.length(= 本次刷新条目数),不是 providers.length(全部预设,语义不同)。
@@ -845,12 +845,12 @@ function PricingCard() {
             —— 刷新中每秒 setData 重渲染时 React 走同节点更新,展开态得以保留。 */}
         {refreshEntries.length > 0 && (
           <details>
-            <summary className="text-[0.75rem] text-ink-faint font-body cursor-pointer">
+            <summary className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body cursor-pointer">
               本次刷新逐家结果（{refreshEntries.length} 家 · {data.refresh?.status || '—'}）
             </summary>
             <div className="mt-1.5 space-y-0.5">
               {refreshEntries.map((entry) => (
-                <div key={`r-${entry.presetId}`} className="text-[0.75rem] text-ink-muted font-body">
+                <div key={`r-${entry.presetId}`} className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
                   {entry.presetId} · {PRICE_STATUS_TEXT[entry.status] || entry.status}{entry.errorCode ? ` · ${entry.errorCode}` : ''}
                 </div>
               ))}
@@ -860,12 +860,12 @@ function PricingCard() {
         {/* 下面两个 <details> 同样不给 key、不受控 open:r122 把说明行挪进来后,它们的子内容随刷新
             每秒变,但 <details> 节点本身位置与条件都不变,展开态照旧保留。 */}
         <details>
-          <summary className="text-[0.75rem] text-ink-faint font-body cursor-pointer">逐家来源与状态（{providers.length} 家）</summary>
+          <summary className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body cursor-pointer">逐家来源与状态（{providers.length} 家）</summary>
           <div className="mt-1.5 space-y-1">
             {/* r122:范围行(含「刷新全部」入口)。身份还没取到(旧服务端没有这个端点)时按原行为不显示范围行,
                 主按钮本身就是全预设刷新;判不出身份的情况在折叠外(见上)。 */}
             {current && scoped && (
-              <div className="text-[0.75rem] text-ink-faint font-body">
+              <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
                 {`范围：当前 provider${current.label ? `（${current.label}）` : ''}`}
                 {' · '}
                 <button onClick={() => refresh('all')} disabled={busy}
@@ -874,12 +874,12 @@ function PricingCard() {
                 </button>
               </div>
             )}
-            <div className="text-[0.75rem] text-ink-faint font-body">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               价目抓取时间 {shortTime(data.fetchedAt)} · 官方来源 {providers.filter((p) => p.status === 'fresh').length}/{providers.length} 家已更新
               {refreshEntries.length ? ` · 本次刷新 ${refreshEntries.length} 家（其余为上次结果）` : ''}
               {attn.length ? ` · 其余 ${attn.length} 家见下方逐家状态` : ''}
             </div>
-            <div className="text-[0.75rem] text-ink-faint font-body">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               {['fresh', 'partial', 'stale', 'source-unavailable', 'not-token-priced', 'unmapped'].map((key) => {
                 const count = providers.filter((p) => p.status === key).length;
                 if (!count) return null;
@@ -888,7 +888,7 @@ function PricingCard() {
               })}
             </div>
             {providers.map((p) => (
-              <div key={p.presetId} className="text-[0.75rem] font-body leading-snug min-w-0 break-words">
+              <div key={p.presetId} className="text-[length:var(--fs-ui)] font-body leading-snug min-w-0 break-words">
                 <span className="text-ink-muted">{p.presetId}</span>
                 <span className="text-ink-faint"> · {PRICE_STATUS_TEXT[p.status] || p.status}</span>
                 {p.errorCode && <span className="text-ink-ghost"> · {p.errorCode}</span>}
@@ -903,30 +903,30 @@ function PricingCard() {
           </div>
         </details>
         <details>
-          <summary className="text-[0.75rem] text-ink-faint font-body cursor-pointer">
+          <summary className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body cursor-pointer">
             原币种报价（{byCurrency.size} 种币种 / {priced.length} 条）
           </summary>
           <div className="mt-1.5 space-y-2">
             {/* r122:各币种条数那句说明从折叠外挪到这里(信息不丢)。 */}
-            <div className="text-[0.75rem] text-ink-faint font-body">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               原币种 {[...byCurrency.entries()].map(([currency, list]) => `${currency} ${list.length} 条`).join(' · ') || '暂无'}
               <span className="text-ink-ghost">（分别标价，不折算成单一币种；未知维度按 null 留空，不写 0）</span>
             </div>
             {[...byCurrency.entries()].map(([currency, list]) => (
               <div key={currency}>
-                <div className="text-[0.75rem] text-ink-muted font-body">{currency} · {list.length} 条（单位：每百万 token，不折算成单一币种）</div>
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">{currency} · {list.length} 条（单位：每百万 token，不折算成单一币种）</div>
                 {list.slice(0, 8).map((q) => (
-                  <div key={q.quoteId} className="text-[0.75rem] text-ink-faint font-mono truncate">
+                  <div key={q.quoteId} className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate">
                     {q.modelId || q.displayName} · 输入 {symbol(currency)}{q.prices?.input ?? '未知'} / 输出 {symbol(currency)}{q.prices?.output ?? '未知'}
                     {q.prices?.cacheRead != null ? ` / 读 ${symbol(currency)}${q.prices.cacheRead}` : ''}
                     {q.prices?.cacheWrite5m != null ? ` / 写(5m) ${symbol(currency)}${q.prices.cacheWrite5m}` : ''}
                   </div>
                 ))}
-                {list.length > 8 && <div className="text-[0.75rem] text-ink-ghost font-body">…另有 {list.length - 8} 条</div>}
+                {list.length > 8 && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-body">…另有 {list.length - 8} 条</div>}
               </div>
             ))}
             {!priced.length && (
-              <div className="text-[0.75rem] text-ink-faint font-body">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
                 当前没有取到可用报价（来源不可用或未映射）。缺数据就标未知，不编价、不写 0。
               </div>
             )}
@@ -990,7 +990,7 @@ export function UsagePeriodNote({ byModel, nowMs = Date.now() }) {
   const schedule = PERIOD_SCHEDULES[DEFAULT_SCHEDULE_KEY];
   const peak = period.key === 'peak';
   return (
-    <div className="mb-2 space-y-0.5 text-[0.75rem] leading-relaxed text-ink-faint font-body">
+    <div className="mb-2 space-y-0.5 text-[length:var(--fs-ui)] leading-relaxed text-ink-faint font-body">
       <div>
         当前计价时段（北京时间 {offsetLabel(schedule.utcOffsetMinutes)}）：
         <span className="text-ink font-medium">{peak ? '高峰' : '空闲'}</span>
@@ -1082,9 +1082,9 @@ export function UsagePanel() {
       <div className="px-4 py-4 space-y-5 overflow-y-auto h-full">
         <PricingCard />
         <div>
-          <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">总览</h3>
-          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 flex items-center gap-2 text-[0.75rem] text-ink-faint font-body">
-            <RefreshCw size={12} className="animate-spin" />
+          <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">总览</h3>
+          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
+            <RefreshCw size={14} className="animate-spin" />
             正在统计全部会话…（会话累计命中率的加权分母要等这份统计回来）
           </div>
         </div>
@@ -1094,7 +1094,7 @@ export function UsagePanel() {
 
   if (!stats) {
     return (
-      <div className="px-4 py-8 text-center text-xs text-ink-faint font-body">
+      <div className="px-4 py-8 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
         无法加载用量数据
       </div>
     );
@@ -1113,12 +1113,12 @@ export function UsagePanel() {
             void fetchStats(false, true);
             window.dispatchEvent(new CustomEvent('cgui:provider-quota-refresh'));
           }}
-          className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs text-ink-muted hover:text-ink font-body transition-colors bg-canvas-warm border border-canvas-deep rounded-lg">
-          <RefreshCw size={12} />刷新
+          className="flex-1 flex items-center justify-center gap-1.5 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-ink font-body transition-colors bg-canvas-warm border border-canvas-deep rounded-lg">
+          <RefreshCw size={14} />刷新
         </button>
         <button onClick={() => downloadCSV(stats)}
-          className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs text-ink-muted hover:text-ink font-body transition-colors bg-canvas-warm border border-canvas-deep rounded-lg">
-          <Download size={12} />导出 CSV
+          className="flex-1 flex items-center justify-center gap-1.5 py-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body transition-colors bg-canvas-warm border border-canvas-deep rounded-lg">
+          <Download size={14} />导出 CSV
         </button>
       </div>
       {/* W7/R41:官方订阅额度卡 —— 按 provider 身份条件显示(旧注释"非官方 provider 自动隐藏"与
@@ -1134,13 +1134,13 @@ export function UsagePanel() {
       {/* Total summary */}
       <div>
         <div className="flex items-center gap-2 mb-3">
-          <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body">
+          <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body">
             总览
           </h3>
           {/* meta.stale=true:这份数是磁盘回放的旧值,服务端正在核对期间有没有新会话。
               如实说明,不把旧数当新数;核对/重算一落地服务端就广播 usage-updated,这里自动消失。 */}
           {stats.meta?.stale && (
-            <span className="text-[0.75rem] text-ink-ghost font-body"
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-body"
               title="打开面板时先显示本机缓存的统计,服务端正在核对期间是否有新写入;核对完成后会自动刷新。">
               统计中，数据可能略旧
             </span>
@@ -1148,23 +1148,23 @@ export function UsagePanel() {
         </div>
         <div className="grid grid-cols-2 gap-2">
           <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
-            <div className="text-[0.75rem] text-ink-faint font-body mb-0.5 truncate">总输入</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-0.5 truncate">总输入</div>
             <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.input)}</div>
           </div>
           <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
-            <div className="text-[0.75rem] text-ink-faint font-body mb-0.5 truncate">总输出</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-0.5 truncate">总输出</div>
             <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.output)}</div>
           </div>
           <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
-            <div className="text-[0.75rem] text-ink-faint font-body mb-0.5 truncate">缓存命中</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-0.5 truncate">缓存命中</div>
             <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.cacheRead)}</div>
           </div>
           <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
-            <div className="text-[0.75rem] text-ink-faint font-body mb-0.5 truncate">缓存写入</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-0.5 truncate">缓存写入</div>
             <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.cacheWrite || 0)}</div>
           </div>
           <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
-            <div className="text-[0.75rem] text-ink-faint font-body mb-0.5 truncate">会话数</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-0.5 truncate">会话数</div>
             <div className="text-lg font-mono font-medium text-ink truncate">{stats.total.sessionCount}</div>
           </div>
           {/* r89:累计缓存命中率与累计未命中 token。命中率 = 缓存命中 /(输入+缓存命中+缓存写入);
@@ -1180,12 +1180,12 @@ export function UsagePanel() {
               <>
                 <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0"
                   title="会话累计命中率 = 缓存命中 /（普通 input + 缓存命中 + 缓存写入）。统计口径为全部已落盘会话的加权累计值（先加总量再算比例，不是按次平均）；分母为 0 时显示 —。">
-                  <div className="text-[0.75rem] text-ink-faint font-body mb-0.5 truncate">会话累计命中率</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-0.5 truncate">会话累计命中率</div>
                   <div className="text-lg font-mono font-medium text-ink truncate">{formatHitPctOrDash(c.hitPct, c.total)}</div>
                 </div>
                 <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0"
                   title="未命中 = 输入 + 缓存写入，即按未命中价计费的提示 token 累计量。">
-                  <div className="text-[0.75rem] text-ink-faint font-body mb-0.5 truncate">未命中 token</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-0.5 truncate">未命中 token</div>
                   <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(c.miss)}</div>
                 </div>
               </>
@@ -1197,8 +1197,8 @@ export function UsagePanel() {
       {/* By provider → models. Provider header shows total cost (no tokens);
           each model row underneath shows its tokens + per-model cost. */}
       <div>
-        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
-          <Cpu size={11} />
+        <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+          <Cpu size={14} />
           按 Provider · 模型
         </h3>
         {/* 峰谷计价模型在场时才出这一行(判据在组件内:hasPeriodQuote + periodFor) */}
@@ -1222,15 +1222,15 @@ export function UsagePanel() {
             <div key={g.key}>
               {/* Provider header — name + total cost (订阅内 / $x / —). */}
               <div className="flex items-center gap-2 mb-1.5">
-                <span className="text-[0.75rem] font-semibold text-ink font-body">{g.label}</span>
-                <span className="text-[0.6875rem] text-ink-ghost font-mono">{g.models.length} 模型</span>
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-semibold text-ink font-body">{g.label}</span>
+                <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-ghost font-mono">{g.models.length} 模型</span>
                 <div className="flex-1" />
                 {g.priced ? (
-                  <span className="text-[0.75rem] text-accent font-mono">{formatCost(g.usd)}</span>
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-mono">{formatCost(g.usd)}</span>
                 ) : g.subscription ? (
-                  <span className="text-[0.75rem] text-ink-faint font-body" title="按订阅或套餐计费，不按 token 计价">订阅内</span>
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body" title="按订阅或套餐计费，不按 token 计价">订阅内</span>
                 ) : (
-                  <span className="text-[0.75rem] text-ink-ghost font-mono" title="无定价数据">—</span>
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-mono" title="无定价数据">—</span>
                 )}
               </div>
               {/* Model rows */}
@@ -1240,23 +1240,23 @@ export function UsagePanel() {
                   return (
                     <div key={m.model} className="flex items-center gap-2">
                       <ModelBadge model={m.model} compact />
-                      <span className="text-[0.75rem] font-mono text-ink-soft truncate flex-1" title={m.model}>
+                      <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-soft truncate flex-1" title={m.model}>
                         {m.model}
                       </span>
-                      <span className="text-[0.75rem] text-ink-faint font-mono shrink-0 w-16 text-right">
+                      <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono shrink-0 w-16 text-right">
                         {formatNum(m.input + m.output)}
                       </span>
                       {cost.subscription ? (
-                        <span className="text-[0.75rem] text-ink-faint font-body shrink-0 w-14 text-right">订阅内</span>
+                        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body shrink-0 w-14 text-right">订阅内</span>
                       ) : cost.usd != null ? (
                         <span
-                          className="text-[0.75rem] text-accent font-mono shrink-0 w-14 text-right"
+                          className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-mono shrink-0 w-14 text-right"
                           title={cost.partial ? '该行含无法定价的部分（如缺 TTL 分配的写量 / 时段未知的调用），显示的是已知小计' : undefined}
                         >
                           {formatCost(displayUsd(cost.usd, cost.currency))}{cost.partial ? ' *' : ''}
                         </span>
                       ) : (
-                        <span className="text-[0.75rem] text-ink-ghost font-mono shrink-0 w-14 text-right">—</span>
+                        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-mono shrink-0 w-14 text-right">—</span>
                       )}
                     </div>
                   );
@@ -1272,8 +1272,8 @@ export function UsagePanel() {
             if (total <= 0) return null;
             return (
               <div className="mt-1 pt-2 border-t border-canvas-deep flex items-center justify-between">
-                <span className="text-[0.75rem] text-ink-faint font-body">第三方计费合计 · Anthropic 走订阅</span>
-                <span className="text-[0.75rem] text-accent font-mono">{formatCost(total)}</span>
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">第三方计费合计 · Anthropic 走订阅</span>
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-mono">{formatCost(total)}</span>
               </div>
             );
           })()}
@@ -1283,8 +1283,8 @@ export function UsagePanel() {
       {/* By project — top 10 */}
       {stats.byProject?.length > 0 && (
         <div>
-          <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
-            <FolderOpen size={11} />按工作区
+          <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+            <FolderOpen size={14} />按工作区
           </h3>
           <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
             {(() => {
@@ -1304,8 +1304,8 @@ export function UsagePanel() {
 
       {/* By day (recent 14) */}
       <div>
-        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
-          <Calendar size={11} />最近用量
+        <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+          <Calendar size={14} />最近用量
         </h3>
         <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
           {stats.byDay.slice(0, 14).map((d) => (

@@ -179,18 +179,18 @@ function ChangeItem({
         className="w-full flex items-center gap-2 px-3 py-2 hover:bg-canvas-warm/60 transition-colors text-left cursor-pointer"
       >
         {expanded ? (
-          <ChevronDown size={12} className="text-ink-faint shrink-0" />
+          <ChevronDown size={14} className="text-ink-faint shrink-0" />
         ) : (
-          <ChevronRight size={12} className="text-ink-faint shrink-0" />
+          <ChevronRight size={14} className="text-ink-faint shrink-0" />
         )}
-        <Icon size={12} className={`shrink-0 ${isBash ? 'text-warning/70' : 'text-accent/60'}`} />
+        <Icon size={14} className={`shrink-0 ${isBash ? 'text-warning/70' : 'text-accent/60'}`} />
         {isBash ? (
-          <span className="text-xs text-ink-soft font-mono truncate flex-1" title={detail || ''}>
+          <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-mono truncate flex-1" title={detail || ''}>
             {bashLabel}
           </span>
         ) : (
           <span
-            className="text-xs text-ink-soft font-mono flex items-baseline min-w-0 flex-1 overflow-hidden"
+            className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-mono flex items-baseline min-w-0 flex-1 overflow-hidden"
             title={fileParts?.fullPath || detail || ''}
           >
             {fileParts?.parentDir && (
@@ -204,26 +204,26 @@ function ChangeItem({
           </span>
         )}
         {change.subagent && (
-          <span className="text-[0.75rem] px-1 py-px rounded bg-canvas-deep text-ink-faint shrink-0" title={`来自子代理 ${change.subagent}`}>子代理</span>
+          <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px rounded bg-canvas-deep text-ink-faint shrink-0" title={`来自子代理 ${change.subagent}`}>子代理</span>
         )}
         {change.diff && (
-          <span className="flex items-center gap-1 text-[0.75rem] font-mono shrink-0">
+          <span className="flex items-center gap-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono shrink-0">
             {change.deletions > 0 && <span className="text-red-500">-{change.deletions}</span>}
             {change.additions > 0 && <span className="text-green-600">+{change.additions}</span>}
           </span>
         )}
         {annotations.length > 0 && (
           <span
-            className="inline-flex items-center gap-0.5 text-[0.75rem] font-mono text-accent bg-accent-subtle px-1 rounded shrink-0"
+            className="inline-flex items-center gap-0.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-accent bg-accent-subtle px-1 rounded shrink-0"
             title={`该文件变更含 ${annotations.length} 条批注`}
           >
-            <MessageSquare size={9} />
+            <MessageSquare size={14} />
             {annotations.length}
           </span>
         )}
         {flash && (
-          <span className="flex items-center gap-0.5 text-[0.75rem] text-success shrink-0 animate-fade-up">
-            <Check size={10} /> {flash}
+          <span className="flex items-center gap-0.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-success shrink-0 animate-fade-up">
+            <Check size={14} /> {flash}
           </span>
         )}
         <span className="flex items-center gap-1 shrink-0">
@@ -232,34 +232,34 @@ function ChangeItem({
             className={`p-1 rounded transition-colors ${reviewed ? 'bg-success/10 hover:bg-success/15' : 'cg-hover-strong'}`}
             title={reviewed ? '标记为未审查' : '标记为已审查'}
           >
-            {reviewed ? <EyeOff size={11} className="text-success" /> : <Eye size={11} className="text-ink-muted" />}
+            {reviewed ? <EyeOff size={14} className="text-success" /> : <Eye size={14} className="text-ink-muted" />}
           </button>
           {change.file && (
             <span className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
             <button onClick={open} disabled={busy === 'open'}
               className="p-1 cg-hover-strong rounded" title="在编辑器中打开">
-              <ExternalLink size={11} className="text-ink-muted" />
+              <ExternalLink size={14} className="text-ink-muted" />
             </button>
             <button onClick={revert} disabled={busy === 'revert' || reverted}
               className="p-1 hover:bg-error/15 rounded" title={reverted ? '已恢复' : '恢复到 git HEAD'}>
               {reverted
-                ? <Check size={11} className="text-success" />
-                : <RotateCcw size={11} className={busy === 'revert' ? 'text-ink-faint animate-spin' : 'text-error'} />}
+                ? <Check size={14} className="text-success" />
+                : <RotateCcw size={14} className={busy === 'revert' ? 'text-ink-faint animate-spin' : 'text-error'} />}
             </button>
             </span>
           )}
         </span>
-        <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">
+        <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-mono shrink-0">
           {formatTime(change.timestamp)}
         </span>
       </div>
 
       {expanded && (
         <div className="border-t border-canvas-deep p-3 space-y-2 animate-fade-in bg-canvas">
-          <div className="text-[0.75rem] text-ink-faint font-body">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
             类型: {change.type === 'edit' ? '编辑' : change.type === 'write' ? '写入' : '命令'}
           </div>
-          <div className="text-[0.75rem] text-ink-muted font-mono break-all">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-mono break-all">
             {detail}
           </div>
           {change.diff ? (
@@ -274,24 +274,24 @@ function ChangeItem({
               />
             </div>
           ) : change.type === 'bash' ? (
-            <div className="text-[0.75rem] text-ink-faint font-body bg-canvas-warm border border-canvas-sunken rounded p-2">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body bg-canvas-warm border border-canvas-sunken rounded p-2">
               该命令可能修改文件，但无法从命令文本可靠生成逐文件 diff。请结合 Git 面板或文件树确认实际变更。
             </div>
           ) : null}
           {!change.diff && change.type === 'edit' && change.oldPreview && (
             <div>
-              <div className="text-[0.75rem] text-ink-faint font-body mb-1">旧内容:</div>
-              <pre className="text-[0.75rem] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-1">旧内容:</div>
+              <pre className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
                 {change.oldPreview}
               </pre>
             </div>
           )}
           {!change.diff && change.preview && (
             <div>
-              <div className="text-[0.75rem] text-ink-faint font-body mb-1">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-1">
                 {change.type === 'edit' ? '新内容:' : '内容预览:'}
               </div>
-              <pre className="text-[0.75rem] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
+              <pre className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
                 {change.preview}
               </pre>
             </div>
@@ -684,7 +684,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
 
   if (loadError) {
     return (
-      <div className="text-xs text-red-600 font-body py-6 text-center px-4">
+      <div className="text-[length:var(--fs-ui)] leading-[1.2] text-red-600 font-body py-6 text-center px-4">
         变更记录加载失败：{loadError}
         <button onClick={() => fetchChanges()} className="block mx-auto mt-2 text-accent hover:underline">重试</button>
       </div>
@@ -693,7 +693,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
 
   if (changes.length === 0) {
     return (
-      <div className="text-xs text-ink-faint font-body py-6 text-center">
+      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body py-6 text-center">
         该会话没有文件变更记录
       </div>
     );
@@ -705,7 +705,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
   const mainDiffColumn = (
     <div className="space-y-1.5 min-w-0">
       <div className="flex items-center justify-between mb-2">
-        <span className="text-[0.75rem] text-ink-faint font-mono">
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono">
           {changes.filter((change) => reviewedMap[reviewKey(change)]).length}/{changes.length} 已审查
         </span>
         <div className="flex items-center gap-1">
@@ -715,21 +715,21 @@ export function FileChangesPanel({ sessionId, projectHash }) {
               for (const change of changes) next[reviewKey(change)] = { reviewedAt: new Date().toISOString() };
               saveReviewedMap(next);
             }}
-            className="text-[0.75rem] text-ink-faint hover:text-ink-muted font-body px-1 py-0.5 rounded hover:bg-canvas-warm"
+            className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint hover:text-ink-muted font-body px-1 py-0.5 rounded hover:bg-canvas-warm"
           >
             完成审查
           </button>
           <button
             onClick={fetchChanges}
-            className="text-[0.75rem] text-ink-faint hover:text-ink-muted font-body p-1 rounded hover:bg-canvas-warm"
+            className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint hover:text-ink-muted font-body p-1 rounded hover:bg-canvas-warm"
             title="刷新"
           >
-            <RefreshCw size={10} />
+            <RefreshCw size={14} />
           </button>
         </div>
       </div>
       {focusNotice && (
-        <div role="status" data-testid="file-changes-focus-notice" className="mb-2 rounded-md border border-canvas-deep bg-canvas-warm/70 px-2.5 py-1.5 text-[0.75rem] text-ink-muted font-body">
+        <div role="status" data-testid="file-changes-focus-notice" className="mb-2 rounded-md border border-canvas-deep bg-canvas-warm/70 px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
           {focusNotice}
         </div>
       )}
@@ -739,32 +739,32 @@ export function FileChangesPanel({ sessionId, projectHash }) {
           className="mb-2 rounded-md border border-accent/25 bg-accent-subtle/60 px-2.5 py-1.5 space-y-1"
         >
           <div className="flex flex-wrap items-center justify-between gap-1.5">
-            <span className="inline-flex items-center gap-1 text-[0.75rem] font-body text-ink whitespace-nowrap shrink-0">
-              <MessageSquare size={11} className="text-accent shrink-0" />
+            <span className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink whitespace-nowrap shrink-0">
+              <MessageSquare size={14} className="text-accent shrink-0" />
               <span>{sessionAnnotations.length} 条批注</span>
             </span>
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={fillAnnotationsToComposer}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors whitespace-nowrap shrink-0"
               >
-                {filledFlash ? <Check size={10} /> : <Send size={10} />}
+                {filledFlash ? <Check size={14} /> : <Send size={14} />}
                 {filledFlash ? '已回填' : '回填到输入框'}
               </button>
               <button
                 type="button"
                 onClick={clearAnnotations}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors whitespace-nowrap shrink-0"
                 title="清空当前会话全部批注"
               >
-                <Trash2 size={10} />
+                <Trash2 size={14} />
                 清空批注
               </button>
             </div>
           </div>
           {fillWarning && (
-            <div role="status" className="text-[0.75rem] font-body text-warning">
+            <div role="status" className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-warning">
               {fillWarning}
             </div>
           )}
@@ -773,11 +773,11 @@ export function FileChangesPanel({ sessionId, projectHash }) {
       {groupedChanges.map((group) => (
         <div key={group.turnIndex} className="space-y-1.5">
           <div className="flex items-center gap-2 px-1 pt-2 pb-1 border-b border-canvas-deep/40">
-            <span className="text-[0.75rem] font-mono text-accent shrink-0">回合 {group.turnIndex || '—'}</span>
-            <span className="text-[0.75rem] text-ink-muted font-body truncate" title={group.turnPrompt}>
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-accent shrink-0">回合 {group.turnIndex || '—'}</span>
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body truncate" title={group.turnPrompt}>
               {group.turnPrompt || '(无对应用户消息)'}
             </span>
-            <span className="text-[0.75rem] text-ink-faint font-mono shrink-0 ml-auto">{formatTime(group.turnTs)}</span>
+            <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-mono shrink-0 ml-auto">{formatTime(group.turnTs)}</span>
           </div>
           {group.items.map((change, i) => {
             const cKey = reviewKey(change);
@@ -814,7 +814,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
             style={{ width: 'var(--cgui-dim-sub-changes-w, 180px)' }}
             className="shrink-0 min-w-0 overflow-y-auto pr-2 space-y-1 border-r border-canvas-deep/50"
           >
-            <div className="px-1.5 py-1 text-[0.75rem] font-medium text-ink-faint font-body">
+            <div className="px-1.5 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink-faint font-body">
               变更文件（{changes.length}）
             </div>
             {changes.map((c, idx) => {
@@ -827,7 +827,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
                   type="button"
                   onClick={() => setFocusExpandMap((prev) => ({ ...prev, [cKey]: Date.now() }))}
                   title={c.file || c.command || ''}
-                  className={`w-full text-left px-2 py-1 rounded-md text-[0.75rem] font-mono truncate transition-colors ${
+                  className={`w-full text-left px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono truncate transition-colors ${
                     isRev ? 'text-ink-faint hover:bg-canvas-warm' : 'text-ink-soft hover:text-ink hover:bg-canvas-warm'
                   }`}
                 >
@@ -865,7 +865,7 @@ export function FileReviewPanel() {
   if (!activeSession?.sessionId || !activeSession?.projectHash) {
     return (
       <div className="h-full flex items-center justify-center px-6 text-center">
-        <div className="text-xs text-ink-faint font-body">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
           {isLocked ? '当前锁定项目没有可审查的会话' : '当前没有可审查的会话'}
         </div>
       </div>

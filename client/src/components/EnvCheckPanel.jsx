@@ -135,7 +135,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
             onClick={() => openWizardManual()}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-ink cg-hover"
           >
-            <Sparkles size={11} className="text-accent" />
+            <Sparkles size={14} className="text-accent" />
             <span>重新打开开箱向导</span>
           </button>
         )}
@@ -156,7 +156,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
             <div key={row.key} className="px-3 py-2.5 rounded-lg bg-canvas-warm/60 border border-canvas-deep">
               <div className="flex items-center gap-3">
               <div className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ${belowMin ? 'bg-warning/20 text-warning' : ok ? 'bg-success/20 text-success' : row.required ? 'bg-error/20 text-error' : 'bg-ink-faint/15 text-ink-faint'}`}>
-                {belowMin ? <AlertTriangle size={12} /> : ok ? <Check size={12} /> : <X size={12} />}
+                {belowMin ? <AlertTriangle size={14} /> : ok ? <Check size={14} /> : <X size={14} />}
               </div>
               <div className="min-w-0 flex-1">
                 <div className="text-[0.8125rem] font-medium text-ink font-body flex items-center gap-2">
@@ -246,7 +246,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                   <button
                     onClick={() => setExpanded((p) => ({ ...p, [row.key]: !p[row.key] }))}
                     className="mt-0.5 flex items-center gap-0.5 text-[0.75rem] text-accent hover:text-accent-hover font-body">
-                    {isExpanded ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+                    {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                     检测到 {installs.length} 个安装
                   </button>
                 )}
@@ -261,7 +261,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                         <button onClick={() => install('claude', 'npm')}
                           title="npm install -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code(走 node,看得见进度;墙内更稳)"
                           className="flex items-center gap-1 px-2.5 py-1 rounded text-[0.8125rem] font-medium text-on-accent bg-accent hover:bg-accent-hover">
-                          <Download size={12} />npm 安装
+                          <Download size={14} />npm 安装
                         </button>
                         <button onClick={() => install('claude', 'native')}
                           title="官方安装器(claude.ai/install;墙内可能连不上)"
@@ -271,7 +271,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                       </div>
                     : <button onClick={() => install(row.key)}
                         className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-[0.8125rem] font-medium text-on-accent bg-accent hover:bg-accent-hover">
-                        <Download size={12} />安装
+                        <Download size={14} />安装
                       </button>
               )}
               {!ok && row.key === 'node' && (
@@ -309,7 +309,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
       <div className="flex items-center gap-2 pt-1">
         <button onClick={() => check(true)} disabled={checking}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded text-[0.8125rem] font-medium text-ink border border-canvas-deep hover:bg-canvas-deep/40 disabled:opacity-50">
-          <RefreshCw size={12} className={checking ? 'animate-spin' : ''} />{checking ? '检测中…' : '重新检测'}
+          <RefreshCw size={14} className={checking ? 'animate-spin' : ''} />{checking ? '检测中…' : '重新检测'}
         </button>
         {onDismiss && (
           <button onClick={onDismiss} className="px-3 py-1.5 rounded text-[0.8125rem] text-ink-faint hover:text-ink font-body">

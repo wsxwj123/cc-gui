@@ -115,12 +115,12 @@ export function ProcessPanel({ embedded = false }) {
     <div className={embedded ? 'space-y-5' : 'px-4 py-4 space-y-5 overflow-y-auto h-full'}>
       {/* Session processes */}
       <div>
-        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
-          <Activity size={11} />
+        <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+          <Activity size={14} />
           会话进程
         </h3>
         {sessions.length === 0 ? (
-          <div className="text-xs text-ink-faint font-body py-4 text-center">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body py-4 text-center">
             没有活跃的会话进程
           </div>
         ) : (
@@ -132,37 +132,37 @@ export function ProcessPanel({ embedded = false }) {
               >
                 <div className="flex items-center gap-2 mb-2">
                   <span className={`w-2 h-2 rounded-full ${proc.alive ? 'bg-success' : 'bg-ink-ghost'}`} />
-                  <span className="text-xs font-mono text-ink-soft">
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-soft">
                     PID {proc.pid || '?'}
                   </span>
-                  <span className={`text-[0.75rem] px-1.5 py-0.5 rounded ${proc.alive ? 'bg-success/15 text-success' : 'bg-canvas-deep text-ink-faint'}`}>
+                  <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-1.5 py-0.5 rounded ${proc.alive ? 'bg-success/15 text-success' : 'bg-canvas-deep text-ink-faint'}`}>
                     {proc.alive ? '运行中' : '已结束'}
                   </span>
                   {proc.alive && proc.pid && (
                     <button
                       onClick={() => killProcess(proc.pid)}
                       disabled={killing === proc.pid}
-                      className="ml-auto flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded cg-tone-err cg-tone-hover border disabled:opacity-50"
+                      className="ml-auto flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] px-2 py-0.5 rounded cg-tone-err cg-tone-hover border disabled:opacity-50"
                       title={`SIGTERM PID ${proc.pid}`}
                     >
-                      {killing === proc.pid ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}
+                      {killing === proc.pid ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} />}
                       停止
                     </button>
                   )}
                 </div>
                 {proc.promptPreview && (
-                  <div className="text-[0.8125rem] text-ink mb-1.5 font-body leading-snug bg-canvas border border-canvas-deep rounded px-2 py-1 flex items-center gap-1.5 min-w-0">
+                  <div className="text-[length:var(--fs-ui)] text-ink mb-1.5 font-body leading-snug bg-canvas border border-canvas-deep rounded px-2 py-1 flex items-center gap-1.5 min-w-0">
                     <Activity size={14} className="text-ink-faint shrink-0" />
                     <span className="truncate">{proc.promptPreview}</span>
                   </div>
                 )}
                 {proc.cwd && (
-                  <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-faint font-mono mb-1">
-                    <MapPin size={10} />
+                  <div className="flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono mb-1">
+                    <MapPin size={14} />
                     <span className="truncate">{proc.cwd}</span>
                   </div>
                 )}
-                <div className="flex flex-wrap gap-2 text-[0.75rem] text-ink-faint font-mono mt-1.5">
+                <div className="flex flex-wrap gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono mt-1.5">
                   {proc.model && <span className="bg-canvas-warm px-1.5 py-0.5 rounded">{proc.model}</span>}
                   {proc.permissionMode && proc.permissionMode !== 'default' && (
                     <span className="bg-warning/15 text-warning px-1.5 py-0.5 rounded">{proc.permissionMode}</span>
@@ -179,7 +179,7 @@ export function ProcessPanel({ embedded = false }) {
                   )}
                 </div>
                 {proc.sessionId && (
-                  <div className="text-[0.75rem] text-ink-ghost font-mono mt-1 truncate">
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-mono mt-1 truncate">
                     {proc.sessionId}
                   </div>
                 )}
@@ -192,21 +192,21 @@ export function ProcessPanel({ embedded = false }) {
       {/* Claude processes from ps */}
       {claudeProcs.length > 0 && (
         <div>
-          <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
-            <Cpu size={11} />
+          <h3 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+            <Cpu size={14} />
             Claude 进程
           </h3>
           <div className="space-y-1.5">
             {claudeProcs.map((proc, i) => (
               <div key={proc.pid || i} className="bg-canvas-warm border border-canvas-deep rounded-lg p-2.5">
                 <div className="flex items-center gap-2">
-                  <Zap size={11} className="text-warning/60" />
-                  <span className="text-xs font-mono text-ink-soft">PID {proc.pid}</span>
-                  <span className="text-[0.75rem] text-ink-faint font-mono">
+                  <Zap size={14} className="text-warning/60" />
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-soft">PID {proc.pid}</span>
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono">
                     CPU {proc.cpu}% · MEM {proc.mem}% · {proc.elapsed}
                   </span>
                 </div>
-                <div className="text-[0.75rem] text-ink-ghost font-mono mt-1 truncate pl-[19px]">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-mono mt-1 truncate pl-[19px]">
                   {proc.command}
                 </div>
               </div>
@@ -221,9 +221,9 @@ export function ProcessPanel({ embedded = false }) {
           invalidateSwr(PROCESSES_SWR_KEY);
           void fetchProcesses({ silent: false, force: true });
         }}
-        className="w-full flex items-center justify-center gap-1.5 py-2 text-xs text-ink-faint hover:text-ink-muted font-body transition-colors"
+        className="w-full flex items-center justify-center gap-1.5 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint hover:text-ink-muted font-body transition-colors"
       >
-        <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+        <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
         刷新
       </button>
     </div>

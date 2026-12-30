@@ -298,12 +298,12 @@
      正文本身不到 4.8 的三个主题在下面单独覆写成与正文同色(tests/unit/check-r158-fold-contrast.mjs 锁) */
   --cg-fold-fg:       color-mix(in srgb, var(--color-ink-muted) 70%, var(--color-ink-soft));
   --cg-fold-fg-hover: var(--color-ink-soft);
-  /* r352 M3: 全站四级语义字阶（自动联动四档 rem 缩放，默认 md 最小硬底线 12px） */
-  --fs-title: 0.9375rem;
+  /* r354 M1: 全站四级语义字阶（自动联动四档 rem 缩放，默认 md 最小硬底线 12px）与正文/UI 行高 */
+  --fs-title: 1rem;
   --fs-prose: 0.875rem;
-  --fs-ui: 0.8125rem;
+  --fs-ui: 0.84375rem;
   --fs-meta: 0.75rem;
-  /* r277 / r325b / r349 / r352: 布局紧凑度、共享顶高、语义暖陶点缀、无边框选态、卡片边界阴影、纯不透明垫底与毛玻璃底 */
+  /* r277 / r325b / r349 / r352 / r354: 布局紧凑度、共享顶高、语义暖陶点缀、无边框选态、卡片边界阴影、纯不透明垫底与毛玻璃底 */
   --row-h: 31px;
   --row-gap: 2px;
   --hdr-h: 44px;
@@ -311,7 +311,25 @@
   --gap-turn: 22px;
   --card-pad-y: 11px;
   --card-pad-x: 14px;
-  --lh-prose: 1.72;
+  --lh-prose: 1.64;
+  --lh-ui: 1.35;
+  /* r354 M2: 16 类文件链接风格 1 浅色唯一语义色板（WCAG AA 数学验真） */
+  --cgui-ft-html: #D9481E;
+  --cgui-ft-js:   #9A6700;
+  --cgui-ft-ts:   #1D5BB8;
+  --cgui-ft-jsx:  #0369A1;
+  --cgui-ft-py:   #2A5BC7;
+  --cgui-ft-rs:   #AE431E;
+  --cgui-ft-css:  #7C3AED;
+  --cgui-ft-json: #B45D04;
+  --cgui-ft-md:   #4F46E5;
+  --cgui-ft-docx: #2563EB;
+  --cgui-ft-xlsx: #15803D;
+  --cgui-ft-pdf:  #DC2626;
+  --cgui-ft-img:  #0D9488;
+  --cgui-ft-vid:  #9333EA;
+  --cgui-ft-sh:   #047857;
+  --cgui-ft-txt:  #526074;
   --cgui-topbar-h: var(--hdr-h, 44px);
   --cgui-brand: #D97757;
   --cgui-brand-soft: rgba(217, 119, 87, 0.12);
@@ -447,6 +465,24 @@
   --cg-violet-bg:     color-mix(in srgb, var(--cg-violet-base) 13%, transparent);
   --cg-violet-border: color-mix(in srgb, var(--cg-violet-base) 32%, transparent);
   --cg-violet-ink:    color-mix(in srgb, var(--cg-violet-base) 25%, var(--color-ink));
+
+  /* r354 M2: 16 类文件链接风格 1 深色唯一语义色板（覆盖全部 26 家族 52 变体暗色与系统暗色） */
+  --cgui-ft-html: #FB7D56;
+  --cgui-ft-js:   #F4C430;
+  --cgui-ft-ts:   #5EA8FF;
+  --cgui-ft-jsx:  #38BDF8;
+  --cgui-ft-py:   #76A4FF;
+  --cgui-ft-rs:   #F2845C;
+  --cgui-ft-css:  #A78BFA;
+  --cgui-ft-json: #F59E0B;
+  --cgui-ft-md:   #9B9BFF;
+  --cgui-ft-docx: #6D8BFF;
+  --cgui-ft-xlsx: #4ADE80;
+  --cgui-ft-pdf:  #F87171;
+  --cgui-ft-img:  #2DD4BF;
+  --cgui-ft-vid:  #C084FC;
+  --cgui-ft-sh:   #34D399;
+  --cgui-ft-txt:  #94A3B8;
 }
 
 /* 非玻璃命名主题默认重置（权重 (0,2,0)，按源码顺序覆写 :root 与深色 mixin，
@@ -2849,7 +2885,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .stagger > *:nth-child(5) { animation-delay: 160ms; }
 
 /* ── Markdown content ────────────────────────────────────────── */
-.markdown-content { line-height: var(--lh-prose, 1.72); color: var(--color-ink); }
+.markdown-content { line-height: var(--lh-prose, 1.64); color: var(--color-ink); }
 /* r352 M3: 布局紧凑度对话轮次间距与上下留白真实联动 */
 [data-cgui="message-list"] [data-cgui="turn-item"]:first-of-type {
   margin-top: calc(var(--pad-y, 20px) * 0.45);
@@ -2864,60 +2900,114 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   padding: .14em .4em;
   font-size: 0.88em;
 }
-/* r339/r352: AI 回复正文本地文件链接 —— 风格 1 · 无底原生微标（Markdown 文件链接与反引号文件链接 100% 统一等宽 + 品牌微下划线） */
+/* r339/r352/r354: AI 回复正文本地文件链接 —— 风格 1 · 无底原生微标（16 类浅/深唯一语义色，零边框零底色，纯行内折行） */
 .cgui-local-file-link,
 .prose a.cgui-local-file-link {
   display: inline;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 0.9em;
-  color: var(--color-accent);
+  font-size: 0.92em;
+  color: var(--color-ink);
   background: transparent;
   border: 0;
-  border-radius: 4px;
-  padding: 0 2px;
-  margin: 0 -2px;
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--color-accent) 48%, transparent);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 2px;
-  transition: background-color 140ms ease, color 140ms ease, text-decoration-color 140ms ease;
+  border-radius: 3px;
+  padding: 0;
+  margin: 0;
+  text-decoration: none;
+  transition: color 140ms ease, text-decoration-color 140ms ease;
   cursor: pointer;
 }
 .cgui-local-file-link:hover,
 .cgui-local-file-link:focus-visible,
 .prose a.cgui-local-file-link:hover,
 .prose a.cgui-local-file-link:focus-visible {
-  color: var(--color-accent-hover, var(--color-accent));
-  background: var(--color-accent-subtle);
+  color: var(--color-accent);
+  background: transparent;
   text-decoration: underline;
-  text-decoration-color: var(--color-accent);
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
 }
 .cgui-local-file-link:focus-visible {
   outline: 1.5px solid var(--color-accent);
   outline-offset: 1px;
 }
+/* 5 类主流代码文件（JS / TS / JSX / PY / RS）：空元素 + CSS ::before 等宽缩写微标，选区与剪贴板严格零脏字符 */
 .cgui-file-link-badge {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   vertical-align: baseline;
+  margin-right: 0.28em;
+  line-height: 1;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+.cgui-file-link-badge::before {
+  content: attr(data-file-badge);
+  display: inline-block;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  color: inherit;
   user-select: none;
   -webkit-user-select: none;
 }
+/* 其余 11 类文件：独立 14px 语义彩色 SVG 微标 */
 .cgui-file-link-svg {
   display: inline-block;
   width: 14px;
   height: 14px;
   vertical-align: -0.18em;
   margin-right: 0.28em;
-  opacity: 0.88;
+  opacity: 1;
   color: currentColor;
   user-select: none;
   -webkit-user-select: none;
+  pointer-events: none;
 }
-.cgui-local-file-link:hover .cgui-file-link-svg {
-  opacity: 1;
+.cgui-file-link-badge[data-file-tone="html"],
+.cgui-file-link-svg[data-file-tone="html"] { color: var(--cgui-ft-html); }
+.cgui-file-link-badge[data-file-tone="js"],
+.cgui-file-link-svg[data-file-tone="js"] { color: var(--cgui-ft-js); }
+.cgui-file-link-badge[data-file-tone="ts"],
+.cgui-file-link-svg[data-file-tone="ts"] { color: var(--cgui-ft-ts); }
+.cgui-file-link-badge[data-file-tone="jsx"],
+.cgui-file-link-svg[data-file-tone="jsx"] { color: var(--cgui-ft-jsx); }
+.cgui-file-link-badge[data-file-tone="py"],
+.cgui-file-link-svg[data-file-tone="py"] { color: var(--cgui-ft-py); }
+.cgui-file-link-badge[data-file-tone="rs"],
+.cgui-file-link-svg[data-file-tone="rs"] { color: var(--cgui-ft-rs); }
+.cgui-file-link-badge[data-file-tone="css"],
+.cgui-file-link-svg[data-file-tone="css"] { color: var(--cgui-ft-css); }
+.cgui-file-link-badge[data-file-tone="json"],
+.cgui-file-link-svg[data-file-tone="json"] { color: var(--cgui-ft-json); }
+.cgui-file-link-badge[data-file-tone="md"],
+.cgui-file-link-svg[data-file-tone="md"] { color: var(--cgui-ft-md); }
+.cgui-file-link-badge[data-file-tone="docx"],
+.cgui-file-link-svg[data-file-tone="docx"] { color: var(--cgui-ft-docx); }
+.cgui-file-link-badge[data-file-tone="xlsx"],
+.cgui-file-link-svg[data-file-tone="xlsx"] { color: var(--cgui-ft-xlsx); }
+.cgui-file-link-badge[data-file-tone="pdf"],
+.cgui-file-link-svg[data-file-tone="pdf"] { color: var(--cgui-ft-pdf); }
+.cgui-file-link-badge[data-file-tone="img"],
+.cgui-file-link-svg[data-file-tone="img"] { color: var(--cgui-ft-img); }
+.cgui-file-link-badge[data-file-tone="vid"],
+.cgui-file-link-svg[data-file-tone="vid"] { color: var(--cgui-ft-vid); }
+.cgui-file-link-badge[data-file-tone="sh"],
+.cgui-file-link-svg[data-file-tone="sh"] { color: var(--cgui-ft-sh); }
+.cgui-file-link-badge[data-file-tone="txt"],
+.cgui-file-link-svg[data-file-tone="txt"] { color: var(--cgui-ft-txt); }
+/* 路径型欺骗标签可见真实目标提示 */
+.cgui-file-target-hint {
+  display: inline;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.92em;
+  font-weight: 500;
+  color: var(--color-warning);
+  text-decoration: none;
 }
-/* r352 M11: 反引号行内代码真实文件链接与 Markdown 文件链接完全复用统一样式 */
+/* r352/r354: 反引号行内代码真实文件链接与 Markdown 文件链接复用同一样式 */
 .cgui-local-file-link.cgui-code-file-link,
 .prose a.cgui-local-file-link.cgui-code-file-link {
   background: transparent;
@@ -2926,8 +3016,8 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .cgui-local-file-link.cgui-code-file-link:focus-visible,
 .prose a.cgui-local-file-link.cgui-code-file-link:hover,
 .prose a.cgui-local-file-link.cgui-code-file-link:focus-visible {
-  background: var(--color-accent-subtle);
-  text-decoration-color: var(--color-accent);
+  background: transparent;
+  text-decoration-color: currentColor;
 }
 /* r158 引用块:不斜体,左竖线 + 淡底;文字 ink-soft(ink-muted 在 nord 上对比度不够) */
 .md-quote {
@@ -3708,89 +3798,238 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   .mini-spin, .think-live .ti, .entry-live { animation: none; }
 }
 
-/* ── 修正批#1b / r277:composer 工具行自适应(container query) ─────────────
- * .cgui-composer-tools 是查询容器(inline-size 包含只影响宽度来源,高度仍由内容撑)。
- * 窄分屏格 / 手机 / 超大字号缩窄时逐级收窄模型名 → 隐藏权限与思考强度文字 →
- * 隐藏模型文字 → 隐藏下拉小箭头并紧缩内边距,保证 240px 最小窗格零溢出。 */
+/* ── r354 M1: 首页与会话 composer 工具行 Mobile-first 单向容器查询 ─────────────
+ * 1. .cgui-home-scroll-shell 在 < 420px 窄分屏固定左右 8px 内边距（与 280px 窄窗净宽 248px 对齐）；
+ * 2. .cgui-home-composer 采用严格 Mobile-first 三段 @container cgui-composer-shell 规则：
+ *    默认极窄 (< 380px)：次要控件纯图标 28px、发送 32px、W 自适应 flex-1、0 溢出；
+ *    中宽 (>= 380px)：恢复文字标签与独立 1M 徽章，xl 档隐藏下拉箭头并紧凑间距；
+ *    宽桌面 (>= 560px)：W 启用 min-w 68px / max-w 148px，模型/权限/工作树绝不提前截断。
+ * 3. 会话页 [data-cgui="composer"] 同源 Mobile-first 适配，保证 240px 极窄到 1440px 桌面零溢出。 */
+.cgui-home-scroll-shell {
+  container: cgui-home-pane / inline-size;
+  padding-left: 0;
+  padding-right: 0;
+}
+.cgui-home-stage {
+  padding-left: 8px;
+  padding-right: 8px;
+  max-width: calc(var(--cgui-dim-home-col-w, 720px) + 16px);
+}
+@container cgui-home-pane (min-width: 420px) {
+  .cgui-home-stage {
+    padding-left: 24px;
+    padding-right: 24px;
+    max-width: calc(var(--cgui-dim-home-col-w, 720px) + 48px);
+  }
+}
+
 [data-cgui="composer"],
 .cgui-home-composer {
   container: cgui-composer-shell / inline-size;
 }
-.cgui-composer-tools { container-type: inline-size; }
-[data-testid="home-focus-shell"] .cgui-composer-tools [data-cgui="mode-selector"] { flex-shrink: 0; }
-.cgui-composer-tools .cgui-model-icon { display: none; }
-@container (max-width: 460px) {
-  .cgui-model-label { max-width: 82px; }
+.cgui-composer-tools {
+  container-type: inline-size;
 }
-@container (max-width: 400px) {
-  .cgui-perm-label, .cgui-effort-label { display: none; }
-  .cgui-model-label { max-width: 72px; }
+
+/* === 首页输入框底栏：Mobile-first 默认极窄态 (< 380px，覆盖 280px 窄窗全四档字号) === */
+.cgui-home-composer .cgui-composer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px 8px;
 }
-@container (max-width: 360px) {
-  .cgui-composer-tools [data-cgui="send-btn"] .cgui-action-label,
-  .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+.cgui-home-composer .cgui-composer-tools .cgui-model-label,
+.cgui-home-composer .cgui-composer-tools .cgui-model-1m-badge,
+.cgui-home-composer .cgui-composer-tools .cgui-effort-label,
+.cgui-home-composer .cgui-composer-tools .cgui-perm-label,
+.cgui-home-composer .cgui-composer-tools .cgui-worktree-label,
+.cgui-home-composer .cgui-composer-tools .ctrl-caret,
+.cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+  display: none;
+}
+.cgui-home-composer .cgui-composer-tools .cgui-model-icon {
+  display: inline-flex;
+}
+.cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"],
+.cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"],
+.cgui-home-composer .cgui-composer-tools .cgui-home-worktree-wrap {
+  flex-shrink: 0;
+}
+.cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"] > button,
+.cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button,
+.cgui-home-composer .cgui-composer-tools [data-testid="home-attachment-add"],
+.cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+  width: 28px;
+  height: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
+  flex: 1 1 0%;
+  min-width: 0;
+  max-width: none;
+}
+.cgui-home-composer .cgui-composer-tools [data-testid="project-selector"] {
+  width: 100%;
+  height: 28px;
+  padding-left: 6px;
+  padding-right: 6px;
+  gap: 4px;
+}
+.cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+  width: 32px;
+  height: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* === 首页输入框底栏：中宽态 (>= 380px) === */
+@container cgui-composer-shell (min-width: 380px) {
+  .cgui-home-composer .cgui-composer-tools {
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 4px 0.5rem 0.5rem;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-model-label,
+  .cgui-home-composer .cgui-composer-tools .cgui-model-1m-badge,
+  .cgui-home-composer .cgui-composer-tools .cgui-effort-label,
+  .cgui-home-composer .cgui-composer-tools .cgui-perm-label,
+  .cgui-home-composer .cgui-composer-tools .cgui-worktree-label,
+  .cgui-home-composer .cgui-composer-tools .ctrl-caret,
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+    display: inline;
+  }
+  .cgui-home-composer .cgui-composer-tools .ctrl-caret {
+    display: inline-block;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-model-icon {
     display: none;
   }
-  .cgui-composer-tools [data-cgui="send-btn"],
-  .cgui-composer-tools [data-testid="home-send"] {
+  .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"] > button,
+  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button,
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+    width: auto;
+    height: 28px;
+    padding-left: 6px;
+    padding-right: 6px;
+    gap: 4px;
+    justify-content: flex-start;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-model-label {
+    max-width: 184px;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-attachment-add"] {
+    width: 28px;
+    height: 28px;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 148px;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="project-selector"] {
+    width: 100%;
+    height: 28px;
+    padding-left: 6px;
+    padding-right: 6px;
+    gap: 4px;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+    width: auto;
+    height: 32px;
+    padding-left: 10px;
+    padding-right: 10px;
+    gap: 4px;
+  }
+  /* xl 特大字号档：隐藏下拉箭头、收紧间隙与水平内边距，保持全名不提前截断且 0 溢出 */
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools {
+    gap: 2px;
+  }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools .ctrl-caret {
+    display: none;
+  }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"] > button,
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button,
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="project-selector"],
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+    padding-left: 4px;
+    padding-right: 4px;
+    gap: 2px;
+  }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+    padding-left: 8px;
+    padding-right: 8px;
+    gap: 4px;
+  }
+}
+
+/* === 首页输入框底栏：宽桌面态 (>= 560px) === */
+@container cgui-composer-shell (min-width: 560px) {
+  .cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
+    min-width: 68px;
+    max-width: 148px;
+    flex: 0 1 auto;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"],
+  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"],
+  .cgui-home-composer .cgui-composer-tools .cgui-home-worktree-wrap {
+    flex-shrink: 0;
+  }
+}
+
+/* === 会话页 [data-cgui="composer"] 底栏：保留全宽平滑收敛至 240px 极窄无溢出 === */
+[data-cgui="composer"] .cgui-composer-tools .cgui-model-icon { display: none; }
+[data-cgui="composer"] .cgui-composer-tools .cgui-model-label { max-width: 184px; }
+@container cgui-composer-shell (max-width: 460px) {
+  [data-cgui="composer"] .cgui-model-label { max-width: 96px; }
+}
+@container cgui-composer-shell (max-width: 400px) {
+  [data-cgui="composer"] .cgui-perm-label,
+  [data-cgui="composer"] .cgui-effort-label { display: none; }
+  [data-cgui="composer"] .cgui-model-label { max-width: 82px; }
+}
+@container cgui-composer-shell (max-width: 360px) {
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="send-btn"] .cgui-action-label { display: none; }
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="send-btn"] {
     width: 32px;
     padding-left: 0;
     padding-right: 0;
     gap: 0;
   }
 }
-@container (max-width: 300px) {
-  .cgui-composer-tools .cgui-action-label { display: none; }
+@container cgui-composer-shell (max-width: 300px) {
+  [data-cgui="composer"] .cgui-composer-tools .cgui-action-label { display: none; }
 }
 @container cgui-composer-shell (max-width: 280px) {
-  .cgui-composer-tools { gap: 2px; }
-}
-@container (max-width: 280px) {
-  .cgui-model-label { display: none; }
-  .cgui-composer-tools .cgui-model-icon { display: inline-flex; }
-  .cgui-composer-tools .ctrl-caret { display: none; }
-  .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
-  .cgui-composer-tools [data-cgui="model-selector"],
-  .cgui-composer-tools [data-cgui="mode-selector"] {
-    flex-shrink: 0;
+  [data-cgui="composer"] .cgui-composer-tools { gap: 2px; }
+  [data-cgui="composer"] .cgui-model-label,
+  [data-cgui="composer"] .cgui-model-1m-badge { display: none; }
+  [data-cgui="composer"] .cgui-composer-tools .cgui-model-icon { display: inline-flex; }
+  [data-cgui="composer"] .cgui-composer-tools .ctrl-caret { display: none; }
+  [data-cgui="composer"] .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="model-selector"],
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="mode-selector"] { flex-shrink: 0; }
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="model-selector"] > button,
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="mode-selector"] > button {
+    width: 28px;
+    height: 28px;
+    padding-left: 0;
+    padding-right: 0;
+    justify-content: center;
   }
-  .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button {
-    padding-left: 5px;
-    padding-right: 5px;
-  }
-  .cgui-composer-tools [data-testid="project-selector"] {
-    padding-left: 6px;
-    padding-right: 6px;
-    gap: 3px;
-  }
-}
-@media (min-width: 768px) {
-  @container (max-width: 280px) {
-    .cgui-composer-tools [data-cgui="attach-btn"],
-    .cgui-composer-tools [data-cgui="aside-btn"],
-    .cgui-composer-tools [data-testid="home-attachment-add"] {
-      width: 26px;
-      height: 26px;
-    }
-  }
-}
-@container cgui-composer-shell (max-width: 220px) {
-  .cgui-composer-tools { gap: 0; }
-}
-/* 极窄(最小窗格 240px → 工具行约 174px):连下拉箭头一起藏掉并收紧按钮横向内边距与间距,只留图标不溢出 */
-@container (max-width: 220px) {
-  .cgui-composer-tools .ctrl-caret { display: none; }
-  .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
-  .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button {
-    padding-left: 4px;
-    padding-right: 4px;
-  }
-  .cgui-composer-tools [data-testid="project-selector"] {
-    padding-left: 5px;
-    padding-right: 5px;
-    gap: 3px;
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="attach-btn"],
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="aside-btn"] {
+    width: 28px;
+    height: 28px;
   }
 }
 
@@ -4151,7 +4390,7 @@ textarea,
   box-shadow: 0 18px 42px -10px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.10);
 }
 
-/* ── r349/r352 M3: 布局紧凑度（紧密 / 标准 / 宽松）、macOS 非全屏 44px 顶栏锁、纯聊天/减动效钩子、cds-soft 选态与拖拽流畅守卫 ── */
+/* ── r349/r352/r354 M1/M3: 布局紧凑度（紧密 1.56 / 标准 1.64 / 宽松 1.74）、macOS 非全屏 44px 顶栏锁 ── */
 html[data-density="balanced"] {
   --row-h: 31px;
   --row-gap: 2px;
@@ -4160,7 +4399,7 @@ html[data-density="balanced"] {
   --gap-turn: 22px;
   --card-pad-y: 11px;
   --card-pad-x: 14px;
-  --lh-prose: 1.72;
+  --lh-prose: 1.64;
 }
 html[data-density="relaxed"] {
   --row-h: 36px;
@@ -4170,7 +4409,7 @@ html[data-density="relaxed"] {
   --gap-turn: 32px;
   --card-pad-y: 14px;
   --card-pad-x: 16px;
-  --lh-prose: 1.84;
+  --lh-prose: 1.74;
 }
 html[data-density="compact"] {
   --row-h: 28px;
@@ -4180,7 +4419,7 @@ html[data-density="compact"] {
   --gap-turn: 14px;
   --card-pad-y: 8px;
   --card-pad-x: 12px;
-  --lh-prose: 1.58;
+  --lh-prose: 1.56;
 }
 /* 仅非全屏 macOS 桌面窗在紧凑密度下锁定 44px 顶栏高度，保护左上红黄绿灯安全区；绝不误锁 Windows/Linux/全屏态 */
 html[data-cgui-mac-overlay="1"][data-density="compact"] {
@@ -4704,4 +4943,227 @@ html[data-home-motion="reduced"] .cgui-poetry-line {
     animation: none !important;
     transition-duration: 0.001s !important;
   }
+}
+
+/* ── r354 M3: 消息底栏 Mobile-first 四段无缝容器查询（unlayered 高优先级，数学覆盖 [0,260) ∪ [260,320) ∪ [320,580) ∪ [580,+∞)） ── */
+.cgui-turn-footer-scope {
+  container-name: turn-footer;
+  container-type: inline-size;
+  width: 100%;
+}
+/* [0, 260) 极窄列：默认基础态 */
+.cgui-turn-footer-scope .cgui-turn-footer {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.cgui-turn-footer-scope .cgui-turn-footer-usage {
+  min-width: 0;
+  flex: 0 0 auto;
+}
+.cgui-turn-footer-scope .cgui-usage-line {
+  display: none;
+}
+.cgui-turn-footer-scope .cgui-usage-compact-trigger {
+  display: inline-flex;
+}
+.cgui-turn-footer-scope .cgui-turn-actions {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-left: auto;
+  max-width: 100%;
+}
+
+/* [260, 320) 超窄列：触发钮 + 右侧按钮组单行齐整 */
+@container turn-footer (min-width: 260px) {
+  .cgui-turn-footer-scope .cgui-turn-footer {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .cgui-turn-footer-scope .cgui-turn-footer-usage {
+    min-width: 0;
+    width: auto;
+    flex: 0 0 auto;
+  }
+  .cgui-turn-footer-scope .cgui-usage-line {
+    display: none;
+  }
+  .cgui-turn-footer-scope .cgui-usage-compact-trigger {
+    display: inline-flex;
+  }
+  .cgui-turn-footer-scope .cgui-turn-actions {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-left: auto;
+  }
+}
+
+/* [320, 580) 中窄列：用量摘要独占上行（原子不拆词），操作按钮组独居下行靠右 */
+@container turn-footer (min-width: 320px) {
+  .cgui-turn-footer-scope .cgui-turn-footer {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .cgui-turn-footer-scope .cgui-turn-footer-usage {
+    min-width: 0;
+    width: 100%;
+    flex: 0 0 auto;
+  }
+  .cgui-turn-footer-scope .cgui-usage-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 6px;
+  }
+  .cgui-turn-footer-scope .cgui-usage-compact-trigger {
+    display: none;
+  }
+  .cgui-turn-footer-scope .cgui-turn-actions {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-left: auto;
+  }
+}
+
+/* [580, +∞) 宽列：左侧用量严格单行 + 右侧纯图标按钮同行靠右 */
+@container turn-footer (min-width: 580px) {
+  .cgui-turn-footer-scope .cgui-turn-footer {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .cgui-turn-footer-scope .cgui-turn-footer-usage {
+    min-width: 0;
+    width: auto;
+    flex: 1 1 auto;
+  }
+  .cgui-turn-footer-scope .cgui-usage-line {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0 6px;
+  }
+  .cgui-turn-footer-scope .cgui-usage-compact-trigger {
+    display: none;
+  }
+  .cgui-turn-footer-scope .cgui-turn-actions {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+}
+
+/* Blink 1/64px 容器查询像素对齐临界区精确半开区间矫正（仅在 [579.5,580) / [319.5,320) / [259.5,260) 生效） */
+.cgui-turn-footer-scope[data-footer-subpixel-band="mid"] .cgui-turn-footer {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 6px;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="mid"] .cgui-turn-footer-usage {
+  min-width: 0;
+  width: 100%;
+  flex: 0 0 auto;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="mid"] .cgui-usage-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="mid"] .cgui-usage-compact-trigger {
+  display: none;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="mid"] .cgui-turn-actions {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.cgui-turn-footer-scope[data-footer-subpixel-band="compact"] .cgui-turn-footer {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="compact"] .cgui-turn-footer-usage {
+  min-width: 0;
+  width: auto;
+  flex: 0 0 auto;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="compact"] .cgui-usage-line {
+  display: none;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="compact"] .cgui-usage-compact-trigger {
+  display: inline-flex;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="compact"] .cgui-turn-actions {
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.cgui-turn-footer-scope[data-footer-subpixel-band="tiny"] .cgui-turn-footer {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="tiny"] .cgui-turn-footer-usage {
+  min-width: 0;
+  width: auto;
+  flex: 0 0 auto;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="tiny"] .cgui-usage-line {
+  display: none;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="tiny"] .cgui-usage-compact-trigger {
+  display: inline-flex;
+}
+.cgui-turn-footer-scope[data-footer-subpixel-band="tiny"] .cgui-turn-actions {
+  flex: 1 1 0%;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-left: auto;
+  max-width: 100%;
 }

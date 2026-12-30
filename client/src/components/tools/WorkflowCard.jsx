@@ -44,7 +44,7 @@ const HYDRATE_STATUS = {
 function Badge({ state, label }) {
   const m = STATE_META[state] || STATE_META.unknown;
   return (
-    <span className={`shrink-0 px-1.5 py-px rounded border text-[0.75rem] font-body leading-4 ${m.cls}`}>
+    <span className={`shrink-0 px-1.5 py-px rounded border text-[length:var(--fs-meta)] font-body leading-[1.2] ${m.cls}`}>
       {label || m.label}
     </span>
   );
@@ -95,13 +95,13 @@ function AgentRow({ entry, index, state, onOpen, canStop = false, stopping = fal
       onClick={openable ? onOpen : undefined}
       onKeyDown={openable ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(e); } } : undefined}
       title={openable ? `${label}\n点击查看该助手的完整对话` : label}
-      className={`flex items-center gap-2 px-2 py-1 rounded-md text-[0.75rem] font-body transition-colors ${
+      className={`flex items-center gap-2 px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body transition-colors ${
         openable ? 'cursor-pointer hover:bg-canvas-warm' : ''
       }`}
     >
       <span className="shrink-0 w-3 flex items-center justify-center">
         {state === 'running'
-          ? <Loader2 size={10} className="text-accent animate-spin" />
+          ? <Loader2 size={14} className="text-accent animate-spin" />
           : <span className={`w-1.5 h-1.5 rounded-full ${
               state === 'done' || state === 'cached' ? 'bg-success'
                 : state === 'error' ? 'bg-error'
@@ -110,21 +110,21 @@ function AgentRow({ entry, index, state, onOpen, canStop = false, stopping = fal
       </span>
       <span className="flex-1 min-w-0 truncate text-ink">{label}</span>
       {lastTool && !compact && (
-        <span className="min-w-0 max-w-[9rem] truncate font-mono text-[0.75rem] text-ink-faint" title={lastTool}>
+        <span className="min-w-0 max-w-[9rem] truncate font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint" title={lastTool}>
           {lastTool}
         </span>
       )}
-      {dur && <span className="shrink-0 font-mono text-[0.75rem] text-ink-faint tabular-nums">{dur}</span>}
-      {tokens && <span className="shrink-0 font-mono text-[0.75rem] text-ink-faint tabular-nums">{tokens}</span>}
+      {dur && <span className="shrink-0 font-mono text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint tabular-nums">{dur}</span>}
+      {tokens && <span className="shrink-0 font-mono text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint tabular-nums">{tokens}</span>}
       {canStop && typeof onStop === 'function' && (
         <button
           type="button"
           disabled={stopping}
           onClick={(e) => { e.stopPropagation(); onStop(e); }}
           title="仅停止该工作流助手，其余并行助手继续运行"
-          className="shrink-0 px-1 py-px rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-error hover:border-error/40 hover:bg-error/10 disabled:opacity-50 transition-colors font-body flex items-center gap-0.5"
+          className="shrink-0 px-1 py-px rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted hover:text-error hover:border-error/40 hover:bg-error/10 disabled:opacity-50 transition-colors font-body flex items-center gap-0.5"
         >
-          {stopping ? <Loader2 size={8} className="animate-spin" /> : <Square size={8} className="fill-current" />}
+          {stopping ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} className="fill-current" />}
           {!compact && '停止'}
         </button>
       )}
@@ -358,16 +358,16 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
       {/* 头:工作流名 · 整体状态 · 规模 · 停止整个工作流 */}
       <div className={`cg-fold-static ${pad} py-2 flex items-start gap-2.5 bg-canvas-warm/60 border-b border-canvas-deep`}>
         <span className="shrink-0 mt-px w-5 h-5 rounded-md bg-accent-subtle flex items-center justify-center">
-          <Layers size={12} />
+          <Layers size={14} />
         </span>
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="text-[0.8125rem] font-body truncate" title={name}>{name}</span>
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate" title={name}>{name}</span>
             <Badge state={effStatus} label={RUN_LABEL[effStatus]} />
             {runActive && Number.isFinite(agent?.startedAt) && <ElapsedTime startedAt={agent.startedAt} />}
           </div>
           {(meta || subagentCost) && (
-            <div className="mt-0.5 flex items-center gap-2 min-w-0 text-[0.75rem] font-body">
+            <div className="mt-0.5 flex items-center gap-2 min-w-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
               {meta && <span className="truncate" title={meta}>{meta}</span>}
               <SubagentCostTag
                 entry={costEntry}
@@ -383,7 +383,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
               type="button"
               aria-pressed={viewMode === 'list'}
               onClick={() => setViewMode('list')}
-              className={`px-1.5 py-px rounded-xs text-[0.75rem] font-body transition-colors cursor-pointer ${
+              className={`px-1.5 py-px rounded-xs text-[length:var(--fs-ui)] leading-[1.2] font-body transition-colors cursor-pointer ${
                 viewMode === 'list' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
               }`}
             >
@@ -393,7 +393,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
               type="button"
               aria-pressed={viewMode === 'swimlane'}
               onClick={() => setViewMode('swimlane')}
-              className={`px-1.5 py-px rounded-xs text-[0.75rem] font-body transition-colors cursor-pointer ${
+              className={`px-1.5 py-px rounded-xs text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body transition-colors cursor-pointer ${
                 viewMode === 'swimlane' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
               }`}
             >
@@ -404,20 +404,20 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
         {canStop && (
           <button
             onClick={stopWorkflow}
-            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-error hover:border-error/40 hover:bg-error/10 transition-colors font-body flex items-center gap-1"
+            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted hover:text-error hover:border-error/40 hover:bg-error/10 transition-colors font-body flex items-center gap-1"
             title="停止整个工作流"
           >
-            <Square size={9} className="fill-current" />{!compact && '停止整个工作流'}
+            <Square size={14} className="fill-current" />{!compact && '停止整个工作流'}
           </button>
         )}
         {snapshotLoading && (
           <button
             type="button"
             disabled
-            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-faint opacity-60 font-body flex items-center gap-1"
+            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint opacity-60 font-body flex items-center gap-1"
             title="正在加载工作流快照状态…"
           >
-            <Loader2 size={9} className="animate-spin" />{!compact && '断点续跑'}
+            <Loader2 size={14} className="animate-spin" />{!compact && '断点续跑'}
           </button>
         )}
         {showResumeBtn && (
@@ -426,9 +426,9 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
             disabled={resumeDisabled}
             onClick={handleResumeWorkflow}
             title={resumeTitle}
-            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-accent hover:border-accent/40 hover:bg-accent-subtle disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-body flex items-center gap-1"
+            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted hover:text-accent hover:border-accent/40 hover:bg-accent-subtle disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-body flex items-center gap-1"
           >
-            {isResuming ? <Loader2 size={9} className="animate-spin" /> : <RotateCw size={9} />}
+            {isResuming ? <Loader2 size={14} className="animate-spin" /> : <RotateCw size={14} />}
             {!compact && (isResuming ? '续跑中…' : '断点续跑')}
           </button>
         )}
@@ -436,7 +436,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
 
       {/* 降级横幅:续跑覆盖 / 未留下阶段信息 / 未提供进度信息。启动窗内单独走骨架。 */}
       {pick.note && pick.note !== '正在启动…' && (
-        <div className={`${pad} py-1.5 text-[0.75rem] font-body border-b border-canvas-deep ${
+        <div className={`${pad} py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border-b border-canvas-deep ${
           pick.superseded ? 'bg-warning/10 text-warning' : 'bg-canvas-warm text-ink-muted'
         }`}>
           {pick.note}
@@ -444,8 +444,8 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
       )}
 
       {pick.note === '正在启动…' && (
-        <div className={`${pad} py-2 flex items-center gap-2 text-[0.75rem] text-ink-muted font-body`}>
-          <Loader2 size={11} className="animate-spin text-ink-faint" />正在启动…
+        <div className={`${pad} py-2 flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body`}>
+          <Loader2 size={14} className="animate-spin text-ink-faint" />正在启动…
         </div>
       )}
 
@@ -473,11 +473,11 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
                   aria-expanded={open ? 'true' : 'false'}
                   className={`cg-fold w-full ${pad} py-1.5 flex items-center gap-2 hover:bg-canvas-warm text-left cursor-pointer`}
                 >
-                  <span className="shrink-0 w-4 text-center font-mono text-[0.75rem] tabular-nums">
+                  <span className="shrink-0 w-4 text-center font-mono text-[length:var(--fs-meta)] leading-[1.2] tabular-nums">
                     {g.index == null ? '·' : g.index}
                   </span>
-                  <span className="flex-1 min-w-0 truncate text-[0.75rem] font-body" title={g.title}>{clip(g.title, 80)}</span>
-                  <span className="shrink-0 font-mono text-[0.75rem] tabular-nums">
+                  <span className="flex-1 min-w-0 truncate text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body" title={g.title}>{clip(g.title, 80)}</span>
+                  <span className="shrink-0 font-mono text-[length:var(--fs-meta)] leading-[1.2] tabular-nums">
                     {doneCount}/{g.agents.length}
                   </span>
                 </button>
@@ -503,7 +503,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
                     {!full && g.agents.length > quota && (
                       <button
                         onClick={() => setShowAll((p) => new Set(p).add(g.key))}
-                        className="w-full px-2 py-1 text-left text-[0.75rem] text-ink-faint hover:text-ink-muted font-body"
+                        className="w-full px-2 py-1 text-left text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint hover:text-ink-muted font-body"
                       >
                         显示全部 ({g.agents.length})
                       </button>
@@ -511,7 +511,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
                   </div>
                 )}
                 {open && g.agents.length === 0 && (
-                  <div className={`${pad} pb-1.5 text-[0.75rem] text-ink-faint font-body`}>该阶段尚未派出助手</div>
+                  <div className={`${pad} pb-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body`}>该阶段尚未派出助手</div>
                 )}
               </div>
             );
@@ -523,7 +523,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
       {pick.source === 'disk' && (
         <div className={`${compact ? 'px-1.5' : 'px-2'} py-1.5 space-y-px`}>
           {(fallbackAgents || []).map((a, i) => (
-            <div key={a?.id ?? ('i' + i)} className="flex items-center gap-2 px-2 py-1 text-[0.75rem] font-body">
+            <div key={a?.id ?? ('i' + i)} className="flex items-center gap-2 px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
               <span className="flex-1 min-w-0 truncate font-mono text-ink-muted">
                 {clip(a?.agentType, 80) || 'agent'} <span className="text-ink-faint">#{String(a?.id ?? '').slice(-4)}</span>
               </span>
@@ -538,20 +538,20 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
       {(resultText || errorText) && (
         <div className={`${pad} py-2 border-t border-canvas-deep space-y-2`}>
           {errorText && (
-            <pre className="text-[0.75rem] font-mono whitespace-pre-wrap p-2 rounded bg-error-subtle text-error max-h-48 overflow-y-auto">
+            <pre className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono whitespace-pre-wrap p-2 rounded bg-error-subtle text-error max-h-48 overflow-y-auto">
               {errorText.slice(0, cap)}
             </pre>
           )}
           {resultText && (
             <details>
-              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">运行结果</summary>
-              <pre className="text-[0.75rem] font-mono whitespace-pre-wrap mt-2 p-2 rounded bg-canvas-warm text-ink-muted max-h-64 overflow-y-auto">
+              <summary className="cursor-pointer text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">运行结果</summary>
+              <pre className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono whitespace-pre-wrap mt-2 p-2 rounded bg-canvas-warm text-ink-muted max-h-64 overflow-y-auto">
                 {resultText.slice(0, cap)}
               </pre>
             </details>
           )}
           {!resultFull && (resultText.length > cap || errorText.length > cap) && (
-            <button onClick={() => setResultFull(true)} className="text-[0.75rem] text-ink-faint hover:text-ink-muted font-body">
+            <button onClick={() => setResultFull(true)} className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint hover:text-ink-muted font-body">
               展开更多
             </button>
           )}
@@ -560,13 +560,13 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
 
       {/* r317:运行中且已分配标识的工作流助手支持单停，或展示不可续跑原因提示。 */}
       {totals.agents > 0 && runStatus === 'running' && (
-        <div className={`${pad} py-1.5 border-t border-canvas-deep text-[0.75rem] text-ink-faint font-body`}>
+        <div className={`${pad} py-1.5 border-t border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body`}>
           运行中且已分配标识的单个助手支持单独停止；其余助手将继续运行。
         </div>
       )}
       {!showResumeBtn && !snapshotLoading && runStatus !== 'running' && snapshot?.resumeUnavailableReason
         && snapshot.resumeUnavailableReason !== 'completed_all' && snapshot.resumeUnavailableReason !== 'running' && (
-        <div className={`${pad} py-1.5 border-t border-canvas-deep text-[0.75rem] text-ink-faint font-body`}>
+        <div className={`${pad} py-1.5 border-t border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body`}>
           {resumeUnavailableText(snapshot.resumeUnavailableReason)}
         </div>
       )}

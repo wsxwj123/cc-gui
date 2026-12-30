@@ -36,8 +36,8 @@ export function MemoryPanel() {
       <div className="flex items-center gap-1 px-3 pt-2 shrink-0">
         {[['claude-md', '指令 (CLAUDE.md)', BookText], ['auto', '自动记忆', Brain], ['prompts', '提示词库', Sparkles]].map(([id, label, Icon]) => (
           <button key={id} onClick={() => setMode(id)}
-            className={`flex items-center gap-1 text-[0.75rem] px-2.5 py-1 rounded-t font-body transition-colors border-b-2 ${mode === id ? 'border-accent text-accent' : 'border-transparent text-ink-muted hover:text-ink'}`}>
-            <Icon size={11} />{label}
+            className={`flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] px-2.5 py-1 rounded-t font-body transition-colors border-b-2 ${mode === id ? 'border-accent text-accent' : 'border-transparent text-ink-muted hover:text-ink'}`}>
+            <Icon size={14} />{label}
           </button>
         ))}
       </div>
@@ -98,23 +98,23 @@ function ClaudeMdEditor({ cwd }) {
       <div className="flex items-center gap-1 px-3 py-2 border-b border-canvas-deep shrink-0 flex-wrap">
         {LEVELS.map((l) => (
           <button key={l.key} onClick={() => setLevel(l.key)}
-            className={`text-[0.75rem] px-2 py-1 rounded font-body transition-colors ${level === l.key ? 'bg-accent/15 text-accent' : 'text-ink-muted hover:text-ink'}`}
+            className={`text-[length:var(--fs-ui)] leading-[1.2] px-2 py-1 rounded font-body transition-colors ${level === l.key ? 'bg-accent/15 text-accent' : 'text-ink-muted hover:text-ink'}`}
             title={l.hint}>
             {l.label}
           </button>
         ))}
         <button onClick={load} disabled={loading} className="ml-auto p-1 text-ink-faint hover:text-ink" title="重新加载">
-          <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
         </button>
       </div>
 
       <div className="px-3 py-1.5 border-b border-canvas-deep/50 shrink-0 space-y-0.5">
-        <div className="text-[0.75rem] text-ink-faint font-mono truncate" title={data?.path || curHint}>{data?.path || curHint}</div>
-        {data && !data.exists && data.editable && <div className="text-[0.75rem] text-amber-600 font-body">文件不存在，保存后新建</div>}
-        {data && !data.editable && <div className="text-[0.75rem] text-ink-faint font-body flex items-center gap-1"><Lock size={9} />组织下发，只读</div>}
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate" title={data?.path || curHint}>{data?.path || curHint}</div>
+        {data && !data.exists && data.editable && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-600 font-body">文件不存在，保存后新建</div>}
+        {data && !data.editable && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body flex items-center gap-1"><Lock size={14} />组织下发，只读</div>}
       </div>
 
-      {err && <div className="px-3 py-2 text-xs text-amber-700 font-body shrink-0">{err}</div>}
+      {err && <div className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700 font-body shrink-0">{err}</div>}
 
       <textarea
         value={draft}
@@ -122,15 +122,15 @@ function ClaudeMdEditor({ cwd }) {
         readOnly={!data?.editable}
         placeholder={data?.editable ? '在此编写 CLAUDE.md 指令（构建命令、代码规范、项目约定…）' : ''}
         spellCheck={false}
-        className="flex-1 min-h-0 w-full resize-none px-3 py-2 text-[0.8125rem] font-mono leading-relaxed bg-transparent text-ink outline-none"
+        className="flex-1 min-h-0 w-full resize-none px-3 py-2 text-[length:var(--fs-ui)] font-mono leading-relaxed bg-transparent text-ink outline-none"
       />
 
       {data?.editable && (
         <div className="flex items-center justify-end gap-2 px-3 py-2 border-t border-canvas-deep shrink-0">
-          {saved && <span className="text-[0.75rem] text-emerald-600 flex items-center gap-1"><Check size={11} />已保存</span>}
+          {saved && <span className="text-[length:var(--fs-ui)] leading-[1.2] text-emerald-600 flex items-center gap-1"><Check size={14} />已保存</span>}
           <button onClick={save} disabled={saving || !dirty}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] rounded-md transition-colors disabled:opacity-40 text-on-accent bg-accent hover:bg-accent/90">
-            <Save size={12} />{saving ? '保存中…' : '保存'}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-md transition-colors disabled:opacity-40 text-on-accent bg-accent hover:bg-accent/90">
+            <Save size={14} />{saving ? '保存中…' : '保存'}
           </button>
         </div>
       )}
@@ -260,21 +260,21 @@ function AutoMemoryTab({ cwd }) {
       <div className="flex-1 min-h-0 flex flex-col">
         <div className="flex items-center gap-2 px-3 py-2 border-b border-canvas-deep shrink-0">
           <button onClick={() => setEditing(null)} className="p-1 text-ink-faint hover:text-ink" title="返回列表">
-            <ChevronLeft size={13} />
+            <ChevronLeft size={14} />
           </button>
-          <span className="text-[0.75rem] font-mono text-ink truncate flex-1">{editing.file}</span>
+          <span className="text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink truncate flex-1">{editing.file}</span>
           <button onClick={() => remove(editing.file)} className="p-1 text-ink-faint hover:text-error" title="删除">
-            <Trash2 size={12} />
+            <Trash2 size={14} />
           </button>
         </div>
-        {err && <div className="px-3 py-2 text-xs text-amber-700 font-body shrink-0">{err}</div>}
+        {err && <div className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700 font-body shrink-0">{err}</div>}
         <textarea value={draft} onChange={(e) => setDraft(e.target.value)} spellCheck={false}
-          className="flex-1 min-h-0 w-full resize-none px-3 py-2 text-[0.8125rem] font-mono leading-relaxed bg-transparent text-ink outline-none" />
+          className="flex-1 min-h-0 w-full resize-none px-3 py-2 text-[length:var(--fs-ui)] font-mono leading-relaxed bg-transparent text-ink outline-none" />
         <div className="flex items-center justify-end gap-2 px-3 py-2 border-t border-canvas-deep shrink-0">
-          {saved && <span className="text-[0.75rem] text-emerald-600 flex items-center gap-1"><Check size={11} />已保存</span>}
+          {saved && <span className="text-[length:var(--fs-ui)] leading-[1.2] text-emerald-600 flex items-center gap-1"><Check size={14} />已保存</span>}
           <button onClick={save} disabled={saving || draft === editing.content}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] rounded-md transition-colors disabled:opacity-40 text-on-accent bg-accent hover:bg-accent/90">
-            <Save size={12} />{saving ? '保存中…' : '保存'}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-md transition-colors disabled:opacity-40 text-on-accent bg-accent hover:bg-accent/90">
+            <Save size={14} />{saving ? '保存中…' : '保存'}
           </button>
         </div>
       </div>
@@ -298,11 +298,11 @@ function AutoMemoryTab({ cwd }) {
     <div className="flex-1 min-h-0 flex flex-col">
       <div className="flex items-start gap-2 px-3 py-2 border-b border-canvas-deep shrink-0">
         <div className="flex-1 min-w-0">
-          <div className="text-[0.75rem] text-ink-faint font-body">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
             Claude 自动记下的工作区经验(每会话开头自动载入)。共 {entries.length} 条
           </div>
           {indexStats?.exists && (
-            <div className="text-[0.75rem] text-ink-faint font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
               <span>MEMORY.md：</span>
               <span className={indexStats.overLineLimit ? 'text-error font-medium' : ''}>
                 {indexStats.lines}/{lineLimit} 行
@@ -318,29 +318,29 @@ function AutoMemoryTab({ cwd }) {
           )}
           {showGitRootHint && (
             <div
-              className="text-[0.75rem] text-ink-muted font-body mt-0.5 flex items-center gap-1 min-w-0"
+              className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body mt-0.5 flex items-center gap-1 min-w-0"
               title={memoryRoot}
             >
-              <GitBranch size={10} className="shrink-0 text-accent/80" />
+              <GitBranch size={14} className="shrink-0 text-accent/80" />
               <span className="truncate">已对齐到 Git 主仓根目录的自动记忆（{memoryRootName}）</span>
             </div>
           )}
         </div>
-        {entries.length > 0 && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
+        {entries.length > 0 && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={14} />}
         <button onClick={load} disabled={loading} className="p-1 text-ink-faint hover:text-ink shrink-0" title="重新加载">
-          <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
         </button>
       </div>
       {ms.selMode && <BatchBar count={ms.count} busy={ms.busy} onDelete={onBatchDelete} onExit={ms.exit} noun="条记忆"
         allIds={entries.map((e) => e.file)} onSetAll={ms.setAll} selectedSet={ms.selected} />}
-      {err && <div className="px-3 py-2 text-xs text-amber-700 font-body shrink-0">{err}</div>}
+      {err && <div className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700 font-body shrink-0">{err}</div>}
       {indexStats?.truncated && (
         <div
           data-testid="memory-index-limit-warning"
           role="alert"
-          className="mx-3 mt-2 px-2.5 py-2 rounded-md bg-error-subtle text-error border border-error/30 flex items-start gap-2 text-[0.75rem] font-body leading-snug shrink-0"
+          className="mx-3 mt-2 px-2.5 py-2 rounded-md bg-error-subtle text-error border border-error/30 flex items-start gap-2 text-[length:var(--fs-ui)] font-body leading-snug shrink-0"
         >
-          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+          <AlertTriangle size={14} className="shrink-0 mt-0.5" />
           <div className="min-w-0 flex-1">
             <div className="font-medium">MEMORY.md 索引已超限，启动载入时将被截断</div>
             <div className="mt-0.5 opacity-90">
@@ -351,7 +351,7 @@ function AutoMemoryTab({ cwd }) {
       )}
       <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-canvas-deep/50">
         {entries.length === 0 && !loading && (
-          <div className="px-3 py-6 text-center text-[0.75rem] text-ink-faint font-body">
+          <div className="px-3 py-6 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
             该工作区还没有自动记忆。Claude 会在对话中发现值得跨会话记住的经验时自动写入。
           </div>
         )}
@@ -359,16 +359,16 @@ function AutoMemoryTab({ cwd }) {
           <div key={e.file} className="px-3 py-2 flex items-start gap-2 hover:bg-canvas-warm/50 cursor-pointer group"
             onClick={() => (ms.selMode ? ms.toggle(e.file) : open(e.file))}>
             {ms.selMode
-              ? <SelCheckbox checked={ms.selected.has(e.file)} onClick={() => ms.toggle(e.file)} size={13} className="mt-0.5" />
-              : <Brain size={12} className="text-accent/70 mt-0.5 shrink-0" />}
+              ? <SelCheckbox checked={ms.selected.has(e.file)} onClick={() => ms.toggle(e.file)} size={14} className="mt-0.5" />
+              : <Brain size={14} className="text-accent/70 mt-0.5 shrink-0" />}
             <div className="min-w-0 flex-1">
-              <div className="text-[0.8125rem] text-ink font-body font-medium truncate">{e.name || e.file}</div>
-              {e.description && <div className="text-[0.75rem] text-ink-muted font-body line-clamp-2">{e.description.replace(/^"|"$/g, '')}</div>}
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium truncate">{e.name || e.file}</div>
+              {e.description && <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted font-body line-clamp-2">{e.description.replace(/^"|"$/g, '')}</div>}
             </div>
             {!ms.selMode && (
               <button onClick={(ev) => { ev.stopPropagation(); remove(e.file); }}
                 className="p-1 text-ink-faint hover:text-error opacity-0 group-hover:opacity-100 shrink-0" title="删除">
-                <Trash2 size={11} />
+                <Trash2 size={14} />
               </button>
             )}
           </div>
@@ -424,17 +424,17 @@ function PromptLibraryTab() {
 
   return (
     <div className="flex-1 min-h-0 flex flex-col px-3 pb-3">
-      <div className="text-[0.75rem] text-ink-faint font-body py-2 leading-relaxed shrink-0">
+      <div className="text-[length:var(--fs-ui)] text-ink-faint font-body py-2 leading-relaxed shrink-0">
         内置 {templates.length} 条提示词预设。点「复制」后可粘贴到输入框直接用,或粘到项目级 /
         会话级 CLAUDE.md 里作为长期指令。
       </div>
       <div className="relative shrink-0 mb-2">
-        <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-ink-faint" />
+        <Search size={14} className="absolute left-2 top-1/2 -translate-y-1/2 text-ink-faint" />
         <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索提示词（标题 / 描述 / 正文）…"
-          className="w-full text-[0.75rem] font-body bg-canvas-warm border border-canvas-deep rounded pl-7 pr-2 py-1.5 text-ink focus:border-accent outline-none" />
+          className="w-full text-[length:var(--fs-ui)] leading-[1.2] font-body bg-canvas-warm border border-canvas-deep rounded pl-7 pr-2 py-1.5 text-ink focus:border-accent outline-none" />
       </div>
       {searching && (
-        <div className="text-[0.75rem] text-ink-faint font-body mb-1 shrink-0">找到 {matchCount} 条匹配</div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mb-1 shrink-0">找到 {matchCount} 条匹配</div>
       )}
       <div className="flex-1 min-h-0 overflow-y-auto space-y-1">
         {byGroup.map(([group, items]) => {
@@ -444,8 +444,8 @@ function PromptLibraryTab() {
           return (
             <div key={group} className="border border-canvas-deep rounded-lg overflow-hidden">
               <button onClick={() => setOpenGroups((s) => ({ ...s, [group]: !s[group] }))}
-                className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-[0.75rem] font-body text-ink hover:bg-canvas-warm transition-colors">
-                {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink hover:bg-canvas-warm transition-colors">
+                {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                 <span className="font-medium">{group}</span>
                 <span className="text-ink-faint">({items.length})</span>
               </button>
@@ -455,12 +455,12 @@ function PromptLibraryTab() {
                     <div key={t.id} className="px-2.5 py-2 flex items-start gap-2 hover:bg-canvas-warm/50">
                       <BookText size={14} className="text-ink-muted shrink-0 mt-0.5" />
                       <div className="flex-1 min-w-0">
-                        <div className="text-[0.75rem] text-ink font-body font-medium truncate">{t.name}</div>
-                        {t.description && <div className="text-[0.75rem] text-ink-faint font-body line-clamp-2">{t.description}</div>}
+                        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium truncate">{t.name}</div>
+                        {t.description && <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body line-clamp-2">{t.description}</div>}
                       </div>
                       <button onClick={() => copy(t)} title="复制提示词到剪贴板"
-                        className="shrink-0 flex items-center gap-1 text-[0.75rem] px-2 py-1 rounded border border-canvas-deep text-ink-soft hover:text-accent hover:border-accent transition-colors">
-                        {copiedId === t.id ? <><Check size={10} className="text-success" />已复制</> : <><Copy size={10} />复制</>}
+                        className="shrink-0 flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] px-2 py-1 rounded border border-canvas-deep text-ink-soft hover:text-accent hover:border-accent transition-colors">
+                        {copiedId === t.id ? <><Check size={14} className="text-success" />已复制</> : <><Copy size={14} />复制</>}
                       </button>
                     </div>
                   ))}
@@ -469,7 +469,7 @@ function PromptLibraryTab() {
             </div>
           );
         })}
-        {byGroup.length === 0 && <div className="text-center text-ink-faint text-[0.75rem] font-body py-8">没有匹配的提示词</div>}
+        {byGroup.length === 0 && <div className="text-center text-ink-faint text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body py-8">没有匹配的提示词</div>}
       </div>
     </div>
   );

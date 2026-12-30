@@ -19,14 +19,14 @@ import {
   Edit3 as L_Edit3, ExternalLink as L_ExternalLink, Eye as L_Eye, EyeOff as L_EyeOff, File as L_File, FileDiff as L_FileDiff,
   FilePlus2 as L_FilePlus2, FileSpreadsheet as L_FileSpreadsheet, FileText as L_FileText, Film as L_Film, Folder as L_Folder, FolderOpen as L_FolderOpen, FolderTree as L_FolderTree,
   FormInput as L_FormInput, Gauge as L_Gauge, GitBranch as L_GitBranch, GitMerge as L_GitMerge, Globe as L_Globe, Hash as L_Hash,
-  HelpCircle as L_HelpCircle, History as L_History, Image as L_Image, KeyRound as L_KeyRound, Layers as L_Layers, LayoutGrid as L_LayoutGrid, ListChecks as L_ListChecks,
+  HelpCircle as L_HelpCircle, History as L_History, Image as L_Image, Info as L_Info, KeyRound as L_KeyRound, Layers as L_Layers, LayoutGrid as L_LayoutGrid, ListChecks as L_ListChecks,
   Loader2 as L_Loader2, Lock as L_Lock, LogIn as L_LogIn, LogOut as L_LogOut, MapPin as L_MapPin, Maximize2 as L_Maximize2,
   Menu as L_Menu, MessageSquare as L_MessageSquare, MessageSquareWarning as L_MessageSquareWarning, MessagesSquare as L_MessagesSquare, Minimize2 as L_Minimize2, Minus as L_Minus, Monitor as L_Monitor,
   Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, MousePointerClick as L_MousePointerClick, Music as L_Music, Package as L_Package, Palette as L_Palette, PanelLeft as L_PanelLeft, PanelRight as L_PanelRight,
   Paperclip as L_Paperclip, Pencil as L_Pencil, Pin as L_Pin, PinOff as L_PinOff, Play as L_Play, PlayCircle as L_PlayCircle, Plug as L_Plug, Plus as L_Plus,
   Puzzle as L_Puzzle, QrCode as L_QrCode, Redo2 as L_Redo2, RefreshCw as L_RefreshCw, RotateCcw as L_RotateCcw, RotateCw as L_RotateCw, Save as L_Save, Scissors as L_Scissors,
   Search as L_Search, Send as L_Send, Server as L_Server, Settings as L_Settings, Shield as L_Shield, ShieldAlert as L_ShieldAlert,
-  ShieldCheck as L_ShieldCheck, ShieldOff as L_ShieldOff, Smartphone as L_Smartphone, Sparkles as L_Sparkles, Square as L_Square, SquarePen as L_SquarePen,
+  ShieldCheck as L_ShieldCheck, ShieldOff as L_ShieldOff, Smartphone as L_Smartphone, Sparkles as L_Sparkles, Split as L_Split, Square as L_Square, SquarePen as L_SquarePen,
   Star as L_Star, Sun as L_Sun, Tablet as L_Tablet, Target as L_Target, Terminal as L_Terminal, Trash2 as L_Trash2, Type as L_Type,
   SlidersHorizontal as L_SlidersHorizontal, GripVertical as L_GripVertical,
   Undo2 as L_Undo2, Unlock as L_Unlock, User as L_User, Wrench as L_Wrench, X as L_X, XCircle as L_XCircle, Zap as L_Zap,
@@ -153,6 +153,7 @@ export const Hash = wrap(null, L_Hash);
 export const HelpCircle = wrap(null, L_HelpCircle);
 export const History = wrap(null, L_History);
 export const Image = wrap("image", L_Image);
+export const Info = wrap(null, L_Info);
 export const KeyRound = wrap(null, L_KeyRound);
 export const Layers = wrap(null, L_Layers);
 export const LayoutGrid = wrap(null, L_LayoutGrid);
@@ -205,6 +206,7 @@ export const ShieldCheck = wrap(null, L_ShieldCheck);
 export const ShieldOff = wrap(null, L_ShieldOff);
 export const Smartphone = wrap(null, L_Smartphone);
 export const Sparkles = wrap("sparkles", L_Sparkles);
+export const Split = wrap(null, L_Split);
 export const Square = wrap("stop", L_Square);
 export const SquarePen = wrap(null, L_SquarePen);
 export const Star = wrap(null, L_Star);

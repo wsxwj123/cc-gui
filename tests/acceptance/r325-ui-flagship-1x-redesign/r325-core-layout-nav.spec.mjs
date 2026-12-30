@@ -111,8 +111,10 @@ test('T01 [B01] 默认零 zoom 与原生 1× 唯一整数像素字号阶梯（14
   expect(metrics.proseLhRatio, `正文行高比应在 [1.55, 1.75]，实测 ${metrics.proseLhRatio}`).toBeLessThanOrEqual(1.75);
   expect(metrics.projFs, `侧栏项目名应为 14px，实测 ${metrics.projFs}`).toBe(14);
   expect(metrics.projWeight, `侧栏项目名应加粗 (>=600)，实测 ${metrics.projWeight}`).toBeGreaterThanOrEqual(600);
-  expect(metrics.navFs, `侧栏直列导航项应为 13px，实测 ${metrics.navFs}`).toBe(13);
-  expect(metrics.sessFs, `侧栏会话名应为 13px，实测 ${metrics.sessFs}`).toBe(13);
+  expect(metrics.navFs, `侧栏直列导航项按 r354 四级字阶契约应约 14px ([13.25, 14.25])，实测 ${metrics.navFs}`).toBeGreaterThanOrEqual(13.25);
+  expect(metrics.navFs, `侧栏直列导航项按 r354 四级字阶契约应约 14px ([13.25, 14.25])，实测 ${metrics.navFs}`).toBeLessThanOrEqual(14.25);
+  expect(metrics.sessFs, `侧栏会话名按 r354 四级字阶契约应在 [13.25, 14.25]，实测 ${metrics.sessFs}`).toBeGreaterThanOrEqual(13.25);
+  expect(metrics.sessFs, `侧栏会话名按 r354 四级字阶契约应在 [13.25, 14.25]，实测 ${metrics.sessFs}`).toBeLessThanOrEqual(14.25);
   expect(metrics.codeFs, `代码块正文应为 13px，实测 ${metrics.codeFs}`).toBe(13);
   expect(metrics.timeFs, `会话相对时间应为 12px，实测 ${metrics.timeFs}`).toBe(12);
   expect(metrics.usageFs, `底部用量行应为 12px，实测 ${metrics.usageFs}`).toBe(12);

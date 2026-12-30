@@ -693,7 +693,7 @@ export function TerminalPanel() {
               className="p-0.5 rounded cg-hover-strong text-ink-faint hover:text-ink"
               title="关闭此标签(结束对应进程)"
             >
-              <X size={10} />
+              <X size={14} />
             </button>
           </span>
         ))}
@@ -703,7 +703,7 @@ export function TerminalPanel() {
           title={alive ? '新建标签' : '连接未就绪'}
           className="p-1 rounded hover:bg-canvas-warm text-ink-muted disabled:opacity-40 shrink-0"
         >
-          <Plus size={12} />
+          <Plus size={14} />
         </button>
         {sshHosts.length > 0 && (
           <div className="relative shrink-0">
@@ -714,7 +714,7 @@ export function TerminalPanel() {
               title="新建托管 SSH 终端"
               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:bg-canvas-warm hover:text-ink disabled:opacity-40"
             >
-              <Server size={11} />
+              <Server size={14} />
               <span>SSH</span>
             </button>
             {sshMenuOpen && (
@@ -747,7 +747,7 @@ export function TerminalPanel() {
               : 'border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm'
           }`}
         >
-          {injectedFlash ? <Check size={12} /> : <ArrowDownToLine size={12} />}
+          {injectedFlash ? <Check size={14} /> : <ArrowDownToLine size={14} />}
           <span>{injectedFlash ? '已注入' : '注入上下文'}</span>
         </button>
         {state === 'live' && <span className="text-[0.75rem] text-green-600 font-body shrink-0">● {tabs.filter((t) => !t.exited).length} 运行</span>}

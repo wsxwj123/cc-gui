@@ -45,7 +45,7 @@ export function ProviderSourceBadge({ p }) {
   const merged = (p.dupOf || []).some((d) => d.source === 'ccswitch' || d.source === 'openai');
   return (
     <span
-      className="text-[0.75rem] px-1 py-px bg-canvas-warm border border-canvas-deep text-ink-faint rounded font-body shrink-0"
+      className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-warm border border-canvas-deep text-ink-faint rounded font-body shrink-0"
       title={merged ? '同名的 cc-switch 导入项已合并进此条(以可编辑的自定义项为准)' : undefined}>
       {SOURCE_BADGE[p.source] || p.source}{merged ? '·含导入' : ''}
     </span>
@@ -355,7 +355,7 @@ export function RemoteControlButton({ session, stacked }) {
       className={`border border-transparent transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
         stacked
           ? 'px-1.5 py-1 rounded-lg flex flex-col items-center gap-0.5'
-          : 'min-w-7 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control flex items-center justify-center gap-1 text-[0.75rem] font-body'
+          : 'min-w-7 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control flex items-center justify-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] font-body'
       } ${active
         ? 'bg-success/15 text-success'
         : 'text-ink-muted hover:text-ink cg-hover'}`}
@@ -363,7 +363,7 @@ export function RemoteControlButton({ session, stacked }) {
       {busy
         ? <Loader2 size={stacked ? 16 : 16} className="shrink-0 animate-spin" />
         : <Smartphone size={stacked ? 16 : 16} className="shrink-0" />}
-      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[length:var(--fs-meta)] leading-none font-body' : 'whitespace-nowrap'}`}>
+      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[length:var(--fs-meta)] leading-[1.2] font-body' : 'whitespace-nowrap'}`}>
         {REMOTE_STABLE_LABELS.map((slot) => (
           <span key={slot} className="cgui-stable-slot" aria-hidden="true">
             <span className="cgui-stable-ghost-text" data-label={slot} />
@@ -500,7 +500,7 @@ export function ProviderSwitchList({ onSwitched }) {
 
   return (
     <div>
-      <p className="px-3 pt-1 text-[0.75rem] text-ink-faint font-body leading-snug">
+      <p className="px-3 pt-1 text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">
         切换会改写 <code className="font-mono">~/.claude/settings.json</code>（自动备份），<b>对新发的消息生效</b>。
       </p>
       {rows.map((p) => (
@@ -510,17 +510,17 @@ export function ProviderSwitchList({ onSwitched }) {
             className={`flex-1 min-w-0 text-left px-3 py-1.5 flex items-center gap-2 hover:bg-canvas-warm transition-colors ${switching ? 'opacity-50' : ''}`}>
             {/* r78:每行的 provider 头像(用户设的 emoji / 内置图标 / 上传图;未设按名字回落)。 */}
             <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={15} />
-            <span className={`flex-1 text-xs font-body truncate ${isCur(p) ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
-            {p.models?.length > 0 && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length} 模型</span>}
-            {p.type && p.source === 'custom' && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>}
+            <span className={`flex-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate ${isCur(p) ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
+            {p.models?.length > 0 && <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length} 模型</span>}
+            {p.type && p.source === 'custom' && <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>}
             <ProviderSourceBadge p={p} />
-            {isCur(p) && <Check size={12} className="text-accent shrink-0" />}
+            {isCur(p) && <Check size={14} className="text-accent shrink-0" />}
           </button>
           {isCur(p) && quotaLow && <QuotaLowDot className="mr-1.5" onJump={() => onSwitched?.()} />}
           {p.source !== 'official' && (
             <button onClick={() => openEdit(p)} title="编辑该 Provider"
               className="p-1 mr-1.5 text-ink-faint hover:text-accent shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 transition-opacity max-md:hidden">
-              <Pencil size={12} />
+              <Pencil size={14} />
             </button>
           )}
         </div>
@@ -530,7 +530,7 @@ export function ProviderSwitchList({ onSwitched }) {
       {/* r125:加载失败只加一行说明 + 「重试」,上面的列表保持上一次成功的结果(P3-1)。 */}
       {listError && (
         <div data-testid="provider-list-error"
-          className="mx-3 my-1 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[0.75rem] text-warning font-body flex items-center gap-2">
+          className="mx-3 my-1 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning font-body flex items-center gap-2">
           <span className="flex-1 min-w-0 truncate" title={listError}>
             Provider 列表加载失败：{listError}{rows.length ? '。当前显示的是上一次加载的结果。' : ''}
           </span>
@@ -539,8 +539,8 @@ export function ProviderSwitchList({ onSwitched }) {
         </div>
       )}
       <button onClick={openManager}
-        className="w-full text-left px-3 py-2 mt-1 text-[0.75rem] text-accent hover:bg-canvas-warm border-t border-canvas-deep font-body flex items-center gap-1.5">
-        <Settings size={12} /> 管理 Provider（增删改 · 测试 · 隐藏 · 导入）→
+        className="w-full text-left px-3 py-2 mt-1 text-[length:var(--fs-ui)] leading-[1.2] text-accent hover:bg-canvas-warm border-t border-canvas-deep font-body flex items-center gap-1.5">
+        <Settings size={14} /> 管理 Provider（增删改 · 测试 · 隐藏 · 导入）→
       </button>
     </div>
   );
@@ -812,7 +812,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
         className="flex items-center gap-1 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors"
         title={`Provider: ${label} — 点击切换;增删改/测试在弹层底部「管理 Provider」`}>
         <Server size={16} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className="ctrl-label text-[length:var(--fs-ui)] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
+        {!hideLabel && <span className="ctrl-label text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
         <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* r16-2:低额度红点(按钮的兄弟节点,不嵌套在 button 里) */}
@@ -822,7 +822,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
         {/* data-testid="provider-switch-list":INTERFACE-r125 §D 切换列表根(头 + 列表一起,即浮层里
             "同时罩住当前 provider 标题与「管理 Provider」的最深容器")。 */}
         <div data-testid="provider-switch-list">
-          <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
+          <div className="px-3 py-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
             Provider · 当前 <b className="normal-case">{label}</b>
           </div>
           <ProviderSwitchList onSwitched={() => setOpen(false)} />
@@ -1136,17 +1136,17 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           : `flex items-center gap-1 md:h-7 max-md:py-1 rounded-control cg-hover transition-colors overflow-hidden ${compact ? 'px-2' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''} · 思考强度: ${locked ? '不支持' : displayEffort.label}`}
       >
-        <Cpu size={13} className={`${isComposer ? 'cgui-model-icon ' : ''}text-ink-muted shrink-0`} />
+        <Cpu size={14} className={`${isComposer ? 'cgui-model-icon ' : ''}text-ink-muted shrink-0`} />
         {isComposer ? (
           <>
-            <span className="ctrl-label cgui-model-label text-[0.8125rem] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[144px]">
+            <span className="ctrl-label cgui-model-label text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[184px]">
               {composerLabel}
             </span>
             {has1m && (
-              <span className="ctrl-label cgui-model-label text-[0.75rem] font-mono text-accent shrink-0">1M</span>
+              <span className="ctrl-label cgui-model-1m-badge text-[length:var(--fs-meta)] leading-[1.2] font-mono text-accent shrink-0">1M</span>
             )}
             {!locked && (
-              <span className="ctrl-label cgui-effort-label text-[0.75rem] font-body text-ink-muted whitespace-nowrap shrink-0">
+              <span className="ctrl-label cgui-effort-label text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted whitespace-nowrap shrink-0">
                 {displayEffort.label}
               </span>
             )}
@@ -1155,16 +1155,16 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
             <ModelBadge model={currentModel} compact={compact} />
             {provider && provider !== 'Anthropic' && !compact && (
-              <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
             )}
           </span>
         )}
-        <ChevronDown size={12} className={`ctrl-caret text-ink-faint shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
+        <ChevronDown size={14} className={`ctrl-caret text-ink-faint shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
       {fellNotice && (
         <div
           data-testid="effort-fallback-notice"
-          className={`absolute left-1/2 -translate-x-1/2 ${drop === 'up' ? 'bottom-full mb-1' : 'top-full mt-1'} z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[0.75rem] font-body whitespace-nowrap shadow-popover pointer-events-none`}
+          className={`absolute left-1/2 -translate-x-1/2 ${drop === 'up' ? 'bottom-full mb-1' : 'top-full mt-1'} z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body whitespace-nowrap shadow-popover pointer-events-none`}
         >
           {fellNotice}
         </div>
@@ -1199,12 +1199,12 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
               }}
               className="cgui-cds-soft w-full flex items-center gap-2 px-2.5 py-2 rounded-[8px] text-left"
             >
-              <span className="text-[0.8125rem] font-medium text-ink font-body shrink-0">模型</span>
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body shrink-0">模型</span>
               <span className="flex-1 min-w-0 flex items-center justify-end gap-1">
-                <span className="text-[0.8125rem] text-ink-muted font-body truncate">{shortModelLabel}</span>
-                {has1m && <span className="text-[0.75rem] font-mono text-accent shrink-0">1M</span>}
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body truncate">{shortModelLabel}</span>
+                {has1m && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-accent shrink-0">1M</span>}
               </span>
-              <ChevronRight size={13} className="text-ink-faint shrink-0" />
+              <ChevronRight size={14} className="text-ink-faint shrink-0" />
             </button>
             <div data-cgui="effort-selector" className="w-full">
               <button
@@ -1225,11 +1225,11 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 }}
                 className={`cgui-cds-soft w-full flex items-center gap-2 px-2.5 py-2 rounded-[8px] text-left ${locked ? 'opacity-60' : ''}`}
               >
-                <span className={`text-[0.8125rem] font-medium font-body shrink-0 ${locked ? 'text-ink-muted' : 'text-ink'}`}>思考强度</span>
-                <span className="flex-1 min-w-0 text-right text-[0.8125rem] text-ink-muted font-body truncate">
+                <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body shrink-0 ${locked ? 'text-ink-muted' : 'text-ink'}`}>思考强度</span>
+                <span className="flex-1 min-w-0 text-right text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body truncate">
                   {locked ? '不支持' : displayEffort.label}
                 </span>
-                <ChevronRight size={13} className="text-ink-faint shrink-0" />
+                <ChevronRight size={14} className="text-ink-faint shrink-0" />
               </button>
             </div>
           </div>
@@ -1244,11 +1244,11 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 type="button"
                 data-testid="model-hub-back"
                 onClick={() => closeSubmenu({ restoreRowFocus: true })}
-                className="inline-flex items-center gap-0.5 text-[0.75rem] text-[var(--cgui-brand)] hover:opacity-80 font-body shrink-0 px-1 py-0.5 rounded"
+                className="inline-flex items-center gap-0.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-[var(--cgui-brand)] hover:opacity-80 font-body shrink-0 px-1 py-0.5 rounded"
               >
                 ‹ 返回
               </button>
-              <span className="text-[0.75rem] font-mono text-ink-faint truncate flex-1 min-w-0" title={provider || 'Anthropic'}>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink-faint truncate flex-1 min-w-0" title={provider || 'Anthropic'}>
                 {provider || 'Anthropic'}
               </span>
               <button
@@ -1258,7 +1258,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 data-testid="model-1m-toggle"
                 onClick={toggle1m}
                 title={native1m ? '该模型原生支持 1M 上下文' : '追加或移除 [1m] 上下文后缀'}
-                className={`px-1.5 py-0.5 rounded text-[0.75rem] font-mono shrink-0 transition-colors border ${
+                className={`px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] font-mono shrink-0 transition-colors border ${
                   has1m
                     ? 'bg-accent text-on-accent border-accent'
                     : 'bg-canvas-warm text-ink-muted border-canvas-deep hover:text-ink'
@@ -1271,7 +1271,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 data-testid="model-fetch-btn"
                 onClick={doFetch}
                 disabled={fetching}
-                className="px-1.5 py-0.5 text-[0.75rem] border border-canvas-deep bg-canvas-warm text-ink-soft hover:text-ink rounded disabled:opacity-50 shrink-0 transition-colors"
+                className="px-1.5 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] border border-canvas-deep bg-canvas-warm text-ink-soft hover:text-ink rounded disabled:opacity-50 shrink-0 transition-colors"
               >
                 {fetching ? '拉取中…' : '拉取'}
               </button>
@@ -1280,7 +1280,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
             {/* 紧凑搜索框 + 独立紧凑自定义模型 ID 行 */}
             <div className="shrink-0 px-2.5 py-2 border-b border-canvas-deep/70 bg-canvas space-y-1.5">
               {currentForeign && (
-                <div className="text-[0.75rem] text-warning font-body leading-snug">
+                <div className="text-[length:var(--fs-ui)] text-warning font-body leading-snug">
                   当前模型 <code className="font-mono">{currentModel}</code> 不属于当前 Provider，请改选或切换 Provider。
                 </div>
               )}
@@ -1290,7 +1290,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => { if (isImeReactKeydown(e)) return; }}
                 placeholder="搜索模型…"
-                className="w-full bg-canvas-warm border border-canvas-deep rounded-md px-2 py-1 text-[0.75rem] text-ink focus:outline-none focus:border-accent/50"
+                className="w-full bg-canvas-warm border border-canvas-deep rounded-md px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink focus:outline-none focus:border-accent/50"
               />
               <div className="flex gap-1.5">
                 <input
@@ -1299,18 +1299,18 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                   onChange={(e) => setCustomInput(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) handleCustomSubmit(); }}
                   placeholder="自定义模型 ID..."
-                  className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded-md px-2 py-1 text-[0.75rem] font-mono text-ink focus:outline-none focus:border-accent/50"
+                  className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded-md px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink focus:outline-none focus:border-accent/50"
                 />
                 <button
                   type="button"
                   onClick={handleCustomSubmit}
                   disabled={!customInput.trim()}
-                  className="px-2 py-1 text-[0.75rem] bg-accent text-on-accent rounded-md hover:bg-accent-hover disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors shrink-0"
+                  className="px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-accent text-on-accent rounded-md hover:bg-accent-hover disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors shrink-0"
                 >
                   应用
                 </button>
               </div>
-              {fetchNote && <div className="text-[0.75rem] text-ink-faint font-body">{fetchNote}</div>}
+              {fetchNote && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">{fetchNote}</div>}
             </div>
 
             {/* 简洁分组列表 */}
@@ -1330,23 +1330,23 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                     }`}
                   >
                     <div className="flex-1 min-w-0">
-                      <div className="text-[0.75rem] font-body flex items-center gap-1.5 truncate">
+                      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center gap-1.5 truncate">
                         <span className="truncate">{m.name}</span>
                         {isAlias && (
-                          <span className="text-[0.75rem] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">alias</span>
+                          <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">alias</span>
                         )}
                         {m.context1m && (
-                          <span className="text-[0.75rem] px-1 py-px bg-accent/15 text-accent rounded font-mono shrink-0">1M</span>
+                          <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-accent/15 text-accent rounded font-mono shrink-0">1M</span>
                         )}
                         {foreign && (
-                          <span className="text-[0.75rem] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">异常</span>
+                          <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">异常</span>
                         )}
                       </div>
                       {!isAlias && m.id !== m.name && (
-                        <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
+                        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate">{m.id}</div>
                       )}
                     </div>
-                    {isSelected && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
+                    {isSelected && <Check size={14} className="text-[var(--cgui-brand)] shrink-0" />}
                   </button>
                 );
               })}
@@ -1361,19 +1361,19 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                     }`}
                   >
                     <button type="button" onClick={() => selectModel(m.id)} className="flex-1 min-w-0 text-left">
-                      <div className="text-[0.75rem] font-body flex items-center gap-1.5 truncate">
+                      <div className="text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 truncate">
                         <span className="truncate">{m.name}</span>
-                        <span className="text-[0.75rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
+                        <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
                       </div>
                     </button>
-                    {isSelected && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
+                    {isSelected && <Check size={14} className="text-[var(--cgui-brand)] shrink-0" />}
                     <button
                       type="button"
                       onClick={() => useStore.getState().removeCustomModel(m.id)}
                       title="移除自定义模型"
                       className="p-0.5 text-ink-faint hover:text-error shrink-0"
                     >
-                      <X size={11} />
+                      <X size={14} />
                     </button>
                   </div>
                 );
@@ -1390,8 +1390,8 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                       isSelected ? 'text-ink font-medium' : 'text-ink-soft'
                     }`}
                   >
-                    <span className="text-[0.75rem] font-body truncate flex-1 min-w-0">{m.name}</span>
-                    {isSelected && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
+                    <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate flex-1 min-w-0">{m.name}</span>
+                    {isSelected && <Check size={14} className="text-[var(--cgui-brand)] shrink-0" />}
                   </button>
                 );
               })}
@@ -1414,11 +1414,11 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 type="button"
                 data-testid="model-hub-back"
                 onClick={() => closeSubmenu({ restoreRowFocus: true })}
-                className="inline-flex items-center gap-0.5 text-[0.75rem] text-[var(--cgui-brand)] hover:opacity-80 font-body shrink-0 px-1 py-0.5 rounded"
+                className="inline-flex items-center gap-0.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-[var(--cgui-brand)] hover:opacity-80 font-body shrink-0 px-1 py-0.5 rounded"
               >
                 ‹ 返回
               </button>
-              <span className="text-[0.8125rem] font-medium text-ink font-body truncate">
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body truncate">
                 {openAIProtocol ? '思考强度 (reasoning_effort)' : '思考强度'}
               </span>
             </div>
@@ -1426,7 +1426,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
               <div
                 ref={effortLockedRef}
                 tabIndex={-1}
-                className="px-3 py-3 text-[0.75rem] text-ink-faint font-body leading-snug focus:outline-none"
+                className="px-3 py-3 text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug focus:outline-none"
               >
                 该模型不支持思考
               </div>
@@ -1450,10 +1450,10 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                       className={`cgui-cds-soft w-full text-left px-3 py-1.5 flex items-center justify-between gap-2 ${checked ? 'text-ink font-medium' : 'text-ink-soft'}`}
                     >
                       <div className="min-w-0">
-                        <div className="text-[0.8125rem] font-body">{e.label}</div>
-                        <div className="text-[0.75rem] text-ink-faint font-body leading-snug truncate">{desc}</div>
+                        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">{e.label}</div>
+                        <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug truncate">{desc}</div>
                       </div>
-                      {checked && <Check size={13} className="text-[var(--cgui-brand)] shrink-0" />}
+                      {checked && <Check size={14} className="text-[var(--cgui-brand)] shrink-0" />}
                     </button>
                   );
                 })}

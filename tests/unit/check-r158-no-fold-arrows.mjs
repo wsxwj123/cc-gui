@@ -94,7 +94,7 @@ for (const rel of FILES) {
 // TaskCard:去掉箭头后,悬停浮现的子代理窗口入口(Maximize2)保留
 {
   const tc = read('client/src/components/tools/TaskCard.jsx');
-  assert.match(tc, /<Maximize2 size=\{12\} \/>/, 'TaskCard:子代理窗口入口保留');
+  assert.match(tc, /<Maximize2 size=\{14\} \/>/, 'TaskCard:子代理窗口入口保留');
   ok('TaskCard:子代理窗口入口保留');
 }
 

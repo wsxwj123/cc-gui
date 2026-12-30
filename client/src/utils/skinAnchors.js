@@ -47,6 +47,7 @@ export const SKIN_ANCHORS = [
   { id: 'model-selector', desc: '模型选择器' },
   { id: 'provider-selector', desc: 'Provider 切换器' },
   // ── 会话头/徽章 ──
+  { id: 'session-branch-pill', desc: '当前会话 Git 分支与隔离工作树胶囊按钮' },
   { id: 'badge-context', desc: '上下文占用徽章' },
   // r151l(r174 补记):长会话只先加载最近一段之后,凡是「只算已加载部分」或「费用是估算」的地方都加了一行
   // 范围 / 口径说明。这几个挂点连同下面消息区的 scrubber-scope、chat-search-scope 共 6 个,0.2.433 起就在

@@ -387,9 +387,9 @@ export function RightPanelHeader({
           }`}
         >
           {projectScoped ? (
-            effectiveBranch ? <GitBranch size={10} className="shrink-0" /> : null
+            effectiveBranch ? <GitBranch size={14} className="shrink-0" /> : null
           ) : (
-            <Globe size={10} className="shrink-0" />
+            <Globe size={14} className="shrink-0" />
           )}
           <span className="truncate">{scopeLabel}</span>
         </span>
@@ -421,7 +421,7 @@ export function RightPanelHeader({
                 : 'text-ink-muted hover:text-ink cg-hover'
             }`}
           >
-            {isLocked ? <Lock size={13} /> : <Unlock size={13} />}
+            {isLocked ? <Lock size={14} /> : <Unlock size={14} />}
           </button>
         )}
 
@@ -439,7 +439,7 @@ export function RightPanelHeader({
                 : 'text-ink-muted hover:text-ink cg-hover'
             }`}
           >
-            {isExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            {isExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </button>
         )}
 

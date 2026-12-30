@@ -7,9 +7,9 @@ import { ChevronDown, ChevronRight, Code2, FileText, Layers } from './Icon.jsx';
 
 function ArtifactKindIcon({ ext }) {
   if (ext === '.html' || ext === '.htm' || ext === '.mmd' || ext === '.mermaid' || ext === '.svg') {
-    return <Code2 size={13} className="text-ink-muted shrink-0" />;
+    return <Code2 size={14} className="text-ink-muted shrink-0" />;
   }
-  return <FileText size={13} className="text-ink-muted shrink-0" />;
+  return <FileText size={14} className="text-ink-muted shrink-0" />;
 }
 
 function openArtifactPreview(item, sessionId) {
@@ -45,18 +45,18 @@ export function TurnArtifactsBar({ artifacts = [], sessionId = null }) {
           data-testid="turn-artifact-item"
           onClick={() => openArtifactPreview(item, sessionId)}
           title={item.relPath || item.filePath}
-          className="w-full flex items-center gap-2 px-3 py-1.5 rounded-[10px] border border-[var(--cgui-card-border)] bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm/80 transition-colors text-left"
+          className="w-full flex items-center gap-2 px-3 py-1.5 rounded-[10px] border border-[var(--cgui-card-border)] bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm/80 transition-colors text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)]"
         >
           <ArtifactKindIcon ext={item.ext} />
-          <span className="text-[length:var(--fs-prose)] font-body font-medium text-ink truncate">
+          <span className="text-[length:var(--fs-prose)] leading-[var(--lh-ui)] font-body font-medium text-ink truncate">
             {item.fileName}
           </span>
           {item.dirPath && (
-            <span className="text-[0.75rem] font-mono text-ink-faint truncate flex-1 min-w-0">
+            <span className="text-[length:var(--fs-meta)] leading-[var(--lh-ui)] font-mono text-ink-faint truncate flex-1 min-w-0">
               {item.dirPath}
             </span>
           )}
-          <ChevronRight size={13} className="text-ink-faint shrink-0 ml-auto" />
+          <ChevronRight size={14} className="text-ink-faint shrink-0 ml-auto" />
         </button>
       </div>
     );
@@ -73,15 +73,15 @@ export function TurnArtifactsBar({ artifacts = [], sessionId = null }) {
         data-testid="turn-artifacts-toggle"
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
-        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-canvas-warm/70 transition-colors text-left"
+        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-canvas-warm/70 transition-colors text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)]"
       >
         <Layers size={14} className="text-[var(--cgui-brand)] shrink-0" />
-        <span className="text-[length:var(--fs-prose)] font-body font-medium text-ink">
+        <span className="text-[length:var(--fs-prose)] leading-[var(--lh-ui)] font-body font-medium text-ink">
           已生成 {artifacts.length} 个产物
         </span>
         {expanded
-          ? <ChevronDown size={13} className="text-ink-faint shrink-0 ml-auto" />
-          : <ChevronRight size={13} className="text-ink-faint shrink-0 ml-auto" />}
+          ? <ChevronDown size={14} className="text-ink-faint shrink-0 ml-auto" />
+          : <ChevronRight size={14} className="text-ink-faint shrink-0 ml-auto" />}
       </button>
       {expanded && (
         <div className="border-t border-canvas-deep/50 divide-y divide-canvas-deep/40 max-h-56 overflow-y-auto">
@@ -92,18 +92,18 @@ export function TurnArtifactsBar({ artifacts = [], sessionId = null }) {
               data-testid="turn-artifact-item"
               onClick={() => openArtifactPreview(item, sessionId)}
               title={item.relPath || item.filePath}
-              className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-canvas-warm/70 transition-colors text-left"
+              className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-canvas-warm/70 transition-colors text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)]"
             >
               <ArtifactKindIcon ext={item.ext} />
-              <span className="text-[0.8125rem] font-body text-ink truncate shrink-0 max-w-[55%]">
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink truncate shrink-0 max-w-[55%]">
                 {item.fileName}
               </span>
               {item.dirPath && (
-                <span className="text-[0.75rem] font-mono text-ink-faint truncate flex-1 min-w-0">
+                <span className="text-[length:var(--fs-meta)] leading-[var(--lh-ui)] font-mono text-ink-faint truncate flex-1 min-w-0">
                   {item.dirPath}
                 </span>
               )}
-              <ChevronRight size={12} className="text-ink-faint shrink-0 ml-auto" />
+              <ChevronRight size={14} className="text-ink-faint shrink-0 ml-auto" />
             </button>
           ))}
         </div>

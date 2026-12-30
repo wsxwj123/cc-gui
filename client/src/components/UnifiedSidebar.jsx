@@ -76,7 +76,7 @@ const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange 
           }
         }}
         data-cgui="sidebar-search"
-        className={`w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 ${value ? 'pr-7' : 'pr-3'} py-1.5 text-xs text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body [&::-webkit-search-cancel-button]:hidden`}
+        className={`w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 ${value ? 'pr-7' : 'pr-3'} py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body [&::-webkit-search-cancel-button]:hidden`}
       />
       {value && (
         <button
@@ -87,7 +87,7 @@ const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange 
           aria-label="清空搜索"
           className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-ink-ghost hover:text-ink-soft"
         >
-          <X size={12} />
+          <X size={14} />
         </button>
       )}
     </div>
@@ -164,7 +164,7 @@ function ProjectRowMenu({
 }) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef(null);
-  const item = 'w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-ink-soft font-body hover:bg-canvas-warm transition-colors';
+  const item = 'w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body hover:bg-canvas-warm transition-colors';
   const run = (fn) => (e) => { e.stopPropagation(); setOpen(false); fn?.(e); };
   const isWorktreeProject = Boolean(project?.isWorktree || WORKTREE_PATH_RE.test(project?.path || ''));
   return (
@@ -176,16 +176,16 @@ function ProjectRowMenu({
         aria-label="工作区操作"
         title="工作区操作"
       >
-        <MoreHorizontal size={13} className="text-ink-muted" />
+        <MoreHorizontal size={14} className="text-ink-muted" />
       </button>
       <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} role="menu" data-testid="project-menu-popover" className="w-52 py-1">
         {!isRestricted && !project.virtual && (
           <button role="menuitem" onClick={run(onReveal)} className={item}>
-            <FolderOpen size={12} className="text-ink-faint" />在文件夹中显示
+            <FolderOpen size={14} className="text-ink-faint" />在文件夹中显示
           </button>
         )}
         <button role="menuitem" onClick={run(onTogglePin)} className={item}>
-          <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />
+          <Pin size={14} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />
           {pinned ? '取消置顶' : '置顶到列表最前'}
         </button>
         {!isRestricted && !isWorktreeProject && onQuickWorktree && (
@@ -214,18 +214,18 @@ function ProjectRowMenu({
         )}
         {globalArchivedOnly ? (
           <button role="menuitem" onClick={run(onExitGlobalArchived)} className={item}>
-            <Archive size={12} className="text-accent" />
+            <Archive size={14} className="text-accent" />
             退出全局归档视图
           </button>
         ) : hasArchiveToggle && (
           <button role="menuitem" onClick={run(onToggleArchived)} className={item}>
-            <Archive size={12} className={showArchived ? 'text-accent' : 'text-ink-faint'} />
+            <Archive size={14} className={showArchived ? 'text-accent' : 'text-ink-faint'} />
             {showArchived ? '回到活跃会话' : `查看已归档会话(${archivedCount})`}
           </button>
         )}
         <button role="menuitem" onClick={run(onHide)} className={`${item} border-t border-canvas-deep/40 mt-1 pt-1.5`}
           title="从侧栏隐藏（不删除本地文件，下次按 + 重新添加同路径即可恢复）">
-          <EyeOff size={12} className="text-ink-faint" />从侧栏隐藏
+          <EyeOff size={14} className="text-ink-faint" />从侧栏隐藏
         </button>
       </AnchoredPopover>
     </>
@@ -246,8 +246,8 @@ function SidebarViewMenu() {
   const activeTags = useMemo(() => getActiveFilterTags(sidebarFilters), [sidebarFilters]);
   const activeCount = activeTags.length;
 
-  const head = 'px-2.5 pt-1.5 pb-0.5 text-[0.75rem] uppercase tracking-widest text-ink-faint font-body';
-  const item = (on, disabled) => `w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] font-body transition-colors ${disabled ? 'opacity-40 cursor-default' : 'hover:bg-canvas-warm'} ${on ? 'text-accent' : 'text-ink-soft'}`;
+  const head = 'px-2.5 pt-1.5 pb-0.5 text-[length:var(--fs-meta)] leading-[1.2] uppercase tracking-widest text-ink-faint font-body';
+  const item = (on, disabled) => `w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body transition-colors ${disabled ? 'opacity-40 cursor-default' : 'hover:bg-canvas-warm'} ${on ? 'text-accent' : 'text-ink-soft'}`;
 
   const pickView = async (patch) => {
     const res = await putSidebarView(patch);
@@ -282,11 +282,11 @@ function SidebarViewMenu() {
             : (open ? 'bg-[var(--cg-hover)] text-ink' : 'bg-transparent text-ink-muted hover:text-ink cg-hover')
         }`}
       >
-        <SlidersHorizontal size={13} className="shrink-0" />
+        <SlidersHorizontal size={14} className="shrink-0" />
         {activeCount > 0 && (
           <span
             data-testid="sidebar-filter-count"
-            className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[0.75rem] font-mono leading-[13px] tabular-nums inline-flex items-center justify-center pointer-events-none"
+            className="absolute -top-0.5 -right-0.5 min-w-[18px] min-h-[18px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[length:var(--fs-meta)] font-mono leading-[1.2] tabular-nums inline-flex items-center justify-center pointer-events-none"
           >
             {activeCount}
           </span>
@@ -306,16 +306,16 @@ function SidebarViewMenu() {
       >
         <div className={head}>分组方式</div>
         <button type="button" onClick={() => void pickView({ groupMode: 'project' })} className={item(view.groupMode === 'project')}>
-          {view.groupMode === 'project' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}按工作区
+          {view.groupMode === 'project' ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}按工作区
         </button>
         <button type="button" onClick={() => void pickView({ groupMode: 'single' })} className={item(view.groupMode === 'single')}>
-          {view.groupMode === 'single' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}单列表(全部会话按时间)
+          {view.groupMode === 'single' ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}单列表(全部会话按时间)
         </button>
         {view.groupMode === 'project' && (
           <>
             <div className={`${head} border-t border-canvas-deep/40 mt-1`}>排序方式</div>
             <button type="button" onClick={() => void pickView({ sortMode: 'recent' })} className={item(view.sortMode === 'recent')}>
-              {view.sortMode === 'recent' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}最近更新
+              {view.sortMode === 'recent' ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}最近更新
             </button>
             <button
               type="button"
@@ -324,8 +324,8 @@ function SidebarViewMenu() {
               className={item(view.sortMode === 'manual', !desktop)}
               title={desktop ? '工作区行出现拖拽柄,可拖动重排' : '手动排序需在桌面端拖拽'}
             >
-              {view.sortMode === 'manual' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}手动排序
-              {!desktop && <span className="ml-auto text-[0.75rem] text-ink-faint">桌面端拖拽</span>}
+              {view.sortMode === 'manual' ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}手动排序
+              {!desktop && <span className="ml-auto text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">桌面端拖拽</span>}
             </button>
           </>
         )}
@@ -336,7 +336,7 @@ function SidebarViewMenu() {
             <button
               type="button"
               onClick={() => resetSidebarFilters()}
-              className="text-[0.75rem] normal-case tracking-normal text-accent hover:underline"
+              className="text-[length:var(--fs-ui)] leading-[1.2] normal-case tracking-normal text-accent hover:underline"
             >
               重置筛选
             </button>
@@ -354,7 +354,7 @@ function SidebarViewMenu() {
             onClick={() => setSidebarFilters({ timeRange: opt.value })}
             className={item(sidebarFilters.timeRange === opt.value)}
           >
-            {sidebarFilters.timeRange === opt.value ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+            {sidebarFilters.timeRange === opt.value ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}
             {opt.label}
           </button>
         ))}
@@ -371,7 +371,7 @@ function SidebarViewMenu() {
             onClick={() => setSidebarFilters({ statusFilter: opt.value })}
             className={item(sidebarFilters.statusFilter === opt.value)}
           >
-            {sidebarFilters.statusFilter === opt.value ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+            {sidebarFilters.statusFilter === opt.value ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}
             {opt.label}
           </button>
         ))}
@@ -382,7 +382,7 @@ function SidebarViewMenu() {
           onClick={() => setSidebarFilters({ archivedOnly: !sidebarFilters.archivedOnly })}
           className={item(!!sidebarFilters.archivedOnly)}
         >
-          {sidebarFilters.archivedOnly ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+          {sidebarFilters.archivedOnly ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}
           仅看已归档
         </button>
 
@@ -392,7 +392,7 @@ function SidebarViewMenu() {
           onClick={() => void pickView({ showAutomationSessions: !showAuto })}
           className={item(showAuto)}
         >
-          {showAuto ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+          {showAuto ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}
           显示自动化会话
         </button>
         <button
@@ -402,7 +402,7 @@ function SidebarViewMenu() {
           onClick={toggleShowWorktrees}
           className={item(showWorktrees)}
         >
-          {showWorktrees ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+          {showWorktrees ? <Check size={14} className="shrink-0" /> : <span className="w-3 shrink-0" />}
           显示隔离工作树目录
         </button>
       </AnchoredPopover>
@@ -1769,7 +1769,7 @@ export function UnifiedSidebar() {
             <button
               type="button"
               onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-              className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn cg-tone-hover text-[0.75rem] font-medium align-middle"
+              className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn cg-tone-hover text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium align-middle"
               title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
             >打开系统设置</button>
           )}
@@ -2475,7 +2475,7 @@ export function UnifiedSidebar() {
     <div data-tour="sidebar-list" className="relative flex flex-col h-full" onKeyDown={onSidebarKeyDown}>
       <div className="px-3 pt-3 pb-2.5">
         <div className="flex items-center justify-between gap-2 mb-2 overflow-hidden">
-          <h2 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body truncate min-w-0">
+          <h2 className="text-[length:var(--fs-meta)] leading-[1.2] font-medium uppercase tracking-widest text-ink-faint font-body truncate min-w-0">
             工作区
           </h2>
           <div
@@ -2497,7 +2497,7 @@ export function UnifiedSidebar() {
                   : 'bg-transparent text-ink-muted hover:text-ink cg-hover'
               }`}
             >
-              <CheckSquare size={13} className="shrink-0" />
+              <CheckSquare size={14} className="shrink-0" />
             </button>
             <button
               type="button"
@@ -2518,7 +2518,7 @@ export function UnifiedSidebar() {
         <div
           role="status"
           data-testid="sidebar-error-banner"
-          className="mx-2.5 mb-2 px-2.5 py-1.5 rounded-md border cg-tone-warn text-[0.75rem] font-body flex items-center justify-between gap-2"
+          className="mx-2.5 mb-2 px-2.5 py-1.5 rounded-md border cg-tone-warn text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center justify-between gap-2"
         >
           <span className="min-w-0 break-words">{sidebarNotice}</span>
           <button
@@ -2527,14 +2527,14 @@ export function UnifiedSidebar() {
             aria-label="关闭提示"
             className="shrink-0 p-0.5 rounded hover:bg-[var(--cg-hover)]"
           >
-            <X size={11} />
+            <X size={14} />
           </button>
         </div>
       )}
       {activeFilterTags.length > 0 && (
         <div
           data-testid="sidebar-filter-bar"
-          className="mx-2.5 mb-2 px-2 py-1.5 rounded-md bg-accent-subtle/50 border border-accent/20 flex flex-wrap items-center gap-1 text-[0.75rem] font-body"
+          className="mx-2.5 mb-2 px-2 py-1.5 rounded-md bg-accent-subtle/50 border border-accent/20 flex flex-wrap items-center gap-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body"
         >
           {activeFilterTags.map((tag) => (
             <span
@@ -2548,7 +2548,7 @@ export function UnifiedSidebar() {
                 onClick={() => setSidebarFilters({ [tag.key]: DEFAULT_SIDEBAR_FILTERS[tag.key] })}
                 className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-ink"
               >
-                <X size={9} />
+                <X size={14} />
               </button>
             </span>
           ))}
@@ -2558,7 +2558,7 @@ export function UnifiedSidebar() {
             onClick={() => resetSidebarFilters()}
             className="ml-auto inline-flex items-center gap-0.5 text-accent hover:underline shrink-0 font-medium"
           >
-            <RotateCcw size={10} />
+            <RotateCcw size={14} />
             <span>重置筛选</span>
           </button>
         </div>
@@ -2580,15 +2580,15 @@ export function UnifiedSidebar() {
         <div className="absolute bottom-3 left-3 right-3 z-20 flex flex-col gap-1.5 max-h-[45%] overflow-y-auto">
           {pendingDeletes.map((p) => (
             <div key={p.session.sessionId} className="glass-popover px-3 py-2 flex items-center gap-2 animate-fade-in min-w-0">
-              <Trash2 size={13} className="text-red-400 shrink-0" />
-              <span className="text-[0.75rem] text-ink-soft font-body truncate flex-1 min-w-0">
+              <Trash2 size={14} className="text-red-400 shrink-0" />
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body truncate flex-1 min-w-0">
                 已删除「{titleOf(p.session).slice(0, 18) || '(空会话)'}」
               </span>
-              <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{p.secondsLeft}s</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-mono shrink-0">{p.secondsLeft}s</span>
               <button
                 type="button"
                 onClick={() => undoDelete(p.session.sessionId)}
-                className="shrink-0 px-2 py-0.5 text-[0.75rem] rounded font-body bg-accent/15 text-accent hover:bg-accent/25 transition-colors"
+                className="shrink-0 px-2 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] rounded font-body bg-accent/15 text-accent hover:bg-accent/25 transition-colors"
               >撤销</button>
             </div>
           ))}
@@ -2600,7 +2600,7 @@ export function UnifiedSidebar() {
         )}
         {q && (
           <div data-cgui="sidebar-search-filter-hint"
-            className="px-3 py-2 flex items-center justify-between gap-2 text-[0.75rem] text-ink-faint font-body">
+            className="px-3 py-2 flex items-center justify-between gap-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
             <span>已按搜索词过滤 · 匹配 {queryMatchCount} 条会话</span>
             <button type="button" data-cgui="sidebar-search-clear-hint" onClick={() => setSearchQuery('')}
               className="shrink-0 text-accent hover:underline">清空</button>
@@ -2619,12 +2619,12 @@ export function UnifiedSidebar() {
               aria-label={pinnedSectionCollapsed ? '展开置顶栏目' : '折叠置顶栏目'}
               aria-expanded={!pinnedSectionCollapsed}
               onClick={handleTogglePinnedSection}
-              className="w-full px-2 py-1 rounded-md flex items-center gap-1.5 text-left text-[0.75rem] font-medium text-ink-faint hover:text-ink hover:bg-canvas-warm/50 transition-colors font-body"
+              className="w-full px-2 py-1 rounded-md flex items-center gap-1.5 text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink-faint hover:text-ink hover:bg-canvas-warm/50 transition-colors font-body"
             >
-              <ChevronRight size={11} className={`shrink-0 transition-transform ${pinnedSectionCollapsed ? '' : 'rotate-90'}`} />
-              <Pin size={10} className="text-accent fill-accent shrink-0" />
+              <ChevronRight size={14} className={`shrink-0 transition-transform ${pinnedSectionCollapsed ? '' : 'rotate-90'}`} />
+              <Pin size={14} className="text-accent fill-accent shrink-0" />
               <span>置顶</span>
-              <span className="ml-auto text-[0.75rem] font-mono tabular-nums text-ink-faint">
+              <span className="ml-auto text-[length:var(--fs-meta)] leading-[1.2] font-mono tabular-nums text-ink-faint">
                 {pinnedView.visibleCount < pinnedView.baseCount
                   ? `${pinnedView.visibleCount}/${pinnedView.baseCount}`
                   : String(pinnedView.baseCount)}
@@ -2657,7 +2657,7 @@ export function UnifiedSidebar() {
                           onClick={() => togglePinnedProject(hash)}
                           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePinnedProject(hash); } }}
                           title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                          className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[76px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] font-normal text-ink font-body ${
+                          className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[76px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal text-ink font-body ${
                             isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                           }`}
                           style={{ marginBottom: 'var(--row-gap)' }}
@@ -2668,13 +2668,13 @@ export function UnifiedSidebar() {
                             {formatPathShort(project.path) || project.name || project.hash}
                           </span>
                           {project.isWorktree && (
-                            <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={12} /></span>
+                            <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={14} /></span>
                           )}
-                          <Pin size={9} className="text-accent fill-accent shrink-0" />
+                          <Pin size={14} className="text-accent fill-accent shrink-0" />
                           {xsProjectCount > 0 && (
                             <span className="ml-auto shrink-0 flex items-center" title={`${xsProjectCount} 条跨会话消息待处理`}>
-                              <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[0.75rem] leading-4 font-body">
-                                <CornerLeftUp size={9} className="shrink-0" />
+                              <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[length:var(--fs-meta)] leading-[1.2] font-body">
+                                <CornerLeftUp size={14} className="shrink-0" />
                                 <span data-testid="xs-unread-project" className="tabular-nums">{xsProjectCount}</span>
                               </span>
                             </span>
@@ -2688,7 +2688,7 @@ export function UnifiedSidebar() {
                             aria-label="取消置顶"
                             title="取消置顶"
                           >
-                            <PinOff size={12} className="text-ink-muted hover:text-accent" />
+                            <PinOff size={14} className="text-ink-muted hover:text-accent" />
                           </button>
                           <button
                             type="button"
@@ -2697,7 +2697,7 @@ export function UnifiedSidebar() {
                             aria-label="新建会话"
                             title="新建会话"
                           >
-                            <Plus size={13} className="text-ink-muted" />
+                            <Plus size={14} className="text-ink-muted" />
                           </button>
                           <ProjectRowMenu
                             project={project}
@@ -2722,11 +2722,11 @@ export function UnifiedSidebar() {
                         <div className="pb-1">
                           <GitInitBanner cwd={project.path} />
                           {rawSessions === undefined ? (
-                            <div className="px-3 py-3 text-[0.75rem] text-ink-faint font-body flex items-center gap-1.5">
-                              <Loader2 size={11} className="animate-spin" />加载会话…
+                            <div className="px-3 py-3 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body flex items-center gap-1.5">
+                              <Loader2 size={14} className="animate-spin" />加载会话…
                             </div>
                           ) : groupSessions.length === 0 ? (
-                            <div className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">
+                            <div className="px-3 py-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
                               {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
                             </div>
                           ) : groupSessions.map((session) => {
@@ -2758,7 +2758,7 @@ export function UnifiedSidebar() {
                             <button
                               type="button"
                               onClick={() => toggleArchivedView(hash)}
-                              className="w-full text-left px-3 py-1 text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors"
+                              className="w-full text-left px-3 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-ink font-body transition-colors"
                             >
                               {showArchived ? '返回活跃会话' : `已归档 (${archivedCount})`}
                             </button>
@@ -2803,12 +2803,12 @@ export function UnifiedSidebar() {
                             title="系统拒绝访问该会话目录，点击查看权限指引"
                             className="flex-1 min-w-0 text-left px-2.5 py-1.5 rounded-md cursor-pointer hover:bg-[var(--cg-warn-bg)] transition-colors flex items-center gap-1.5"
                           >
-                            <AlertTriangle size={12} className="text-[var(--cg-warn-ink)] shrink-0" />
-                            <span className="text-[0.8125rem] text-[var(--cg-warn-ink)] truncate font-body min-w-0">
+                            <AlertTriangle size={14} className="text-[var(--cg-warn-ink)] shrink-0" />
+                            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-[var(--cg-warn-ink)] truncate font-body min-w-0">
                               无法读取（权限受限 · {session.sessionId.slice(0, 8)}）
                             </span>
                             {projLabel && (
-                              <span className="text-[0.75rem] text-ink-faint truncate max-w-[32%] shrink-0 font-body">
+                              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint truncate max-w-[32%] shrink-0 font-body">
                                 {projLabel}
                               </span>
                             )}
@@ -2821,17 +2821,17 @@ export function UnifiedSidebar() {
                             onClick={(e) => { e.stopPropagation(); void togglePinSession(session); }}
                             className="shrink-0 h-6 w-6 rounded-md inline-flex items-center justify-center text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
                           >
-                            <PinOff size={12} />
+                            <PinOff size={14} />
                           </button>
                         </div>
                         {isGuideOpen && (
-                          <div className="mx-2 mb-1 px-2.5 py-1.5 rounded-md cg-tone-warn border text-[0.75rem] font-body space-y-1">
+                          <div className="mx-2 mb-1 px-2.5 py-1.5 rounded-md cg-tone-warn border text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body space-y-1">
                             <div>系统拒绝访问该置顶会话目录，本地会话文件未丢失。请在系统设置授予完全磁盘访问权限后重试。</div>
                             {isMac && (
                               <button
                                 type="button"
                                 onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-                                className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[0.75rem] font-medium"
+                                className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium"
                               >
                                 打开系统设置
                               </button>
@@ -2878,7 +2878,7 @@ export function UnifiedSidebar() {
                           onClick={(e) => { e.stopPropagation(); void togglePinSession(session); }}
                           className="shrink-0 h-6 w-6 rounded-md inline-flex items-center justify-center text-ink-faint hover:text-accent hover:bg-canvas-warm transition-all [@media(hover:hover)_and_(pointer:fine)]:w-0 [@media(hover:hover)_and_(pointer:fine)]:p-0 [@media(hover:hover)_and_(pointer:fine)]:border-0 [@media(hover:hover)_and_(pointer:fine)]:overflow-hidden [@media(hover:hover)_and_(pointer:fine)]:pointer-events-none [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/pin:w-6 [@media(hover:hover)_and_(pointer:fine)]:group-hover/pin:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-hover/pin:pointer-events-auto [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/pin:w-6 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/pin:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/pin:pointer-events-auto"
                         >
-                          <PinOff size={12} />
+                          <PinOff size={14} />
                         </button>
                       )}
                     </div>
@@ -2917,10 +2917,10 @@ export function UnifiedSidebar() {
           );
         })}
         {hiddenLoaded && view.groupMode === 'single' && flatSessions.length === 0 && (
-          <div className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">
+          <div className="px-3 py-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
             {singleLoading ? (
               <span className="inline-flex items-center gap-1.5">
-                <Loader2 size={11} className="animate-spin" />正在加载会话…
+                <Loader2 size={14} className="animate-spin" />正在加载会话…
               </span>
             ) : emptyHint(hiddenOnly ? '所有工作区都已隐藏' : '暂无会话', flatAccessEntry, { hiddenAutoCount: flatHiddenAutoCount })}
           </div>
@@ -2955,7 +2955,7 @@ export function UnifiedSidebar() {
                     }
                   }}
                   title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                  className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[54px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] font-normal text-ink font-body ${
+                  className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[54px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal text-ink font-body ${
                     isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                   }`}
                   style={{ marginBottom: 'var(--row-gap)' }}
@@ -2966,13 +2966,13 @@ export function UnifiedSidebar() {
                     {formatPathShort(project.path) || project.name || project.hash}
                   </span>
                   {project.isWorktree && (
-                    <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={12} /></span>
+                    <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={14} /></span>
                   )}
-                  {pinnedProjSet.has(hash) && <Pin size={9} className="text-accent fill-accent shrink-0" />}
+                  {pinnedProjSet.has(hash) && <Pin size={14} className="text-accent fill-accent shrink-0" />}
                   {xsProjectCount > 0 && (
                     <span className="ml-auto shrink-0 flex items-center" title={`${xsProjectCount} 条跨会话消息待处理`}>
-                      <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[0.75rem] leading-4 font-body">
-                        <CornerLeftUp size={9} className="shrink-0" />
+                      <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[length:var(--fs-meta)] leading-[1.2] font-body">
+                        <CornerLeftUp size={14} className="shrink-0" />
                         <span data-testid="xs-unread-project" className="tabular-nums">{xsProjectCount}</span>
                       </span>
                     </span>
@@ -2988,7 +2988,7 @@ export function UnifiedSidebar() {
                       aria-label="拖拽排序"
                       title="拖拽重排"
                     >
-                      <GripVertical size={12} className="text-ink-faint" />
+                      <GripVertical size={14} className="text-ink-faint" />
                     </button>
                   )}
                   <button
@@ -2999,7 +2999,7 @@ export function UnifiedSidebar() {
                     aria-label="新建会话"
                     title="新建会话"
                   >
-                    <Plus size={13} className="text-ink-muted" />
+                    <Plus size={14} className="text-ink-muted" />
                   </button>
                   <ProjectRowMenu
                     project={project}
@@ -3024,11 +3024,11 @@ export function UnifiedSidebar() {
                 <div className="pb-1">
                   <GitInitBanner cwd={project.path} />
                   {rawSessions === undefined ? (
-                    <div className="px-3 py-3 text-[0.75rem] text-ink-faint font-body flex items-center gap-1.5">
-                      <Loader2 size={11} className="animate-spin" />加载会话…
+                    <div className="px-3 py-3 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body flex items-center gap-1.5">
+                      <Loader2 size={14} className="animate-spin" />加载会话…
                     </div>
                   ) : groupSessions.length === 0 ? (
-                    <div className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">
+                    <div className="px-3 py-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
                       {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
                     </div>
                   ) : groupSessions.map((session) => {
@@ -3060,7 +3060,7 @@ export function UnifiedSidebar() {
                     <button
                       type="button"
                       onClick={() => toggleArchivedView(hash)}
-                      className="w-full text-left px-3 py-1 text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors"
+                      className="w-full text-left px-3 py-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body transition-colors"
                     >
                       {showArchived ? '返回活跃会话' : `已归档 (${archivedCount})`}
                     </button>
@@ -3073,40 +3073,40 @@ export function UnifiedSidebar() {
         {hiddenLoaded && view.groupMode !== 'single' && rows.length === 0 && (
           <div className="px-4 py-8 text-center">
             {!q && !hiddenOnly && projectsAccessError ? (
-              <p className="text-xs text-[var(--cg-warn-ink)] font-body" title={projectsAccessError.hint}>
+              <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-[var(--cg-warn-ink)] font-body" title={projectsAccessError.hint}>
                 {projectsAccessError.hint || ACCESS_DENIED_HINT}
                 {projectsAccessError.canOpenSettings && (
                   <button
                     type="button"
                     onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-                    className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn cg-tone-hover text-[0.75rem] font-medium align-middle"
+                    className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn cg-tone-hover text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium align-middle"
                     title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
                   >打开系统设置</button>
                 )}
               </p>
             ) : q ? (
-              <p className="text-xs text-ink-faint font-body">没有匹配的工作区</p>
+              <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">没有匹配的工作区</p>
             ) : activeFilterTags.length > 0 ? (
               <div className="space-y-2.5">
-                <p className="text-xs text-ink-faint font-body">没有符合当前筛选条件的工作区</p>
+                <p className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">没有符合当前筛选条件的工作区</p>
                 <button
                   type="button"
                   onClick={() => resetSidebarFilters()}
-                  className="px-3 py-1.5 rounded-full bg-accent text-on-accent text-[0.8125rem] font-body"
+                  className="px-3 py-1.5 rounded-full bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] font-body"
                 >
                   重置筛选
                 </button>
               </div>
             ) : (
               <>
-                <p className="text-xs text-ink-faint font-body">
+                <p className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
                   {hiddenOnly ? '所有工作区都已隐藏' : '没有找到工作区'}
                 </p>
                 {!hiddenOnly && (
                   <button
                     type="button"
                     onClick={openAddProject}
-                    className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[0.8125rem] font-body"
+                    className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] font-body"
                   >
                     添加工作区文件夹
                   </button>
@@ -3115,7 +3115,7 @@ export function UnifiedSidebar() {
                   <button
                     type="button"
                     onClick={() => { const next = new Set(); setHidden(next); useStore.getState().applyHiddenProjects([]); persistHidden(next); }}
-                    className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[0.8125rem] font-body"
+                    className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] font-body"
                   >
                     显示全部工作区
                   </button>
@@ -3141,7 +3141,7 @@ export function UnifiedSidebar() {
                 submitAddProjectDialog();
               }}
             >
-              <label className="block text-[0.8125rem] text-ink-muted font-body mb-2">工作区路径</label>
+              <label className="block text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted font-body mb-2">工作区路径</label>
               <input
                 autoFocus
                 value={addPathInput}
@@ -3174,7 +3174,7 @@ export function UnifiedSidebar() {
                 className="w-full bg-canvas-warm border border-canvas-deep rounded-panel px-3 py-3 text-[1rem] text-ink font-body focus:outline-none focus:border-accent/50"
               />
               <div className="mt-3">
-                <label className="inline-flex items-center gap-2 text-[0.8125rem] text-ink font-body cursor-pointer select-none">
+                <label className="inline-flex items-center gap-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body cursor-pointer select-none">
                   <input
                     type="checkbox"
                     data-testid="add-project-init-git-checkbox"
@@ -3188,7 +3188,7 @@ export function UnifiedSidebar() {
                   />
                   <span>同时初始化 Git 仓库</span>
                 </label>
-                <div className="mt-1 pl-6 text-[0.75rem] text-ink-muted font-body">
+                <div className="mt-1 pl-6 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
                   {addDirProbing
                     ? '正在检测目录状态…'
                     : addDirProbe?.isGitRepo
@@ -3202,12 +3202,12 @@ export function UnifiedSidebar() {
                             : '新建或空文件夹默认勾选；已有非空文件夹默认不改动'}
                 </div>
               </div>
-              {addError && <div className="mt-2 text-[0.8125rem] text-error font-body">{addError}</div>}
+              {addError && <div className="mt-2 text-[length:var(--fs-ui)] leading-[1.2] text-error font-body">{addError}</div>}
               <div className="mt-4 flex justify-end gap-2">
-                <button type="button" onClick={() => setAddDialogOpen(false)} className="px-3 py-2 rounded-lg text-[0.8125rem] text-ink-muted hover:bg-canvas-warm">
+                <button type="button" onClick={() => setAddDialogOpen(false)} className="px-3 py-2 rounded-lg text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:bg-canvas-warm">
                   取消
                 </button>
-                <button disabled={addingProject || !addPathInput.trim()} className="px-4 py-2 rounded-lg bg-accent text-on-accent text-[0.8125rem] disabled:opacity-50">
+                <button disabled={addingProject || !addPathInput.trim()} className="px-4 py-2 rounded-lg bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] disabled:opacity-50">
                   {addingProject ? '添加中...' : '添加'}
                 </button>
               </div>
@@ -3285,25 +3285,25 @@ function WorktreePickerModal({
         className="glass-popover w-[480px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(80vh,calc(var(--app-h,100dvh)-2rem))] flex flex-col py-1 animate-glass-rise"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-4 py-2.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between border-b border-canvas-deep shrink-0">
+        <div className="px-4 py-2.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between border-b border-canvas-deep shrink-0">
           <span>管理隔离分支 · {formatPathShort(wtProject.path)}</span>
           <div className="flex items-center gap-1">
             <button onClick={onRefresh} title="刷新列表"
               className="p-1 hover:bg-canvas-warm rounded" disabled={worktreeList === null}>
-              <RefreshCw size={12} className={worktreeList === null ? 'animate-spin' : ''} />
+              <RefreshCw size={14} className={worktreeList === null ? 'animate-spin' : ''} />
             </button>
             <button onClick={onClose} className="p-1 hover:bg-canvas-warm rounded">
-              <X size={12} />
+              <X size={14} />
             </button>
           </div>
         </div>
         <div className="flex-1 overflow-y-auto p-2">
           {worktreeList === null ? (
-            <div className="text-[0.75rem] text-ink-faint py-6 text-center font-body">加载中…</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint py-6 text-center font-body">加载中…</div>
           ) : worktreeList.error ? (
-            <div className="text-[0.75rem] text-red-600 py-6 text-center font-body px-4">{worktreeList.error}</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-red-600 py-6 text-center font-body px-4">{worktreeList.error}</div>
           ) : worktreeList.length === 0 ? (
-            <div className="text-[0.75rem] text-ink-faint py-6 text-center font-body">没有现有 worktree</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint py-6 text-center font-body">没有现有 worktree</div>
           ) : (() => {
             const isAgentTree = (t) => /[\\/]\.claude[\\/]worktrees[\\/]agent-/.test(t.path || '');
             const agentTrees = worktreeList.filter(isAgentTree);
@@ -3322,25 +3322,25 @@ function WorktreePickerModal({
                   className={`flex-1 min-w-0 text-left px-3 py-2 rounded-lg border transition-colors group ${t.prunable ? 'opacity-50 cursor-not-allowed border-canvas-deep' : selProjPath === t.path ? 'border-accent bg-accent/8 cursor-pointer' : 'border-canvas-deep hover:bg-canvas-warm cursor-pointer'}`}
                 >
                   <div className="flex items-center gap-2 mb-0.5 min-w-0 flex-wrap">
-                    <GitBranch size={12} className="text-accent shrink-0" />
-                    <span className="text-xs font-medium font-mono text-ink truncate min-w-0">
+                    <GitBranch size={14} className="text-accent shrink-0" />
+                    <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-mono text-ink truncate min-w-0">
                       {(!t.branch || t.branch === '(detached)') ? '游离提交（未挂分支）' : t.branch}
                     </span>
                     {t.isMain && (
-                      <span className="text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>
+                      <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>
                     )}
                     {selProjPath === t.path && (
-                      <span className="text-[0.75rem] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-body">当前</span>
+                      <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-body">当前</span>
                     )}
                     {t.prunable && (
-                      <span className="text-[0.75rem] px-1.5 py-0.5 cg-tone-err rounded font-body">目录已丢失</span>
+                      <span className="text-[length:var(--fs-ui)] leading-[1.2] px-1.5 py-0.5 cg-tone-err rounded font-body">目录已丢失</span>
                     )}
                     {t.aheadCount > 0 && (
                       <button
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtCommits(t); }}
                         title={`领先${wtBaseLabel(t)} ${t.aheadCount} 个提交,点击查看列表`}
-                        className={`text-[0.75rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
+                        className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
                       >
                         领先 <span className="font-mono tabular-nums">{t.aheadCount}</span> 提交
                       </button>
@@ -3348,7 +3348,7 @@ function WorktreePickerModal({
                     {t.behindCount > 0 && (
                       <span
                         title={`${wtBaseLabel(t)}有 ${t.behindCount} 个此树没有的提交`}
-                        className="text-[0.75rem] px-1.5 py-0.5 rounded font-body cg-tone-warn"
+                        className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-1.5 py-0.5 rounded font-body cg-tone-warn"
                       >
                         落后 <span className="font-mono tabular-nums">{t.behindCount}</span>
                       </span>
@@ -3358,15 +3358,15 @@ function WorktreePickerModal({
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtDirty(t); }}
                         title="未提交的文件,点击勾选提交"
-                        className={`text-[0.75rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
+                        className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
                       >
                         <span className="font-mono tabular-nums">{t.dirtyFileCount}</span> 未提交文件
                       </button>
                     )}
                   </div>
-                  <div className="text-[0.75rem] text-ink-faint font-mono truncate">{t.path}</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate">{t.path}</div>
                   {t.lastCommit?.subject && (
-                    <div className="text-[0.75rem] text-ink-muted font-body truncate mt-0.5">
+                    <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body truncate mt-0.5">
                       {t.lastCommit.subject}
                       <span className="text-ink-ghost ml-2 font-mono">
                         {t.lastCommit.ts ? new Date(t.lastCommit.ts).toLocaleDateString('zh-CN') : ''}
@@ -3380,7 +3380,7 @@ function WorktreePickerModal({
                     title="在文件管理器中显示"
                     className="shrink-0 px-2 rounded-lg border border-canvas-deep text-ink-faint hover:text-ink hover:bg-canvas-warm transition-colors flex items-center"
                   >
-                    <FolderOpen size={13} />
+                    <FolderOpen size={14} />
                   </button>
                 )}
                 {!t.isMain && !t.prunable && t.aheadCount > 0 && (
@@ -3389,7 +3389,7 @@ function WorktreePickerModal({
                     title={`合并到 ${mainBranchName || '主工作树当前分支'}（相对${wtBaseLabel(t)}领先 ${t.aheadCount} 个提交）` + (t.behindCount > 0 ? `。该树落后${wtBaseLabel(t)} ${t.behindCount} 个提交,合并可能产生冲突` : '')}
                     className="shrink-0 px-2 rounded-lg border border-canvas-deep text-ink-faint hover:text-accent hover:border-accent/40 hover:bg-canvas-warm transition-colors flex items-center"
                   >
-                    <GitMerge size={13} />
+                    <GitMerge size={14} />
                   </button>
                 )}
                 {!t.isMain && (
@@ -3398,7 +3398,7 @@ function WorktreePickerModal({
                     title="删除此 worktree（弹窗可勾选是否连分支一起删）"
                     className="shrink-0 px-2 rounded-lg border border-canvas-deep text-ink-faint hover:text-error hover:border-error/40 hover:bg-error-subtle transition-colors flex items-center"
                   >
-                    <Trash2 size={13} />
+                    <Trash2 size={14} />
                   </button>
                 )}
                </div>
@@ -3407,21 +3407,21 @@ function WorktreePickerModal({
                    style={{ marginRight: 35 * ((t.prunable ? 0 : 1) + (!t.isMain && !t.prunable && t.aheadCount > 0 ? 1 : 0) + (t.isMain ? 0 : 1)) }}
                    className="mt-1 ml-2 rounded-lg border border-canvas-deep bg-canvas-warm/40 p-2 animate-fade-in">
                    {wtExpand.loading ? (
-                     <div className="text-[0.75rem] text-ink-faint py-2 text-center font-body">加载中…</div>
+                     <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint py-2 text-center font-body">加载中…</div>
                    ) : wtExpand.error ? (
-                     <div className="text-[0.75rem] text-red-600 py-2 text-center font-body px-2">{wtExpand.error}</div>
+                     <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-red-600 py-2 text-center font-body px-2">{wtExpand.error}</div>
                    ) : wtExpand.notice ? (
-                     <div className="text-[0.75rem] text-ink-faint py-2 text-center font-body px-2">{wtExpand.notice}</div>
+                     <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint py-2 text-center font-body px-2">{wtExpand.notice}</div>
                    ) : wtExpand.mode === 'commits' ? (
                      (wtExpand.commits || []).length === 0 ? (
-                       <div className="text-[0.75rem] text-ink-faint py-2 text-center font-body">没有领先的提交</div>
+                       <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint py-2 text-center font-body">没有领先的提交</div>
                      ) : (
                        <div className="flex flex-col gap-1">
                          {wtExpand.commits.map((c) => (
                            <div key={c.sha} className="flex items-baseline gap-2 min-w-0">
-                             <span className="text-[0.75rem] font-mono text-accent shrink-0">{c.sha.slice(0, 7)}</span>
-                             <span className="text-[0.75rem] text-ink-soft font-body truncate min-w-0 flex-1">{c.subject}</span>
-                             <span className="text-[0.75rem] text-ink-ghost font-mono shrink-0">
+                             <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-accent shrink-0">{c.sha.slice(0, 7)}</span>
+                             <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body truncate min-w-0 flex-1">{c.subject}</span>
+                             <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-mono shrink-0">
                                {c.ts ? new Date(c.ts).toLocaleDateString('zh-CN') : ''}
                              </span>
                            </div>
@@ -3430,7 +3430,7 @@ function WorktreePickerModal({
                      )
                    ) : (
                      (wtExpand.files || []).length === 0 ? (
-                       <div className="text-[0.75rem] text-ink-faint py-2 text-center font-body">没有未提交的文件</div>
+                       <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint py-2 text-center font-body">没有未提交的文件</div>
                      ) : (
                        <div className="flex flex-col gap-1.5">
                          <div className="max-h-40 overflow-y-auto flex flex-col gap-0.5">
@@ -3442,8 +3442,8 @@ function WorktreePickerModal({
                                  onChange={() => wtToggleFile(f.file)}
                                  className="shrink-0"
                                />
-                               <span className="text-[0.75rem] font-mono text-amber-700 shrink-0 w-5">{f.status || '?'}</span>
-                               <span className="text-[0.75rem] font-mono text-ink-soft truncate min-w-0">{f.file}</span>
+                               <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-amber-700 shrink-0 w-5">{f.status || '?'}</span>
+                               <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-soft truncate min-w-0">{f.file}</span>
                              </label>
                            ))}
                          </div>
@@ -3452,15 +3452,15 @@ function WorktreePickerModal({
                            value={wtExpand.message || ''}
                            onChange={(e) => setWtExpand((s) => s && s.path === t.path ? { ...s, message: e.target.value } : s)}
                            placeholder="commit message"
-                           className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono text-ink focus:outline-none focus:border-accent/40"
+                           className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink focus:outline-none focus:border-accent/40"
                          />
                          <div className="flex items-center justify-between gap-2">
-                           <span className="text-[0.75rem] text-ink-faint font-body">已选 {wtExpand.checked?.size || 0} / {wtExpand.files.length} 个文件</span>
+                           <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">已选 {wtExpand.checked?.size || 0} / {wtExpand.files.length} 个文件</span>
                            <button
                              type="button"
                              disabled={wtExpand.committing}
                              onClick={() => wtCommit(t)}
-                             className="btn-accent px-3 py-1 text-[0.75rem] font-body disabled:opacity-50"
+                             className="btn-accent px-3 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body disabled:opacity-50"
                            >
                              {wtExpand.committing ? '提交中…' : '提交所选'}
                            </button>
@@ -3480,9 +3480,9 @@ function WorktreePickerModal({
                     <button
                       type="button"
                       onClick={() => setWtAgentOpen((v) => !v)}
-                      className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[0.75rem] text-ink-faint font-body hover:bg-canvas-warm rounded-lg transition-colors"
+                      className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body hover:bg-canvas-warm rounded-lg transition-colors"
                     >
-                      <ChevronDown size={11} className={`transition-transform ${wtAgentOpen ? '' : '-rotate-90'}`} />
+                      <ChevronDown size={14} className={`transition-transform ${wtAgentOpen ? '' : '-rotate-90'}`} />
                       <span>agent 临时工作树</span>
                       <span className="font-mono">×{agentTrees.length}</span>
                     </button>
@@ -3494,7 +3494,7 @@ function WorktreePickerModal({
           })()}
         </div>
         <div className="border-t border-canvas-deep p-3 bg-canvas-warm/40 shrink-0">
-          <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1.5">新建 worktree</div>
+          <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body mb-1.5">新建 worktree</div>
           <div className="flex gap-1.5">
             <input
               type="text"
@@ -3502,7 +3502,7 @@ function WorktreePickerModal({
               onChange={(e) => setNewWorktreeName(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) createWorktree(); }}
               placeholder="分支名 (如 feature-X)"
-              className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono text-ink focus:outline-none focus:border-accent/40"
+              className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink focus:outline-none focus:border-accent/40"
             />
             {worktreeBranches.length > 0 && (
               <div ref={wtBaseBtnRef} className="relative shrink-0 max-w-[38%]">
@@ -3510,10 +3510,10 @@ function WorktreePickerModal({
                   type="button"
                   onClick={() => setWtBaseOpen((v) => !v)}
                   title="新工作树里的代码从哪条分支的最新提交开始复制。默认=当前分支"
-                  className="w-full flex items-center gap-1 bg-canvas border border-canvas-deep rounded px-1.5 py-1 text-[0.75rem] font-mono text-ink focus:outline-none focus:border-accent/40 hover:border-accent/40"
+                  className="w-full flex items-center gap-1 bg-canvas border border-canvas-deep rounded px-1.5 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink focus:outline-none focus:border-accent/40 hover:border-accent/40"
                 >
                   <span className="truncate flex-1 text-left">{newWorktreeBase ? `起点：${newWorktreeBase}` : '起点：当前分支'}</span>
-                  <ChevronDown size={11} className={`shrink-0 text-ink-faint transition-transform ${wtBaseOpen ? 'rotate-180' : ''}`} />
+                  <ChevronDown size={14} className={`shrink-0 text-ink-faint transition-transform ${wtBaseOpen ? 'rotate-180' : ''}`} />
                 </button>
                 <AnchoredPopover anchorRef={wtBaseBtnRef} open={wtBaseOpen} onRequestClose={() => setWtBaseOpen(false)}
                   drop="up" align="right"
@@ -3523,14 +3523,14 @@ function WorktreePickerModal({
                       key={b || '(HEAD)'}
                       type="button"
                       onClick={() => { setNewWorktreeBase(b); setWtBaseOpen(false); }}
-                      className={`w-full text-left px-2.5 py-1 text-[0.75rem] font-mono truncate hover:bg-canvas-warm ${newWorktreeBase === b ? 'text-accent' : 'text-ink-soft'}`}
+                      className={`w-full text-left px-2.5 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono truncate hover:bg-canvas-warm ${newWorktreeBase === b ? 'text-accent' : 'text-ink-soft'}`}
                     >
                       {b ? b : '当前分支（默认）'}
                     </button>
                   ))}
                   {worktreeBranches.length > 50 && (
                     <button type="button" disabled
-                      className="w-full text-left px-2.5 py-1 text-[0.75rem] font-body text-ink-faint cursor-default">
+                      className="w-full text-left px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-faint cursor-default">
                       (仅显示前 50 条,共 {worktreeBranches.length} 条)
                     </button>
                   )}
@@ -3539,12 +3539,12 @@ function WorktreePickerModal({
             )}
             <button
               onClick={createWorktree}
-              className="btn-accent px-3 py-1 text-[0.75rem] font-body"
+              className="btn-accent px-3 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-body"
             >
               新建
             </button>
           </div>
-          <p className="text-[0.75rem] text-ink-faint font-body mt-1.5">
+          <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mt-1.5">
             创建 <code className="font-mono">gui/&lt;name&gt;</code> 分支 + 检出到隔离工作树
           </p>
         </div>

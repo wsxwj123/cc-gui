@@ -237,12 +237,12 @@ export function SettingsAboutTab({
         <div className="flex items-center justify-between gap-2">
           <div>
             <div className="text-[0.875rem] font-medium text-ink font-body">纯本地 · 零遥测架构</div>
-            <div className="text-[0.75rem] text-ink-faint font-body mt-0.5">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mt-0.5">
               单用户桌面图形外壳，所有会话、配置与密钥均落盘于本机，不经第三方中转或统计服务
             </div>
           </div>
-          <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cg-tone-ok text-[0.75rem] font-body">
-            <ShieldCheck size={12} /> 100% 本地运行
+          <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cg-tone-ok text-[length:var(--fs-ui)] leading-[1.2] font-body">
+            <ShieldCheck size={14} /> 100% 本地运行
           </span>
         </div>
 
@@ -296,18 +296,18 @@ export function SettingsAboutTab({
         className="settings-group-card space-y-3"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="text-[0.8125rem] font-medium text-ink font-body">版本矩阵与 CLI 通道</div>
+          <div className="text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body">版本矩阵与 CLI 通道</div>
           <button
             type="button"
             onClick={() => { void loadAbout(true); void loadChannel(true); }}
             className="p-1 rounded text-ink-faint hover:text-ink cg-hover"
             title="刷新版本信息"
           >
-            <RefreshCw size={12} />
+            <RefreshCw size={14} />
           </button>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[0.75rem]">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)]">
           <div className="rounded-lg bg-canvas border border-canvas-deep px-2.5 py-2">
             <div className="text-ink-faint font-body">桌面客户端</div>
             <div className="font-mono text-ink mt-0.5">{versions.app ? `v${versions.app}` : '—'}</div>
@@ -330,10 +330,10 @@ export function SettingsAboutTab({
 
         <div className="pt-1 border-t border-canvas-deep/60 space-y-2">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-[0.75rem] text-ink-soft font-body">
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body">
               Claude Code CLI 更新通道（与左下角软件更新浮层实时同步）
             </span>
-            <span className="text-[0.75rem] font-mono text-ink-faint">
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-faint">
               当前生效：{channelState.channel}
             </span>
           </div>
@@ -347,7 +347,7 @@ export function SettingsAboutTab({
                   disabled={!isLocal || isRestricted || channelBusy}
                   onClick={() => { void handleChannelChange(opt.id); }}
                   title={!isLocal || isRestricted ? 'CLI 通道切换仅限电脑本机操作' : opt.label}
-                  className={`h-7 px-2.5 rounded-control text-[0.75rem] font-body border transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                  className={`h-7 px-2.5 rounded-control text-[length:var(--fs-ui)] leading-[1.2] font-body border transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     active
                       ? 'bg-accent-subtle text-accent border-accent/50 font-medium'
                       : 'bg-canvas text-ink-muted border-canvas-deep hover:text-ink hover:bg-canvas-warm'
@@ -358,9 +358,9 @@ export function SettingsAboutTab({
               );
             })}
           </div>
-          {channelMsg && <div className="text-[0.75rem] text-ink-muted font-body">{channelMsg}</div>}
+          {channelMsg && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">{channelMsg}</div>}
           {(!isLocal || isRestricted) && (
-            <div className="text-[0.75rem] text-ink-faint font-body">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               远程/公网模式下 CLI 通道切换与更新操作已禁用（仅限电脑本机）。
             </div>
           )}
@@ -372,7 +372,7 @@ export function SettingsAboutTab({
         data-testid="settings-about-links"
         className="settings-group-card space-y-2.5"
       >
-        <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">项目与文档</div>
+        <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium text-ink font-body">项目与文档</div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           {PROJECT_LINKS.map((item) => {
             const LinkIcon = item.icon;
@@ -395,10 +395,10 @@ export function SettingsAboutTab({
                   <LinkIcon size={16} />
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-[length:var(--fs-ui)] font-medium text-ink font-body truncate">
+                  <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body truncate">
                     {item.title}
                   </span>
-                  <span className="block text-[length:var(--fs-meta)] text-ink-faint font-body truncate mt-0.5">
+                  <span className="block text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body truncate mt-0.5">
                     {item.desc}
                   </span>
                 </span>
@@ -411,7 +411,7 @@ export function SettingsAboutTab({
 
       {/* 3. 4 项本地目录一键复制 */}
       <div className="settings-group-card space-y-2.5">
-        <div className="text-[0.8125rem] font-medium text-ink font-body">本地配置与数据目录</div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">本地配置与数据目录</div>
         <div className="divide-y divide-canvas-deep/60 border border-canvas-deep rounded-lg bg-canvas">
           {PATH_ITEMS.map((item) => {
             const rawVal = rawPaths[item.key] || item.fallback;
@@ -422,17 +422,17 @@ export function SettingsAboutTab({
             return (
               <div key={item.key} className="flex items-center gap-2.5 px-3 py-2">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[0.75rem] text-ink-muted font-body">{item.label}</div>
-                  <div className="text-[0.75rem] font-mono text-ink truncate" title={displayVal}>{displayVal}</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">{item.label}</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink truncate" title={displayVal}>{displayVal}</div>
                 </div>
                 <button
                   type="button"
                   data-testid="settings-about-copy-path"
                   data-path-key={item.key}
                   onClick={() => { void handleCopyPath(item.key, displayVal); }}
-                  className="shrink-0 h-7 px-2 rounded-control border border-canvas-deep text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover inline-flex items-center gap-1"
+                  className="shrink-0 h-7 px-2 rounded-control border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-muted hover:text-ink cg-hover inline-flex items-center gap-1"
                 >
-                  {copied ? <Check size={12} className="text-success" /> : <Copy size={12} />}
+                  {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
                   {copied ? '已复制' : '复制'}
                 </button>
               </div>
@@ -444,12 +444,12 @@ export function SettingsAboutTab({
       {/* 4. 脱敏诊断包导出与使用指引 */}
       <div className="settings-group-card flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">脱敏诊断包与使用指引</div>
-          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5">
+          <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium text-ink font-body">脱敏诊断包与使用指引</div>
+          <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body mt-0.5">
             导出不含密钥、Cookie 或会话正文的 .json 诊断快照（上限 256 KiB）
           </div>
           {exportErr && (
-            <div className="mt-1.5 flex items-center gap-1.5 text-[length:var(--fs-meta)] text-error font-body">
+            <div className="mt-1.5 flex items-center gap-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-error font-body">
               <AlertCircle size={14} className="shrink-0" />
               <span>{exportErr}</span>
             </div>
@@ -462,7 +462,7 @@ export function SettingsAboutTab({
             disabled={!isLocal || isRestricted || exporting}
             title={!isLocal || isRestricted ? '诊断包导出仅限电脑本机操作' : '导出脱敏 .json 诊断包'}
             onClick={() => { void handleExportBundle(); }}
-            className="btn-accent h-8 px-3 text-[length:var(--fs-ui)] font-body inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+            className="btn-accent h-8 px-3 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Download size={14} />
             {exporting ? '正在导出…' : '导出诊断包 (.json)'}
@@ -470,7 +470,7 @@ export function SettingsAboutTab({
           <button
             type="button"
             onClick={() => onOpenGuide?.()}
-            className="h-8 px-3 rounded-control border border-canvas-deep text-[length:var(--fs-ui)] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
+            className="h-8 px-3 rounded-control border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
           >
             <HelpCircle size={14} />
             查看指引

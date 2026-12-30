@@ -209,8 +209,8 @@ export default function RemoteHostsSection() {
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           <Server size={14} className="text-accent shrink-0" />
-          <span className="text-[13px] font-medium text-ink font-body">远程开发机 SSH 管理</span>
-          <span className="text-[0.75rem] text-ink-faint font-body">（{hosts.length} / 32）</span>
+          <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">远程开发机 SSH 管理</span>
+          <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">（{hosts.length} / 32）</span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -219,41 +219,41 @@ export default function RemoteHostsSection() {
             className="p-1 rounded hover:bg-canvas-warm text-ink-faint hover:text-ink"
             title="刷新"
           >
-            <RefreshCw size={11} />
+            <RefreshCw size={14} />
           </button>
           <button
             type="button"
             data-testid="ssh-host-add-btn"
             onClick={openCreateForm}
-            className="btn-accent inline-flex items-center gap-1 px-2.5 py-1 text-[0.75rem] font-body"
+            className="btn-accent inline-flex items-center gap-1 px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-body"
           >
-            <Plus size={11} />
+            <Plus size={14} />
             添加主机
           </button>
         </div>
       </div>
 
-      <p className="text-[0.75rem] text-ink-muted font-body leading-relaxed">
+      <p className="text-[length:var(--fs-ui)] text-ink-muted font-body leading-relaxed">
         集中管理远程开发机，支持受控只读连通/CLI 探测与内置终端直连。严禁保存明文密码或私钥正文，仅支持系统 ssh-agent 或本机 <code className="font-mono">~/.ssh/</code> 私钥路径。
       </p>
 
       {sshBinary && !sshBinary.available && (
-        <div className="flex items-start gap-2 text-[0.75rem] cg-tone-warn border rounded-md p-2 font-body">
-          <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+        <div className="flex items-start gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded-md p-2 font-body">
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <span>未检测到本机 OpenSSH 客户端，探测与 SSH 终端暂不可用。</span>
         </div>
       )}
 
       {sshBinary?.available && sshBinary.agentSupported === false && (
-        <div className="flex items-start gap-2 text-[0.75rem] cg-tone-warn border rounded-md p-2 font-body">
-          <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+        <div className="flex items-start gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded-md p-2 font-body">
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <span>当前仅检测到内置 Git SSH，不支持 Windows 系统 ssh-agent；请改用本机 ~/.ssh 私钥认证或启用系统原生 OpenSSH。</span>
         </div>
       )}
 
       {configError && (
-        <div className="flex items-start gap-2 text-[0.75rem] cg-tone-err border rounded-md p-2 font-body">
-          <AlertCircle size={13} className="mt-0.5 shrink-0" />
+        <div className="flex items-start gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-err border rounded-md p-2 font-body">
+          <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>{configError}</span>
         </div>
       )}
@@ -270,7 +270,7 @@ export default function RemoteHostsSection() {
           className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-3 space-y-2.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-medium text-ink font-body">
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body">
               {editingId ? '编辑远程主机' : '新增远程主机'}
             </span>
             <button
@@ -278,17 +278,17 @@ export default function RemoteHostsSection() {
               onClick={() => { setFormOpen(false); setEditingId(null); }}
               className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-ink"
             >
-              <X size={13} />
+              <X size={14} />
             </button>
           </div>
 
-          <div className="text-[0.75rem] text-ink-muted font-body bg-canvas border border-canvas-deep rounded-md px-2 py-1.5">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body bg-canvas border border-canvas-deep rounded-md px-2 py-1.5">
             安全提示：不保存明文密码或私钥正文，仅支持系统 ssh-agent 或本机 ~/.ssh/ 第一层私钥文件。
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <label className="space-y-1 min-w-0">
-              <span className="text-[0.75rem] text-ink-soft font-body">别名 *</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body">别名 *</span>
               <input
                 data-testid="ssh-host-alias-input"
                 type="text"
@@ -307,11 +307,11 @@ export default function RemoteHostsSection() {
                   }
                 }}
                 placeholder="例如：GPU 开发机"
-                className="w-full px-2.5 py-1.5 text-[12px] font-body border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
               />
             </label>
             <label className="space-y-1 min-w-0">
-              <span className="text-[0.75rem] text-ink-soft font-body">主机地址（域名 / IPv4 / 裸 IPv6）*</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body">主机地址（域名 / IPv4 / 裸 IPv6）*</span>
               <input
                 data-testid="ssh-host-address-input"
                 type="text"
@@ -331,11 +331,11 @@ export default function RemoteHostsSection() {
                   }
                 }}
                 placeholder="10.0.1.25 或 host.example.com"
-                className="w-full px-2.5 py-1.5 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
               />
             </label>
             <label className="space-y-1 min-w-0">
-              <span className="text-[0.75rem] text-ink-soft font-body">用户名 *</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body">用户名 *</span>
               <input
                 data-testid="ssh-host-username-input"
                 type="text"
@@ -355,11 +355,11 @@ export default function RemoteHostsSection() {
                   }
                 }}
                 placeholder="例如：ubuntu"
-                className="w-full px-2.5 py-1.5 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
               />
             </label>
             <label className="space-y-1 min-w-0">
-              <span className="text-[0.75rem] text-ink-soft font-body">SSH 端口</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body">SSH 端口</span>
               <input
                 data-testid="ssh-host-port-input"
                 type="number"
@@ -367,19 +367,19 @@ export default function RemoteHostsSection() {
                 max={65535}
                 value={form.port}
                 onChange={(e) => setForm((f) => ({ ...f, port: e.target.value }))}
-                className="w-full px-2.5 py-1.5 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
               />
             </label>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <div className="space-y-1 min-w-0">
-              <span className="text-[0.75rem] text-ink-soft font-body block">认证方式（不保存明文密码）</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body block">认证方式（不保存明文密码）</span>
               <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
                 <button
                   type="button"
                   onClick={() => setForm((f) => ({ ...f, authMode: 'agent' }))}
-                  className={`px-2.5 py-1 rounded-md text-[0.75rem] font-body border transition-colors ${
+                  className={`px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[1.2] font-body border transition-colors ${
                     form.authMode === 'agent'
                       ? 'bg-accent/15 text-accent border-accent/40'
                       : 'border-canvas-deep text-ink-muted hover:text-ink'
@@ -390,7 +390,7 @@ export default function RemoteHostsSection() {
                 <button
                   type="button"
                   onClick={() => setForm((f) => ({ ...f, authMode: 'key', identityFile: f.identityFile || sshKeys[0]?.path || '' }))}
-                  className={`px-2.5 py-1 rounded-md text-[0.75rem] font-body border transition-colors ${
+                  className={`px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border transition-colors ${
                     form.authMode === 'key'
                       ? 'bg-accent/15 text-accent border-accent/40'
                       : 'border-canvas-deep text-ink-muted hover:text-ink'
@@ -401,12 +401,12 @@ export default function RemoteHostsSection() {
               </div>
             </div>
             <label className="space-y-1 min-w-0">
-              <span className="text-[0.75rem] text-ink-soft font-body">主机指纹校验策略</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body">主机指纹校验策略</span>
               <select
                 data-testid="ssh-host-policy-select"
                 value={form.hostKeyPolicy}
                 onChange={(e) => setForm((f) => ({ ...f, hostKeyPolicy: e.target.value }))}
-                className="w-full px-2.5 py-1.5 text-[12px] font-body border border-canvas-deep rounded-md bg-canvas text-ink"
+                className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border border-canvas-deep rounded-md bg-canvas text-ink"
               >
                 <option value="accept-new">首次自动信任并记录（accept-new · 默认）</option>
                 <option value="strict">严格校验已记录指纹（strict）</option>
@@ -417,7 +417,7 @@ export default function RemoteHostsSection() {
           {form.authMode === 'key' && (
             <div className="space-y-1.5">
               <label className="block space-y-1">
-                <span className="text-[0.75rem] text-ink-soft font-body block">本机私钥路径（仅限 ~/.ssh/ 第一层普通文件）*</span>
+                <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body block">本机私钥路径（仅限 ~/.ssh/ 第一层普通文件）*</span>
                 <input
                   data-testid="ssh-host-identity-input"
                   list="cgui-ssh-key-candidates"
@@ -438,7 +438,7 @@ export default function RemoteHostsSection() {
                     }
                   }}
                   placeholder="例如：~/.ssh/id_ed25519"
-                  className="w-full px-2.5 py-1.5 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                  className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
                 />
                 {sshKeys.length > 0 && (
                   <datalist id="cgui-ssh-key-candidates">
@@ -455,7 +455,7 @@ export default function RemoteHostsSection() {
                       key={k.path}
                       type="button"
                       onClick={() => setForm((f) => ({ ...f, identityFile: k.path }))}
-                      className={`px-2 py-0.5 rounded text-[0.75rem] font-mono border ${
+                      className={`px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border ${
                         form.identityFile === k.path
                           ? 'bg-accent/15 text-accent border-accent/40'
                           : 'border-canvas-deep text-ink-muted hover:text-ink'
@@ -465,7 +465,7 @@ export default function RemoteHostsSection() {
                         <span>{k.name}</span>
                         {k.permWarning && (
                           <span className="inline-flex items-center gap-0.5 text-warning">
-                            <AlertTriangle size={12} />
+                            <AlertTriangle size={14} />
                             <span>权限宽</span>
                           </span>
                         )}
@@ -478,7 +478,7 @@ export default function RemoteHostsSection() {
           )}
 
           <label className="space-y-1 block min-w-0">
-            <span className="text-[0.75rem] text-ink-soft font-body">远端默认工作目录（可选，须以 ~/ 或 / 开头）</span>
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body">远端默认工作目录（可选，须以 ~/ 或 / 开头）</span>
             <input
               data-testid="ssh-host-workdir-input"
               type="text"
@@ -498,7 +498,7 @@ export default function RemoteHostsSection() {
                 }
               }}
               placeholder="例如：~/workspace/app"
-              className="w-full px-2.5 py-1.5 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+              className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
             />
           </label>
 
@@ -507,15 +507,15 @@ export default function RemoteHostsSection() {
               type="submit"
               data-testid="ssh-host-save-btn"
               disabled={saving || !form.alias.trim() || !form.host.trim() || !form.username.trim()}
-              className="btn-accent inline-flex items-center gap-1 px-3 py-1.5 text-[0.75rem] font-body disabled:opacity-50"
+              className="btn-accent inline-flex items-center gap-1 px-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body disabled:opacity-50"
             >
-              <Check size={11} />
+              <Check size={14} />
               {saving ? '保存中…' : '保存主机'}
             </button>
             <button
               type="button"
               onClick={() => { setFormOpen(false); setEditingId(null); }}
-              className="px-3 py-1.5 rounded-md border border-canvas-deep text-[0.75rem] text-ink-muted hover:text-ink font-body"
+              className="px-3 py-1.5 rounded-md border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body"
             >
               取消
             </button>
@@ -523,12 +523,12 @@ export default function RemoteHostsSection() {
         </form>
       )}
 
-      {err && <div className="text-[0.75rem] text-error font-body break-all">{err}</div>}
-      {msg && <div className="text-[0.75rem] text-success font-body">{msg}</div>}
+      {err && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body break-all">{err}</div>}
+      {msg && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-success font-body">{msg}</div>}
 
       {/* 主机列表 */}
       {hosts.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-canvas-deep p-4 text-center text-[0.75rem] text-ink-faint font-body">
+        <div className="rounded-lg border border-dashed border-canvas-deep p-4 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
           尚未添加远程主机，点击上方「添加主机」配置开发机。
         </div>
       ) : (
@@ -546,25 +546,25 @@ export default function RemoteHostsSection() {
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="text-[12.5px] font-medium text-ink font-body break-all">{h.alias}</span>
-                      <span className="text-[0.75rem] px-1.5 py-0.5 rounded bg-canvas border border-canvas-deep text-ink-muted font-mono">
+                      <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 rounded bg-canvas border border-canvas-deep text-ink-muted font-mono">
                         {h.authMode === 'key' ? '私钥' : 'ssh-agent'}
                       </span>
-                      <span className="text-[0.75rem] px-1.5 py-0.5 rounded bg-canvas border border-canvas-deep text-ink-faint font-mono">
+                      <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 rounded bg-canvas border border-canvas-deep text-ink-faint font-mono">
                         {h.hostKeyPolicy}
                       </span>
                     </div>
-                    <div className="text-[0.75rem] font-mono text-ink-muted break-all">
+                    <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-muted break-all">
                       {h.username}@{h.host}:{h.port}
                       {h.remoteWorkdir ? ` · ${h.remoteWorkdir}` : ''}
                     </div>
                     {h.authMode === 'key' && h.identityFile && (
-                      <div className="text-[0.75rem] font-mono text-ink-faint break-all">私钥：{h.identityFile}</div>
+                      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-faint break-all">私钥：{h.identityFile}</div>
                     )}
                   </div>
                 </div>
 
                 {p && (
-                  <div className={`text-[0.75rem] rounded-md px-2 py-1 border font-body break-all ${p.reachable ? 'cg-tone-ok' : 'cg-tone-err'}`}>
+                  <div className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] rounded-md px-2 py-1 border font-body break-all ${p.reachable ? 'cg-tone-ok' : 'cg-tone-err'}`}>
                     {p.reachable ? (
                       <span>
                         可达（{p.latencyMs}ms）
@@ -586,9 +586,9 @@ export default function RemoteHostsSection() {
                     data-testid={`ssh-host-probe-${h.id}`}
                     disabled={probing || !sshBinary?.available}
                     onClick={() => probeHost(h)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[0.75rem] text-ink font-body disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body disabled:opacity-50"
                   >
-                    <RefreshCw size={10} className={probing ? 'animate-spin' : ''} />
+                    <RefreshCw size={14} className={probing ? 'animate-spin' : ''} />
                     {probing ? '探测中…' : '测试连通'}
                   </button>
                   <button
@@ -596,25 +596,25 @@ export default function RemoteHostsSection() {
                     data-testid={`ssh-host-terminal-${h.id}`}
                     disabled={!sshBinary?.available}
                     onClick={() => openSshTerminal(h)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[0.75rem] text-accent font-body disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body disabled:opacity-50"
                   >
-                    <Terminal size={10} />
+                    <Terminal size={14} />
                     打开 SSH 终端
                   </button>
                   <button
                     type="button"
                     onClick={() => openEditForm(h)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[0.75rem] text-ink-muted hover:text-ink font-body"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body"
                   >
-                    <Pencil size={10} />
+                    <Pencil size={14} />
                     编辑
                   </button>
                   <button
                     type="button"
                     onClick={() => removeHost(h)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[0.75rem] text-error font-body"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[1.2] text-error font-body"
                   >
-                    <Trash2 size={10} />
+                    <Trash2 size={14} />
                     删除
                   </button>
                 </div>

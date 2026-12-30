@@ -131,12 +131,15 @@ test('T20 [B37 / B38 / B39 / B40] 冒号行号跳转与 ADS 拦截、反引号�
   }
   expect(illegalReadRequests, '非法盘符/ADS/越界冒号链接绝不得触发 /api/files/read').toBe(0);
 
-  // 3) 反引号真实路径与四级短名消歧（含空格中文工作区绝对路径保留原大小写 + 无后缀 Dockerfile + 本轮改过优先 + 唯一短名）
-  for (const expectedClickable of ['src/TargetFile.ts:120', 'Dockerfile', 'shared.ts', 'onlyUniqueHelper.ts']) {
+  // 3) 反引号真实路径与四级短名消歧（r354 新契约：带目录反引号路径折叠显示短文件名+行号，完整路径存 title）
+  for (const expectedClickable of ['TargetFile.ts:120', 'Dockerfile', 'shared.ts', 'onlyUniqueHelper.ts']) {
     const link = page.locator('.markdown-content [data-link-kind="local-file"], .markdown-content a, .markdown-content button')
       .filter({ hasText: expectedClickable }).first();
     await expect(link, `反引号真实路径/确定短名「${expectedClickable}」须自动转为可点击微标链接`).toBeVisible({ timeout: 10_000 });
   }
+  const targetShortLink = page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^TargetFile\.ts:120$/ }).first();
+  const targetShortTitle = (await targetShortLink.getAttribute('title')) || '';
+  expect(targetShortTitle, `折叠后的 TargetFile.ts:120 悬停 title 须包含完整路径 src/TargetFile.ts，实测 title="${targetShortTitle}"`).toContain('src/TargetFile.ts');
   // 本轮改过优先于读过：悬停 shared.ts 的 title 须指向 modE/shared.ts 而非 modR/shared.ts
   const sharedLink = page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: 'shared.ts' }).first();
   const sharedTitle = (await sharedLink.getAttribute('title')) || '';

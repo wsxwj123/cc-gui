@@ -94,7 +94,7 @@ export function ProviderKeyPoolEditor({
   const renderBadge = (status) => {
     const meta = STATUS_META[status] || STATUS_META.active;
     return (
-      <span className={`shrink-0 px-1.5 py-0.5 text-[0.75rem] rounded border whitespace-nowrap ${meta.cls}`}>
+      <span className={`shrink-0 px-1.5 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] rounded border whitespace-nowrap ${meta.cls}`}>
         {meta.label}
       </span>
     );
@@ -105,13 +105,13 @@ export function ProviderKeyPoolEditor({
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="w-full flex items-center justify-between gap-2 text-left text-[0.75rem] text-ink-faint hover:text-ink py-1"
+        className="w-full flex items-center justify-between gap-2 text-left text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint hover:text-ink py-1"
       >
         <span className="flex items-center gap-1 min-w-0 truncate">
-          {expanded ? <ChevronDown size={13} className="shrink-0" /> : <ChevronRight size={13} className="shrink-0" />}
+          {expanded ? <ChevronDown size={14} className="shrink-0" /> : <ChevronRight size={14} className="shrink-0" />}
           <span className="truncate">备用密钥池与轮换（已配 {items.length}/{MAX_BACKUP_KEYS} 枚备用）</span>
         </span>
-        <span className={`shrink-0 text-[0.75rem] whitespace-nowrap ${hasFault ? 'text-warning' : 'text-ink-faint/80'}`}>
+        <span className={`shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] whitespace-nowrap ${hasFault ? 'text-warning' : 'text-ink-faint/80'}`}>
           {hasFault ? '有故障槽位' : (enabledCount > 1 ? `多 Key 启用（${enabledCount}）` : (enabledCount === 1 ? '单 Key' : '未配置密钥'))}
         </span>
       </button>
@@ -119,12 +119,12 @@ export function ProviderKeyPoolEditor({
       {expanded && (
         <div className="p-2.5 rounded-lg border border-canvas-deep bg-canvas-warm/50 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[0.75rem] text-ink-faint shrink-0 whitespace-nowrap">轮换策略</span>
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 whitespace-nowrap">轮换策略</span>
             <select
               data-testid="provider-key-pool-strategy"
               value={strategy}
               onChange={(e) => onStrategyChange(e.target.value)}
-              className={`${inputCls} flex-1 min-w-[140px] cursor-pointer !py-1.5 !text-[0.8125rem]`}
+              className={`${inputCls} flex-1 min-w-[140px] cursor-pointer !py-1.5 !text-[length:var(--fs-ui)] leading-[var(--lh-ui)]`}
             >
               <option value="failover">顺序故障切换（failover）</option>
               <option value="round_robin">轮询均衡（round_robin）</option>
@@ -134,16 +134,16 @@ export function ProviderKeyPoolEditor({
                 type="button"
                 onClick={() => handleReset(null)}
                 disabled={!!resettingId}
-                className="shrink-0 flex items-center gap-1 px-2 py-1 text-[0.75rem] rounded border border-canvas-deep text-ink-muted hover:text-ink disabled:opacity-50"
+                className="shrink-0 flex items-center gap-1 px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] rounded border border-canvas-deep text-ink-muted hover:text-ink disabled:opacity-50"
               >
-                <RotateCcw size={12} />
+                <RotateCcw size={14} />
                 <span>{resettingId === '__all__' ? '恢复中…' : '全部恢复'}</span>
               </button>
             )}
           </div>
 
           {providerType === 'openai' && (
-            <label className="flex items-start gap-2 text-[0.75rem] text-ink-muted cursor-pointer leading-relaxed">
+            <label className="flex items-start gap-2 text-[length:var(--fs-ui)] text-ink-muted cursor-pointer leading-relaxed">
               <input
                 type="checkbox"
                 data-testid="provider-kind-ollama"
@@ -160,8 +160,8 @@ export function ProviderKeyPoolEditor({
           {isEdit && primarySnapshot?.hasKey && (
             <div className="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1.5 rounded border border-canvas-deep/70 bg-canvas-warm">
               <div className="flex items-center gap-1.5 min-w-0">
-                <span className="text-[0.75rem] text-ink-muted shrink-0">主密钥</span>
-                <code className="text-[0.75rem] font-mono text-ink-faint truncate">{primarySnapshot.mask || '***'}</code>
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted shrink-0">主密钥</span>
+                <code className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-faint truncate">{primarySnapshot.mask || '***'}</code>
                 {renderBadge(primarySnapshot.status)}
               </div>
               {providerId && (primarySnapshot.status === 'cooling' || primarySnapshot.status === 'invalid') && (
@@ -169,7 +169,7 @@ export function ProviderKeyPoolEditor({
                   type="button"
                   onClick={() => handleReset('primary')}
                   disabled={!!resettingId}
-                  className="shrink-0 px-1.5 py-0.5 text-[0.75rem] rounded border border-canvas-deep text-ink-muted hover:text-ink disabled:opacity-50"
+                  className="shrink-0 px-1.5 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] rounded border border-canvas-deep text-ink-muted hover:text-ink disabled:opacity-50"
                 >
                   恢复可用
                 </button>
@@ -181,7 +181,7 @@ export function ProviderKeyPoolEditor({
             {items.map((item) => (
               <div key={item.id} className="p-2 rounded border border-canvas-deep/80 bg-canvas-warm space-y-1.5">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <label className="flex items-center gap-1 text-[0.75rem] text-ink-muted cursor-pointer shrink-0">
+                  <label className="flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted cursor-pointer shrink-0">
                     <input
                       type="checkbox"
                       checked={item.enabled !== false}
@@ -196,7 +196,7 @@ export function ProviderKeyPoolEditor({
                     value={item.label || ''}
                     onChange={(e) => patchBackup(item.id, { label: e.target.value })}
                     placeholder="备注（≤40字）"
-                    className={`${inputCls} flex-1 min-w-[100px] !py-1 !text-[0.8125rem]`}
+                    className={`${inputCls} flex-1 min-w-[100px] !py-1 !text-[length:var(--fs-ui)] leading-[var(--lh-ui)]`}
                   />
                   {item.isExisting && renderBadge(item.enabled === false ? 'disabled' : (item.status || 'active'))}
                   <button
@@ -205,7 +205,7 @@ export function ProviderKeyPoolEditor({
                     title="移除该备用密钥"
                     className="p-1 text-ink-faint hover:text-red-500 shrink-0"
                   >
-                    <Trash2 size={13} />
+                    <Trash2 size={14} />
                   </button>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -214,14 +214,14 @@ export function ProviderKeyPoolEditor({
                     value={item.key || ''}
                     onChange={(e) => patchBackup(item.id, { key: e.target.value })}
                     placeholder={item.isExisting ? `留空保持（当前 ${item.mask || '***'}）` : '填入备用 API Key'}
-                    className={`${inputCls} flex-1 min-w-[140px] font-mono !py-1 !text-[0.8125rem]`}
+                    className={`${inputCls} flex-1 min-w-[140px] font-mono !py-1 !text-[length:var(--fs-ui)] leading-[var(--lh-ui)]`}
                   />
                   {isEdit && providerId && item.isExisting && (item.status === 'cooling' || item.status === 'invalid') && (
                     <button
                       type="button"
                       onClick={() => handleReset(item.id)}
                       disabled={!!resettingId}
-                      className="shrink-0 px-2 py-1 text-[0.75rem] rounded border border-canvas-deep text-ink-muted hover:text-ink disabled:opacity-50"
+                      className="shrink-0 px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] rounded border border-canvas-deep text-ink-muted hover:text-ink disabled:opacity-50"
                     >
                       {resettingId === item.id ? '恢复中…' : '恢复可用'}
                     </button>
@@ -236,12 +236,12 @@ export function ProviderKeyPoolEditor({
               type="button"
               onClick={addBackup}
               disabled={items.length >= MAX_BACKUP_KEYS}
-              className="flex items-center gap-1 px-2.5 py-1 text-[0.75rem] rounded border border-accent text-accent hover:bg-accent/5 disabled:opacity-40"
+              className="flex items-center gap-1 px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] rounded border border-accent text-accent hover:bg-accent/5 disabled:opacity-40"
             >
-              <Plus size={13} />
+              <Plus size={14} />
               <span>添加备用密钥</span>
             </button>
-            <span className="text-[0.75rem] text-ink-faint leading-relaxed">
+            <span className="text-[length:var(--fs-ui)] text-ink-faint leading-relaxed">
               单 Key 恒放行；启用 ≥2 枚时自动轮换并摘除故障密钥。
             </span>
           </div>

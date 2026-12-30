@@ -154,7 +154,7 @@ export function ProviderMark({ row = null, name = '', size = 16, official = fals
   }
   const inner = Math.round(size * (official ? OFFICIAL_GLYPH_SCALE : GLYPH_SCALE));
   return (
-    <div className={`flex items-center justify-center ${cls}`}
+    <div data-brand-logo="1" className={`flex items-center justify-center ${cls}`}
       style={{ ...chip, color: spec.markColor || 'var(--color-ink)' }} title={spec.label}>
       <div style={{ width: inner, height: inner, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: Math.round(size * 0.62) }}>
         {spec.mark}

@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useMemo, useSyncExternalStore } from 'react';
+import React, { useContext, useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -13,13 +13,13 @@ import { isGenuiLang } from './GenuiFence.jsx';
 import { GenuiFenceGate } from './GenuiFenceGate.jsx';
 import { InsideLinkContext, MarkdownLink, TurnFileRefsContext, useChatWorkspace } from './ChatLinkPopover.jsx';
 import { ChatInlineMediaContext, MarkdownInlineMedia } from './ChatInlineMedia.jsx';
+import { formatShortFileNameWithLine } from '../utils/chatLinks.js';
 import {
+  MAX_BLOCK_LINK_MATCHES,
+  MAX_BLOCK_SCAN_CHARS,
+  evaluateFileRefCandidate,
   formatFileLinkHoverTitle,
-  getWorkspaceFileIndexSnapshot,
-  quickPrecheckInlineFileRef,
-  resolveInlineFileRef,
-  shouldMountInlineFileRefSubscriber,
-  subscribeWorkspaceFileIndex,
+  scanBareFileRefs,
 } from '../utils/chatFileRefs.js';
 import {
   CommentableMarkdownBlock,
@@ -31,6 +31,10 @@ import {
   readBlockSnippet,
 } from './MarkdownBlockComment.jsx';
 import { dockKeyFor } from '../utils/artifactDock.js';
+
+const STREAM_TAIL_DEBOUNCE_MS = 150;
+const HAST_EXCLUDED_TAGS = new Set(['a', 'code', 'pre', 'img', 'svg', 'math', 'script', 'style']);
+const HAST_OUTER_BLOCK_TAGS = new Set(['p', 'li', 'blockquote', 'td', 'th', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
 function encodeRelPathForLink(relPath, startLine, endLine) {
   const encodedPath = String(relPath || '')
@@ -46,39 +50,225 @@ function encodeRelPathForLink(relPath, startLine, endLine) {
   return encodedPath;
 }
 
-function InlineCodeFileRef({ prechecked, workspaceRoot, turnTouchedFiles, rawText, codeProps, children }) {
-  const subscribe = useCallback(
-    (onStoreChange) => subscribeWorkspaceFileIndex(workspaceRoot, onStoreChange),
-    [workspaceRoot],
-  );
-  const getSnapshot = useCallback(() => {
-    const entry = getWorkspaceFileIndexSnapshot(workspaceRoot);
-    const resolved = resolveInlineFileRef(prechecked, entry, turnTouchedFiles);
-    if (!resolved) return '';
-    return `${resolved.relPath}\0${resolved.startLine ?? ''}\0${resolved.endLine ?? ''}`;
-  }, [prechecked, workspaceRoot, turnTouchedFiles]);
-
-  const snapKey = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  if (!snapKey) {
-    return (
-      <code className="md-inline-code font-mono" {...codeProps}>
-        {children}
-      </code>
-    );
+function isExcludedHastElement(node) {
+  if (!node || node.type !== 'element') return false;
+  if (HAST_EXCLUDED_TAGS.has(node.tagName)) return true;
+  const cls = node.properties?.className;
+  if (Array.isArray(cls)) {
+    return cls.some((c) => c === 'katex' || c === 'katex-display');
   }
-  const [relPath, sStr, eStr] = snapKey.split('\0');
+  if (typeof cls === 'string') {
+    return /\bkatex(?:-display)?\b/.test(cls);
+  }
+  return false;
+}
+
+/**
+ * 精确末端偏移流式尾叶查找：
+ * - 仅跳过 remark-rehype 在 blockquote/ul/ol 末尾合成的「无 position 且仅含空白」的虚拟文本节点；
+ * - 绝不跳过任何带有 position 的真实元素或文本节点；
+ * - 仅当唯一最终真实叶节点为非排除子树内的 text 节点且 `node.position?.end?.offset === text.length` 时返回该叶子。
+ */
+function findUniqueStreamTailLeaf(tree, textLength) {
+  if (!tree || !Array.isArray(tree.children) || tree.children.length === 0) return null;
+  let cur = tree;
+  let inExcluded = false;
+  while (cur && Array.isArray(cur.children) && cur.children.length > 0) {
+    let idx = cur.children.length - 1;
+    while (idx >= 0) {
+      const candidate = cur.children[idx];
+      const isSyntheticWhitespace = Boolean(
+        candidate
+        && candidate.type === 'text'
+        && !candidate.position
+        && typeof candidate.value === 'string'
+        && /^\s*$/.test(candidate.value),
+      );
+      if (isSyntheticWhitespace) {
+        idx -= 1;
+        continue;
+      }
+      break;
+    }
+    if (idx < 0) return null;
+    cur = cur.children[idx];
+    if (cur && cur.type === 'element' && isExcludedHastElement(cur)) {
+      inExcluded = true;
+    }
+  }
+  if (!cur || cur.type !== 'text' || inExcluded) return null;
+  const endOffset = cur.position?.end?.offset;
+  if (typeof endOffset === 'number' && endOffset === textLength) {
+    return cur;
+  }
+  return null;
+}
+
+/**
+ * r354 M2: 纯函数 HAST 裸文件引用预分配插件（置于 rehypeKatex 之后）：
+ * 1. 整棵排除子树（a/code/pre/img/svg/math/.katex）绝对免疫，杜绝嵌套 <a>；
+ * 2. 以最外层块级容器（p/li/blockquote/td/th/h1..h6，内层嵌套块共享外层上限）为唯一计量单元：
+ *    - Pass 1 汇总非排除子树文本累计字符数 > 16,384 → 整块保持纯文本；
+ *    - Pass 2 单趟局部剩余额度 remaining = 64 按文档顺序预分配不可变节点，渲染期纯读取零变更；
+ * 3. 精确末端偏移流式标记仅打在唯一最终文本叶子的末尾未闭合候选上。
+ */
+export function createRehypeAnnotateBareFileRefs({
+  text = '',
+  workspaceRoot = '',
+  workspaceIndex = null,
+  turnTouchedFiles = null,
+  isRestricted = true,
+  isStreaming = false,
+} = {}) {
+  return function rehypeAnnotateBareFileRefs() {
+    return (tree) => {
+      if (!tree || isRestricted || !workspaceRoot || !text) return;
+
+      const streamTailLeaf = isStreaming ? findUniqueStreamTailLeaf(tree, text.length) : null;
+      const scanCtx = {
+        workspaceRoot,
+        indexEntry: workspaceIndex,
+        turnTouchedFiles,
+        isRestricted,
+      };
+
+      const collectNonExcludedTextLeaves = (node, outLeaves) => {
+        if (!node || !Array.isArray(node.children)) return 0;
+        let totalChars = 0;
+        for (let i = 0; i < node.children.length; i += 1) {
+          const child = node.children[i];
+          if (!child) continue;
+          if (child.type === 'text') {
+            const val = typeof child.value === 'string' ? child.value : '';
+            if (val.length > 0) {
+              totalChars += val.length;
+              outLeaves.push({ parent: node, leaf: child });
+            }
+          } else if (child.type === 'element' && !isExcludedHastElement(child)) {
+            totalChars += collectNonExcludedTextLeaves(child, outLeaves);
+          }
+        }
+        return totalChars;
+      };
+
+      const processOuterBlock = (blockNode) => {
+        const leaves = [];
+        const totalChars = collectNonExcludedTextLeaves(blockNode, leaves);
+        if (totalChars === 0 || totalChars > MAX_BLOCK_SCAN_CHARS) return;
+
+        let remaining = MAX_BLOCK_LINK_MATCHES;
+        const replacementsByParent = new Map();
+
+        for (let k = 0; k < leaves.length; k += 1) {
+          if (remaining <= 0) break;
+          const { parent, leaf } = leaves[k];
+          const res = scanBareFileRefs(leaf.value, scanCtx, { maxMatches: remaining });
+          if (res.matchCount <= 0) continue;
+
+          remaining -= res.matchCount;
+          const isTailLeaf = leaf === streamTailLeaf;
+          const replacementNodes = res.segments.map((seg) => {
+            if (seg.kind === 'text') {
+              return { type: 'text', value: seg.text };
+            }
+            const tailUnclosed = Boolean(isTailLeaf && seg.isTrailingUnclosed);
+            return {
+              type: 'element',
+              tagName: 'span',
+              properties: {
+                'data-cgui-bare-file': '1',
+                'data-raw-text': seg.rawText,
+                'data-rel-path': seg.relPath,
+                'data-start-line': seg.startLine != null ? String(seg.startLine) : '',
+                'data-end-line': seg.endLine != null ? String(seg.endLine) : '',
+                'data-stream-tail-unclosed': tailUnclosed ? '1' : '',
+              },
+              children: [],
+            };
+          });
+
+          let mapForParent = replacementsByParent.get(parent);
+          if (!mapForParent) {
+            mapForParent = new Map();
+            replacementsByParent.set(parent, mapForParent);
+          }
+          mapForParent.set(leaf, replacementNodes);
+        }
+
+        for (const [parent, leafMap] of replacementsByParent.entries()) {
+          const nextChildren = [];
+          for (const ch of parent.children) {
+            const repl = leafMap.get(ch);
+            if (repl) {
+              for (const n of repl) nextChildren.push(n);
+            } else {
+              nextChildren.push(ch);
+            }
+          }
+          parent.children = nextChildren;
+        }
+      };
+
+      const walk = (node, inExcluded) => {
+        if (!node || !Array.isArray(node.children)) return;
+        for (let i = 0; i < node.children.length; i += 1) {
+          const child = node.children[i];
+          if (!child || child.type !== 'element') continue;
+          const excludedHere = inExcluded || isExcludedHastElement(child);
+          if (excludedHere) continue;
+          if (HAST_OUTER_BLOCK_TAGS.has(child.tagName)) {
+            processOuterBlock(child);
+          } else {
+            walk(child, false);
+          }
+        }
+      };
+
+      walk(tree, false);
+    };
+  };
+}
+
+/**
+ * 裸路径预分配节点纯渲染组件（渲染期零共享状态修改，流式末端未闭合候选仅本地 150ms 防抖）。
+ */
+function BareFileRefNode(props) {
+  const insideLink = useContext(InsideLinkContext);
+  const workspace = useChatWorkspace();
+  const rawText = props['data-raw-text'] || '';
+  const relPath = props['data-rel-path'] || '';
+  const sStr = props['data-start-line'] || '';
+  const eStr = props['data-end-line'] || '';
+  const streamTailUnclosed = props['data-stream-tail-unclosed'] === '1';
+
+  const [settledRaw, setSettledRaw] = useState('');
+  useEffect(() => {
+    if (!streamTailUnclosed) return undefined;
+    const timer = setTimeout(() => {
+      setSettledRaw(rawText);
+    }, STREAM_TAIL_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [streamTailUnclosed, rawText]);
+
+  const isSettled = !streamTailUnclosed || settledRaw === rawText;
+  if (insideLink || workspace?.isRestricted !== false || !relPath || !isSettled) {
+    return rawText;
+  }
+
   const startLine = sStr ? Number(sStr) : null;
   const endLine = eStr ? Number(eStr) : null;
   const href = encodeRelPathForLink(relPath, startLine, endLine);
   const hoverTitle = formatFileLinkHoverTitle(relPath, startLine, endLine);
+  const shortLabel = formatShortFileNameWithLine(relPath, startLine, endLine) || rawText;
+
   return (
     <MarkdownLink
       href={href}
       titleOverride={hoverTitle}
-      className="cgui-code-file-link"
-      isCodeFileRef
+      foldedLabel={shortLabel}
+      isBareFileRef
     >
-      {rawText}
+      {shortLabel}
     </MarkdownLink>
   );
 }
@@ -89,23 +279,33 @@ function InlineCodeGate({ children, codeProps }) {
   const turnTouchedFiles = useContext(TurnFileRefsContext);
 
   const workspaceRoot = workspace?.workspaceRoot || '';
-  if (!insideLink && workspaceRoot) {
+  const isRestricted = workspace?.isRestricted !== false;
+  if (!insideLink && !isRestricted && workspaceRoot) {
     const rawStr = typeof children === 'string'
       ? children
       : (Array.isArray(children) && children.every((c) => typeof c === 'string') ? children.join('') : '');
     if (rawStr) {
-      const prechecked = quickPrecheckInlineFileRef(rawStr, workspaceRoot);
-      if (prechecked && shouldMountInlineFileRefSubscriber(prechecked, workspaceRoot, turnTouchedFiles)) {
+      const res = evaluateFileRefCandidate(rawStr, {
+        workspaceRoot,
+        indexEntry: workspace?.workspaceIndex || null,
+        turnTouchedFiles,
+        isRestricted,
+        entryKind: 'code',
+      });
+      if (res.accepted) {
+        const href = encodeRelPathForLink(res.relPath, res.startLine, res.endLine);
+        const hoverTitle = formatFileLinkHoverTitle(res.relPath, res.startLine, res.endLine);
+        const shortLabel = formatShortFileNameWithLine(res.relPath, res.startLine, res.endLine) || rawStr;
         return (
-          <InlineCodeFileRef
-            prechecked={prechecked}
-            workspaceRoot={workspaceRoot}
-            turnTouchedFiles={turnTouchedFiles}
-            rawText={rawStr}
-            codeProps={codeProps}
+          <MarkdownLink
+            href={href}
+            titleOverride={hoverTitle}
+            foldedLabel={shortLabel}
+            className="cgui-code-file-link"
+            isCodeFileRef
           >
-            {children}
-          </InlineCodeFileRef>
+            {shortLabel}
+          </MarkdownLink>
         );
       }
     }
@@ -326,13 +526,19 @@ const markdownComponents = {
   // r339: 统一经 MarkdownLink 执行协议白名单分类、本地文件无底原生微标及网页三态路由。
   a: ({ href, children }) => <MarkdownLink href={href}>{children}</MarkdownLink>,
 
-  // ── Strong / Em ───────────────────────────────────────────────
+  // ── Strong / Em / Span (r354 M2 bare file ref dispatch) ───────
   strong: ({ children }) => (
     <strong className="font-semibold text-ink">{children}</strong>
   ),
   em: ({ children }) => (
     <em className="italic text-ink-soft">{children}</em>
   ),
+  span: ({ node: _node, ...props }) => {
+    if (props['data-cgui-bare-file'] === '1') {
+      return <BareFileRefNode {...props} />;
+    }
+    return <span {...props} />;
+  },
 };
 
 
@@ -355,6 +561,11 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 }) {
   const chatInlineMedia = useContext(ChatInlineMediaContext);
   const chatMediaEnabled = Boolean(chatInlineMedia?.enabled);
+  const workspace = useChatWorkspace();
+  const turnTouchedFiles = useContext(TurnFileRefsContext);
+  const workspaceRoot = workspace?.workspaceRoot || '';
+  const workspaceIndex = workspace?.workspaceIndex || null;
+  const isRestricted = workspace?.isRestricted !== false;
 
   // basePath/dockKeyPrefix 变化时才重建 components,避免每次渲染都生成新组件。
   // dockKeyPrefix 在流式全程稳定(turn.uuid 恒为 'streaming' 哨兵 + 块序号),故不会抖动。
@@ -386,13 +597,29 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
   const normalizedHeadingPrefix = typeof headingIdPrefix === 'string' ? headingIdPrefix.trim() : '';
 
-  // 仅当显式传入非空 headingIdPrefix 时在 rehypeKatex 之前挂入无状态 rehypeTocAnchors 插件：
-  // 每次 HAST 变换内部新建 createSlugger()，天然免疫 React 重渲染/StrictMode 漂移，
-  // 且未传或空串时仍使用 DEFAULT_REHYPE_PLUGINS（0 字节变化）。
-  const rehypePlugins = useMemo(
-    () => (normalizedHeadingPrefix ? [createRehypeTocPlugin(normalizedHeadingPrefix), rehypeKatex] : DEFAULT_REHYPE_PLUGINS),
-    [normalizedHeadingPrefix],
-  );
+  // r354 M2: 在 rehypeKatex 之后挂入纯函数 rehypeAnnotateBareFileRefs，
+  // 随 [text, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming] 确定性记忆化；
+  // 受限态或无工作区时复用 DEFAULT_REHYPE_PLUGINS（零额外开销，SSR 基线 0 字节变动）。
+  const rehypePlugins = useMemo(() => {
+    const canScanBare = !isRestricted && Boolean(workspaceRoot);
+    if (!normalizedHeadingPrefix && !canScanBare) {
+      return DEFAULT_REHYPE_PLUGINS;
+    }
+    const list = [];
+    if (normalizedHeadingPrefix) list.push(createRehypeTocPlugin(normalizedHeadingPrefix));
+    list.push(rehypeKatex);
+    if (canScanBare) {
+      list.push(createRehypeAnnotateBareFileRefs({
+        text,
+        workspaceRoot,
+        workspaceIndex,
+        turnTouchedFiles,
+        isRestricted,
+        isStreaming,
+      }));
+    }
+    return list;
+  }, [normalizedHeadingPrefix, text, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming]);
 
   return (
     <div className="markdown-content text-[length:var(--fs-prose)] font-reading leading-[var(--lh-prose)]">

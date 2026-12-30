@@ -176,10 +176,10 @@ export function SettingsModalShell({ open, onClose, isMobile = false, children }
             data-testid="settings-modal-resize-grip"
             title="拖动调整设置窗口尺寸（双击复位为 1020×680）"
             {...resizeGripProps}
-            className="absolute right-0 bottom-0 z-30 w-4 h-4 cursor-nwse-resize select-none touch-action-none flex items-end justify-end p-1 text-ink-ghost hover:text-[var(--cgui-brand)] transition-colors"
+            className="absolute right-0 bottom-0 z-30 w-5 h-5 cursor-nwse-resize select-none touch-action-none flex items-end justify-end p-0.5 text-ink-ghost hover:text-[var(--cgui-brand)] transition-colors"
           >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-              <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M12 2L2 12M12 7L7 12" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
             </svg>
           </div>
         )}

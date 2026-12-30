@@ -65,16 +65,16 @@ function NpmUpgradeHint({ info }) {
   };
   if (info.npmUpgradeCommand) {
     return (
-      <div className="text-[0.75rem] cg-tone-warn border rounded p-2 space-y-1.5">
+      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-2 space-y-1.5">
         <div>你是用 npm 安装的，升级请执行：</div>
         <div className="flex items-center gap-1.5">
-          <code className="font-mono text-[0.75rem] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded px-1.5 py-0.5 flex-1 min-w-0 truncate select-all">
+          <code className="font-mono text-[length:var(--fs-meta)] leading-[1.2] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded px-1.5 py-0.5 flex-1 min-w-0 truncate select-all">
             {info.npmUpgradeCommand}
           </code>
           <button
             type="button"
             onClick={copyCmd}
-            className="px-2 py-0.5 text-[0.75rem] bg-amber-700 text-white rounded hover:bg-amber-800 shrink-0"
+            className="px-2 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] bg-amber-700 text-white rounded hover:bg-amber-800 shrink-0"
           >
             {copied ? '已复制' : '复制命令'}
           </button>
@@ -88,7 +88,7 @@ function NpmUpgradeHint({ info }) {
     );
   }
   return (
-    <div className="text-[0.75rem] cg-tone-warn border rounded p-2 space-y-1">
+    <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-2 space-y-1">
       <div>
         {info.npmChannelUnknown
           ? '暂时查询不到 npm 通道的最新版本（可能是 registry 不可达）。'
@@ -99,7 +99,7 @@ function NpmUpgradeHint({ info }) {
   );
 }
 
-function renderSummaryIcon(icon, size = 12) {
+function renderSummaryIcon(icon, size = 14) {
   if (icon === 'spin') return <RefreshCw size={size} className="shrink-0 animate-spin" />;
   if (icon === 'alert') return <AlertCircle size={size} className="shrink-0" />;
   if (icon === 'restart') return <RotateCw size={size} className="shrink-0" />;
@@ -157,14 +157,14 @@ function GuiUpdateCard({
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="font-medium text-ink">桌面客户端</span>
             {currentVersion && (
-              <span className="font-mono text-[0.75rem] text-ink-faint">v{currentVersion}</span>
+              <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">v{currentVersion}</span>
             )}
             {!isLocalBuild && guiHasUpdate && guiLatest && (
-              <span className="font-mono text-[0.75rem] text-accent">→ v{guiLatest}</span>
+              <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent">→ v{guiLatest}</span>
             )}
           </div>
           {typeof __BUILD_VERSION__ !== 'undefined' && (
-            <div className={`text-[0.75rem] font-mono mt-0.5 whitespace-nowrap ${currentVersion && currentVersion !== __BUILD_VERSION__ ? 'text-error font-bold' : 'text-ink-faint'}`}>
+            <div className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono mt-0.5 whitespace-nowrap ${currentVersion && currentVersion !== __BUILD_VERSION__ ? 'text-error font-bold' : 'text-ink-faint'}`}>
               界面 v{__BUILD_VERSION__}
               {currentVersion && currentVersion !== __BUILD_VERSION__ && ' · 与服务端不一致'}
             </div>
@@ -174,7 +174,7 @@ function GuiUpdateCard({
           <button
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-release-notes'))}
-            className="px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-ink border border-canvas-deep hover:bg-canvas transition-colors"
+            className="px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted hover:text-ink border border-canvas-deep hover:bg-canvas transition-colors"
           >
             更新说明
           </button>
@@ -183,16 +183,16 @@ function GuiUpdateCard({
             onClick={() => checkGuiUpdate()}
             disabled={state.status === 'checking' || guiAu.status === 'checking' || guiAu.status === 'downloading' || guiDl.status === 'downloading'}
             title="检查桌面客户端更新"
-            className="px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
+            className="px-1.5 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
           >
-            <RefreshCw size={10} className={state.status === 'checking' ? 'animate-spin' : ''} />
+            <RefreshCw size={14} className={state.status === 'checking' ? 'animate-spin' : ''} />
             {state.status === 'checking' ? '检查中…' : '检查更新'}
           </button>
         </div>
       </div>
 
       {isLocalBuild ? (
-        <div className="text-[0.75rem] cg-tone-warn border rounded p-2 space-y-1">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-2 space-y-1">
           {guiLatest && (
             <div className="flex items-center gap-1.5">
               <span>公开版新版:</span>
@@ -204,7 +204,7 @@ function GuiUpdateCard({
             <button
               type="button"
               onClick={() => openExternalUrl(state.htmlUrl)}
-              className="text-accent underline text-[0.75rem] bg-transparent border-0 cursor-pointer p-0"
+              className="text-accent underline text-[length:var(--fs-ui)] leading-[1.2] bg-transparent border-0 cursor-pointer p-0"
             >
               查看 Release
             </button>
@@ -215,24 +215,24 @@ function GuiUpdateCard({
           <NpmUpgradeHint info={state} />
 
           {state.viaMirror && (
-            <div className="text-[0.75rem] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
+            <div className="text-[length:var(--fs-ui)] leading-[1.2] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
               检测到镜像源(jsDelivr):自动下载可能失败,建议
               <button
                 type="button"
                 onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
-                className="text-accent underline bg-transparent border-0 cursor-pointer p-0 mx-0.5 text-[0.75rem]"
+                className="text-accent underline bg-transparent border-0 cursor-pointer p-0 mx-0.5 text-[length:var(--fs-ui)] leading-[1.2]"
               >手动到发布页下载</button>。
             </div>
           )}
 
           {guiAu.status === 'ready' ? (
             <div className="space-y-2">
-              <div className="text-[0.75rem] cg-tone-ok border rounded p-1.5">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-ok border rounded p-1.5">
                 ✓ 更新已下载并安装完成，重启应用即可生效。
               </div>
 
               {activeSessionStats.total > 0 ? (
-                <div className="text-[0.75rem] cg-tone-warn border rounded p-2 space-y-1.5">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-2 space-y-1.5">
                   <div data-testid="restart-active-sessions-warn">
                     当前有 {activeSessionStats.total} 个活跃会话（{activeHintParts.join('，')}），立即重启将中断这些会话。
                   </div>
@@ -241,14 +241,14 @@ function GuiUpdateCard({
                       <button
                         type="button"
                         onClick={() => setConfirmRestart(true)}
-                        className="px-2.5 py-1 text-[0.75rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 transition-colors"
+                        className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] bg-amber-700 text-white rounded-md hover:bg-amber-800 transition-colors"
                       >
                         仍要立即重启
                       </button>
                       <button
                         type="button"
                         onClick={onClose}
-                        className="px-2.5 py-1 text-[0.75rem] border border-canvas-deep rounded-md text-ink-soft hover:bg-canvas transition-colors"
+                        className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep rounded-md text-ink-soft hover:bg-canvas transition-colors"
                       >
                         稍后
                       </button>
@@ -258,21 +258,21 @@ function GuiUpdateCard({
                       <button
                         type="button"
                         onClick={handleRestartNow}
-                        className="px-2.5 py-1 text-[0.75rem] bg-error text-white rounded-md hover:opacity-90 transition-opacity"
+                        className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] bg-error text-white rounded-md hover:opacity-90 transition-opacity"
                       >
                         确认立即重启
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmRestart(false)}
-                        className="px-2.5 py-1 text-[0.75rem] border border-canvas-deep rounded-md text-ink-soft hover:bg-canvas transition-colors"
+                        className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep rounded-md text-ink-soft hover:bg-canvas transition-colors"
                       >
                         取消
                       </button>
                       <button
                         type="button"
                         onClick={onClose}
-                        className="px-2 py-1 text-[0.75rem] text-ink-muted hover:text-ink transition-colors"
+                        className="px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink transition-colors"
                       >
                         稍后
                       </button>
@@ -284,14 +284,14 @@ function GuiUpdateCard({
                   <button
                     type="button"
                     onClick={handleRestartNow}
-                    className="px-2.5 py-1 text-[0.75rem] bg-emerald-700 text-white rounded-md hover:bg-emerald-800 transition-colors"
+                    className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] bg-emerald-700 text-white rounded-md hover:bg-emerald-800 transition-colors"
                   >
                     立即重启应用
                   </button>
                   <button
                     type="button"
                     onClick={onClose}
-                    className="px-2.5 py-1 text-[0.75rem] border border-canvas-deep rounded-md text-ink-soft hover:bg-canvas transition-colors"
+                    className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep rounded-md text-ink-soft hover:bg-canvas transition-colors"
                   >
                     稍后
                   </button>
@@ -302,7 +302,7 @@ function GuiUpdateCard({
                 <div
                   role="alert"
                   data-testid="restart-blocked-reason"
-                  className="text-[0.75rem] text-error bg-error/10 border border-error/25 rounded p-1.5 whitespace-pre-line"
+                  className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error bg-error/10 border border-error/25 rounded p-1.5 whitespace-pre-line"
                 >
                   {restartBlockedReason}
                 </div>
@@ -311,7 +311,7 @@ function GuiUpdateCard({
           ) : (guiHasUpdate || guiAu.status !== 'idle' || guiDl.status !== 'idle') ? (
             <>
               {guiHasUpdate && guiLatest && (
-                <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-soft">
+                <div className="flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
                   <span>新版本可用:</span>
                   <b className="font-mono text-ink">v{guiLatest}</b>
                   {state.publishedAt && (
@@ -325,12 +325,12 @@ function GuiUpdateCard({
                     type="button"
                     onClick={startGuiAutoUpdate}
                     disabled={guiAu.status === 'checking' || guiAu.status === 'downloading'}
-                    className="px-2.5 py-1 text-[0.75rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
+                    className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
                   >
                     {guiAu.status === 'checking' ? (
-                      <><RefreshCw size={11} className="animate-spin" />检查中…</>
+                      <><RefreshCw size={14} className="animate-spin" />检查中…</>
                     ) : guiAu.status === 'downloading' ? (
-                      <><RefreshCw size={11} className="animate-spin" />下载中… {guiAu.percent || 0}%</>
+                      <><RefreshCw size={14} className="animate-spin" />下载中… {guiAu.percent || 0}%</>
                     ) : (
                       <>自动更新并重启</>
                     )}
@@ -341,11 +341,11 @@ function GuiUpdateCard({
                     type="button"
                     onClick={() => startGuiDownload(asset)}
                     disabled={guiDl.status === 'downloading'}
-                    className="px-2.5 py-1 text-[0.75rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
+                    className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
                     title={`将下载 ${asset.name} 到${downloadDirHint}并自动启动安装`}
                   >
                     {guiDl.status === 'downloading' ? (
-                      <><RefreshCw size={11} className="animate-spin" />下载中… {guiDl.percent || 0}%</>
+                      <><RefreshCw size={14} className="animate-spin" />下载中… {guiDl.percent || 0}%</>
                     ) : (
                       <>
                         一键下载并安装
@@ -361,7 +361,7 @@ function GuiUpdateCard({
                   <button
                     type="button"
                     onClick={() => openExternalUrl(state.htmlUrl)}
-                    className="text-accent underline text-[0.75rem] bg-transparent border-0 cursor-pointer p-0"
+                    className="text-accent underline text-[length:var(--fs-ui)] leading-[1.2] bg-transparent border-0 cursor-pointer p-0"
                   >
                     手动查看 Release
                   </button>
@@ -373,7 +373,7 @@ function GuiUpdateCard({
                   <div className="h-1.5 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
                     <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${guiAu.percent || 0}%` }} />
                   </div>
-                  <div className="text-[0.75rem] text-[var(--cg-warn-ink)] font-mono tabular-nums">
+                  <div className="text-[length:var(--fs-meta)] leading-[1.2] text-[var(--cg-warn-ink)] font-mono tabular-nums">
                     {guiAu.total > 0
                       ? `${guiAu.percent || 0}% · ${Math.round((guiAu.received || 0) / 1048576)}/${Math.round((guiAu.total || 0) / 1048576)}MB`
                       : '下载中…'}
@@ -382,14 +382,14 @@ function GuiUpdateCard({
               )}
 
               {guiAu.status === 'fallback' && (
-                <div className="text-[0.75rem] cg-tone-warn border rounded p-1.5 space-y-1">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-1.5 space-y-1">
                   <div>自动更新通道异常，已回落手动下载{guiAu.message ? `：${guiAu.message}` : ''}</div>
                   {asset && (
                     <button
                       type="button"
                       onClick={() => startGuiDownload(asset)}
                       disabled={guiDl.status === 'downloading'}
-                      className="text-[0.75rem] underline disabled:opacity-50"
+                      className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] underline disabled:opacity-50"
                     >
                       重试手动下载
                     </button>
@@ -402,7 +402,7 @@ function GuiUpdateCard({
                   <div className="h-1.5 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
                     <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${guiDl.percent || 0}%` }} />
                   </div>
-                  <div className="text-[0.75rem] text-[var(--cg-warn-ink)] font-mono tabular-nums">
+                  <div className="text-[length:var(--fs-meta)] leading-[1.2] text-[var(--cg-warn-ink)] font-mono tabular-nums">
                     {guiDl.total > 0
                       ? `${guiDl.percent || 0}% · ${Math.round((guiDl.received || 0) / 1048576)}/${Math.round((guiDl.total || 0) / 1048576)}MB`
                       : '下载中…'}
@@ -411,10 +411,10 @@ function GuiUpdateCard({
               )}
 
               {guiDl.status === 'done' && (
-                <div className="text-[0.75rem] cg-tone-ok border rounded p-1.5 space-y-1">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-ok border rounded p-1.5 space-y-1">
                   <div>✓ 已下载并打开安装包</div>
-                  {guiDl.path && <div className="text-[0.75rem] break-all font-mono">{guiDl.path}</div>}
-                  <div className="text-[0.75rem] text-ink-muted">
+                  {guiDl.path && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] break-all font-mono">{guiDl.path}</div>}
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted">
                     {guiDl.platform === 'darwin'
                       ? '把弹出的应用程序拖到「应用程序」文件夹即可。装完关闭旧版，运行新版。'
                       : guiDl.platform === 'win32'
@@ -425,13 +425,13 @@ function GuiUpdateCard({
               )}
 
               {guiDl.status === 'err' && (
-                <div className="text-[0.75rem] text-error space-y-1">
+                <div className="text-[length:var(--fs-ui)] leading-[1.2] text-error space-y-1">
                   <div>下载失败：{guiDl.message}</div>
                   {asset && (
                     <button
                       type="button"
                       onClick={() => startGuiDownload(asset)}
-                      className="text-[0.75rem] text-error/80 hover:text-error underline"
+                      className="text-[length:var(--fs-ui)] leading-[1.2] text-error/80 hover:text-error underline"
                     >
                       重试下载
                     </button>
@@ -440,19 +440,19 @@ function GuiUpdateCard({
               )}
 
               {!canAutoUpdate && !asset && guiHasUpdate && (
-                <div className="text-[0.75rem] text-[var(--cg-warn-ink)]">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-[var(--cg-warn-ink)]">
                   没找到当前平台的安装包，请点上方链接手动下载。
                 </div>
               )}
             </>
           ) : state.status === 'err' ? (
-            <div className="text-[0.75rem] text-error">检查失败:{state.message}</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error">检查失败:{state.message}</div>
           ) : (
-            <div className="text-[0.75rem] text-success">✓ 已是最新版本</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-success">✓ 已是最新版本</div>
           )}
 
           {state.status === 'ok' && state.staleError && (
-            <div className="text-[0.75rem] text-warning">结果可能过期:{state.staleError}</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning">结果可能过期:{state.staleError}</div>
           )}
         </>
       )}
@@ -500,7 +500,7 @@ function CliUpdateCard({
         <div
           role="alert"
           data-testid="cli-channel-reset-error"
-          className="text-[0.75rem] text-error bg-error/10 border border-error/25 rounded p-2 space-y-1.5"
+          className="text-[length:var(--fs-ui)] leading-[1.2] text-error bg-error/10 border border-error/25 rounded p-2 space-y-1.5"
         >
           <div className="leading-snug">{channelResetError}</div>
           <button
@@ -508,7 +508,7 @@ function CliUpdateCard({
             data-testid="cli-channel-reset-retry-btn"
             disabled={retryingChannelReset || updating}
             onClick={onRetryChannelReset}
-            className="px-2 py-0.5 text-[0.75rem] rounded border border-error/40 text-error hover:bg-error/15 disabled:opacity-50"
+            className="px-2 py-0.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] rounded border border-error/40 text-error hover:bg-error/15 disabled:opacity-50"
           >
             {retryingChannelReset ? '恢复中…' : '重试恢复跟随'}
           </button>
@@ -520,23 +520,23 @@ function CliUpdateCard({
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="font-medium text-ink">Claude Code CLI</span>
             {state.method && state.installed !== false && (
-              <span className="text-[0.75rem] text-ink-faint font-body">· {state.method}</span>
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">· {state.method}</span>
             )}
             {state.installed === false ? (
-              <span className="text-[0.75rem] text-ink-faint">未安装</span>
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">未安装</span>
             ) : state.currentVersion ? (
-              <span className="font-mono text-[0.75rem] text-ink-faint">v{state.currentVersion}</span>
+              <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">v{state.currentVersion}</span>
             ) : (state.updating || updateRunning) ? (
-              <span className="text-[0.75rem] text-ink-faint">更新中…</span>
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint">更新中…</span>
             ) : state.loadError ? (
-              <button type="button" onClick={onCheckCc} className="text-[0.75rem] text-error hover:underline font-body">
+              <button type="button" onClick={onCheckCc} className="text-[length:var(--fs-ui)] leading-[1.2] text-error hover:underline font-body">
                 检测超时,点重试
               </button>
             ) : (
-              <span className="text-[0.75rem] text-ink-faint">加载中…</span>
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">加载中…</span>
             )}
             {ccHasUpdate && ccLatest && (
-              <span className="font-mono text-[0.75rem] text-accent">→ v{ccLatest}</span>
+              <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent">→ v{ccLatest}</span>
             )}
           </div>
         </div>
@@ -547,16 +547,16 @@ function CliUpdateCard({
               type="button"
               onClick={() => doInstall('npm')}
               disabled={updating}
-              className="px-2 py-1 text-[0.75rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 inline-flex items-center gap-1"
+              className="px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 inline-flex items-center gap-1"
             >
-              {updating && <RefreshCw size={10} className="animate-spin" />}
+              {updating && <RefreshCw size={14} className="animate-spin" />}
               npm 安装
             </button>
             <button
               type="button"
               onClick={() => doInstall('native')}
               disabled={updating}
-              className="px-2 py-1 text-[0.75rem] border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded-md hover:bg-[var(--cg-warn-bg)] disabled:opacity-50"
+              className="px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded-md hover:bg-[var(--cg-warn-bg)] disabled:opacity-50"
             >
               官方安装器
             </button>
@@ -567,30 +567,30 @@ function CliUpdateCard({
             onClick={onCheckCc}
             disabled={state.status === 'checking' || updating}
             title="检查 Claude Code CLI 更新"
-            className="px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 inline-flex items-center gap-1 shrink-0 transition-colors"
+            className="px-1.5 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 inline-flex items-center gap-1 shrink-0 transition-colors"
           >
-            <RefreshCw size={10} className={state.status === 'checking' ? 'animate-spin' : ''} />
+            <RefreshCw size={14} className={state.status === 'checking' ? 'animate-spin' : ''} />
             {state.status === 'checking' ? '检查中…' : '检查更新'}
           </button>
         )}
       </div>
 
       {state.installed !== false && state.path && (
-        <div className="text-[0.75rem] text-ink-faint font-body break-all">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body break-all">
           检测对象:{METHOD_LABEL[state.method] || state.method || '未知方式'} · <code className="font-mono">{state.path}</code>
         </div>
       )}
 
       {state.installed === false && (
         <>
-          <div className="text-[0.75rem] text-ink-faint leading-snug">
+          <div className="text-[length:var(--fs-ui)] text-ink-faint leading-snug">
             <b>npm</b>:走 npm 源、终端有下载进度,需 Node ≥ 20。
             <b>官方安装器</b>:自包含二进制、不依赖 Node。两者都需联网,墙内请先开代理。
           </div>
           <div className="border-t border-canvas-deep/35 pt-2 space-y-1.5">
-            <div className="text-[0.75rem] text-ink-muted font-body">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
               已经装了却检测不到?手动指定 claude 路径
-              <span className="block text-[0.75rem] text-ink-faint mt-0.5">
+              <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint mt-0.5">
                 终端运行 <code className="font-mono">which claude</code>(mac/linux)或 <code className="font-mono">where claude</code>(Windows)拿到完整路径填入
               </span>
             </div>
@@ -605,13 +605,13 @@ function CliUpdateCard({
                   }
                 }}
                 placeholder="claude 可执行文件的完整路径"
-                className="flex-1 min-w-0 text-[0.75rem] font-mono bg-canvas border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none"
+                className="flex-1 min-w-0 text-[length:var(--fs-ui)] leading-[1.2] font-mono bg-canvas border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none"
               />
               <button
                 type="button"
                 disabled={updating || !manualPath.trim()}
                 onClick={() => switchActive(manualPath.trim())}
-                className="shrink-0 px-2 py-1 text-[0.75rem] rounded-md bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50"
+                className="shrink-0 px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] rounded-md bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50"
               >
                 使用此路径
               </button>
@@ -622,12 +622,12 @@ function CliUpdateCard({
 
       {state.status === 'ok' && (
         (state.updating || updateRunning) ? (
-          <div className="text-[0.75rem] cg-tone-warn border rounded p-2 flex items-center gap-1.5">
-            <RefreshCw size={11} className="animate-spin shrink-0" />
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-2 flex items-center gap-1.5">
+            <RefreshCw size={14} className="animate-spin shrink-0" />
             <span>Claude Code 正在后台更新中…</span>
           </div>
         ) : ccHasUpdate ? (
-          <div className="text-[0.75rem] cg-tone-warn border rounded p-2 space-y-1.5">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-2 space-y-1.5">
             {ccLatest && (
               <div className="flex items-center gap-1.5">
                 <span>Claude Code 新版:</span>
@@ -639,15 +639,15 @@ function CliUpdateCard({
                 type="button"
                 onClick={onStartCcUpdate}
                 disabled={updating || updateRunning}
-                className="px-2.5 py-1 text-[0.75rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
+                className="px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
               >
-                {updating ? <><RefreshCw size={11} className="animate-spin" />更新中…</> : <>一键更新</>}
+                {updating ? <><RefreshCw size={14} className="animate-spin" />更新中…</> : <>一键更新</>}
               </button>
               <button
                 type="button"
                 onClick={doUpdateTerminal}
                 disabled={updating || updateRunning}
-                className="text-[0.75rem] text-[var(--cg-warn-ink)] opacity-85 hover:opacity-100 underline disabled:opacity-50"
+                className="text-[length:var(--fs-ui)] leading-[1.2] text-[var(--cg-warn-ink)] opacity-85 hover:opacity-100 underline disabled:opacity-50"
                 title="若应用内更新卡住(如 npm 需 sudo),改用外部终端"
               >
                 改用终端
@@ -655,22 +655,22 @@ function CliUpdateCard({
             </div>
           </div>
         ) : (
-          <div className="text-[0.75rem] text-success">✓ 已是最新版本</div>
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-success">✓ 已是最新版本</div>
         )
       )}
 
       {state.status === 'err' && (
-        <div className="text-[0.75rem] text-error">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error">
           检查更新失败:{state.error || '未知原因'}
         </div>
       )}
 
       {state.status === 'ok' && state.staleError && (
-        <div className="text-[0.75rem] text-warning">结果可能过期:{state.staleError}</div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning">结果可能过期:{state.staleError}</div>
       )}
 
       {overrideDead && (
-        <div className="text-[0.75rem] bg-warning/10 border border-warning/30 text-warning rounded p-2 space-y-1.5">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-warning/10 border border-warning/30 text-warning rounded p-2 space-y-1.5">
           <div className="leading-snug">
             手动指定的 claude 路径已失效:<code className="font-mono break-all">{overrideDead.override}</code>
             {(() => {
@@ -685,14 +685,14 @@ function CliUpdateCard({
               type="button"
               onClick={pauseOverride}
               disabled={updating}
-              className="px-2 py-0.5 text-[0.75rem] rounded-md border border-warning/40 text-warning hover:bg-warning/15 disabled:opacity-50"
+              className="px-2 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-md border border-warning/40 text-warning hover:bg-warning/15 disabled:opacity-50"
             >
               暂停指定(可恢复)
             </button>
             <button
               type="button"
               onClick={() => installListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
-              className="px-2 py-0.5 text-[0.75rem] rounded-md border border-warning/40 text-warning hover:bg-warning/15"
+              className="px-2 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-md border border-warning/40 text-warning hover:bg-warning/15"
             >
               重新选择
             </button>
@@ -700,18 +700,18 @@ function CliUpdateCard({
               type="button"
               onClick={() => switchActive('')}
               disabled={updating}
-              className="px-1.5 py-0.5 text-[0.75rem] text-warning/80 hover:text-warning underline disabled:opacity-50"
+              className="px-1.5 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] text-warning/80 hover:text-warning underline disabled:opacity-50"
               title="彻底删除手动指定,永久回到自动解析(不再自动回钉)"
             >
               彻底清除
             </button>
           </div>
-          <div className="text-[0.75rem] text-warning/80">暂停后该路径重装恢复时会自动回钉;彻底清除则永久转自动解析。</div>
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning/80">暂停后该路径重装恢复时会自动回钉;彻底清除则永久转自动解析。</div>
         </div>
       )}
 
       {overridePaused && !overrideDead && (
-        <div className="text-[0.75rem] bg-canvas border border-canvas-deep text-ink-muted rounded p-2 space-y-1.5">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-canvas border border-canvas-deep text-ink-muted rounded p-2 space-y-1.5">
           <div className="leading-snug">
             已暂停手动指定:<code className="font-mono break-all">{overridePaused.path}</code>(等待重装恢复;重装成功后自动回钉)
           </div>
@@ -720,7 +720,7 @@ function CliUpdateCard({
               type="button"
               onClick={() => switchActive(overridePaused.path)}
               disabled={updating}
-              className="px-2 py-0.5 text-[0.75rem] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
+              className="px-2 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
               title="立即探测该路径并恢复钉选(路径仍无效会提示失败)"
             >
               立即恢复
@@ -733,7 +733,7 @@ function CliUpdateCard({
                     type="button"
                     onClick={() => switchActive(act.path)}
                     disabled={updating}
-                    className="px-2 py-0.5 text-[0.75rem] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
+                    className="px-2 py-0.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
                     title={act.path}
                   >
                     改钉当前活跃安装
@@ -745,7 +745,7 @@ function CliUpdateCard({
               type="button"
               onClick={() => switchActive('')}
               disabled={updating}
-              className="px-1.5 py-0.5 text-[0.75rem] text-ink-faint hover:text-ink-muted underline disabled:opacity-50"
+              className="px-1.5 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint hover:text-ink-muted underline disabled:opacity-50"
             >
               彻底清除
             </button>
@@ -754,14 +754,14 @@ function CliUpdateCard({
       )}
 
       {restoredNote != null && (
-        <div className="text-[0.75rem] cg-tone-ok border rounded p-2 break-words">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-ok border rounded p-2 break-words">
           ✓ 已自动恢复你的手动指定:<code className="font-mono break-all">{restoredNote}</code>
         </div>
       )}
 
       {/* 使用哪个 Claude：仅保留「原生版 / npm 版」双按钮，更新策略严格跟随所选安装方式 */}
       <div ref={installListRef} className="border-t border-canvas-deep/35 pt-2 space-y-1.5">
-        <div className="text-[0.75rem] text-ink-muted font-body">
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
           使用哪个 Claude
           {Array.isArray(installs) && installs.length > 0 && (
             <span className="text-ink-faint">（检测到 {installs.length} 处安装）</span>
@@ -785,8 +785,8 @@ function CliUpdateCard({
                     : 'bg-canvas border-canvas-deep hover:border-accent/40'
                 }`}
               >
-                <span className="block text-[0.75rem] font-body text-ink">{label}</span>
-                <span className={`block text-[0.75rem] font-body mt-0.5 ${isActive ? 'text-accent' : it ? 'text-ink-muted' : 'text-ink-faint'}`}>
+                <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink">{label}</span>
+                <span className={`block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body mt-0.5 ${isActive ? 'text-accent' : it ? 'text-ink-muted' : 'text-ink-faint'}`}>
                   {isActive ? `当前使用${it.version ? ` · v${it.version}` : ''}`
                     : it ? `已安装${it.version ? ` v${it.version}` : ''} · 点击切换`
                     : '未安装 · 点击安装'}
@@ -804,13 +804,13 @@ function CliUpdateCard({
               className="rounded-md border border-canvas-deep bg-canvas p-2 flex items-center justify-between gap-2 flex-wrap"
             >
               <div className="min-w-0 flex-1">
-                <div className="text-[0.75rem] font-body text-ink flex items-center gap-1.5 flex-wrap">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink flex items-center gap-1.5 flex-wrap">
                   <span>应用托管版</span>
-                  <span className="text-[0.75rem] px-1 rounded border border-accent/40 text-accent">托管</span>
-                  {managedItem.version && <span className="font-mono text-[0.75rem] text-ink-muted">v{managedItem.version}</span>}
-                  {managedItem.active && <span className="text-[0.75rem] px-1 rounded cg-tone-ok border">当前使用</span>}
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-1 rounded border border-accent/40 text-accent">托管</span>
+                  {managedItem.version && <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted">v{managedItem.version}</span>}
+                  {managedItem.active && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-1 rounded cg-tone-ok border">当前使用</span>}
                 </div>
-                <div className="text-[0.75rem] font-mono text-ink-faint truncate mt-0.5" title={managedItem.path}>
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-faint truncate mt-0.5" title={managedItem.path}>
                   {managedItem.path}
                 </div>
               </div>
@@ -821,7 +821,7 @@ function CliUpdateCard({
                     data-testid="settings-activate-managed-btn"
                     disabled={updating}
                     onClick={onActivateManaged}
-                    className="px-2 py-0.5 rounded-md border border-accent/40 text-[0.75rem] text-accent hover:bg-accent/10 disabled:opacity-50"
+                    className="px-2 py-0.5 rounded-md border border-accent/40 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent hover:bg-accent/10 disabled:opacity-50"
                   >
                     启用托管版
                   </button>
@@ -831,7 +831,7 @@ function CliUpdateCard({
                   data-testid="settings-uninstall-managed-btn"
                   disabled={updating}
                   onClick={() => uninstallManagedCli()}
-                  className="px-2 py-0.5 rounded-md border border-canvas-deep text-[0.75rem] text-error hover:border-error/40 disabled:opacity-50"
+                  className="px-2 py-0.5 rounded-md border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error hover:border-error/40 disabled:opacity-50"
                 >
                   卸载托管版
                 </button>
@@ -869,26 +869,26 @@ function CliUpdateCard({
                     {it.active && <span className="w-2 h-2 rounded-full bg-accent" />}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="text-[0.75rem] font-body text-ink">
+                    <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink">
                       {label}{it.version ? ` · v${it.version}` : ''}{it.active ? ' · 当前' : ''}
-                      {isManaged && <span className="ml-1 text-[0.75rem] text-accent border border-accent/40 rounded px-1">应用托管</span>}
-                      {it.shim && !it.broken && <span className="ml-1 text-[0.75rem] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}
-                      {it.broken && <span className="ml-1 text-[0.75rem] text-warning border border-warning/40 rounded px-1">不可用</span>}
+                      {isManaged && <span className="ml-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent border border-accent/40 rounded px-1">应用托管</span>}
+                      {it.shim && !it.broken && <span className="ml-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}
+                      {it.broken && <span className="ml-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning border border-warning/40 rounded px-1">不可用</span>}
                     </span>
-                    <span className="block text-[0.75rem] font-mono text-ink-faint truncate">{it.path}</span>
+                    <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-faint truncate">{it.path}</span>
                     {it.broken && (
-                      <span className="block text-[0.75rem] text-warning font-body">
+                      <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning font-body">
                         {it.reason || '壳包未完成安装'};不可选择,可用上方按钮重装修复
                       </span>
                     )}
                   </span>
-                  {!it.active && !it.broken && <span className="shrink-0 text-[0.75rem] text-accent font-body">切换</span>}
+                  {!it.active && !it.broken && <span className="shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body">切换</span>}
                 </button>
               );
             })}
           </div>
         )}
-        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
+        <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">
           切换后立即对聊天/子代理/MCP 生效（不重装、不下载），更新来源自动跟随当前安装方式。
         </div>
       </div>
@@ -899,24 +899,24 @@ function CliUpdateCard({
             <div className="flex justify-end">
               <button onClick={doUpdateCancel}
                 type="button"
-                className="text-[0.75rem] text-error hover:underline"
+                className="text-[length:var(--fs-ui)] leading-[1.2] text-error hover:underline"
                 title="终止本次更新(可能留下半成品安装,重跑一次更新即可补齐)">取消更新</button>
             </div>
           )}
-          <pre className="text-[0.75rem] leading-snug font-mono text-ink-soft bg-canvas border border-canvas-deep rounded p-2 max-h-36 overflow-auto whitespace-pre-wrap break-all">
+          <pre className="text-[length:var(--fs-ui)] leading-snug font-mono text-ink-soft bg-canvas border border-canvas-deep rounded p-2 max-h-36 overflow-auto whitespace-pre-wrap break-all">
             {logLines.length ? logLines.join('\n') : '启动中…'}{updateRunning && <span className="animate-pulse"> ▌</span>}
           </pre>
         </div>
       )}
 
       {channelNote && (
-        <div className="text-[0.75rem] text-warning">{channelNote}</div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning">{channelNote}</div>
       )}
 
       {result && (
         result.ok
           ? (
-            <div className="text-[0.75rem] cg-tone-ok border rounded p-1.5 break-words">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-ok border rounded p-1.5 break-words">
               {result.installedMethod
                 ? <>✓ 检测到 {result.installedMethod === 'npm' ? 'npm 版' : '原生版'}安装完成,已自动切换使用。</>
                 : result.done
@@ -925,7 +925,7 @@ function CliUpdateCard({
             </div>
           )
           : (
-            <div className="text-[0.75rem] text-error space-y-1">
+            <div className="text-[length:var(--fs-ui)] leading-[1.2] text-error space-y-1">
               <div>更新失败:{result.error}</div>
               <div className="flex items-center gap-3">
                 {ccHasUpdate && (
@@ -933,7 +933,7 @@ function CliUpdateCard({
                     type="button"
                     onClick={onStartCcUpdate}
                     disabled={updating || updateRunning}
-                    className="text-[0.75rem] text-error/80 hover:text-error underline disabled:opacity-50"
+                    className="text-[length:var(--fs-ui)] leading-[1.2] text-error/80 hover:text-error underline disabled:opacity-50"
                   >
                     重试
                   </button>
@@ -942,7 +942,7 @@ function CliUpdateCard({
                   type="button"
                   onClick={doUpdateTerminal}
                   disabled={updating || updateRunning}
-                  className="text-[0.75rem] text-error/80 hover:text-error underline disabled:opacity-50"
+                  className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error/80 hover:text-error underline disabled:opacity-50"
                 >
                   改用终端更新
                 </button>
@@ -1329,7 +1329,7 @@ function UpdatePopoverPanel({
       className="cgui-glass-pop w-full max-h-full rounded-panel flex flex-col overflow-hidden outline-none"
     >
       <div className="shrink-0 px-3 py-2 border-b border-canvas-deep flex items-center justify-between bg-canvas-warm/60">
-        <div className="text-[0.8125rem] font-medium text-ink font-body">软件更新</div>
+        <div className="text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body">软件更新</div>
         <button
           type="button"
           aria-label="收起"
@@ -1337,11 +1337,11 @@ function UpdatePopoverPanel({
           onClick={onClose}
           className="w-7 h-7 rounded-control inline-flex items-center justify-center cg-hover text-ink-muted hover:text-ink transition-colors"
         >
-          <X size={13} />
+          <X size={14} />
         </button>
       </div>
 
-      <div className={`flex-1 min-h-0 p-3 space-y-2.5 ${maxScrollHeightClass} overflow-y-auto text-[0.8125rem] font-body`}>
+      <div className={`flex-1 min-h-0 p-3 space-y-2.5 ${maxScrollHeightClass} overflow-y-auto text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body`}>
         <GuiUpdateCard
           state={guiState}
           currentVersion={currentVersion}
@@ -1405,7 +1405,7 @@ function UpdatePopoverPanel({
               window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { tab: 'about' } }));
             } catch {}
           }}
-          className="text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors"
+          className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body transition-colors"
         >
           查看关于与诊断 →
         </button>
@@ -1413,7 +1413,7 @@ function UpdatePopoverPanel({
           <button
             type="button"
             onClick={() => { dismissCornerFinished(); onClose(); }}
-            className="text-[0.75rem] text-ink-muted hover:text-ink underline"
+            className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink underline"
           >
             关闭提示
           </button>
@@ -1693,7 +1693,7 @@ export function SidebarUpdateControl({
           aria-label={summary.label}
           aria-expanded={open}
           aria-haspopup="dialog"
-          className={`cgui-stable-btn h-[28px] max-w-[84px] px-2 rounded-control border transition-colors text-[0.75rem] font-body shrink-0 tabular-nums ${toneClass}`}
+          className={`cgui-stable-btn h-[28px] max-w-[84px] px-2 rounded-control border transition-colors text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body shrink-0 tabular-nums ${toneClass}`}
         >
           {TOPBAR_ACTIVE_RESERVE_LABELS.map((slot) => (
             <span key={slot} className="cgui-stable-slot" aria-hidden="true">
@@ -1725,7 +1725,7 @@ export function SidebarUpdateControl({
           className={`w-[28px] h-[28px] rounded-control border transition-colors inline-flex items-center justify-center shrink-0 tabular-nums select-text ${toneClass}`}
         >
           {summary.compactLabel ? (
-            <span className="text-[0.75rem] font-mono leading-none">{summary.compactLabel}</span>
+            <span className="text-[length:var(--fs-ui)] font-mono leading-[1.2]">{summary.compactLabel}</span>
           ) : (
             renderSummaryIcon(summary.icon, 13)
           )}
@@ -1745,7 +1745,7 @@ export function SidebarUpdateControl({
         aria-label={summary.label}
         aria-expanded={open}
         aria-haspopup="dialog"
-        className={`cgui-stable-btn h-7 px-2 rounded-control border transition-colors text-[0.75rem] font-mono shrink-0 select-text ${toneClass}`}
+        className={`cgui-stable-btn h-7 px-2 rounded-control border transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-mono shrink-0 select-text ${toneClass}`}
       >
         {reserveSlots.map((slot, idx) => (
           <span key={slot} className={`cgui-stable-slot ${idx === 0 ? 'font-mono' : 'font-body'}`} aria-hidden="true">
