@@ -1134,7 +1134,7 @@ export function UnifiedSidebar() {
         st.setPaneSession(idx, fork);
         st.fetchMessages(fork.sessionId, fork.projectHash, { tab: idx });
       } else {
-        st.setPaneCount(2);
+        st.setPaneCount(2, { equalWeights: true });
         st.setPaneSession(1, fork);
         st.setActiveTabIndex(1);
         st.fetchMessages(fork.sessionId, fork.projectHash, { tab: 1 });
@@ -1447,7 +1447,7 @@ export function UnifiedSidebar() {
     } else if (paneCount < 6) {
       targetIdx = paneCount;
       expandedPane = true;
-      st.setPaneCount(paneCount + 1);
+      st.setPaneCount(paneCount + 1, { equalWeights: true });
     } else {
       targetIdx = Math.max(0, Math.min(paneCount - 1, st.activeTabIndex ?? (paneCount - 1)));
     }

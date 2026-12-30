@@ -106,6 +106,7 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
       title: label,
       label,
     });
+    showChatLinkNotice('已引用到输入框', 'info');
     return;
   }
   if (!src) return;
@@ -131,6 +132,7 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
     window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
       detail: { targetKey, uploadFiles: [file] },
     }));
+    showChatLinkNotice('已引用到输入框', 'info');
   }
 }
 

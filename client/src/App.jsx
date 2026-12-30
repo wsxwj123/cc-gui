@@ -330,7 +330,7 @@ import {
   ArchiveBoxDown, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Cpu, Circle, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, MoreVertical, Star, Puzzle, Package, LogOut,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe, AlertTriangle, RotateCcw, SlidersHorizontal,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe, AlertTriangle, RotateCcw, SlidersHorizontal, User,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -882,6 +882,7 @@ function ShowChatAvatarToggle() {
   const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
   return (
     <div className="w-full flex items-center gap-2 py-1">
+      <User size={14} className="text-ink-muted shrink-0" />
       <div className="flex-1 min-w-0">
         <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body font-medium">显示对话头像</div>
         <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
@@ -2428,20 +2429,36 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
 // scrolls horizontally when the total minimum width exceeds the viewport.
 // Dragging a splitter redistributes only its two adjacent panes; double-click
 // resets all panes to equal weights.
-// 关窗格前的守卫:被关窗格的会话正在运行(runningCwds)或有待处理授权(pendingPermissions)时先确认。
-// 授权卡只在该窗格的 SessionDetail 里渲染,关掉窗格 = 卡片随之 unmount,后端进程不被杀、会一直
-// 挂着等授权 → 会话卡住(用户实报 Bug4)。这里让用户知情:关闭后可在左侧列表重开该会话继续处理。
+// 关窗格前的守卫:按该窗格自身 sessionId 精确判忙（isSessionLiveRunning 或 pendingPermissions）。
+// 专开子代理分屏、或同一 sessionId 已在另一可见非子代理窗格打开时直接同步关闭不阻拦。
 // keydown(Delete)与 UI 关闭按钮两处共用,避免逻辑漂移。
 async function closePaneGuarded(i) {
   const st = useStore.getState();
   // 单窗格也允许"关闭此窗格" = 把本格清空回到新建会话态(closePane 的单窗格分支),
   // 所以这里不再早退;只是关掉后不会剩下别的窗格而已。
   const solo = (st.paneCount || 1) <= 1;
-  const sess = st.paneSessions?.[i];
-  const busy = sess && ((sess.projectPath && st.runningCwds?.has(sess.projectPath))
-    || st.pendingPermissions.some((p) => p.sessionId === sess.sessionId));
-  if (!busy) { st.closePane(i); return; }   // 不忙:同步直接关,无 await 无竞态
   const paneId = st.paneIds?.[i];           // 稳定身份,await 期间 index 可能左移
+  if (!solo && paneId && st.subagentSplitPaneIds?.[paneId]) {
+    st.closePane(i);
+    return;
+  }
+  const sess = st.paneSessions?.[i];
+  const sid = sess?.sessionId || null;
+  const sidLow = sid ? String(sid).toLowerCase() : '';
+  const visibleCount = Math.max(1, Math.min(6, st.paneCount || 1));
+  const hasOtherVisibleHost = Boolean(sidLow) && (st.paneSessions || []).slice(0, visibleCount).some((other, idx) => {
+    if (idx === i || !other?.sessionId) return false;
+    if (String(other.sessionId).toLowerCase() !== sidLow) return false;
+    if (st.viewingAgentByTab?.[idx]) return false;
+    const otherPid = st.paneIds?.[idx];
+    if (otherPid && st.subagentSplitPaneIds?.[otherPid]) return false;
+    return true;
+  });
+  const busy = Boolean(sid) && !hasOtherVisibleHost && (
+    Boolean(st.isSessionLiveRunning?.(sid))
+    || (st.pendingPermissions || []).some((p) => p?.sessionId && String(p.sessionId).toLowerCase() === sidLow)
+  );
+  if (!busy) { st.closePane(i); return; }   // 不忙:同步直接关,无 await 无竞态
   if (!(await confirmDialog(
     '该窗格的会话正在运行或等待授权。关闭窗格后，它的授权请求将无处显示、会话可能卡在等待（进程不会被杀）。关闭后可在左侧会话列表重新打开它继续。确定关闭？',
     { danger: true }))) return;
@@ -2453,6 +2470,7 @@ async function closePaneGuarded(i) {
 
 function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = null, foldedTabs = false, allHidden = false }) {
   const paneCount = useStore((s) => s.paneCount);
+  const paneWeightsEpoch = useStore((s) => s.paneWeightsEpoch);
   const paneSessions = useStore((s) => s.paneSessions);
   const paneIds = useStore((s) => s.paneIds);
   const paneGenerations = useStore((s) => s.paneGenerations);
@@ -2522,7 +2540,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     const next = readWeightsFor(paneCount);
     weightsRef.current = next;
     setWeights(next);
-  }, [paneCount, readWeightsFor]);
+  }, [paneCount, paneWeightsEpoch, readWeightsFor]);
 
   useEffect(() => {
     const onResetAll = () => {
@@ -3422,7 +3440,7 @@ export const SessionItem = React.memo(function SessionItem({
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
-            className={`relative md:absolute md:top-1/2 md:-translate-y-1/2 md:right-1 flex items-center gap-0.5 shrink-0 transition-opacity ${
+            className={`relative md:absolute md:inset-y-0 md:right-0 md:pl-1.5 md:pr-1 flex items-center gap-0.5 shrink-0 ${
               menuOpen
                 ? 'opacity-100 pointer-events-auto'
                 : 'opacity-100 pointer-events-auto md:opacity-0 md:pointer-events-none md:group-hover:opacity-100 md:group-hover:pointer-events-auto md:group-focus-within:opacity-100 md:group-focus-within:pointer-events-auto'
@@ -3864,7 +3882,8 @@ function HomeState({ tabIndex = 0 }) {
       const fillText = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
       const fillChips = Array.isArray(detail.chips) ? detail.chips : null;
-      if (!fillText && !fillAttach && !fillChips) return;
+      const fillUploadFiles = Array.isArray(detail.uploadFiles) && detail.uploadFiles.length > 0 ? detail.uploadFiles : null;
+      if (!fillText && !fillAttach && !fillChips && !fillUploadFiles) return;
       const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
       if (hasExpectedSession && detail.expectedSessionId !== null) {
         detail.onHandled?.({ ok: false, reason: 'session-mismatch' });
@@ -3888,6 +3907,11 @@ function HomeState({ tabIndex = 0 }) {
           for (const ch of fillChips) useStore.getState().addDraftContextChip(HOME_DRAFT_KEY, ch);
         } else {
           useStore.getState().setDraftContextChips(HOME_DRAFT_KEY, fillChips);
+        }
+      }
+      if (fillUploadFiles) {
+        for (const f of fillUploadFiles) {
+          if (f) void uploadHomeAttachment(f);
         }
       }
       requestAnimationFrame(() => homeInputRef.current?.focus());
@@ -4371,8 +4395,8 @@ function HomeState({ tabIndex = 0 }) {
       const attachH = attachWrapRef.current?.offsetHeight || 0;
       const drawerH = usageDrawerRef.current?.offsetHeight || 0;
       const baseH = Math.max(120, stage.offsetHeight - attachH - drawerH);
-      const free = Math.max(0, shellH - baseH - 16);
-      const nextPad = Math.max(18, Math.min(Math.round(free * 0.42), Math.max(18, shellH - baseH - 20)));
+      const rawPad = Math.round(Math.max(0, shellH - baseH) * 0.5);
+      const nextPad = shellH - baseH >= 32 ? rawPad : Math.max(16, rawPad);
       setLockedTopPad((prev) => (Math.abs(prev - nextPad) <= 1 ? prev : nextPad));
       if (shell.scrollTop === 0 && floorSpacerRef.current > 0) {
         setFloorSpacerPx(0);
@@ -4449,7 +4473,7 @@ function HomeState({ tabIndex = 0 }) {
       data-cgui="home"
       data-testid="home-focus-shell"
       onScroll={handleHomeShellScroll}
-      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center pb-10"
+      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center"
     >
       <div
         ref={homeStageRef}
@@ -4458,7 +4482,7 @@ function HomeState({ tabIndex = 0 }) {
           marginLeft: 'auto',
           marginRight: 'auto',
           marginBottom: 0,
-          paddingBottom: '12px',
+          paddingBottom: '8px',
         }}
         className="cgui-home-stage w-full relative flex flex-col items-center shrink-0"
       >
@@ -14877,7 +14901,15 @@ ${statsScopeLabel}`;
             parentTitle={sessionTitle || '母会话'}
             useTopbarPortal={paneCount === 1 && !mobileChrome}
             onAutoContinue={handleAutoContinue}
-            onBack={() => useStore.getState().setViewingAgent(tabIndex, null)}
+            onBack={() => {
+              const st = useStore.getState();
+              const curPaneId = st.paneIds?.[tabIndex];
+              if ((st.paneCount || 1) > 1 && curPaneId && st.subagentSplitPaneIds?.[curPaneId]) {
+                st.closePane(tabIndex);
+              } else {
+                st.setViewingAgent(tabIndex, null);
+              }
+            }}
           />
         </div>
       )}

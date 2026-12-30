@@ -79,23 +79,28 @@ const STORAGE_SHIM = `<script>
 })();
 </script>`;
 
-// 在 HTML 头部注入 storage 垫片 + F2 运行时报错采集脚本。srcDoc 为空(流式中)时不注入。
-// 两者都是无副作用前缀(不改 artifact 渲染),与旧行为一致。
+// r355: 单行页内 # 锚点平滑滚动拦截垫片（零换行，不偏移 SHIM_LINE_OFFSET；无 allow-same-origin 沙箱下
+// 原生点击 <a href="#..."> 会导航 opaque about:srcdoc 导致整帧白屏）。冒泡监听不干扰批注捕获层，
+// 目标查找仅用纯 DOM API getElementById / getElementsByName，严禁拼 querySelector。
+const ANCHOR_NAV_SHIM = `<script>(function(){function smoothTop(){var y0=window.scrollY||document.documentElement.scrollTop||0;if(y0<=0)return;var red=false;try{red=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);}catch(x){}if(red||typeof requestAnimationFrame!=='function'){window.scrollTo(0,0);return;}var t0=Date.now(),dur=200;function step(){var p=Math.min(1,(Date.now()-t0)/dur),ease=1-Math.pow(1-p,3);window.scrollTo(0,Math.round(y0*(1-ease)));if(p<1)requestAnimationFrame(step);}requestAnimationFrame(step);}document.addEventListener('click',function(e){try{if(!e||e.defaultPrevented)return;var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;var a=el&&el.closest?el.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href');if(!href||href.charAt(0)!=='#')return;e.preventDefault();var raw=href.slice(1);if(!raw){smoothTop();return;}var id=raw;try{id=decodeURIComponent(raw);}catch(x){}var t=document.getElementById(id)||(document.getElementsByName?document.getElementsByName(id)[0]:null);if(t&&typeof t.scrollIntoView==='function'){t.scrollIntoView({behavior:'smooth',block:'start'});}else if(id.toLowerCase()==='top'){smoothTop();}}catch(x){}},false);})();</script>`;
+
+// 在 HTML 头部注入 storage 垫片 + F2 运行时报错采集脚本 + 页内锚点垫片。srcDoc 为空(流式中)时不注入。
+// 三者都是无副作用前缀(不改 artifact 渲染),与旧行为一致。
 function withShim(code) {
   if (!code || !code.trim()) return code;
-  return STORAGE_SHIM + ERROR_COLLECTOR + code;
+  return STORAGE_SHIM + ERROR_COLLECTOR + ANCHOR_NAV_SHIM + code;
 }
 
 // 抽屉严格模式：单行 <meta CSP> 前置（不增加换行，SHIM_LINE_OFFSET 行号还原零偏差）
 function withStrictDrawerShim(code) {
   if (!code || !code.trim()) return code;
-  return `<meta http-equiv="Content-Security-Policy" content="${DRAWER_STRICT_CSP}">` + STORAGE_SHIM + ERROR_COLLECTOR + code;
+  return `<meta http-equiv="Content-Security-Policy" content="${DRAWER_STRICT_CSP}">` + STORAGE_SHIM + ERROR_COLLECTOR + ANCHOR_NAV_SHIM + code;
 }
 
-// iframe onerror 的 lineno 相对 srcDoc 全文,而 srcDoc = 前缀(STORAGE_SHIM+ERROR_COLLECTOR)+ 用户代码。
+// iframe onerror 的 lineno 相对 srcDoc 全文,而 srcDoc = 前缀(STORAGE_SHIM+ERROR_COLLECTOR+ANCHOR_NAV_SHIM)+ 用户代码。
 // 前缀末尾 </script> 无换行、与用户代码首行同一物理行,故 lineno 比用户源码行大 offset(= 前缀换行数)。
 // 采集时减回还原到用户源码行(见 PreviewIframe onMsg)。
-const SHIM_LINE_OFFSET = (STORAGE_SHIM + ERROR_COLLECTOR).split('\n').length - 1;
+const SHIM_LINE_OFFSET = (STORAGE_SHIM + ERROR_COLLECTOR + ANCHOR_NAV_SHIM).split('\n').length - 1;
 
 function normLang(lang) {
   return String(lang || '').trim().split(/\s+/)[0].toLowerCase();
@@ -437,7 +442,7 @@ export function PreviewIframe({
       const cspMeta = strictSandbox
         ? `<meta http-equiv="Content-Security-Policy" content="${DRAWER_STRICT_CSP}">`
         : '';
-      const injectedPrefix = cspMeta + STORAGE_SHIM + ERROR_COLLECTOR + pickerScript;
+      const injectedPrefix = cspMeta + STORAGE_SHIM + ERROR_COLLECTOR + ANCHOR_NAV_SHIM + pickerScript;
       const injected = injectHtmlPreviewPrefix(rawSource, injectedPrefix);
       rec = {
         mountKey,

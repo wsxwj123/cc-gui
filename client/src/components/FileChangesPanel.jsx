@@ -581,7 +581,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
 
   useEffect(() => { fetchChanges(); }, [sessionId, projectHash]);
 
-  // r349 M6: 监听回复末尾审查条 cgui:changes-focus，精准定位并展开对应文件 Diff（无逐行 Diff 时给出优雅降级提示）
+  // r349 M6 / r355: 监听回复末尾审查条 cgui:changes-focus，展开同文件全部匹配修改条目（无逐行 Diff 时给出优雅降级提示）
   const applyPendingFocus = useCallback((target, list) => {
     if (!target || !Array.isArray(list)) return;
     if (target.sessionId && sessionId && target.sessionId !== sessionId) return;
@@ -589,7 +589,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     const targetFp = norm(target.filePath);
     const targetRel = norm(target.relPath);
     const targetName = String(target.fileName || '').trim().toLowerCase();
-    const hit = list.find((c) => {
+    const hits = list.filter((c) => {
       if (!c || c.type === 'bash' || !c.file) return false;
       const cf = norm(c.file);
       if (targetFp && cf === targetFp) return true;
@@ -599,13 +599,20 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     });
     pendingFocusRef.current = null;
     if (typeof window !== 'undefined') delete window.__cguiPendingChangesFocus;
-    if (!hit) {
+    if (hits.length === 0) {
       setFocusNotice(`未能匹配到「${target.fileName || target.relPath || target.filePath || '目标文件'}」的逐行 Diff（可能已被删除或无可比对快照）`);
       return;
     }
-    const key = reviewKey(hit);
-    setFocusExpandMap((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
-    setFocusNotice(hit.diff ? '' : `「${target.fileName || hit.file}」暂无逐行 Diff，已展开变更摘要`);
+    setFocusExpandMap((prev) => {
+      const next = { ...prev };
+      for (const h of hits) {
+        const key = reviewKey(h);
+        next[key] = (next[key] || 0) + 1;
+      }
+      return next;
+    });
+    const anyDiff = hits.some((h) => Boolean(h.diff));
+    setFocusNotice(anyDiff ? '' : `「${target.fileName || hits[0].file}」暂无逐行 Diff，已展开变更摘要`);
   }, [sessionId]);
 
   useEffect(() => {

@@ -709,7 +709,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       const t = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
       const fillChips = Array.isArray(detail.chips) ? detail.chips : null;
-      if (!t && !fillAttach && !fillChips) return;
+      const fillUploadFiles = Array.isArray(detail.uploadFiles) && detail.uploadFiles.length > 0 ? detail.uploadFiles : null;
+      if (!t && !fillAttach && !fillChips && !fillUploadFiles) return;
       const targetKey = detail.targetKey;
       if (targetKey && targetKey !== permKey) return;
       const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;

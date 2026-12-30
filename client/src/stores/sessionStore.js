@@ -1,6 +1,9 @@
 import { create } from 'zustand';
 import { finalizeBgTaskInMap, reconcileBgTasksAfterReconnect } from '../utils/bgTaskState.js';
 import { nextDockCode } from '../utils/artifactDock.js';
+import { setPaneWeightsDim } from '../utils/layoutDims.js';
+import { writePaneWeightsForCount } from '../utils/layoutBudget.js';
+import { equalPaneWeights } from '../utils/home.js';
 import {
   VALID_EFFORT_VALUES,
   isDangerousObjectKey,
@@ -2300,6 +2303,9 @@ export const useStore = create((set, get) => ({
   // App.jsx reader populates this; AgentMonitorPanel + TaskCard render it.
   activeAgents: {},
   viewingAgentByTab: {},  // #9/AZ6:per-tab 在主区打开的子代理 id(分屏隔离,原全局单值会让 A 的子代理占用 B 窗格)
+  // r355: 追踪由 openSubagentInSplit 专开的子智能体分屏 paneId 集合，以及显式重置均分权重的递增代号
+  subagentSplitPaneIds: {},
+  paneWeightsEpoch: 0,
   // r317:工作流续跑联动禁用表 { [runId]: true }、工作流内单停防连点表 { [agentId]: true }、子代理独立草稿表 { [`${sid}:${agentId}`]: string }
   resumingWorkflowRuns: {},
   stoppingWfAgents: {},
@@ -3360,13 +3366,58 @@ export const useStore = create((set, get) => ({
   // ── Multi-pane actions (Phase 2) ───────────────────────────
   // Set how many panes are visible (1..6). Snaps activeTabIndex if it ends
   // up out of range. Persists so refresh restores the layout.
-  setPaneCount: (n) => {
+  // r355: equalWeights=true 时按新分屏数同步写入等权均分（分屏打开新会话/子智能体默认均分，不继承历史偏斜权重）。
+  setPaneCount: (n, { equalWeights = false } = {}) => {
     const next = Math.max(1, Math.min(6, n | 0));
     const cur = get();
+    let weightsReset = false;
+    if (equalWeights && next > 1) {
+      const eq = equalPaneWeights(next);
+      setPaneWeightsDim(next, eq);
+      writePaneWeightsForCount(next, eq);
+      weightsReset = true;
+    }
     writeLs('cgui-pane-count', next);
     const newActive = cur.activeTabIndex >= next ? 0 : cur.activeTabIndex;
     writeLs('cgui-active-tab-index', newActive);
-    set({ paneCount: next, activeTabIndex: newActive, splitMode: next > 1 });
+    const patch = {
+      paneCount: next,
+      activeTabIndex: newActive,
+      splitMode: next > 1,
+    };
+    if (weightsReset) {
+      patch.paneWeightsEpoch = (cur.paneWeightsEpoch || 0) + 1;
+    }
+    if (next <= 1) {
+      if (cur.subagentSplitPaneIds && Object.keys(cur.subagentSplitPaneIds).length > 0) {
+        patch.subagentSplitPaneIds = {};
+      }
+    } else if (next < cur.paneCount) {
+      const visibleIds = new Set((cur.paneIds || []).slice(0, next));
+      if (cur.subagentSplitPaneIds && Object.keys(cur.subagentSplitPaneIds).length > 0) {
+        const nextSubSplit = {};
+        let changed = false;
+        for (const k of Object.keys(cur.subagentSplitPaneIds)) {
+          if (visibleIds.has(k)) nextSubSplit[k] = true;
+          else changed = true;
+        }
+        if (changed) patch.subagentSplitPaneIds = nextSubSplit;
+      }
+    }
+    if (next < cur.paneCount && cur.viewingAgentByTab) {
+      const nextViewing = {};
+      let vChanged = false;
+      for (const [k, v] of Object.entries(cur.viewingAgentByTab)) {
+        const idx = Number(k);
+        if (Number.isInteger(idx) && idx >= 0 && idx < next) {
+          nextViewing[idx] = v;
+        } else {
+          vChanged = true;
+        }
+      }
+      if (vChanged) patch.viewingAgentByTab = nextViewing;
+    }
+    set(patch);
   },
   // Close one pane — splice it out (panes after shift left), paneCount--.
   // Sessions in closed panes are DROPPED from view only; their CLI processes
@@ -3390,13 +3441,26 @@ export const useStore = create((set, get) => ({
       gens[0] = freshGeneration(); // 空窗格 = 新一轮绑定
       const paging = [...(cur.historyPagingByTab || [])];
       paging[0] = null;
-      set({ paneSessions: next, paneMessages: nextMsgs, paneMessagesSid: nextSids, paneIds: ids, paneGenerations: gens, historyPagingByTab: paging, historyReqSeqByTab: invalidateHistoryRequests(cur.historyReqSeqByTab, 0), selectedSession: null, messages: [] });
+      set({
+        paneSessions: next,
+        paneMessages: nextMsgs,
+        paneMessagesSid: nextSids,
+        paneIds: ids,
+        paneGenerations: gens,
+        historyPagingByTab: paging,
+        historyReqSeqByTab: invalidateHistoryRequests(cur.historyReqSeqByTab, 0),
+        viewingAgentByTab: {},
+        subagentSplitPaneIds: {},
+        selectedSession: null,
+        messages: [],
+      });
       writeLs('cgui-selected-session', null);
       writeLs('cgui-pane-sessions', next);
       get().reclaimOrphanClaimDrafts(); // ②旧 pane id 已被换掉,回收指向它的 claim 槽
       if (closingSid) get().cleanupSessionEphemeralState(closingSid);
       return;
     }
+    const closingPaneId = cur.paneIds?.[i] || null;
     const sessions = [...cur.paneSessions];
     const msgs = [...cur.paneMessages];
     const sids = [...cur.paneMessagesSid];
@@ -3417,6 +3481,21 @@ export const useStore = create((set, get) => ({
     const newActive = cur.activeTabIndex >= newCount
       ? Math.max(0, newCount - 1)
       : cur.activeTabIndex;
+    // 同步左移按 tab 索引保存的子代理视图，并清理已关闭或缩回单屏的子代理专开分屏标记
+    const nextViewing = {};
+    for (const [k, v] of Object.entries(cur.viewingAgentByTab || {})) {
+      const idx = Number(k);
+      if (!Number.isInteger(idx) || idx < 0 || idx === i || !v) continue;
+      const shifted = idx > i ? idx - 1 : idx;
+      if (shifted < newCount) nextViewing[shifted] = v;
+    }
+    let nextSubSplit = {};
+    if (newCount > 1 && cur.subagentSplitPaneIds) {
+      const visibleIds = new Set(ids.slice(0, newCount));
+      for (const pid of Object.keys(cur.subagentSplitPaneIds)) {
+        if (pid !== closingPaneId && visibleIds.has(pid)) nextSubSplit[pid] = true;
+      }
+    }
     writeLs('cgui-pane-count', newCount);
     writeLs('cgui-pane-sessions', sessions);
     writeLs('cgui-active-tab-index', newActive);
@@ -3432,6 +3511,8 @@ export const useStore = create((set, get) => ({
       paneIds: ids,
       paneGenerations: gens,
       historyPagingByTab: paging,
+      viewingAgentByTab: nextViewing,
+      subagentSplitPaneIds: nextSubSplit,
       // 窄复审①:被关掉的那格在飞请求作废(计数器保留,切回同一会话不撞号)。
       historyReqSeqByTab: invalidateHistoryRequests(cur.historyReqSeqByTab, i),
       activeTabIndex: newActive,
@@ -3461,6 +3542,12 @@ export const useStore = create((set, get) => ({
     sessions[idx] = session;
     writeLs('cgui-pane-sessions', sessions);
     const patch = { paneSessions: sessions };
+    const curPaneId = cur.paneIds?.[idx];
+    if (curPaneId && cur.subagentSplitPaneIds?.[curPaneId]) {
+      const nextSubSplit = { ...cur.subagentSplitPaneIds };
+      delete nextSubSplit[curPaneId];
+      patch.subagentSplitPaneIds = nextSubSplit;
+    }
     // R13:只有换 owner 才算新一轮(draft→真 sid 升级保持同一代际)。
     const gens = rotatedGenerations(cur, idx, session, prev);
     if (gens) patch.paneGenerations = gens;
@@ -4410,9 +4497,18 @@ export const useStore = create((set, get) => ({
     }
   },
   // #9/AZ6 子代理会话窗口:按 tab 记录在主区打开查看的子代理 id(null = 看正常会话)。
-  setViewingAgent: (tab, id) => set((s) => ({
-    viewingAgentByTab: { ...s.viewingAgentByTab, [tab]: id || null },
-  })),
+  setViewingAgent: (tab, id) => set((s) => {
+    const nextViewing = { ...s.viewingAgentByTab, [tab]: id || null };
+    if (!id) {
+      const pid = s.paneIds?.[tab];
+      if (pid && s.subagentSplitPaneIds?.[pid]) {
+        const nextSubSplit = { ...s.subagentSplitPaneIds };
+        delete nextSubSplit[pid];
+        return { viewingAgentByTab: nextViewing, subagentSplitPaneIds: nextSubSplit };
+      }
+    }
+    return { viewingAgentByTab: nextViewing };
+  }),
 
   // ── 条带折叠 · 异常收尾记录(写点多在 App.jsx 的中断/报错动作里,读点在 TurnBubble)──
   // 单槽后写覆盖:同一会话恒 1 条,不需要淘汰/上限。形状见 state 声明处。
@@ -6371,16 +6467,16 @@ export const useStore = create((set, get) => ({
 
     const srcIdx = Number.isInteger(sourcePaneIndex) ? sourcePaneIndex : st.activeTabIndex;
 
-    // 2) 单窗格 -> 扩至双分屏，主会话稳留 pane 0，新会话放 pane 1
+    // 2) 单窗格 -> 扩至双分屏，主会话稳留 pane 0，新会话放 pane 1（默认均分）
     if (curCount === 1) {
-      st.setPaneCount(2);
+      st.setPaneCount(2, { equalWeights: true });
       st.setPaneSession(1, targetSession);
       st.setViewingAgent(1, null);
       st.setActiveTabIndex(1);
       return { ok: true, paneIndex: 1 };
     }
 
-    // 3) 2..5 窗格 -> 优先找非源空窗格，无空格则新增 1 窗格
+    // 3) 2..5 窗格 -> 优先找非源空窗格，无空格则新增 1 窗格（新增时默认均分）
     if (curCount < 6) {
       const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
       if (emptyIdx >= 0) {
@@ -6390,7 +6486,7 @@ export const useStore = create((set, get) => ({
         return { ok: true, paneIndex: emptyIdx };
       }
       const nextIdx = curCount;
-      st.setPaneCount(curCount + 1);
+      st.setPaneCount(curCount + 1, { equalWeights: true });
       st.setPaneSession(nextIdx, targetSession);
       st.setViewingAgent(nextIdx, null);
       st.setActiveTabIndex(nextIdx);
@@ -6472,7 +6568,7 @@ export const useStore = create((set, get) => ({
     let targetIdx = -1;
 
     if (curCount === 1) {
-      st.setPaneCount(2);
+      st.setPaneCount(2, { equalWeights: true });
       targetIdx = 1;
     } else if (curCount < 6) {
       const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
@@ -6480,7 +6576,7 @@ export const useStore = create((set, get) => ({
         targetIdx = emptyIdx;
       } else {
         targetIdx = curCount;
-        st.setPaneCount(curCount + 1);
+        st.setPaneCount(curCount + 1, { equalWeights: true });
       }
     } else {
       const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
@@ -6501,6 +6597,13 @@ export const useStore = create((set, get) => ({
 
     st.setPaneSession(targetIdx, parentSession);
     st.setViewingAgent(targetIdx, agentId);
+    const afterSt = get();
+    const targetPaneId = afterSt.paneIds?.[targetIdx];
+    if ((afterSt.paneCount || 1) > 1 && targetPaneId) {
+      set((s) => ({
+        subagentSplitPaneIds: { ...s.subagentSplitPaneIds, [targetPaneId]: true },
+      }));
+    }
     st.setActiveTabIndex(targetIdx);
     return { ok: true, paneIndex: targetIdx };
   },

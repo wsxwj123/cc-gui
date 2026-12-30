@@ -525,12 +525,12 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
   );
 }
 
-// r352 M1: 时间线内无框思考正文块（与正文严格同字号 14px，line-clamp-12 + CJK 双宽估算 + rAF scrollHeight 校准）
+// r352 M1 / r355: 时间线内无框思考正文块（默认单行折叠，点击思考文本或按钮均可展开/收起，rAF scrollHeight 校准）
 function TimelineThinkingBlock({ content, live = false }) {
   const text = typeof content === 'string' ? content : JSON.stringify(content);
   const { weightedLen, lines } = useMemo(() => estimateThinkingCjkWeightedLen(text), [text]);
   const [fullOpen, setFullOpen] = useState(false);
-  const [needsExpand, setNeedsExpand] = useState(() => weightedLen > 300 || lines > 12);
+  const [needsExpand, setNeedsExpand] = useState(() => weightedLen > 40 || lines > 1);
   const textRef = useRef(null);
 
   useEffect(() => {
@@ -559,17 +559,37 @@ function TimelineThinkingBlock({ content, live = false }) {
     };
   }, [text, fullOpen]);
 
+  const canToggle = needsExpand || fullOpen;
+  const handleToggle = () => {
+    if (!canToggle) return;
+    try {
+      const sel = window.getSelection?.();
+      if (sel && sel.toString().length > 0) return;
+    } catch {}
+    setFullOpen((v) => !v);
+  };
+
   return (
     <div data-entry-live={live ? 'true' : undefined} className="min-w-0">
       <div
         ref={textRef}
+        role={canToggle ? 'button' : undefined}
+        tabIndex={canToggle ? 0 : undefined}
+        aria-expanded={canToggle ? fullOpen : undefined}
+        onClick={handleToggle}
+        onKeyDown={(e) => {
+          if (canToggle && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            handleToggle();
+          }
+        }}
         className={`thinking-block text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal text-ink-muted whitespace-pre-wrap break-words font-body ${
           !fullOpen ? 'cgui-thinking-clamp' : ''
-        }`}
+        } ${canToggle ? 'cursor-pointer hover:text-ink-soft transition-colors' : ''}`}
       >
         {text}
       </div>
-      {(needsExpand || fullOpen) && (
+      {canToggle && (
         <button
           type="button"
           onClick={() => setFullOpen((v) => !v)}
