@@ -11,8 +11,11 @@
 //   8. Tauri 预检无 ACAC、WS 5s 首帧 auth 单次门禁与广播零 nonce 契约。
 // Run: node tests/unit/check-r366-suggest-subsession-card.mjs
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,6 +72,8 @@ const sideBranches = await import(path.join(root, 'server/services/side-branches
 const grantToken = await import(path.join(root, 'server/computer-use/grant-token.js'));
 const broadcastMod = await import(path.join(root, 'server/broadcast.js'));
 const launchGate = await import(path.join(root, 'server/services/launch-gate.js'));
+const chatMod = await import(path.join(root, 'server/routes/chat.js'));
+const processTreeMod = await import(path.join(root, 'server/utils/process-tree.js'));
 
 console.log('r366 AI 建议子会话白盒单测');
 
@@ -717,6 +722,7 @@ try {
     assert.equal(isRestricted({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' }), true, 'standard 隧道返 true');
     assert.equal(isRestricted({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'lan-parity' }), false, 'lan-parity 隧道返 false');
     assert.equal(isRestricted({ resolved: true, isLocal: false, viaTunnel: false }), false, '非隧道 LAN 返 false');
+    assert.equal(isRestricted({ resolved: true, isLocal: false }), true, '缺 viaTunnel 字段须 Fail-Closed 返 true');
 
     // 建议 11: Number(createdAt) 数值排序 + M5 desktopHostRequired 精准判定
     const storeSrc = fs.readFileSync(path.join(root, 'client/src/stores/sessionStore.js'), 'utf8');
@@ -815,6 +821,376 @@ try {
       managedPath: path.join(tmpHome, 'non-existent-managed-mcp.json'),
     });
     assert.ok(scopes.some((s) => s.includes('.mcp.json')), `畸形 .mcp.json 应保守判定遮蔽，实际: ${JSON.stringify(scopes)}`);
+  });
+
+  // ── 15. R2-重要 1: 非本机未登录与公网受限同源/无源 OPTIONS 实测返 401 / 403 LOCAL_ONLY ──
+  await test('15. R2-重要 1 非本机未登录与公网受限 OPTIONS /api/subsession-proposals* 实测返 401 与 403 LOCAL_ONLY', async () => {
+    const pickFreePort = async () => {
+      for (let p = 6780; p <= 6798; p += 1) {
+        const ok = await new Promise((resolve) => {
+          const s = net.createServer();
+          s.once('error', () => resolve(false));
+          s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+        });
+        if (ok) return p;
+      }
+      throw new Error('无可用隔离测试端口');
+    };
+    const rawHttp = (port, method, urlPath, headers = {}, body = null) => new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolve({ status: res.statusCode, headers: res.headers, text, json });
+        });
+      });
+      req.on('error', reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+
+    const srvHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r366-opt-'));
+    const port = await pickFreePort();
+    const tunnelHost = 'r366-opt-demo.trycloudflare.com';
+    const strongPwd = 'R366!OptGate#2026';
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) {
+      if (k === 'CGUI_TAURI' || /^(ANTHROPIC_|CLAUDE_CODE_|CUA_)/.test(k)) delete env[k];
+    }
+    Object.assign(env, {
+      HOME: srvHome,
+      USERPROFILE: srvHome,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      CGUI_DISABLE_FILE_WATCHER: '1',
+      CGUI_OPEN_BROWSER: '0',
+    });
+    fs.mkdirSync(path.join(srvHome, '.claude-gui'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(srvHome, '.claude-gui', 'network.json'),
+      JSON.stringify({ tunnelHostname: tunnelHost }, null, 2),
+      { mode: 0o600 },
+    );
+
+    const child = spawn(process.execPath, [path.join(root, 'server/index.js')], {
+      cwd: root,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let errBuf = '';
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr.on('data', (d) => { errBuf += d.toString(); });
+    try {
+      const deadline = Date.now() + 20_000;
+      while (!out.includes('cc-gui server READY')) {
+        if (child.exitCode !== null) throw new Error(`隔离 server 提前退出 code=${child.exitCode}: ${errBuf.slice(-400)}`);
+        if (Date.now() > deadline) throw new Error(`隔离 server 启动超时: ${errBuf.slice(-400)}`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      // 通过本机接口设置登录密码
+      const setPwd = await rawHttp(
+        port,
+        'POST',
+        '/api/tunnel/password',
+        { host: `127.0.0.1:${port}`, 'content-type': 'application/json', origin: `http://127.0.0.1:${port}`, 'sec-fetch-site': 'same-origin' },
+        JSON.stringify({ password: strongPwd }),
+      );
+      assert.equal(setPwd.status, 200, `设密应成功: ${setPwd.text}`);
+
+      const tunnelBaseHdr = {
+        host: tunnelHost,
+        'cf-ray': 'r366-opt-SJC',
+        'cf-connecting-ip': '203.0.113.55',
+        'cf-visitor': JSON.stringify({ scheme: 'https' }),
+      };
+
+      // 1) 非本机未登录同源 OPTIONS -> 必须 401（绝不被 cors 截胡回 204）
+      const unauthSameOrigin = await rawHttp(port, 'OPTIONS', `/api/subsession-proposals?parentSessionId=${parentSid}`, {
+        ...tunnelBaseHdr,
+        origin: `https://${tunnelHost}`,
+      });
+      assert.equal(unauthSameOrigin.status, 401, `非本机未登录同源 OPTIONS 必须返 401，实际 ${unauthSameOrigin.status}: ${unauthSameOrigin.text}`);
+
+      // 2) 非本机未登录无 Origin OPTIONS -> 必须 401
+      const unauthNoOrigin = await rawHttp(port, 'OPTIONS', `/api/subsession-proposals?parentSessionId=${parentSid}`, tunnelBaseHdr);
+      assert.equal(unauthNoOrigin.status, 401, `非本机未登录无源 OPTIONS 必须返 401，实际 ${unauthNoOrigin.status}: ${unauthNoOrigin.text}`);
+
+      // 3) 恶意跨源 OPTIONS -> 必须 403 PROPOSAL_ORIGIN_DENIED
+      const evilOpt = await rawHttp(port, 'OPTIONS', `/api/subsession-proposals?parentSessionId=${parentSid}`, {
+        ...tunnelBaseHdr,
+        origin: 'https://evil.example.com',
+      });
+      assert.equal(evilOpt.status, 403);
+      assert.equal(evilOpt.json?.code, 'PROPOSAL_ORIGIN_DENIED');
+
+      // 4) 公网受限已登录同源 & 无源 OPTIONS -> 必须 403 LOCAL_ONLY（绝不回 204）
+      const loginRes = await rawHttp(
+        port,
+        'POST',
+        '/api/login',
+        { ...tunnelBaseHdr, origin: `https://${tunnelHost}`, 'content-type': 'application/json' },
+        JSON.stringify({ password: strongPwd }),
+      );
+      assert.equal(loginRes.status, 200, `公网登录应成功: ${loginRes.text}`);
+      const setCookie = [].concat(loginRes.headers['set-cookie'] || [])[0] || '';
+      const cookiePair = setCookie.split(';')[0];
+      assert.ok(cookiePair.startsWith('cgui_token='), `应拿到登录 Cookie: ${setCookie}`);
+
+      const authedSameOrigin = await rawHttp(port, 'OPTIONS', `/api/subsession-proposals?parentSessionId=${parentSid}`, {
+        ...tunnelBaseHdr,
+        origin: `https://${tunnelHost}`,
+        cookie: cookiePair,
+      });
+      assert.equal(authedSameOrigin.status, 403, `公网受限同源 OPTIONS 必须返 403，实际 ${authedSameOrigin.status}: ${authedSameOrigin.text}`);
+      assert.equal(authedSameOrigin.json?.code, 'LOCAL_ONLY');
+
+      const authedNoOrigin = await rawHttp(port, 'OPTIONS', `/api/subsession-proposals?parentSessionId=${parentSid}`, {
+        ...tunnelBaseHdr,
+        cookie: cookiePair,
+      });
+      assert.equal(authedNoOrigin.status, 403, `公网受限无源 OPTIONS 必须返 403，实际 ${authedNoOrigin.status}: ${authedNoOrigin.text}`);
+      assert.equal(authedNoOrigin.json?.code, 'LOCAL_ONLY');
+    } finally {
+      if (child.exitCode === null) {
+        try { child.kill('SIGTERM'); } catch {}
+        const end = Date.now() + 3000;
+        while (child.exitCode === null && Date.now() < end) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (child.exitCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }
+      fs.rmSync(srvHome, { recursive: true, force: true });
+    }
+  });
+
+  // ── 16. R2-重要 2: 504 CHAT_START_TIMEOUT 记 attempt.procId + presetSessionId 匹配 + 强杀存活子进程 ──
+  await test('16. R2-重要 2 504 超时返回存活 pid 时记 attempt.procId 并彻底强杀进程树零残留', async () => {
+    const t504Sid = crypto.randomUUID();
+    seedParentSession(tmpHome, workspaceDir, t504Sid);
+    const created = await proposals.createProposalFromMcp(
+      { title: '504超时强杀测试', prompt: 'simulate 504 timeout' },
+      { parentSessionId: t504Sid, runId: 'r504', turnEpoch: 1, cwd: realCwd, guiMode: 'default' },
+    );
+    const before = (await proposals.listProposalsForParent(t504Sid)).find((x) => x.id === created.proposal_id);
+    assert.ok(before?.nonce);
+
+    // 验证 chat.js sessionCliPids 与 procCliPid 同时支持 presetSessionId 与 procId
+    const fakeProcId = 'proc-504-live';
+    const liveSleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const osPid = liveSleeper.pid;
+    assert.ok(Number.isSafeInteger(osPid) && osPid > 0);
+    const fakeMap = new Map([[fakeProcId, { sessionId: null, presetSessionId: '00000000-0000-4000-8000-000000000504', cliPid: osPid }]]);
+    assert.deepEqual(chatMod.sessionCliPids('00000000-0000-4000-8000-000000000504', fakeMap), [osPid]);
+    assert.equal(chatMod.procCliPid(fakeProcId, fakeMap), osPid);
+
+    const stoppedProcIds = [];
+    try {
+      await assert.rejects(
+        () => proposals.startProposalById(
+          before.id,
+          { userConfirmed: true, nonce: before.nonce, expectedUpdatedAt: before.updatedAt },
+          {
+            startTurnFn: async () => ({ status: 504, body: { ok: false, code: 'CHAT_START_TIMEOUT', pid: fakeProcId } }),
+            stopTurnFn: (pid) => { stoppedProcIds.push(pid); return true; },
+            closePersistentFn: async () => ({ timedOut: false }),
+            sessionCliPidsFn: () => [],
+            procCliPidFn: (pid) => (pid === fakeProcId ? osPid : null),
+            killTreeFn: processTreeMod.killTreeByPidAsync,
+          },
+        ),
+        (e) => e?.status === 500 && e?.code === 'SUBSESSION_START_FAILED',
+      );
+      assert.deepEqual(stoppedProcIds, [fakeProcId], '504 返回存活 pid 后回滚必须携带 attempt.procId 调用 stopInternalTurn');
+
+      // 验证真实 OS 子进程已被 killTreeByPidAsync 彻底清理无残留
+      let alive = true;
+      const deadBy = Date.now() + 3000;
+      while (Date.now() < deadBy) {
+        try {
+          process.kill(osPid, 0);
+          await new Promise((r) => setTimeout(r, 40));
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      assert.equal(alive, false, `存活子进程 pid=${osPid} 必须已被回滚彻底强杀`);
+
+      const after = (await proposals.listProposalsForParent(t504Sid)).find((x) => x.id === before.id);
+      assert.equal(after.status, 'start_failed');
+      assert.ok(after.nonce && after.nonce !== before.nonce, '回滚至 start_failed 须轮换新 nonce');
+    } finally {
+      try { process.kill(osPid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  // ── 17. R2-重要 3: 真实 linked_worktree evaluateCanUseWorktree===true 与异常软链 .git 零 git 派生 403 ──
+  await test('17. R2-重要 3 真实 linked_worktree 放行 canUseWorktree 且异常软链 .git 零 git 派生返 403 WORKSPACE_NOT_TRUSTED', async () => {
+    const mainRepo = path.join(tmpHome, 'r366-main-repo');
+    fs.mkdirSync(mainRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: mainRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(mainRepo, 'README.md'), 'hello\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: mainRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo, stdio: 'ignore' });
+
+    const realMainRepo = fs.realpathSync(mainRepo);
+    const mainTrustInfo = await trust.trustOf(realMainRepo, { fresh: true });
+    await trust.trustWorkspace(realMainRepo, mainTrustInfo.root);
+
+    const wtContainer = path.join(path.dirname(realMainRepo), `${path.basename(realMainRepo)}-worktrees`);
+    fs.mkdirSync(wtContainer, { recursive: true });
+    const linkedWt = path.join(wtContainer, 'wt-linked-r366');
+    execFileSync('git', ['worktree', 'add', '-b', 'gui/wt-linked-r366', linkedWt, 'HEAD'], { cwd: realMainRepo, stdio: 'ignore' });
+    const realLinkedWt = fs.realpathSync(linkedWt);
+    const wtTrustInfo = await trust.trustOf(realLinkedWt, { fresh: true });
+    await trust.trustWorkspace(realLinkedWt, wtTrustInfo.root);
+
+    // 真实 linked_worktree：修正 pre.candidateRoot 后必须返 true
+    assert.equal(
+      await proposals.evaluateCanUseWorktree(realLinkedWt),
+      true,
+      '已信任主仓的真实 linked_worktree 必须判定 canUseWorktree === true',
+    );
+
+    // 异常软链 .git：前置纯 FS resolveWorktreeTrustPrecheck 必须在任何 git 派生前即拦截为 403 WORKSPACE_NOT_TRUSTED
+    const badGitWs = path.join(tmpHome, 'r366-symlink-dotgit');
+    const decoyDir = path.join(tmpHome, 'decoy-git-dir');
+    fs.mkdirSync(badGitWs, { recursive: true });
+    fs.mkdirSync(decoyDir, { recursive: true });
+    const realBadGitWs = fs.realpathSync(badGitWs);
+    const badTrustInfo = await trust.trustOf(realBadGitWs, { fresh: true });
+    await trust.trustWorkspace(realBadGitWs, badTrustInfo.root);
+    fs.symlinkSync(decoyDir, path.join(realBadGitWs, '.git'));
+
+    assert.equal(await proposals.evaluateCanUseWorktree(realBadGitWs), false, '软链 .git 的 canUseWorktree 必须为 false');
+
+    const badSid = crypto.randomUUID();
+    seedParentSession(tmpHome, realBadGitWs, badSid);
+    const badProp = await proposals.createProposalFromMcp(
+      { title: '软链点git启动测试', prompt: 'must block', use_worktree: true },
+      { parentSessionId: badSid, runId: 'badgit', turnEpoch: 1, cwd: realBadGitWs, guiMode: 'default' },
+    );
+    const listed = (await proposals.listProposalsForParent(badSid)).find((x) => x.id === badProp.proposal_id);
+    await assert.rejects(
+      () => proposals.startProposalById(listed.id, { userConfirmed: true, nonce: listed.nonce, expectedUpdatedAt: listed.updatedAt }),
+      (e) => e?.status === 403 && e?.code === 'WORKSPACE_NOT_TRUSTED',
+    );
+    // 校验前置失败保原态与原 nonce
+    assert.equal(proposals.verifyProposalNonce(listed.id, listed.nonce), true, '前置 403 失败必须保留原 nonce');
+  });
+
+  // ── 18. R2-重要 4 & 建议 2/3: 全机满 300 条且仅本会话含 <20 条可回收终态可正常回收创建 ──
+  await test('18. R2-重要 4/建议 2/3 全机满 300 条仅本会话有 <20 条终态可成功回收 + WS oversize 锁死 + 空 cwd Fail-Closed', async () => {
+    const capDir = path.join(tmpHome, '.claude-gui', 'subsession-proposals');
+    // 清空前置用例留下的分片以精确构造 300 条满额态（仍在同一 tmpHome 保证 session-reader 一致）
+    fs.rmSync(capDir, { recursive: true, force: true });
+    fs.mkdirSync(capDir, { recursive: true, mode: 0o700 });
+    proposals._resetSubsessionProposalsForTest();
+
+    const selfSid = crypto.randomUUID();
+    const { realCwd: capCwd, encoded: capHash } = seedParentSession(tmpHome, workspaceDir, selfSid);
+    const now = Date.now();
+    const makeRec = (ownerSid, idx, status = 'proposed') => ({
+      id: `prop_${ownerSid.replace(/-/g, '').slice(0, 8)}_${String(idx).padStart(3, '0')}`,
+      parentSessionId: ownerSid.toLowerCase(),
+      title: `t-${idx}`,
+      summary: '',
+      prompt: 'p',
+      promptTruncated: false,
+      context: 'fresh',
+      useWorktree: false,
+      model: null,
+      effort: null,
+      permissionMode: null,
+      edited: false,
+      status,
+      childSessionId: null,
+      childProjectHash: null,
+      childDeleted: false,
+      lastTurnStatus: null,
+      lastTurnErrorCode: null,
+      firstTurnSettled: false,
+      worktreeBranch: null,
+      completionSummary: null,
+      completionSummaryTruncated: false,
+      handoffText: null,
+      errorCode: null,
+      createdAt: now - 10_000 + idx,
+      updatedAt: now - 10_000 + idx,
+      expiresAt: now + proposals.PROPOSAL_TTL_MS,
+      parentDeleted: false,
+    });
+
+    // 1) 建议 3: parentCwd 缺失的分片对公网受限必须 Fail-Closed 返回空列表
+    const nullCwdSid = crypto.randomUUID();
+    fs.writeFileSync(path.join(capDir, `${nullCwdSid.toLowerCase()}.json`), JSON.stringify({
+      version: 1,
+      parentSessionId: nullCwdSid.toLowerCase(),
+      parentProjectHash: capHash,
+      parentCwd: null,
+      proposals: [makeRec(nullCwdSid, 0, 'proposed')],
+    }), { mode: 0o600 });
+    await proposals.loadSubsessionProposals();
+    assert.deepEqual(
+      await proposals.listProposalsForParent(nullCwdSid, { restricted: true }),
+      [],
+      'parentCwd 缺失的分片对公网受限必须 Fail-Closed 返回空列表',
+    );
+    fs.unlinkSync(path.join(capDir, `${nullCwdSid.toLowerCase()}.json`));
+    proposals._resetSubsessionProposalsForTest();
+
+    // 2) 15 个他会话各 19 条不可回收 proposed = 285 条
+    for (let s = 0; s < 15; s += 1) {
+      const otherSid = crypto.randomUUID();
+      const recs = Array.from({ length: 19 }, (_, i) => makeRec(otherSid, i, 'proposed'));
+      fs.writeFileSync(path.join(capDir, `${otherSid.toLowerCase()}.json`), JSON.stringify({
+        version: 1,
+        parentSessionId: otherSid.toLowerCase(),
+        parentProjectHash: capHash,
+        parentCwd: capCwd,
+        proposals: recs,
+      }), { mode: 0o600 });
+    }
+    // 本会话 selfSid 含 14 条 proposed + 1 条可回收 dismissed = 15 条（< 20 条，全机恰好 300 条）
+    const selfRecs = [
+      makeRec(selfSid, 0, 'dismissed'),
+      ...Array.from({ length: 14 }, (_, i) => makeRec(selfSid, i + 1, 'proposed')),
+    ];
+    fs.writeFileSync(path.join(capDir, `${selfSid.toLowerCase()}.json`), JSON.stringify({
+      version: 1,
+      parentSessionId: selfSid.toLowerCase(),
+      parentProjectHash: capHash,
+      parentCwd: capCwd,
+      proposals: selfRecs,
+    }), { mode: 0o600 });
+    await proposals.loadSubsessionProposals();
+
+    // 此时全机恰好 300 条且唯一可回收项在本会话内（< 20 条）：新创建必须成功回收本会话 dismissed 而不误报 PROPOSAL_LIMIT_REACHED
+    const created = await proposals.createProposalFromMcp(
+      { title: '300上限回收本会话终态', prompt: 'evict own dismissed' },
+      { parentSessionId: selfSid, runId: 'cap300-run', turnEpoch: 1, cwd: capCwd, guiMode: 'default' },
+    );
+    assert.ok(created.proposal_id, '全机满 300 条且本会话有 <20 条可回收终态时必须成功创建');
+    const selfAfter = await proposals.listProposalsForParent(selfSid);
+    assert.equal(selfAfter.length, 15);
+    assert.equal(selfAfter.some((x) => x.id === selfRecs[0].id), false, '本会话 dismissed 终态应被回收');
+    assert.equal(selfAfter.some((x) => x.id === created.proposal_id), true, '新提案应落盘存在');
+
+    // 3) 建议 2 源码断言：未认证 Tauri WS 超长帧立即关闭锁死 & 前端心跳/可见性 ping 避让 _cguiTauriAuthPending
+    const indexSrc = fs.readFileSync(path.join(root, 'server/index.js'), 'utf8');
+    assert.ok(indexSrc.includes("ws.close(4003, 'auth_oversize')"), '未认证 Tauri WS 收到超长帧必须 4003 auth_oversize 锁死关闭');
+    const wsHookSrc = fs.readFileSync(path.join(root, 'client/src/hooks/useWebSocket.js'), 'utf8');
+    const pendingPingGuards = wsHookSrc.match(/if \(ws\._cguiTauriAuthPending\) return;/g) || [];
+    assert.ok(pendingPingGuards.length >= 2, '心跳与 visibilitychange 的 ping 均须在 _cguiTauriAuthPending 期间跳过');
   });
 } finally {
   proposals._resetSubsessionProposalsForTest();

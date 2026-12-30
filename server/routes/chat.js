@@ -3882,8 +3882,8 @@ export function closePersistentForSession(sessionId, { timeoutMs = 5000, forceFi
   let anyTimedOut = false;
   for (const [procId, slot] of activeProcesses) {
     const sameSid = targetSidKey
-      ? normalizeSessionKey(slot.sessionId) === targetSidKey
-      : slot.sessionId === sessionId;
+      ? (normalizeSessionKey(slot.sessionId) === targetSidKey || normalizeSessionKey(slot.presetSessionId) === targetSidKey)
+      : (slot.sessionId === sessionId || slot.presetSessionId === sessionId);
     if (!sameSid || slot.exitCode !== null) continue;
     slot.closing = true;
     try { slot.input?.close(); } catch {}
@@ -3915,11 +3915,20 @@ export function sessionCliPids(sessionId, procs = activeProcesses) {
   if (!targetSidKey) return [];
   const pids = [];
   for (const s of procs.values()) {
-    if (normalizeSessionKey(s?.sessionId) === targetSidKey && Number.isSafeInteger(s.cliPid) && s.cliPid > 0) {
+    const matchesSid = normalizeSessionKey(s?.sessionId) === targetSidKey
+      || normalizeSessionKey(s?.presetSessionId) === targetSidKey;
+    if (matchesSid && Number.isSafeInteger(s.cliPid) && s.cliPid > 0) {
       pids.push(s.cliPid);
     }
   }
   return pids;
+}
+
+/** r366 R2-重要 2: 按内部 procId 查询对应活跃槽的真实 OS cliPid，供冷启超时回滚精确强杀进程树。 */
+export function procCliPid(procId, procs = activeProcesses) {
+  if (!procId) return null;
+  const s = procs.get(procId);
+  return s && Number.isSafeInteger(s.cliPid) && s.cliPid > 0 ? s.cliPid : null;
 }
 
 // r228(方案 1.2):经本会话常驻进程的控制通道调用开发包 rewindFiles(整轮文件还原)。结果形态见 services/native-file-rewind.js。

@@ -69,6 +69,7 @@ import { sendSideBranchReport } from './xsession.js';
 import {
   closePersistentForSession,
   isSessionTurnRunning,
+  procCliPid,
   readLastTurnAssistantText,
   registerSessionRuntimeHooks,
   safeModelArg,
@@ -122,7 +123,8 @@ function incrementTurnCreateCount(st, turnKey) {
 }
 
 async function resolveSensitiveHomeAsync(parentCwd, homeKey = currentHomeKey()) {
-  if (typeof parentCwd !== 'string' || !parentCwd.trim()) return false;
+  // r366 R2-建议 3: parentCwd 缺失或非法时按 Fail-Closed 视为敏感目录，拒绝向公网受限暴露
+  if (typeof parentCwd !== 'string' || !parentCwd.trim()) return true;
   if (isRemoteSensitiveHomePathLexical(parentCwd, { home: homeKey })) return true;
   try {
     return await isRemoteSensitiveHomePath(parentCwd, null, { home: homeKey });
@@ -670,9 +672,9 @@ function syncShardIndexAfterWrite(st, parentSessionId, shard, { sensitiveHome = 
       // 保留内存快照以便公网受限态零磁盘探测快速读取
     });
   }
-  const lexicalSensitive = shard.parentCwd
-    ? isRemoteSensitiveHomePathLexical(shard.parentCwd, { home: currentHomeKey() })
-    : false;
+  const lexicalSensitive = !shard.parentCwd
+    ? true
+    : isRemoteSensitiveHomePathLexical(shard.parentCwd, { home: currentHomeKey() });
   const resolvedSensitive = typeof sensitiveHome === 'boolean'
     ? (lexicalSensitive || sensitiveHome)
     : (lexicalSensitive || (prevMeta && prevMeta.parentCwd === (shard.parentCwd || null) ? prevMeta.sensitiveHome === true : false));
@@ -937,10 +939,10 @@ export async function evaluateCanUseWorktree(parentCwd) {
   const dirTrusted = await isWorkspaceTrusted(parentCwd).catch(() => false);
   if (!dirTrusted) return false;
   const pre = await resolveWorktreeTrustPrecheck(parentCwd).catch(() => null);
-  if (pre?.kind === 'untrusted_abnormal') return false;
-  if (pre?.kind === 'linked_worktree') {
-    if (pre.trusted !== true || !pre.mainRoot) return false;
-    const mainTrusted = await isWorkspaceTrusted(pre.mainRoot).catch(() => false);
+  if (!pre || pre.kind === 'untrusted_abnormal') return false;
+  if (pre.kind === 'linked_worktree') {
+    if (pre.trusted !== true || !pre.candidateRoot) return false;
+    const mainTrusted = await isWorkspaceTrusted(pre.candidateRoot).catch(() => false);
     if (!mainTrusted) return false;
   }
   const gitRoot = await findGitRoot(parentCwd).catch(() => null);
@@ -1216,20 +1218,34 @@ async function rollbackStartingExternalResources({
   pendingMainRoot = null,
   pendingTrusted = false,
   homeKey = currentHomeKey(),
+  stopTurnFn = stopInternalTurn,
+  closePersistentFn = closePersistentForSession,
+  sessionCliPidsFn = sessionCliPids,
+  procCliPidFn = procCliPid,
+  killTreeFn = killTreeByPidAsync,
 } = {}) {
-  // ① 停进程并等退出释放句柄
+  // ① 停进程并等退出释放句柄（同时按 procId 与 pendingChildSessionId/presetSessionId 收集 OS cliPid 彻底强杀进程树）
+  const osPids = new Set();
   try {
-    if (procId) stopInternalTurn(procId, { hard: true, allTasks: true });
-  } catch {}
-  try {
+    const byProc = procId ? procCliPidFn(procId) : null;
+    if (Number.isSafeInteger(byProc) && byProc > 0) osPids.add(byProc);
     if (pendingChildSessionId) {
-      const pids = sessionCliPids(pendingChildSessionId);
-      await closePersistentForSession(pendingChildSessionId, { timeoutMs: 3000, forceFinishOnTimeout: true });
-      for (const osPid of pids) {
-        try { await killTreeByPidAsync(osPid, { timeoutMs: 2000 }); } catch {}
+      for (const p of sessionCliPidsFn(pendingChildSessionId) || []) {
+        if (Number.isSafeInteger(p) && p > 0) osPids.add(p);
       }
     }
   } catch {}
+  try {
+    if (procId) stopTurnFn(procId, { hard: true, allTasks: true });
+  } catch {}
+  try {
+    if (pendingChildSessionId) {
+      await closePersistentFn(pendingChildSessionId, { timeoutMs: 3000, forceFinishOnTimeout: true });
+    }
+  } catch {}
+  for (const osPid of osPids) {
+    try { await killTreeFn(osPid, { timeoutMs: 2000 }); } catch {}
+  }
 
   // ② 删未完成 side-branches 映射
   try {
@@ -1458,31 +1474,31 @@ async function evictGlobalCapacityIfNeeded(homeKey, parentSessionId, { needNewSh
 
   if (checkSatisfied()) return { ok: true, broadcastEvents };
 
-  // 1. 先逐会话单锁清全机过期项（豁免 childRunning || starting）
-  for (const otherPid of [...st.shardMap.keys()]) {
-    if (otherPid === pid || st.corruptShards.has(otherPid)) continue;
-    await withParentLock(homeKey, otherPid, async () => {
+  // 1. 先逐会话单锁清全机过期项（包含本会话自身，豁免 childRunning || starting）
+  for (const targetPid of [...st.shardMap.keys()]) {
+    if (st.corruptShards.has(targetPid)) continue;
+    await withParentLock(homeKey, targetPid, async () => {
       let readRes;
-      try { readRes = await readShardStrict(otherPid, homeKey); } catch { return; }
+      try { readRes = await readShardStrict(targetPid, homeKey); } catch { return; }
       if (!readRes.exists || !readRes.shard) {
-        syncShardIndexAfterWrite(st, otherPid, null);
+        syncShardIndexAfterWrite(st, targetPid, null);
         return;
       }
       const shard = readRes.shard;
-      const beforeVis = isParentVisibleToTunnel(otherPid, homeKey);
+      const beforeVis = isParentVisibleToTunnel(targetPid, homeKey);
       const { dirty, removedIds } = compactAndCleanShardInPlace(st, shard, now);
       if (!dirty) return;
       try {
-        await writeShardStrict(otherPid, shard, homeKey);
-        syncShardIndexAfterWrite(st, otherPid, shard);
+        await writeShardStrict(targetPid, shard, homeKey);
+        syncShardIndexAfterWrite(st, targetPid, shard);
         for (const id of removedIds) deleteProposalNonce(st, id);
         if (shard.proposals.length === 0) {
-          broadcastEvents.push({ op: 'clear-parent', parentSessionId: otherPid, tunnelVisible: beforeVis });
+          broadcastEvents.push({ op: 'clear-parent', parentSessionId: targetPid, tunnelVisible: beforeVis });
         } else {
-          for (const id of removedIds) broadcastEvents.push({ op: 'remove', parentSessionId: otherPid, proposalId: id, tunnelVisible: beforeVis });
+          for (const id of removedIds) broadcastEvents.push({ op: 'remove', parentSessionId: targetPid, proposalId: id, tunnelVisible: beforeVis });
         }
       } catch {
-        markShardCorrupt(st, otherPid, 'global_expire_write_failed');
+        markShardCorrupt(st, targetPid, 'global_expire_write_failed');
       }
     });
     if (checkSatisfied()) return { ok: true, broadcastEvents };
@@ -1526,11 +1542,11 @@ async function evictGlobalCapacityIfNeeded(homeKey, parentSessionId, { needNewSh
     }
   }
 
-  // 3. 若仍超 300 条上限：按终态优先级 + updatedAt 最旧跨会话回收
+  // 3. 若仍超 300 条上限：按终态优先级 + updatedAt 最旧全机回收（包含本会话内 <20 条的可回收终态）
   while (effectiveGlobalProposalCount(st) >= GLOBAL_PROPOSAL_LIMIT) {
     let best = null;
     for (const meta of st.shardMap.values()) {
-      if (meta.parentSessionId === pid || st.corruptShards.has(meta.parentSessionId)) continue;
+      if (st.corruptShards.has(meta.parentSessionId)) continue;
       for (const rec of meta.proposalsPreview.values()) {
         if (!isRecordRecyclable(rec)) continue;
         const pri = RECYCLABLE_ORDER[rec.status] ?? 99;
@@ -2343,7 +2359,15 @@ export async function dismissProposalById(proposalId, rawBody, { homeKey = curre
 }
 
 // ── POST /:id/start：严格校验序 + WAL 5 步事务 + 唯一提交点 + 全量幂等回滚 ─────
-export async function startProposalById(proposalId, rawBody, { homeKey = currentHomeKey() } = {}) {
+export async function startProposalById(proposalId, rawBody, {
+  homeKey = currentHomeKey(),
+  startTurnFn = startInternalTurn,
+  stopTurnFn = stopInternalTurn,
+  closePersistentFn = closePersistentForSession,
+  sessionCliPidsFn = sessionCliPids,
+  procCliPidFn = procCliPid,
+  killTreeFn = killTreeByPidAsync,
+} = {}) {
   // 锁前校验序：未知键与非 userConfirmed 类型（缺/空/非字符串 nonce 返 400）→ userConfirmed !== true（403）→ 内存索引定位（404）
   if (!isPlainObject(rawBody) || !hasOnlyAllowedKeys(rawBody, START_ALLOWED_KEYS)) {
     throw new ProposalError(400, 'PROPOSAL_INVALID_INPUT', '启动请求体非法或包含未声明字段');
@@ -2429,6 +2453,20 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
 
     let mainRootReal = null;
     if (rec.useWorktree) {
+      // r366 R2-重要 3: 前置纯 FS 零 git 派生门禁，异常 .git/软链在调用任何 git 命令前即返 403 WORKSPACE_NOT_TRUSTED
+      const wtPre = await resolveWorktreeTrustPrecheck(parentCwd).catch(() => null);
+      if (!wtPre || wtPre.kind === 'untrusted_abnormal') {
+        throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '工作区 Git 元数据异常或不可信，已拒绝创建 Worktree');
+      }
+      if (wtPre.kind === 'linked_worktree') {
+        if (wtPre.trusted !== true || !wtPre.candidateRoot) {
+          throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '关联 Worktree 或其主仓库尚未获用户信任');
+        }
+        const preMainTrusted = await isWorkspaceTrusted(wtPre.candidateRoot).catch(() => false);
+        if (!preMainTrusted) {
+          throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '关联 Worktree 所属主仓库尚未获用户信任');
+        }
+      }
       const gitRoot = await findGitRoot(parentCwd).catch(() => null);
       if (!gitRoot) throw new ProposalError(400, 'NOT_GIT_REPO', '母会话目录不是有效的 Git 仓库');
       try { mainRootReal = await safeRealpath(gitRoot); } catch { mainRootReal = gitRoot; }
@@ -2566,6 +2604,11 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
       pendingMainRoot: attempt.pendingMainRoot,
       pendingTrusted: attempt.pendingTrusted,
       homeKey,
+      stopTurnFn,
+      closePersistentFn,
+      sessionCliPidsFn,
+      procCliPidFn,
+      killTreeFn,
     });
 
     let finalizedRec = null;
@@ -2896,14 +2939,17 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
 
     let startRes;
     try {
-      startRes = await startInternalTurn(chatBody, internalCtx);
+      startRes = await startTurnFn(chatBody, internalCtx);
     } catch {
       return await failToRollback({ status: 500, code: 'SUBSESSION_START_FAILED', message: '拉起子会话进程失败，已自动回滚' });
+    }
+    // r366 R2-重要 2: 504 CHAT_START_TIMEOUT 等非 200 响应若已返回存活 pid，须先记录 attempt.procId 再进入全量回滚，彻底清理子进程
+    if (startRes?.body?.pid) {
+      attempt.procId = startRes.body.pid;
     }
     if (!startRes || startRes.status !== 200 || !startRes.body?.pid) {
       return await failToRollback({ status: 500, code: 'SUBSESSION_START_FAILED', message: '启动子会话被拒绝或进程异常，已自动回滚' });
     }
-    attempt.procId = startRes.body.pid;
 
     // ── 步 4：唯一提交点（同步等 init 帧，20s 超时；HTTP 断连不中止） ──
     if (attempt.abortController.signal.aborted) {

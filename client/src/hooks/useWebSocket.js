@@ -861,6 +861,7 @@ export function useWebSocket() {
       refetchPendingPermissions();
       const ws = wsRef.current;
       if (!ws || ws.readyState !== 1) return;
+      if (ws._cguiTauriAuthPending) return;
       if (tickGap <= 35_000 && Date.now() - lastMsgRef.current > 40_000) { try { ws.close(); } catch {} return; }
       try { ws.send('{"type":"ping"}'); } catch {}
     }, 25_000);
@@ -886,6 +887,7 @@ export function useWebSocket() {
         if (reconnectRef.current) { clearTimeout(reconnectRef.current); reconnectRef.current = null; }
         connect();
       } else if (ws.readyState === 1) {
+        if (ws._cguiTauriAuthPending) return;
         try { ws.send('{"type":"ping"}'); } catch {}
         refetchPendingPermissions();
       }

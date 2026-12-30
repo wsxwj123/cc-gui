@@ -516,7 +516,7 @@ app.use((req, res, next) => {
 // 一律拒。没有 Origin 的请求(CLI、MCP、浏览器同源 GET)放行,由密码闸兜底;/api 上无 Origin 但
 // 浏览器自报 same-site/cross-site 的,由下方 K3 门拒绝。
 // 被拒 → 403 JSON(/api 与非 /api 路径同形,见下方两个错误处理器),路由不执行。
-app.use(cors((req, cb) => cb(null, {
+const globalCorsMiddleware = cors((req, cb) => cb(null, {
   origin: (origin, originCb) => {
     if (req._subsessionTauriCorsAllowed === true) {
       return originCb(null, false);
@@ -544,7 +544,38 @@ app.use(cors((req, cb) => cb(null, {
     err.cguiOriginBlocked = true; // 非 /api 路径的全局错误处理器只认这个标记
     return originCb(err);
   },
-})));
+}));
+// r366 R2-重要 1: /api/subsession-proposals* 的非 Tauri OPTIONS 请求（如非本机未登录或公网受限）不得由全局 cors 提前回 204 终结；
+// 恶意跨源仍即时拦截返 403 PROPOSAL_ORIGIN_DENIED，合法同源或无 Origin 放行落入 authMiddleware（401）、local-only-gate（403 LOCAL_ONLY）与路由兜底（405）。
+app.use((req, res, next) => {
+  if (req.method === 'OPTIONS' && matchesApiPrefix(req, '/api/subsession-proposals')) {
+    const origin = req.headers.origin;
+    if (origin && isActivePreviewProxyOrigin(origin)) {
+      console.warn(`[cors] blocked active-preview-proxy origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)}`);
+      const err = new Error(CROSS_ORIGIN_BLOCKED);
+      err.status = 403;
+      err.cguiOriginBlocked = true;
+      return next(err);
+    }
+    if (origin && isActiveLocalFilePreviewOrigin(origin)) {
+      console.warn(`[cors] blocked active-local-file-preview origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)}`);
+      const err = new Error(CROSS_ORIGIN_BLOCKED);
+      err.status = 403;
+      err.cguiOriginBlocked = true;
+      return next(err);
+    }
+    const verdict = checkOriginSafe(origin, req);
+    if (!verdict.ok) {
+      console.warn(`[cors] blocked origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)} sfs=${logValue(req.headers['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(req.headers.host)}`);
+      const err = new Error(CROSS_ORIGIN_BLOCKED);
+      err.status = 403;
+      err.cguiOriginBlocked = true;
+      return next(err);
+    }
+    return next();
+  }
+  return globalCorsMiddleware(req, res, next);
+});
 // r331b: 受管工作浏览器专属前置门禁（位于 Host/CORS 之后、K3 与 window-gate 之前：强制回环、Sec-Fetch-Site 与桌面宿主 28+7 管理凭证）
 app.use(managedBrowserPreGate);
 // K3(r156,规则见 services/auth.js 的 checkNoOriginFetchSite):双轨 OR 覆盖所有 /api 及路径变体。
@@ -1707,7 +1738,16 @@ wss.on('connection', (ws, req) => {
     }
     // 上限放宽到 1MB:ping 帧极小,但内置终端的粘贴帧(term-in)可达几十 KB,
     // 沿用 256B 会静默丢粘贴。>1MB 仍不解析(避免对任意入站大 payload 做 JSON.parse)。
-    if (!buf || buf.length > 1_000_000) return;
+    if (!buf || buf.length > 1_000_000) {
+      if (wsCtx.pendingTauriAuth) {
+        if (tauriAuthTimer) { clearTimeout(tauriAuthTimer); tauriAuthTimer = null; }
+        wsCtx.pendingTauriAuth = false;
+        wsCtx.tauriAuthLockedOut = true;
+        wsCtx.tauriAuthed = false;
+        try { ws.close(4003, 'auth_oversize'); } catch {}
+      }
+      return;
+    }
     // 畸形 JSON 单独捕获:解析失败才回 TERM_INVALID_MESSAGE;分发阶段的异常不该
     // 被伪装成"畸形帧"(会把 handler 的 bug 变成客户端的错误码)
     let msg;
