@@ -117,6 +117,11 @@ export function takeStreamSnapshot(sessionId) {
   return snap;
 }
 
+/** 只读探测当前会话是否存在待接管的直播快照（不消费、用于跨布局重挂防空窗闪现终态画廊）。 */
+export function hasStreamSnapshot(sessionId) {
+  return Boolean(sessionId && streamSnapshots.has(sessionId));
+}
+
 /**
  * 作废快照。两个调用点:
  *   ① WS 'turn-complete'(服务端 result 时无条件广播,不依赖有没有 SSE 在线)——

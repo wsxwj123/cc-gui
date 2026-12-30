@@ -52,6 +52,11 @@ import {
 export { evaluateInternalTurnGuard };
 import { broadcast, clients, broadcastSessionFileChange } from '../broadcast.js';
 import { watchNewSessionFile } from '../utils/new-session-file-watch.js';
+import {
+  clearSessionPendingToolUses,
+  recordSessionMediaFromMessage,
+  rememberSessionFilePath,
+} from '../services/session-media-registry.js';
 import { isLocalReq } from '../services/auth.js';
 import {
   checkActiveSlotStandardScope,
@@ -2017,6 +2022,7 @@ function finishSlot(slot, procId) {
   // r185:进程收尾(退出 / 出错 / 被停)= 不会再写这个会话文件了,停掉对新会话文件的检查,不留定时器。
   slot.newSessionFileWatch?.stop();
   slot.newSessionFileWatch = null;
+  clearSessionPendingToolUses(slot);
   // R13:进程收尾 = 初始化窗口也结束了。还没开口就死掉的进程,让等着的 POST 立刻拿到
   // 504(而不是干等满 15 秒);已开口的回合不受影响。
   if (slot.startupTimer) { clearTimeout(slot.startupTimer); slot.startupTimer = null; }
@@ -6007,6 +6013,7 @@ async function handleChatPostInner(req, res, contCtx) {
     // r185:这一轮结束了,回合结束广播(下面 maybeBroadcastTurnComplete)接手刷新侧栏,不再盯新会话文件。
     slot.newSessionFileWatch?.stop();
     slot.newSessionFileWatch = null;
+    clearSessionPendingToolUses(slot);
     // R13:本回合到此结束 —— 让等待该回合落地的停止入口拿到真实终态(被停 → stopped,
     // 正常收尾 → completed/failed)。主 agent 随后续跑会经 reviveSlotTurn 翻回活跃。
     settleSlotTurn(slot, slot.lastResultError ? 'failed' : 'completed');
@@ -6267,7 +6274,10 @@ async function handleChatPostInner(req, res, contCtx) {
           slot.newSessionFileWatch = watchNewSessionFile({
             sessionId: m.session_id,
             locate: findSessionFile,
-            onReady: (file) => broadcastSessionFileChange(file, 'add'),
+            onReady: (file) => {
+              rememberSessionFilePath(m.session_id, file);
+              broadcastSessionFileChange(file, 'add');
+            },
           });
           // draftId 由发起客户端生成，session_id 由 CLI init 权威给出。在 init 透传给
           // 客户端之前持久记录映射；这样 pane 已切走或整个 App 重启后，已有 sessions
@@ -6348,6 +6358,7 @@ async function handleChatPostInner(req, res, contCtx) {
         // F2:CronCreate 成功 = 本会话有内存 cron(/loop 的正解),调度器就跑在这个 CLI 进程里,
         // 15 分钟 idle 回收 = 循环静默死。只改 slot 上的簿记,不碰任何时序。
         applyCronSignals(slot, m, Date.now(), CRON_HOLD_MS);
+        recordSessionMediaFromMessage(slot, m);
         if (m.type === 'user') {
           trackWorkflowLaunchResult(slot, m);
         }
