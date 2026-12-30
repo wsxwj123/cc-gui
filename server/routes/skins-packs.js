@@ -120,6 +120,8 @@ async function cleanupStage(stage) {
   await rm(stage, { recursive: true, force: true }).catch(() => {});
 }
 
+const NON_ASCII_RE = /[^\u0000-\u007f]/;
+
 /**
  * r26-D6 覆盖式去重:同 slug 视为同一皮肤(语义声明:「导入=换成新版」)。
  * skinsDir 里找 id === slug 或 id 为 `${slug}-<6位随机后缀>` 形态的既有目录 → 复用其 id;
@@ -127,18 +129,40 @@ async function cleanupStage(stage) {
  * r31:后缀段必须是恰 6 位 [a-z0-9](与 skinIdFrom 的随机后缀形态一致)——旧实现只按
  * `startsWith(slug + '-')` 判断,导入「whale」会误命中不同皮肤的「whale-song-abc123」
  * (slug=whale-song),复用其 id 后整目录 rm 覆盖,用户已装的 whale-song 皮肤被误删。
+ * r359:若目标名或既有皮肤名含非 ASCII 字符（如中英混排「R359批量皮肤甲」与「R359批量皮肤乙」
+ * 剥离非 ASCII 后会撞成同一 slug `r359`），额外核对 skin.json 中的完整 name（忽略首尾空白与大小写），
+ * 仅名称一致时覆盖，避免不同中文名因共享 ASCII 前缀而互相误删覆盖。
  */
-export async function findExistingSkinId(slug, skinsDir = SKINS_DIR) {
+export async function findExistingSkinId(slug, skinsDir = SKINS_DIR, targetName = null) {
   if (!slug) return null;
   let ids = [];
   try { ids = await readdir(skinsDir); } catch { return null; }
-  return ids.find((d) => {
+  const candidates = ids.filter((d) => {
     if (!SKIN_ID_RE.test(d)) return false;
     if (d === slug) return true;
     if (!d.startsWith(`${slug}-`)) return false;
     // 随机后缀形态:slug 段可以含连字符(如 whale-song),后缀段必须恰 6 位 [a-z0-9]。
     return /^[a-z0-9]{6}$/.test(d.slice(slug.length + 1));
-  }) || null;
+  });
+  if (!candidates.length) return null;
+  if (typeof targetName !== 'string' || !targetName.trim()) return candidates[0];
+
+  const normTarget = targetName.trim().toLowerCase();
+  const targetHasNonAscii = NON_ASCII_RE.test(normTarget);
+  for (const dirId of candidates) {
+    let existingName = '';
+    try {
+      const m = JSON.parse(await readFile(join(skinsDir, dirId, 'skin.json'), 'utf8'));
+      if (typeof m?.name === 'string') existingName = m.name.trim().toLowerCase();
+    } catch { /* 无 skin.json 或损坏时按空处理 */ }
+    const existingHasNonAscii = existingName ? NON_ASCII_RE.test(existingName) : false;
+    if (targetHasNonAscii || existingHasNonAscii) {
+      if (existingName && existingName === normTarget) return dirId;
+      continue;
+    }
+    return dirId;
+  }
+  return null;
 }
 
 async function dirBytes(dir) {
@@ -220,7 +244,7 @@ async function installUnpacked(tmp, fileEntries, { source, skinsDir, limits }) {
 
   // ── 原子搬入 ~/.claude-gui/skins/<id>/ ──
   // r26-D6:同 slug 已存在 → 复用其 id 覆盖(rm 旧目录后 rename stage 进去)
-  const existingId = await findExistingSkinId(slugOf(manifest.name), skinsDir);
+  const existingId = await findExistingSkinId(slugOf(manifest.name), skinsDir, manifest.name);
   const id = existingId || skinIdFrom(manifest.name);
   const stage = join(tmpdir(), `cgui-skin-stage-${randomUUID()}`);
   try {
@@ -439,7 +463,7 @@ router.post('/skins/import-inline', async (req, res) => {
       return res.status(400).json({ error: 'manifest_invalid', message: 'kind 必须是 trio、dsw 或 skinjson' });
     }
     // r26-D6:与 zip 通道同口径——同 slug 复用既有 id 覆盖
-    const existingId = await findExistingSkinId(slugOf(skinName), SKINS_DIR);
+    const existingId = await findExistingSkinId(slugOf(skinName), SKINS_DIR, skinName);
     const id = existingId || skinIdFrom(skinName);
     const stage = join(tmpdir(), `cgui-skin-stage-${randomUUID()}`);
     try {

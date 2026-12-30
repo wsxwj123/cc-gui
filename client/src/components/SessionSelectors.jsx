@@ -510,10 +510,10 @@ export function ProviderSwitchList({ onSwitched }) {
             className={`flex-1 min-w-0 text-left px-3 py-1.5 flex items-center gap-2 hover:bg-canvas-warm transition-colors ${switching ? 'opacity-50' : ''}`}>
             {/* r78:每行的 provider 头像(用户设的 emoji / 内置图标 / 上传图;未设按名字回落)。 */}
             <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={15} />
-            <span className={`flex-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate ${isCur(p) ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
-            {p.models?.length > 0 && <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length} 模型</span>}
-            {p.type && p.source === 'custom' && <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>}
-            <ProviderSourceBadge p={p} />
+            <span title={p.name} className={`flex-1 min-w-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate ${isCur(p) ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
+            {p.source !== 'official' && p.type && (
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>
+            )}
             {isCur(p) && <Check size={14} className="text-accent shrink-0" />}
           </button>
           {isCur(p) && quotaLow && <QuotaLowDot className="mr-1.5" onJump={() => onSwitched?.()} />}

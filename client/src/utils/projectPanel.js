@@ -960,3 +960,37 @@ export function nestSideBranches({
     emptyChildren: EMPTY_BRANCH_CHILDREN,
   };
 }
+
+/**
+ * r359: 在支线嵌套完成后，剔除已在顶部「置顶」单会话区展示的会话，避免在原项目文件夹/单列表中重复出现。
+ * - 先完成 nestSideBranches 再剔除：已置顶母会话的支线子会话不会脱巢浮到原项目顶层；
+ * - 若某个支线子会话本身被单独置顶，也一并从其未置顶母会话的子列表中剔除，避免展开后重复；
+ * - excludedIds 为空时零开销原样返回，保持所有引用稳定。
+ */
+export function excludeNestedSessions(nested, excludedIds) {
+  if (!nested || !excludedIds || excludedIds.size === 0) {
+    return { ...nested, excludedTopCount: 0 };
+  }
+  const origTop = Array.isArray(nested.topSessions) ? nested.topSessions : [];
+  const topSessions = origTop.filter((s) => !s?.sessionId || !excludedIds.has(s.sessionId));
+  const excludedTopCount = origTop.length - topSessions.length;
+
+  let childrenByParent = nested.childrenByParent;
+  if (childrenByParent && childrenByParent.size > 0) {
+    let changed = false;
+    const nextMap = new Map();
+    for (const [pid, kids] of childrenByParent) {
+      const kept = Array.isArray(kids) ? kids.filter((k) => !k?.sessionId || !excludedIds.has(k.sessionId)) : [];
+      if (kept.length !== (kids?.length || 0)) changed = true;
+      if (kept.length > 0) nextMap.set(pid, kept.length === kids.length ? kids : kept);
+    }
+    if (changed) childrenByParent = nextMap;
+  }
+
+  return {
+    ...nested,
+    topSessions,
+    childrenByParent,
+    excludedTopCount,
+  };
+}

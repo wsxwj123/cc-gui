@@ -111,14 +111,46 @@ export function AutoDenialCircuitOpenNotice({ notice }) {
 // —— 每来一条通知就铺一整块信封原文太占版面。收起态保留两行:标题(身份)+ 状态摘要(死活)。
 // 点击展开看信封原文,一个字不删。折叠态用本地 useState,与 SkillCard 行为一致:切走会话再
 // 回来是重新挂载 → 回到收起(不做持久化记忆)。
+const AGENT_MSG_BOILERPLATE_RE = /^\[Subagent hand-back\]\s*(?:The text below is the final report of a subagent this session delegated to\.?)?\s*$/i;
+const AGENT_MSG_PREFIX_RE = /^\[Subagent hand-back\]\s*/i;
+
+function extractAgentMessageSummary(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return '';
+  let inner = rawText.trim();
+  if (inner.startsWith('<agent-message')) {
+    const openEnd = inner.indexOf('>');
+    if (openEnd >= 0) inner = inner.slice(openEnd + 1);
+  }
+  if (inner.endsWith('</agent-message>')) {
+    inner = inner.slice(0, -'</agent-message>'.length);
+  }
+  const lines = inner.split(/\r?\n/);
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t || AGENT_MSG_BOILERPLATE_RE.test(t)) continue;
+    const cleaned = t.replace(AGENT_MSG_PREFIX_RE, '').replace(/\s+/g, ' ').trim();
+    if (cleaned) return cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned;
+  }
+  return '';
+}
+
 export function TaskNoticeRow({ notice }) {
   const [expanded, setExpanded] = useState(false);
-  // 收起态的一行摘要:取信封自报的 <summary>(真机形态见 tests/unit/check-reader-task-notification.mjs
-  // 的夹具),压成单行;缺失就只留状态,不编造文案。
-  const summary = (notice.text || '').match(/<summary>\s*([\s\S]*?)\s*<\/summary>/)?.[1].replace(/\s+/g, ' ').trim() || '';
-  const statusText = [notice.status, summary].filter(Boolean).join(' · ');
+  const isAgentMsg = notice.noticeKind === 'agent-message';
+  const fromAgent = typeof notice.fromAgent === 'string' && notice.fromAgent.trim() ? notice.fromAgent.trim() : '';
+  const shortFrom = fromAgent.length > 10 ? fromAgent.slice(0, 8) : fromAgent;
+  // 收起态的一行摘要:子代理回报提取正文首个可读摘要句,其余任务通知取信封自报的 <summary>。
+  const summary = isAgentMsg
+    ? extractAgentMessageSummary(notice.text || '')
+    : ((notice.text || '').match(/<summary>\s*([\s\S]*?)\s*<\/summary>/)?.[1].replace(/\s+/g, ' ').trim() || '');
+  const statusText = isAgentMsg
+    ? (summary || '点击查看回报详情')
+    : ([notice.status, summary].filter(Boolean).join(' · ') || '查看详情');
+  const titleHint = isAgentMsg
+    ? (expanded ? '收起子代理回报详情' : '展开子代理回报详情')
+    : (expanded ? '收起后台任务通知详情' : '展开后台任务通知详情');
   return (
-    <div data-cgui="task-notice" data-testid="task-notice" data-message-id={notice.uuid || undefined}
+    <div data-cgui="task-notice" data-testid="task-notice" data-notice-kind={isAgentMsg ? 'agent-message' : 'task-notification'} data-message-id={notice.uuid || undefined}
       className="max-w-[var(--content-max)] mx-auto px-4 py-1.5">
       {/* 居中横幅:两侧分隔线 + 标题 + 状态小字,与 SkillCard 同款结构。点击切换展开 */}
       <button
@@ -126,24 +158,29 @@ export function TaskNoticeRow({ notice }) {
         onClick={() => setExpanded(!expanded)}
         aria-expanded={expanded ? 'true' : 'false'}
         className="w-full flex items-center gap-3 py-1.5 text-left cursor-pointer"
-        title={expanded ? '收起后台任务通知详情' : '展开后台任务通知详情'}
+        title={titleHint}
       >
         <span className="flex-1 h-px bg-canvas-deep/70" />
         <span className="flex flex-col items-center min-w-0 max-w-[70%] px-1">
-          <span className="text-[0.8125rem] font-semibold font-body leading-tight truncate max-w-full text-ink-muted flex items-center gap-1.5">
-            <Shield size={11} className="shrink-0 text-ink-faint" />
-            后台任务通知
-            {notice.confirmed === false && <span className="text-amber-600">来源未确认</span>}
+          <span className="text-[length:var(--fs-ui)] font-semibold font-body leading-tight truncate max-w-full text-ink-muted flex items-center gap-1.5">
+            <Shield size={14} className="shrink-0 text-ink-faint" />
+            <span>{isAgentMsg ? '子代理回报' : '后台任务通知'}</span>
+            {isAgentMsg && shortFrom && (
+              <span className="font-mono font-normal text-[length:var(--fs-meta)] text-ink-faint" title={`from ${fromAgent}`}>
+                from {shortFrom}
+              </span>
+            )}
+            {!isAgentMsg && notice.confirmed === false && <span className="text-amber-600">来源未确认</span>}
           </span>
-          <span className="text-[0.75rem] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
-            <span className="truncate">{statusText || '查看详情'}</span>
+          <span className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
+            <span className="truncate">{statusText}</span>
           </span>
         </span>
         <span className="flex-1 h-px bg-canvas-deep/70" />
       </button>
       {expanded && (
         <div className="border border-canvas-deep rounded-lg overflow-hidden bg-canvas animate-fade-in">
-          <pre className="px-3 py-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.75rem] text-ink-muted bg-canvas-warm/40">{notice.text}</pre>
+          <pre className="px-3 py-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[length:var(--fs-meta)] text-ink-muted bg-canvas-warm/40">{notice.text}</pre>
         </div>
       )}
     </div>

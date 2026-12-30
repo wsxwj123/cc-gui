@@ -18,20 +18,20 @@ import { BUILTIN_GALLERY } from '../builtin-skins/registry.js';
 import { ICON_SEMANTICS } from '../utils/iconOverrides.js';
 import { SKIN_ANCHORS } from '../utils/skinAnchors.js';
 import { buildSkinPrompt } from '../utils/skinPrompt.js';
+import {
+  planDirectoryImport,
+  validateArchiveFile,
+  validateDirTask,
+  summarizeBatchResults,
+  partitionDroppedSkinFiles,
+} from '../utils/skinBatchImport.js';
 
 
 const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-1.5 text-[0.8125rem] text-ink font-body focus:outline-none focus:border-accent/50';
 const taCls = `${inputCls} font-mono text-[0.75rem] resize-y min-h-[72px]`;
 
-// r43 文件夹导入:特性检测(老 iOS Safari 等无 webkitdirectory,则不渲染该入口)+
-// 客户端下限(与 server/routes/skins-packs.js 的 DIR_LIMITS 同口径;服务端仍独立硬校验)。
+// r43 文件夹导入:特性检测(老 iOS Safari 等无 webkitdirectory,则不渲染该入口)。
 const CAN_PICK_DIR = typeof document !== 'undefined' && 'webkitdirectory' in document.createElement('input');
-const DIR_MAX_FILES = 40;
-const DIR_MAX_FILE_BYTES = 20 * 1024 * 1024;
-const DIR_MAX_TOTAL_BYTES = 30 * 1024 * 1024;
-// r49a-①:Windows 资源管理器副产物(不以点开头,躲得过下面的 .DS_Store 过滤)。
-// 名单与 server/utils/skin-validate.js 的 WIN_JUNK_RE 同表:改一处必须同步另一处。
-const WIN_JUNK_RE = /^(thumbs\.db|desktop\.ini|ehthumbs\.db)$/i;
 // base64 走 FileReader 的 data URL(不手写分块 btoa):结果形如 data:<mime>;base64,<payload>。
 function fileToB64(file) {
   return new Promise((resolve, reject) => {
@@ -200,58 +200,152 @@ function SkinManagerDialog({ onClose, onChanged }) {
   const [js, setJs] = useState('');
   const [a11y, setA11y] = useState('');
   const [dsw, setDsw] = useState('');
-  const [notice, setNotice] = useState(null); // {ok, text}
+  const [notice, setNotice] = useState(null); // {ok, tone?, text}
+  const [progress, setProgress] = useState(null); // {current, total, label} | null
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
   const [busy, setBusy] = useState(false);
 
   const report = (d, fallback) => {
     const warn = (d.warnings || []).map((w) => w.message).join('；');
-    setNotice({ ok: !d.error, text: d.error ? (d.message || fallback) : `已导入「${d.name}」${warn ? `。提示:${warn}` : ''}` });
+    setNotice({
+      ok: !d.error,
+      tone: d.error ? 'error' : 'ok',
+      text: d.error ? (d.message || fallback) : `已导入「${d.name}」${warn ? `。提示：${warn}` : ''}`,
+    });
   };
-  const importZip = async (file) => {
-    if (!file) return;
-    setBusy(true); setNotice(null);
+
+  // r359: 串行批量导入执行器（单包失败不阻断后续，结束后汇总成功/失败明细；任一成功即刷新列表）
+  const runSkinBatch = async (tasks, { ignoredNames = [] } = {}) => {
+    if (!Array.isArray(tasks) || tasks.length === 0) return;
+    setBusy(true);
+    setNotice(null);
+    setProgress(null);
+    const results = [];
     try {
-      const r = await fetch('/api/skins/import', {
-        method: 'POST',
-        headers: { 'x-upload-name': encodeURIComponent(file.name) },
-        body: file,
-      });
-      const d = await r.json();
-      report(d, '导入失败');
-      if (r.ok) onChanged?.();
-    } catch (e) { setNotice({ ok: false, text: `导入失败:${e.message}` }); }
-    setBusy(false);
+      for (let i = 0; i < tasks.length; i += 1) {
+        const task = tasks[i];
+        setProgress({ current: i + 1, total: tasks.length, label: task.label });
+        if (task.kind === 'archive') {
+          const reject = await validateArchiveFile(task.file);
+          if (reject) {
+            results.push({ ok: false, label: task.label, error: reject });
+            continue;
+          }
+          try {
+            const r = await fetch('/api/skins/import', {
+              method: 'POST',
+              headers: { 'x-upload-name': encodeURIComponent(task.file.name) },
+              body: task.file,
+            });
+            let d = {};
+            try { d = await r.json(); } catch {}
+            if (r.ok && !d.error) {
+              const warningsText = (d.warnings || []).map((w) => w.message).filter(Boolean).join('；');
+              results.push({ ok: true, label: task.label, name: d.name || task.label, warningsText });
+            } else {
+              results.push({ ok: false, label: task.label, error: d.message || d.error || `HTTP ${r.status}` });
+            }
+          } catch (e) {
+            results.push({ ok: false, label: task.label, error: e?.message || '网络异常' });
+          }
+        } else if (task.kind === 'dir') {
+          const reject = validateDirTask(task);
+          if (reject) {
+            results.push({ ok: false, label: task.label, error: reject });
+            continue;
+          }
+          try {
+            const files = [];
+            for (const e of task.entries) {
+              files.push({ path: e.path, dataB64: await fileToB64(e.f) });
+            }
+            const r = await fetch('/api/skins/import-dir', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: task.name, files }),
+            });
+            let d = {};
+            try { d = await r.json(); } catch {}
+            if (r.ok && !d.error) {
+              const warningsText = (d.warnings || []).map((w) => w.message).filter(Boolean).join('；');
+              results.push({ ok: true, label: task.label, name: d.name || task.label, warningsText });
+            } else {
+              results.push({ ok: false, label: task.label, error: d.message || d.error || `HTTP ${r.status}` });
+            }
+          } catch (e) {
+            results.push({ ok: false, label: task.label, error: e?.message || '读取或上传失败' });
+          }
+        }
+      }
+    } finally {
+      setProgress(null);
+      setBusy(false);
+    }
+    const summary = summarizeBatchResults(results, { ignoredNames });
+    setNotice({ ok: summary.ok, tone: summary.tone, text: summary.text });
+    if (summary.succeeded.length > 0) onChanged?.();
   };
-  // r43 文件夹导入:webkitRelativePath = 「<顶层目录>/包内相对路径」,剥掉顶层目录段;
-  // 点开头的文件(.DS_Store 等 Finder 副产物)直接丢弃,不占文件数配额。
+
+  const importArchives = async (fileList, ignoredNames = []) => {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length) return;
+    const tasks = files.map((file) => ({ kind: 'archive', label: file.name, file }));
+    await runSkinBatch(tasks, { ignoredNames });
+  };
+
+  // r43 + r359 文件夹导入: 智能识别单皮肤目录与多皮肤父目录（多子目录含 skin.json 或多归档文件）
   const importDir = async (fileList) => {
-    const picked = Array.from(fileList || []);
-    if (!picked.length) return;
-    const topDir = picked[0].webkitRelativePath ? picked[0].webkitRelativePath.split('/')[0] : '';
-    const entries = picked
-      .map((f) => ({ f, path: f.webkitRelativePath ? f.webkitRelativePath.split('/').slice(1).join('/') : f.name }))
-      .filter((e) => e.path && !e.path.split('/').some((s) => s.startsWith('.') || WIN_JUNK_RE.test(s)));
-    const hasManifest = entries.some((e) => e.path === 'skin.json' || /^[^/]+\/skin\.json$/.test(e.path));
-    const total = entries.reduce((n, e) => n + e.f.size, 0);
-    const oversize = entries.find((e) => e.f.size > DIR_MAX_FILE_BYTES);
-    let reject = null;
-    if (!hasManifest) reject = '所选文件夹内没有 skin.json,不是可导入的皮肤包。';
-    else if (entries.length > DIR_MAX_FILES) reject = `所选文件夹含 ${entries.length} 个文件,超过 ${DIR_MAX_FILES} 个上限。`;
-    else if (oversize) reject = `文件 ${oversize.path} 超过单文件 20MB 上限。`;
-    else if (total > DIR_MAX_TOTAL_BYTES) reject = '所选文件夹总体积超过 30MB 上限。';
-    if (reject) { setNotice({ ok: false, text: reject }); return; }
-    setBusy(true); setNotice(null);
-    try {
-      const files = [];
-      for (const e of entries) files.push({ path: e.path, dataB64: await fileToB64(e.f) });
-      const r = await fetch('/api/skins/import-dir', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: topDir, files }),
-      });
-      const d = await r.json();
-      report(d, '导入失败');
-      if (r.ok) onChanged?.();
-    } catch (e) { setNotice({ ok: false, text: `导入失败:${e.message}` }); }
-    setBusy(false);
+    const { tasks, error } = planDirectoryImport(fileList);
+    if (error) {
+      setNotice({ ok: false, tone: 'error', text: error });
+      return;
+    }
+    if (!tasks.length) return;
+    await runSkinBatch(tasks);
+  };
+
+  const handleDragEnter = (e) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (types.length > 0 && !types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+  const handleDragOver = (e) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (types.length > 0 && !types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = busy ? 'none' : 'copy';
+    if (!dragActive) setDragActive(true);
+  };
+  const handleDragLeave = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  };
+  const handleDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    if (busy) return;
+    const { archives, ignored } = partitionDroppedSkinFiles(e.dataTransfer?.files);
+    if (!archives.length) {
+      if (ignored.length > 0) {
+        const names = ignored.slice(0, 3).map((f) => f.name).join('、');
+        setNotice({
+          ok: false,
+          tone: 'error',
+          text: `仅支持拖入 .zip 或 .cguiskin 皮肤包，已忽略 ${ignored.length} 个不支持的文件（${names}${ignored.length > 3 ? ' 等' : ''}）。`,
+        });
+      }
+      return;
+    }
+    void importArchives(archives, ignored.map((f) => f.name));
   };
   const tryOnTrio = async () => {
     if (!(await ensureDevSkins())) return;
@@ -297,8 +391,14 @@ function SkinManagerDialog({ onClose, onChanged }) {
   return createPortal(
     <div data-cgui-skin-dialog className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={onClose}>
       <div
-        className="glass-popover rounded-panel w-[560px] max-w-[calc(var(--app-w,100vw)-2rem)] max-h-[calc(var(--app-h,100dvh)-6rem)] flex flex-col animate-glass-rise"
+        data-testid="skin-drop-zone"
+        data-drag-active={dragActive ? 'true' : undefined}
+        className={`glass-popover rounded-panel w-[560px] max-w-[calc(var(--app-w,100vw)-2rem)] max-h-[calc(var(--app-h,100dvh)-6rem)] flex flex-col animate-glass-rise transition-shadow ${dragActive ? 'ring-2 ring-accent/60 border border-accent/60' : ''}`}
         onClick={(e) => e.stopPropagation()}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
       >
         {/* 头(shrink-0) */}
         <div className="shrink-0 px-4 py-3 border-b border-canvas-deep/60 flex items-center gap-2">
@@ -308,6 +408,11 @@ function SkinManagerDialog({ onClose, onChanged }) {
         </div>
         {/* 正文(flex-1 滚动) */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
+          {dragActive && (
+            <div data-testid="skin-drop-hint" className="px-3 py-2 rounded-md border border-dashed border-accent/60 bg-accent-subtle/40 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body text-center">
+              松开鼠标即可批量导入 .zip / .cguiskin 皮肤包
+            </div>
+          )}
           <div className="flex items-center gap-1 p-0.5 rounded-panel bg-canvas-warm text-[0.75rem] font-body">
             {[['prompt', 'AI 皮肤提示词'], ['dsw', '粘贴皮肤配置'], ['trio', '粘贴样式与脚本']].map(([id, label]) => (
               <button type="button" key={id} onClick={() => { setTab(id); setNotice(null); }}
@@ -319,8 +424,8 @@ function SkinManagerDialog({ onClose, onChanged }) {
           <div className="flex items-center gap-2 flex-wrap">
             <button type="button" onClick={() => fileRef.current?.click()} disabled={busy}
               className="btn-accent px-3 py-1.5 text-[0.8125rem] font-body disabled:opacity-40">导入 zip / .cguiskin…</button>
-            <input ref={fileRef} type="file" accept=".zip,.cguiskin" className="hidden"
-              onChange={(e) => { importZip(e.target.files?.[0]); e.target.value = ''; }} />
+            <input ref={fileRef} type="file" accept=".zip,.cguiskin" multiple className="hidden"
+              onChange={(e) => { importArchives(e.target.files); e.target.value = ''; }} />
             {CAN_PICK_DIR && (
               <>
                 <button type="button" onClick={() => dirRef.current?.click()} disabled={busy}
@@ -329,8 +434,13 @@ function SkinManagerDialog({ onClose, onChanged }) {
                   onChange={(e) => { importDir(e.target.files); e.target.value = ''; }} />
               </>
             )}
-            <span className="text-[0.75rem] text-ink-faint font-body">支持皮肤包（.zip / .cguiskin / 文件夹，≤30MB）。导入素材版权由使用者自行负责,仅限个人使用。</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">支持单选/多选 .zip / .cguiskin、单/多皮肤文件夹或直接拖拽皮肤包到此弹窗（单包 ≤30MB）。导入素材版权由使用者自行负责，仅限个人使用。</span>
           </div>
+          {progress && (
+            <div data-testid="skin-import-progress" className="text-[length:var(--fs-meta)] leading-[1.4] font-body px-2.5 py-1.5 rounded-md bg-canvas-warm border border-canvas-deep text-ink-soft">
+              正在导入 {progress.current}/{progress.total}：{progress.label}…
+            </div>
+          )}
           {tab !== 'prompt' && (
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40}
               placeholder="皮肤名称(保存必填,≤40 字)" className={inputCls} />
@@ -364,7 +474,16 @@ function SkinManagerDialog({ onClose, onChanged }) {
             </div>
           )}
           {notice && (
-            <div className={`text-[0.75rem] font-body px-2.5 py-1.5 rounded-md ${notice.ok ? 'bg-accent-subtle/50 text-ink-soft' : 'bg-error-subtle text-error'}`}>
+            <div
+              data-testid="skin-import-notice"
+              className={`text-[0.75rem] font-body px-2.5 py-1.5 rounded-md break-words ${
+                notice.tone === 'partial'
+                  ? 'cg-tone-warn border'
+                  : notice.ok
+                    ? 'bg-accent-subtle/50 text-ink-soft'
+                    : 'bg-error-subtle text-error'
+              }`}
+            >
               {notice.text}
             </div>
           )}
