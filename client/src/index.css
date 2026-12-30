@@ -5311,3 +5311,10 @@ html[data-home-motion="reduced"] .cgui-poetry-line {
   margin-left: auto;
   max-width: 100%;
 }
+
+/* r365: 支线「定位来源」目标消息短时高亮，统一用属性控制，避免内联样式在连点时永久残留 */
+[data-source-highlight="1"] {
+  outline: 2px solid var(--cgui-brand, #d97706);
+  outline-offset: 2px;
+  border-radius: 10px;
+}

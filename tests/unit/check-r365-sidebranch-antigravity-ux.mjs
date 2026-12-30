@@ -53,6 +53,11 @@ import {
   queueKeyFor,
   isDraftQueueKey,
 } from '../../client/src/utils/steerQueue.js';
+import {
+  mustForceNoToolsByAuth,
+  canCreateSideBranchByAuth,
+  canPromoteSideBranchByAuth,
+} from '../../client/src/stores/sessionStore.js';
 
 function makeTempHome(prefix = 'cgui-r365-unit-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -605,4 +610,170 @@ test('R365-U07 POST /api/side-branches 断连/中止三检：客户端提前断�
       await new Promise((r) => server.close(r));
     }
   });
+});
+
+test('R365-U08 前端 Fail-Closed：mustForceNoToolsByAuth 未解析态锁死与 SideBranchControlBar 写按钮门禁', () => {
+  // 未解析态与空输入一律 Fail-Closed 返回 true
+  assert.equal(mustForceNoToolsByAuth(null), true);
+  assert.equal(mustForceNoToolsByAuth(undefined), true);
+  assert.equal(mustForceNoToolsByAuth({}), true);
+  assert.equal(mustForceNoToolsByAuth({ resolved: false }), true);
+  assert.equal(mustForceNoToolsByAuth({ resolved: false, isLocal: true }), true);
+  // 公网受限态返回 true；本机与 lan-parity 返回 false
+  assert.equal(mustForceNoToolsByAuth({ resolved: true, isLocal: false, accessProfile: 'standard' }), true);
+  assert.equal(mustForceNoToolsByAuth({ resolved: true, isLocal: false, accessProfile: 'readonly-approve' }), true);
+  assert.equal(mustForceNoToolsByAuth({ resolved: true, isLocal: true, accessProfile: null }), false);
+  assert.equal(mustForceNoToolsByAuth({ resolved: true, isLocal: false, accessProfile: 'lan-parity' }), false);
+
+  // 未解析态与 readonly-approve 均禁止变更与升格
+  assert.equal(canCreateSideBranchByAuth({ resolved: false, isLocal: true }), false);
+  assert.equal(canCreateSideBranchByAuth({ resolved: true, isLocal: false, accessProfile: 'readonly-approve' }), false);
+  assert.equal(canCreateSideBranchByAuth({ resolved: true, isLocal: false, accessProfile: 'standard' }), true);
+  assert.equal(canPromoteSideBranchByAuth({ resolved: true, isLocal: false, accessProfile: 'standard' }), false);
+  assert.equal(canPromoteSideBranchByAuth({ resolved: true, isLocal: false, accessProfile: 'lan-parity' }), true);
+
+  // 源码级核验 SideBranchControlBar 三个写操作与按钮均接入 canMutateBranch = canCreateSideBranchByAuth(remoteAuth)
+  const uiSrc = fs.readFileSync(path.resolve('client/src/components/SideBranchUi.jsx'), 'utf8');
+  assert.match(uiSrc, /const canMutateBranch = canCreateSideBranchByAuth\(remoteAuth\);/);
+  assert.match(uiSrc, /const toggleTools = async \(\) => \{\s*if \(!canMutateBranch \|\|/);
+  assert.match(uiSrc, /const toggleNotify = async \(\) => \{\s*if \(!canMutateBranch \|\|/);
+  assert.match(uiSrc, /const handleSummarizeToParent = async \(\) => \{\s*if \(!canMutateBranch \|\|/);
+  assert.match(uiSrc, /data-testid="side-branch-tools-toggle"\s+disabled=\{!canMutateBranch \|\|/);
+  assert.match(uiSrc, /data-testid="side-branch-notify-toggle"\s+disabled=\{!canMutateBranch \|\|/);
+  assert.match(uiSrc, /data-testid="side-branch-summarize-to-parent"\s+disabled=\{!canMutateBranch \|\|/);
+});
+
+test('R365-U09 registerSideBranch 透传 clientGone 并在拒绝时不落盘', async () => {
+  await withTempHome(async () => {
+    const parentSid = randomUUID();
+    const branchSid = randomUUID();
+    const projectHash = 'proj-u09';
+
+    const goneRes = await registerSideBranch(
+      { sessionId: branchSid, parentSessionId: parentSid, projectHash, title: 'gone' },
+      { prepare: async () => ({ reject: true, clientGone: true }) },
+    );
+    assert.equal(goneRes?.rejected, true);
+    assert.equal(goneRes?.clientGone, true, 'prepare 返回 clientGone: true 时须原样透传');
+    assert.equal(await getSideBranchAsync(branchSid), null, '被拒绝的支线不得落盘');
+
+    const normalReject = await registerSideBranch(
+      { sessionId: branchSid, parentSessionId: parentSid, projectHash, title: 'reject' },
+      { prepare: async () => ({ reject: true, status: 409, code: 'CONFLICT', error: 'conflict' }) },
+    );
+    assert.equal(normalReject?.rejected, true);
+    assert.equal(normalReject?.clientGone, false, '非断连拒绝须返回 clientGone: false');
+    assert.equal(normalReject?.status, 409);
+    assert.equal(await getSideBranchAsync(branchSid), null);
+  });
+});
+
+test('R365-U10 session-reader：支线新回合复用继承区间 tool_use_id 不被误标 inherited: true', async () => {
+  await withTempHome(async (home) => {
+    const projectHash = 'proj-u10';
+    const parentSid = randomUUID();
+    const branchSid = randomUUID();
+    const projDir = path.join(home, '.claude', 'projects', projectHash);
+
+    const pu1 = randomUUID();
+    const pa1 = randomUUID();
+    const puRes = randomUUID();
+    const bu1 = randomUUID();
+    const ba1 = randomUUID();
+    const buRes = randomUUID();
+    const ownU = randomUUID();
+    const ownA = randomUUID();
+    const reusedToolId = 'toolu_reused_across_boundary';
+
+    writeJsonl(path.join(projDir, `${branchSid}.jsonl`), [
+      {
+        type: 'user',
+        uuid: bu1,
+        parentUuid: null,
+        forkedFrom: { sessionId: parentSid, messageUuid: pu1 },
+        timestamp: '2026-01-01T00:00:01Z',
+        message: { role: 'user', content: 'inherited-q' },
+      },
+      {
+        type: 'assistant',
+        uuid: ba1,
+        parentUuid: bu1,
+        forkedFrom: { sessionId: parentSid, messageUuid: pa1 },
+        timestamp: '2026-01-01T00:00:02Z',
+        message: {
+          id: 'msg-inh-1',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: reusedToolId, name: 'Read', input: { file_path: '/a' } }],
+        },
+      },
+      {
+        type: 'user',
+        uuid: buRes,
+        parentUuid: ba1,
+        forkedFrom: { sessionId: parentSid, messageUuid: puRes },
+        timestamp: '2026-01-01T00:00:03Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: reusedToolId, content: 'ok-inherited' }],
+        },
+      },
+      // 支线自身新回合：复用同一个 tool_use_id，不得因命中旧 toolResultRecordMeta 而被误标 inherited
+      {
+        type: 'user',
+        uuid: ownU,
+        parentUuid: buRes,
+        timestamp: '2026-01-01T00:00:10Z',
+        message: { role: 'user', content: 'branch-own-q' },
+      },
+      {
+        type: 'assistant',
+        uuid: ownA,
+        parentUuid: ownU,
+        timestamp: '2026-01-01T00:00:11Z',
+        message: {
+          id: 'msg-own-1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: reusedToolId, name: 'Read', input: { file_path: '/b' } },
+            { type: 'text', text: 'branch-own-a' },
+          ],
+        },
+      },
+    ]);
+
+    const res = await getSessionMessages(branchSid, projectHash, { limit: 20 });
+    const inheritedTurn = res.messages.find((m) => m.uuid === ba1);
+    const ownTurn = res.messages.find((m) => m.uuid === ownA);
+    assert.equal(inheritedTurn?.inherited, true, '继承区间回合应标 inherited: true');
+    assert.ok(ownTurn, '应能解析支线自身新回合');
+    assert.equal('inherited' in ownTurn, false, '支线新回合复用旧 tool_use_id 不得被误标 inherited');
+    assert.equal('forkedFromUuid' in ownTurn, false, '支线新回合不得携带继承区间 forkedFromUuid');
+  });
+});
+
+test('R365-U11 冷启提交点并发升格重置 effectiveNoTools 与前端失败快照/定位高亮守卫', () => {
+  // 1) 核验 server/routes/chat.js 冷启提交点在 if (latestBranchCold) 之前无条件重置 effectiveNoTools，
+  //    并保持与 initialReuseNoTools 对比重算 coldCompatKey 的逻辑顺序。
+  const chatSrc = fs.readFileSync(path.resolve('server/routes/chat.js'), 'utf8');
+  const coldAnchor = chatSrc.indexOf('latestBranchCold = getSideBranchSync(sessionId);');
+  assert.ok(coldAnchor > 0, '未找到冷启提交点 latestBranchCold 读取');
+  const coldSlice = chatSrc.slice(coldAnchor, coldAnchor + 1200);
+  const resetIdx = coldSlice.indexOf('effectiveNoTools = Boolean(latestBranchCold?.noTools === true || req.body?.noTools === true);');
+  const ifBranchIdx = coldSlice.indexOf('if (latestBranchCold)');
+  const compatKeyIdx = coldSlice.indexOf('const coldCompatKey = effectiveNoTools !== initialReuseNoTools');
+  assert.ok(resetIdx > 0, '冷启提交点须重算 effectiveNoTools');
+  assert.ok(ifBranchIdx > resetIdx, 'effectiveNoTools 重算必须位于 if (latestBranchCold) 之前，确保并发升格为 null 后恢复完整工具');
+  assert.ok(compatKeyIdx > ifBranchIdx, 'coldCompatKey 须在重算 effectiveNoTools 后按变化重算');
+
+  // 2) 核验前端草稿转正失败恢复辅助函数与定位高亮 WeakMap 防残留
+  const appSrc = fs.readFileSync(path.resolve('client/src/App.jsx'), 'utf8');
+  assert.match(appSrc, /const restoreDraftSendSnapshot = /);
+  assert.match(appSrc, /if \(err\?\.name !== 'AbortError' && !startedPid && restoreDraftSendSnapshot\(/);
+  assert.match(appSrc, /const sourceHighlightTimers = new WeakMap\(\);/);
+  const hlStart = appSrc.indexOf('const highlightElement = (matchedUuid) => {');
+  assert.ok(hlStart > 0, '未找到 highlightElement 实现');
+  const hlSlice = appSrc.slice(hlStart, hlStart + 1200);
+  assert.match(hlSlice, /sourceHighlightTimers\.get\(node\)/);
+  assert.match(hlSlice, /node\.setAttribute\('data-source-highlight', '1'\)/);
+  assert.doesNotMatch(hlSlice, /node\.style\.outline\s*=/, '定位高亮不得直接写内联 outline 样式');
 });

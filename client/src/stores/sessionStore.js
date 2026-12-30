@@ -556,7 +556,7 @@ export function canCreateSideBranchByAuth(remoteAuth) {
 }
 
 export function mustForceNoToolsByAuth(remoteAuth) {
-  if (!remoteAuth || remoteAuth.resolved !== true) return false;
+  if (!remoteAuth || remoteAuth.resolved !== true) return true;
   return remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity';
 }
 
@@ -608,9 +608,19 @@ export function clearSideBranchDraftAborted(draftId) {
   if (draftId) sideBranchDraftAbortedIds.delete(draftId);
 }
 
+const MAX_ABORTED_DRAFT_IDS = 200;
+
 export function abortSideBranchDraftCreation(draftId) {
   if (!draftId) return false;
   sideBranchDraftAbortedIds.add(draftId);
+  if (sideBranchDraftAbortedIds.size > MAX_ABORTED_DRAFT_IDS) {
+    for (const oldId of sideBranchDraftAbortedIds) {
+      if (sideBranchDraftAbortedIds.size <= MAX_ABORTED_DRAFT_IDS) break;
+      if (oldId !== draftId && !sideBranchDraftAbortMap.has(oldId)) {
+        sideBranchDraftAbortedIds.delete(oldId);
+      }
+    }
+  }
   const ctrl = sideBranchDraftAbortMap.get(draftId);
   if (ctrl) {
     sideBranchDraftAbortMap.delete(draftId);
@@ -7923,6 +7933,10 @@ export const useStore = create((set, get) => ({
 
   clearSideBranchDraftMemory: (draftId) => {
     if (!draftId) return;
+    // 无在途创建请求时顺带清理中止标记；若请求仍在途，交由 commitSideBranchDraft 的 finally 清理，避免误放行晚到响应。
+    if (!hasSideBranchDraftAbort(draftId)) {
+      clearSideBranchDraftAborted(draftId);
+    }
     const key = `sb-draft:${draftId}`;
     set((s) => {
       let changed = false;

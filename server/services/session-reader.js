@@ -3169,7 +3169,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           };
           const trMeta = toolResultRecordMeta.get(c.id);
           if (trMeta?.uuid) currentTurn._coveredUuids.add(trMeta.uuid);
-          if (trMeta && trMeta.recIdx <= lastInheritedRecIdx) {
+          if (recIdx <= lastInheritedRecIdx && trMeta && trMeta.recIdx <= lastInheritedRecIdx) {
             currentTurn._inherited = true;
             if (trMeta.forkedFromUuid) currentTurn._lastForkedFromUuid = trMeta.forkedFromUuid;
           }

@@ -1112,7 +1112,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       else if (text.trim()) saveHistoryEntry(text.trim());
     }
     let enqueueFailure = '';
-    onSend(built.prompt, {
+    const sendResult = onSend(built.prompt, {
       ...submitOpts,
       ...(built.meta ? { meta: built.meta } : {}),
       ...(committedBranchSession ? { committedBranchSession, restoreSnapshot: rawDraftSnapshot } : {}),
@@ -1120,7 +1120,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       fromComposer: true,
       onEnqueueFailure: (message) => { enqueueFailure = message; setAttachmentError(message); },
     });
-    if (enqueueFailure) return;
+    if (enqueueFailure || (committedBranchSession && sendResult === false)) return;
     if (claimDraft?.sendable) useStore.getState().clearClaimDraft(paneId, claimDraft.claimId);
     const clearKey = committedBranchSession?.sessionId || attKey;
     if (hadContextChips && !claimMode) {

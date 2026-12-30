@@ -147,6 +147,11 @@ import {
 const pendingSideBranchInitialPrompt = new Map();
 // r365: 单屏点击「定位来源」切回母会话后的待定位任务映射（parentSidLower -> { targetUuid, ts }）。
 const pendingLocateSourceBySid = new Map();
+const PENDING_LOCATE_SOURCE_TTL_MS = 30_000;
+const MAX_PENDING_LOCATE_SOURCE_ENTRIES = 64;
+const MAX_CONSUMED_DRAFT_INITIAL_PROMPTS = 200;
+// r365: 按消息节点维护「定位来源」高亮定时器，连点同一轮次时重置倒计时且不写内联样式。
+const sourceHighlightTimers = new WeakMap();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
 import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, tailHistoryIndex, visibleTailBlocks, materializeRetainedTail, lastPromptTs } from './utils/reattachTail.js';
 import {
@@ -9877,6 +9882,38 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let streamLastTurnEpoch = Number.isFinite(expectedTurnEpoch) && expectedTurnEpoch > 0 ? expectedTurnEpoch : null;
     let streamSawFatalErr = false;
     let sawError = false;
+    let startedPid = null;
+    let draftSendSnapshotRestored = false;
+    const restoreDraftSendSnapshot = (errorText = '', { tone = 'error' } = {}) => {
+      const targetSid = opts.committedBranchSession?.sessionId || streamSid || selectedSession?.sessionId || null;
+      if (draftSendSnapshotRestored || !opts.restoreSnapshot || !targetSid) return false;
+      draftSendSnapshotRestored = true;
+      if (userMsgUuid) {
+        setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+        dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+      }
+      const snap = opts.restoreSnapshot;
+      if (errorText) {
+        useStore.getState().showSideBranchNotice({
+          tone,
+          text: errorText,
+        });
+      }
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+          detail: {
+            targetKey: targetSid,
+            expectedSessionId: targetSid,
+            text: snap.text || '',
+            attachments: snap.attachments || [],
+            chips: snap.chips || [],
+            append: false,
+            requireEditable: false,
+          },
+        }));
+      }, 0);
+      return true;
+    };
     try {
       let pid;
       if (reattachPid) {
@@ -9885,6 +9922,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // and connect straight to the existing stream so the user sees the
         // live tokens flow as if they never left.
         pid = reattachPid;
+        startedPid = pid;
         streamActivePid = String(pid);
         streamAttachToken = markTurnStreamAttached(pid);
         activeProcRef.current = pid;
@@ -10035,6 +10073,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       })));
       const respJson = await res.json();
       if (res.status === 403 && respJson?.code === 'SIDE_BRANCH_PERMISSION_EXCEEDED') {
+        if (restoreDraftSendSnapshot(respJson.error || '支线会话的权限档位不能超越所属主会话的权限类别', { tone: 'warn' })) {
+          return;
+        }
         if (userMsgUuid) {
           setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
           dropStashedUserBubble(sessionQueueKey, userMsgUuid);
@@ -10049,6 +10090,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r216 / r265(R216-4):这条消息已被一次回退判定为「本来就不在会话记录里」并登记撤回,服务端没交给命令行 ——
       // 清理本页乐观气泡与暂存气泡;若非本页主动撤回(另一设备或另一页面回退所致)给出轻提示。
       if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') {
+        if (restoreDraftSendSnapshot(!hasLocalWithdrawal(userMessageUuid) ? '这条消息已在别处回退，没有发出。' : '', { tone: 'warn' })) {
+          return;
+        }
         if (userMsgUuid) {
           setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
           dropStashedUserBubble(sessionQueueKey, userMsgUuid);
@@ -10060,6 +10104,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       }
       // r249a:仍是未信任(用户在弹框里取消)→ 没发出:撤掉气泡、原文放回输入框,走既有 finally 收尾。点卡片那条走下面的既有处理。
       if (res.status === 403 && respJson?.code === 'WORKSPACE_NOT_TRUSTED' && !opts.xsProcess) {
+        if (restoreDraftSendSnapshot('', { tone: 'warn' })) return;
         if (userMsgUuid) {
           setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
           dropStashedUserBubble(sessionQueueKey, userMsgUuid);
@@ -10142,6 +10187,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           : respJson.code === 'TURN_SERVER_CHANGED'
             ? '服务已重启，这条发送属于上一个服务实例，未自动重发。'
             : '这条发送已超过有效期，未当作新回合发送。';
+        if (restoreDraftSendSnapshot(`${hint}已恢复该会话历史，请确认后重新发送。`, { tone: 'warn' })) {
+          return;
+        }
         throw new Error(`${hint}已恢复该会话历史，请确认后重新发送。`);
       }
       // Surface server rejections (e.g. invalid project dir → 400) instead of
@@ -10150,29 +10198,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (startTimedOut) {
         // r197:初始化超时不抛错(见上面 startTimedOut 处):往下照常认领 pid、接流。
       } else if (!res.ok || !respJson.pid) {
-        if (opts.restoreSnapshot && sid) {
-          if (userMsgUuid) {
-            setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
-            dropStashedUserBubble(sessionQueueKey, userMsgUuid);
-          }
-          const snap = opts.restoreSnapshot;
-          useStore.getState().showSideBranchNotice({
-            tone: 'error',
-            text: respJson.error || `发送失败 (${res.status})`,
-          });
-          setTimeout(() => {
-            window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
-              detail: {
-                targetKey: sid,
-                expectedSessionId: sid,
-                text: snap.text || '',
-                attachments: snap.attachments || [],
-                chips: snap.chips || [],
-                append: false,
-                requireEditable: false,
-              },
-            }));
-          }, 0);
+        if (restoreDraftSendSnapshot(respJson.error || `发送失败 (${res.status})`)) {
           return;
         }
         throw new Error(respJson.error || `发送失败 (${res.status})`);
@@ -10216,6 +10242,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 窗格此刻是否在发起会话上:既是判据之一,也决定让位时要不要置让位标记(见其声明处)。
       // r213:进程号到手,先记下它与本流身份(owner 同下面认领处)。让位(不认领)的,收尾据此补发停止请求;
       // 照常认领的,在 killedRef 重置之后交给 stopCurrentTurn(不中止本端流),届时清掉。
+      if (respJson.pid) startedPid = respJson.pid;
       if (preStartStop) preStartStop.started = { pid: respJson.pid, owner: sid || selectedSession?.draftId || null };
       const paneOnOwnerAtYield = queueKeyFor(getLocalSession()) === sessionQueueKey;
       if (shouldYieldOrphanSend({
@@ -12334,6 +12361,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     } catch (err) {
       // r151b:点卡片发出的这条中途出错(断网 / 非 JSON 应答):消息状态以服务端为准,刷新卡片。
       if (opts.xsProcess) xsClaimNotSent(opts.xsProcess, null);
+      // r365: 草稿支线刚转正后的首句若在流尚未启动前异常失败（断网、非 JSON、409/429 抛错等），回退乐观气泡并恢复完整输入快照。
+      if (err?.name !== 'AbortError' && !startedPid && restoreDraftSendSnapshot(err?.message || '发送失败，输入内容已恢复至输入框')) {
+        streamSawFatalErr = true;
+        return;
+      }
       // A dropped SSE connection (network blip, phone sleep/lock, wifi↔cellular
       // handoff) surfaces as a TypeError — Safari: "Load failed", Chrome: "Failed
       // to fetch". The CLI keeps running and writing its jsonl in the background,
@@ -15073,6 +15105,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const draftId = selectedSession.draftId;
     if (consumedDraftInitialPromptRef.current.has(draftId)) return;
     consumedDraftInitialPromptRef.current.add(draftId);
+    if (consumedDraftInitialPromptRef.current.size > MAX_CONSUMED_DRAFT_INITIAL_PROMPTS) {
+      const oldest = consumedDraftInitialPromptRef.current.values().next().value;
+      if (oldest !== undefined) consumedDraftInitialPromptRef.current.delete(oldest);
+    }
     const initialQ = selectedSession.initialPrompt;
     useStore.getState().updateSideBranchDraftPrefs(draftId, { initialPrompt: null });
     queueMicrotask(() => {
@@ -15288,19 +15324,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           const top = Math.max(0, relativeOffsetTop(node, el) - Math.round(el.clientHeight * 0.25));
           writeProgrammaticScroll(el, top, 'jump');
           setAutoScroll(false);
+          const prevTimer = sourceHighlightTimers.get(node);
+          if (prevTimer) clearTimeout(prevTimer);
           node.setAttribute('data-source-highlight', '1');
-          const prevOutline = node.style.outline;
-          const prevOutlineOffset = node.style.outlineOffset;
-          const prevRadius = node.style.borderRadius;
-          node.style.outline = '2px solid var(--cgui-brand, #d97706)';
-          node.style.outlineOffset = '2px';
-          node.style.borderRadius = '10px';
-          setTimeout(() => {
+          const timerId = setTimeout(() => {
+            sourceHighlightTimers.delete(node);
             node.removeAttribute('data-source-highlight');
-            node.style.outline = prevOutline;
-            node.style.outlineOffset = prevOutlineOffset;
-            node.style.borderRadius = prevRadius;
           }, 2400);
+          sourceHighlightTimers.set(node, timerId);
         });
       });
     };
@@ -15436,7 +15467,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           if (!ok) return;
         }
       }
-      pendingLocateSourceBySid.set(parentLow, { targetUuid, ts: Date.now() });
+      const nowTs = Date.now();
+      for (const [k, v] of pendingLocateSourceBySid.entries()) {
+        if (!v || nowTs - v.ts > PENDING_LOCATE_SOURCE_TTL_MS) pendingLocateSourceBySid.delete(k);
+      }
+      pendingLocateSourceBySid.set(parentLow, { targetUuid, ts: nowTs });
+      while (pendingLocateSourceBySid.size > MAX_PENDING_LOCATE_SOURCE_ENTRIES) {
+        const oldestKey = pendingLocateSourceBySid.keys().next().value;
+        if (oldestKey === undefined) break;
+        pendingLocateSourceBySid.delete(oldestKey);
+      }
       const parentObj = st.findSessionObject(parentSid, effectiveSideBranchProjectHash) || {
         sessionId: parentSid,
         projectHash: effectiveSideBranchProjectHash,

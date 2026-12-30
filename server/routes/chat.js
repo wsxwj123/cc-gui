@@ -5533,8 +5533,9 @@ async function handleChatPostInner(req, res, contCtx) {
       dropTurnRecord(turnRecord);
       return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
     }
+    // r365: 冷启提交点无条件重算 effectiveNoTools——若原 noTools:true 支线在等待冷启期间已并发升格解绑，立即恢复完整工具并重算 coldCompatKey。
+    effectiveNoTools = Boolean(latestBranchCold?.noTools === true || req.body?.noTools === true);
     if (latestBranchCold) {
-      effectiveNoTools = Boolean(latestBranchCold?.noTools === true || req.body?.noTools === true);
       const ceilCold = checkBranchPermissionCeiling(latestBranchCold, chosenMode);
       if (!ceilCold.ok) {
         abortPreparedSession();

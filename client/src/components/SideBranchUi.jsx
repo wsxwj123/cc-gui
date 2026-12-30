@@ -8,6 +8,7 @@ import {
 import { AnchoredPopover } from './SessionSelectors.jsx';
 import {
   useStore,
+  canCreateSideBranchByAuth,
   canPromoteSideBranchByAuth,
   mustForceNoToolsByAuth,
 } from '../stores/sessionStore.js';
@@ -448,6 +449,7 @@ export function SideBranchControlBar({
   if (!isDraft && !branch?.sessionId) return null;
 
   const forceNoTools = mustForceNoToolsByAuth(remoteAuth);
+  const canMutateBranch = canCreateSideBranchByAuth(remoteAuth);
   const canPromote = !isDraft && canPromoteSideBranchByAuth(remoteAuth);
   const isCreating = Boolean(isDraft && draftBranch?.creating);
   const effectiveNoTools = isDraft
@@ -462,7 +464,7 @@ export function SideBranchControlBar({
   const showOpenXsSettings = Boolean(effectiveNotify && !xsEnabled);
 
   const toggleTools = async () => {
-    if (updatingTools || isCreating || toolsLocked) return;
+    if (!canMutateBranch || updatingTools || isCreating || toolsLocked) return;
     if (isDraft) {
       useStore.getState().updateSideBranchDraftPrefs(draftBranch.draftId, { noTools: !effectiveNoTools });
       return;
@@ -479,7 +481,7 @@ export function SideBranchControlBar({
   };
 
   const toggleNotify = async () => {
-    if (updatingNotify || isCreating) return;
+    if (!canMutateBranch || updatingNotify || isCreating) return;
     if (isDraft) {
       useStore.getState().updateSideBranchDraftPrefs(draftBranch.draftId, { notifyParent: !effectiveNotify });
       return;
@@ -523,7 +525,7 @@ export function SideBranchControlBar({
   };
 
   const handleSummarizeToParent = async () => {
-    if (isDraft || summarizing || !branch?.sessionId) return;
+    if (!canMutateBranch || isDraft || summarizing || !branch?.sessionId) return;
     setSummarizing(true);
     const st = useStore.getState();
     const ctrl = new AbortController();
@@ -659,12 +661,14 @@ export function SideBranchControlBar({
       <button
         type="button"
         data-testid="side-branch-tools-toggle"
-        disabled={updatingTools || isCreating || toolsLocked}
+        disabled={!canMutateBranch || updatingTools || isCreating || toolsLocked}
         aria-pressed={effectiveNoTools}
         onClick={toggleTools}
-        title={toolsLocked
-          ? '当前公网受限模式锁定为仅对话（零工具），不可切换为完整工具'
-          : (effectiveNoTools ? '当前为仅对话（零工具/零MCP/零技能），点击切回完整工具' : '当前允许使用完整工具，点击切换为仅对话（零工具）')}
+        title={!canMutateBranch
+          ? '当前访问模式不允许修改支线工具设置'
+          : (toolsLocked
+            ? '当前公网受限模式锁定为仅对话（零工具），不可切换为完整工具'
+            : (effectiveNoTools ? '当前为仅对话（零工具/零MCP/零技能），点击切回完整工具' : '当前允许使用完整工具，点击切换为仅对话（零工具）'))}
         className={`h-6 px-2 rounded-md border text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors disabled:opacity-50 ${
           effectiveNoTools
             ? 'border-amber-400/70 bg-amber-500/10 text-amber-700'
@@ -678,10 +682,12 @@ export function SideBranchControlBar({
       <button
         type="button"
         data-testid="side-branch-notify-toggle"
-        disabled={updatingNotify || isCreating}
+        disabled={!canMutateBranch || updatingNotify || isCreating}
         onClick={toggleNotify}
         aria-pressed={effectiveNotify}
-        title="开启后，支线每轮对话完成时自动通过跨会话渠道向主会话汇报结论"
+        title={!canMutateBranch
+          ? '当前访问模式不允许修改支线自动通知设置'
+          : '开启后，支线每轮对话完成时自动通过跨会话渠道向主会话汇报结论'}
         className={`h-6 px-2 rounded-md border text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors disabled:opacity-50 ${
           effectiveNotify
             ? 'border-accent/50 bg-accent/10 text-accent font-medium'
@@ -744,9 +750,11 @@ export function SideBranchControlBar({
           <button
             type="button"
             data-testid="side-branch-summarize-to-parent"
-            disabled={summarizing}
+            disabled={!canMutateBranch || summarizing}
             onClick={handleSummarizeToParent}
-            title="由一次性零工具模型总结本支线核心结论，填入主会话输入框（不自动发送、不写盘）"
+            title={!canMutateBranch
+              ? '当前访问模式不允许生成支线摘要'
+              : '由一次性零工具模型总结本支线核心结论，填入主会话输入框（不自动发送、不写盘）'}
             className="h-6 px-2.5 rounded-md border border-accent/40 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-50 text-[length:var(--fs-meta)] leading-[1.2] font-medium inline-flex items-center gap-1 transition-colors"
           >
             {summarizing ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}

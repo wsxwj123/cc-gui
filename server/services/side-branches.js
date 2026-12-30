@@ -794,6 +794,7 @@ export async function registerSideBranch(record, { prepare } = {}) {
           status: prep.status || 500,
           code: prep.code || 'STORAGE_WRITE_FAILED',
           error: prep.error || '支线元数据校验未通过',
+          clientGone: prep.clientGone === true,
         };
       }
       if (prep?.patch && typeof prep.patch === 'object') {
