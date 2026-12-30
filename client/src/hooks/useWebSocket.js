@@ -512,8 +512,9 @@ export function useWebSocket() {
                 const changedSid = baseName.endsWith('.jsonl') ? baseName.slice(0, -'.jsonl'.length) : '';
                 const stWs = useStore.getState();
                 if (changedSid) stWs.markSessionHistoryDirty?.(changedSid);
-                if (segs.length >= 3 && segs[segs.length - 2] === 'subagents') {
-                  const parentSid = segs[segs.length - 3];
+                const subIdx = segs.lastIndexOf('subagents');
+                if (subIdx >= 1) {
+                  const parentSid = segs[subIdx - 1];
                   if (parentSid && parentSid !== 'projects') {
                     stWs.markSessionHistoryDirty?.(parentSid);
                   }

@@ -1106,11 +1106,230 @@ await test('6.6 R1 重要 #6 & 建议源码守卫: anchorMode 改写 forceReload
   // 恢复归档清缓存
   assert.match(archivedSrc, /invalidateSessionHistoryCache\?\.\(item\.sessionId,\s*item\.projectHash \|\| null\)/, '恢复归档后须失效内存缓存');
 
-  // subagents/<agent>.jsonl 变动同步标脏母会话
-  assert.match(wsSrc, /segs\[segs\.length - 2\] === 'subagents'/, 'WS file-change 收到子代理文件变更须同步标脏母会话');
+  // subagents/<agent>.jsonl（含嵌套 workflows/wf_*/agent-*.jsonl）变动同步标脏母会话
+  assert.match(wsSrc, /const subIdx = segs\.lastIndexOf\('subagents'\)/, 'WS file-change 收到子代理文件变更须经 lastIndexOf 同步标脏母会话');
 
   // 子代理视图读取显式省略 turnIndex
   assert.match(agentViewSrc, /includeTurnIndex=0/, 'fetchAgentHistory 须传 includeTurnIndex=0');
+});
+
+// ── 7. R2 安全审计 3 重要 + 3 建议全量回归测试 ──────────────────────────────────
+await test('7.1 R2 重要 #1: /api/search 阶段一与阶段二剥离 CGUI_CTX_V1 信封、附件绝对路径段与非空白控制符', async () => {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const tmpHome = mkdtempSync(join(tmpdir(), 'r364-r2-search-strip-'));
+  process.env.HOME = tmpHome;
+  process.env.USERPROFILE = tmpHome;
+  _resetSearchStateForTest();
+
+  const projDir = join(tmpHome, '.claude', 'projects', '-proj-sec');
+  mkdirSync(projDir, { recursive: true });
+  const filePath = join(projDir, 'sess-sec-env.jsonl');
+  const rawUserPrompt = [
+    '<<<CGUI_CTX_V1>>>',
+    '{"files":["/Users/secret/private-config.yaml"]}',
+    '<<<END_CGUI_CTX_V1>>>',
+    '相邻正文关键词SafeNeedle\x00\x07\x1b[31m777\x7f校验完毕',
+    '',
+    '附件:',
+    '@/Users/secret/x.png',
+  ].join('\n');
+  writeFileSync(filePath, [
+    JSON.stringify({
+      type: 'user',
+      timestamp: '2026-12-30T09:00:00.000Z',
+      message: { role: 'user', content: rawUserPrompt },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-30T09:00:05.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: '收到并处理了\x07回复控制符' }] },
+    }),
+  ].join('\n') + '\n');
+
+  const searchRouter = (await import('../../server/routes/search.js')).default;
+  const { putEntry } = await import('../../server/services/session-index.js');
+  const { statSync } = await import('node:fs');
+  // 主动灌入含未剥离信封与附件路径的 session-index 内存画像，强制同时校验阶段一（collectStage1MetaHits）与阶段二
+  const stFile = statSync(filePath);
+  putEntry(filePath, {
+    size: stFile.size,
+    mtimeMs: stFile.mtimeMs,
+    firstUserText200: rawUserPrompt.slice(0, 200),
+    firstUserTs: '2026-12-30T09:00:00.000Z',
+  });
+
+  const app = express();
+  app.use('/api', searchRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1) 搜附件绝对路径或信封标记均不得命中
+    const rPath = await fetch(`${base}/api/search?q=${encodeURIComponent('/Users/secret')}`);
+    assert.equal(rPath.status, 200);
+    assert.deepEqual((await rPath.json()).hits, [], '搜 /Users/secret 不得命中信封或附件绝对路径段');
+
+    const rEnv = await fetch(`${base}/api/search?q=${encodeURIComponent('CGUI_CTX_V1')}`);
+    assert.equal(rEnv.status, 200);
+    assert.deepEqual((await rEnv.json()).hits, [], '搜 CGUI_CTX_V1 不得命中上下文信封');
+
+    // 2) 搜相邻正文命中时，snippet 严禁包含绝对路径、信封或非空白 ASCII 控制符
+    const rBody = await fetch(`${base}/api/search?q=SafeNeedle`);
+    assert.equal(rBody.status, 200);
+    const bodyData = await rBody.json();
+    assert.ok(bodyData.hits.length >= 1, '搜相邻正文关键词须正常命中');
+    for (const h of bodyData.hits) {
+      assert.ok(!h.snippet.includes('/Users/secret'), `snippet 不得泄露绝对路径: ${h.snippet}`);
+      assert.ok(!h.snippet.includes('CGUI_CTX_V1'), `snippet 不得泄露信封标记: ${h.snippet}`);
+      assert.equal(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(h.snippet), false, `snippet 不得含非空白控制符: ${JSON.stringify(h.snippet)}`);
+    }
+
+    // 3) 助手回复命中时 snippet 也不得含控制符
+    const rReply = await fetch(`${base}/api/search?q=${encodeURIComponent('回复控制符')}`);
+    assert.equal(rReply.status, 200);
+    const replyData = await rReply.json();
+    assert.equal(replyData.hits.length, 1);
+    assert.equal(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(replyData.hits[0].snippet), false);
+  } finally {
+    await new Promise((r) => server.close(r));
+    process.env.HOME = prevHome;
+    process.env.USERPROFILE = prevUserProfile;
+    _resetSearchStateForTest();
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('7.2 R2 重要 #2 & 建议: runUntilFetch 遇并发缩短放弃拼接并触发整页刷新 + sessionId URL 编码', async () => {
+  const prevFetch = globalThis.fetch;
+  const fetchCalls = [];
+  let responder = null;
+  globalThis.fetch = (url, init = {}) => {
+    const rec = { url: String(url), init, signal: init.signal };
+    fetchCalls.push(rec);
+    return responder(rec);
+  };
+
+  try {
+    const { useStore } = await import('../../client/src/stores/sessionStore.js');
+    const { sessionHistoryCache } = await import('../../client/src/utils/sessionHistoryCache.js');
+    const st = () => useStore.getState();
+
+    st().setRemoteAuth({ isLocal: true, viaTunnel: false, required: false, accessProfile: null, resolved: true });
+    const specialSid = 'sid#with%space';
+    st().setPaneSession(0, { sessionId: specialSid, projectHash: 'ph' });
+    st().setPaneMessages(0, [{ type: 'user', uuid: 'u-tail-150', text: 'tail' }], specialSid);
+    st().setHistoryPaging(0, {
+      sessionId: specialSid,
+      hasMore: true,
+      beforeCursor: 100,
+      loaded: 1,
+      total: 101,
+      loading: false,
+      capped: false,
+      anchorMode: false,
+      hasNewer: false,
+    });
+
+    responder = (rec) => {
+      if (rec.url.includes('untilUuid=')) {
+        // 模拟服务端并发裁剪缩短：data.total(40) < reqTotal(101)
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          body: { cancel: () => Promise.resolve() },
+          json: async () => ({
+            messages: [{ type: 'user', uuid: 'u-early-1', text: 'stale-early' }],
+            beforeCursor: 0,
+            total: 40,
+            hasMore: false,
+            anchorFound: true,
+            untilReached: true,
+          }),
+        });
+      }
+      // forceReload 整页安全刷新返回最新真实尾页
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        body: { cancel: () => Promise.resolve() },
+        json: async () => ({
+          messages: [{ type: 'user', uuid: 'u-fresh-40', text: 'fresh-after-trim' }],
+          beforeCursor: 39,
+          total: 40,
+          hasMore: true,
+          historyVersion: 'v-fresh-40',
+          turnIndex: [{ turnIndex: 0, msgIndex: 39, uuid: 'u-fresh-40', ts: null, text: 'fresh-after-trim', reply: '' }],
+          turnIndexTotal: 1,
+          turnIndexTruncated: false,
+        }),
+      });
+    };
+
+    const res = await st().jumpToHistoryTurn(specialSid, 'ph', { uuid: 'u-early-1', msgIndex: 0 }, { tab: 0 });
+    assert.equal(res.ok, false, '检测到并发缩短时 runUntilFetch 须放弃拼接返回 ok:false');
+    assert.equal(res.reason, 'shortened');
+
+    // 等待自动触发的 forceReload 刷新落地
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      fetchCalls.every((c) => c.url.includes(`/api/sessions/${encodeURIComponent(specialSid)}/messages`)),
+      'sessionId 须统一经 encodeURIComponent 编码',
+    );
+    assert.equal(fetchCalls.length, 2, '缩短后须自动触发整页安全刷新');
+    const curMsgs = st().paneMessages[0];
+    assert.equal(curMsgs.length, 1);
+    assert.equal(curMsgs[0].uuid, 'u-fresh-40', '不得残留旧断层窗口，须替换为最新整页');
+    assert.equal(sessionHistoryCache.peek('ph', specialSid)?.messages?.[0]?.uuid, 'u-fresh-40');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+await test('7.3 R2 重要 #3 & 建议源码守卫: ChatInput 普通发送互斥锁、sessions.js 延迟写 ETag 与 off(close)、App displayText/strip-thinking、deliverQueued 标脏', () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const chatInputSrc = readFileSync(join(repoRoot, 'client/src/components/ChatInput.jsx'), 'utf8');
+  const sessionsSrc = readFileSync(join(repoRoot, 'server/routes/sessions.js'), 'utf8');
+  const appSrc = readFileSync(join(repoRoot, 'client/src/App.jsx'), 'utf8');
+  const storeSrc = readFileSync(join(repoRoot, 'client/src/stores/sessionStore.js'), 'utf8');
+
+  // ChatInput currentChips.length === 0 分支必须由 sendingContextRef + try/finally 保护
+  assert.match(
+    chatInputSrc,
+    /if \(currentChips\.length === 0\)[\s\S]{0,400}sendingContextRef\.current = true;\s*try \{\s*await dispatchBuiltMessage\(built, submitOpts, false\);\s*\} finally \{\s*sendingContextRef\.current = false;\s*\}/,
+    'ChatInput 普通发送路径必须持 sendingContextRef 互斥锁并在 finally 释放',
+  );
+
+  // sessions.js: ETag 仅在 304 与 200 路径设置（不得在 getSessionMessages 之前预写），且 finally 调用 res.off('close', onResponseClose)
+  const routeStart = sessionsSrc.indexOf("router.get('/sessions/:sessionId/messages'");
+  const routeEnd = sessionsSrc.indexOf("router.get('/recent-session'", routeStart);
+  const routeSlice = sessionsSrc.slice(routeStart, routeEnd);
+  const getMsgPos = routeSlice.indexOf('getSessionMessages(');
+  const resJsonPos = routeSlice.indexOf('res.json(result)');
+  assert.ok(getMsgPos > 0 && resJsonPos > getMsgPos);
+  const beforeGetMsg = routeSlice.slice(0, getMsgPos);
+  const afterGetMsgBeforeJson = routeSlice.slice(getMsgPos, resJsonPos);
+  // getSessionMessages 之前仅 304 分支内设置 ETag
+  assert.match(beforeGetMsg, /if \(matchesIfNoneMatch\([\s\S]*?res\.setHeader\('ETag', prepared\.etag\);\s*return res\.status\(304\)\.end\(\);/, '304 分支须设置 ETag');
+  assert.equal((beforeGetMsg.match(/setHeader\('ETag'/g) || []).length, 1, 'getSessionMessages 之前不得在 304 分支外预写 ETag');
+  assert.match(afterGetMsgBeforeJson, /res\.setHeader\('ETag', prepared\.etag\);/, '200 res.json 前须设置 ETag');
+  assert.match(routeSlice, /finally\s*\{[\s\S]*?res\.off\('close', onResponseClose\);/, 'finally 必须解绑 res.off("close", onResponseClose)');
+
+  // App.jsx: 本地回合列表不因空 displayText 回退读 m.text，两处 strip-thinking 刷新均带 forceReload: true
+  const strictDisplayMatches = appSrc.match(/typeof m\.displayText === 'string' \? m\.displayText : \(typeof m\.text === 'string' \? m\.text : ''\)/g) || [];
+  assert.ok(strictDisplayMatches.length >= 2, 'App.jsx 本地回合文本须严格判 typeof m.displayText === "string"');
+  const stripStart1 = appSrc.indexOf("runHistoryOp(sid0, 'strip-thinking'");
+  const stripStart2 = appSrc.indexOf("runHistoryOp(_s.sessionId, 'strip-thinking'");
+  assert.ok(stripStart1 > 0 && stripStart2 > 0);
+  assert.match(appSrc.slice(stripStart1, stripStart1 + 360), /forceReload:\s*true/, 'strip-thinking 处 1 须带 forceReload: true');
+  assert.match(appSrc.slice(stripStart2, stripStart2 + 360), /forceReload:\s*true/, 'strip-thinking 处 2 须带 forceReload: true');
+
+  // sessionStore.js: 无未编码 /api/sessions/${sessionId}/messages，且 deliverQueued 发前标脏
+  assert.equal(storeSrc.includes('/api/sessions/${sessionId}/messages'), false, 'sessionStore 不得残留未编码的 /api/sessions/${sessionId}/messages');
+  const deliverStart = storeSrc.indexOf('deliverQueued: async (sessionId');
+  assert.match(storeSrc.slice(deliverStart, deliverStart + 2500), /markSessionHistoryDirty\?\.\(sessionId\)/, 'deliverQueued 发前须同步标脏');
 });
 
 console.log(`\ncheck-r364-session-lru-and-full-scrubber: ${passed} passed, 0 failed`);

@@ -1061,7 +1061,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       const safeText = guardPlainTextAgainstEnvelope(text);
       const built = buildAttachmentMessage(safeText, attachments);
       if (!built) return;
-      await dispatchBuiltMessage(built, submitOpts, false);
+      // r364: 锚点历史窗口发送消息可能异步等待退尾完成，全程持互斥锁防连按 Enter/连点发送并发中止前一次退尾
+      sendingContextRef.current = true;
+      try {
+        await dispatchBuiltMessage(built, submitOpts, false);
+      } finally {
+        sendingContextRef.current = false;
+      }
       return;
     }
 

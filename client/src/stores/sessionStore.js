@@ -5280,6 +5280,8 @@ export const useStore = create((set, get) => ({
       if (!claimed) return { delivered, stop: 'busy' };
       const uuid = claimed.delivery.uuid;
       const effort = get().getEffortFor(sessionId);
+      // r364: 排队交付发前同步标脏内存历史缓存，防止切走切回误命中 304
+      get().markSessionHistoryDirty?.(sessionId);
       const res = await requestDeliver({ sessionId, uuid, content: claimed.text, ...(effort ? { effort } : {}) });
       const decision = decideAfterDeliver(res);
       const expect = { uuid, state: 'sending' };
@@ -6216,7 +6218,7 @@ export const useStore = create((set, get) => ({
         fetchInit.headers = { 'If-None-Match': `W/"${cachedHit.tailVersion}"` };
       }
       const res = await fetch(
-        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${requestLimit}&includeTurnIndex=1`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${requestLimit}&includeTurnIndex=1`,
         fetchInit,
       );
       if (!stillCurrent()) {
@@ -6402,7 +6404,7 @@ export const useStore = create((set, get) => ({
 
     try {
       const res = await fetch(
-        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&includeTurnIndex=0`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&includeTurnIndex=0`,
         { signal: ctrl.signal, cache: 'no-store' },
       );
       if (!stillCurrent()) {
@@ -6658,32 +6660,46 @@ export const useStore = create((set, get) => ({
 
     const runAnchorFetch = async () => {
       const data = await fetchJsonWithGuard(
-        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&anchorUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&anchorUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
       );
       if (!data) return { ok: false, reason: 'aborted' };
       return applyAnchorResult(data);
     };
 
-    const runUntilFetch = async (beforeCursor, ownedBase) => {
+    const runUntilFetch = async (beforeCursor, ownedBase, reqTotal = null) => {
+      const reqBefore = beforeCursor;
       const data = await fetchJsonWithGuard(
-        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${beforeCursor}&untilUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&untilUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
       );
       if (!data) return { ok: false, reason: 'aborted' };
       if (data.anchorFound === false) {
         return { ok: false, reason: 'not_found' };
       }
       if (data.untilReached === true) {
+        // r364: 落地前与 loadOlderMessages 同口径复核游标与总条数缩短，防止并发裁剪/改写拼出断层双时间线并污染缓存
+        const curPaging = get().historyPagingByTab?.[tab] || null;
+        const curCursor = Number.isInteger(curPaging?.beforeCursor) ? curPaging.beforeCursor : null;
+        const cursorDrifted = !curPaging || curPaging.sessionId !== sessionId || curCursor !== reqBefore;
+        const totalShortened = Number.isInteger(data.total) && Number.isInteger(reqTotal) && data.total < reqTotal;
+        if (cursorDrifted || totalShortened) {
+          void get().fetchMessages(sessionId, projectHash, { tab, silent: true, forceReload: true });
+          return { ok: false, reason: totalShortened ? 'shortened' : 'stale_cursor' };
+        }
+
         const pageMsgs = Array.isArray(data.messages) ? data.messages : [];
         const { messages: combined } = prependOlderMessages(ownedBase, pageMsgs);
-        const pageStart = Number.isInteger(data.beforeCursor) ? data.beforeCursor : Math.max(0, beforeCursor - pageMsgs.length);
+        const pageStart = Number.isInteger(data.beforeCursor) ? data.beforeCursor : Math.max(0, reqBefore - pageMsgs.length);
         const trimmed = trimRecentMessages(combined, HISTORY_LOADED_MAX);
         const start = Math.max(0, pageStart + trimmed.dropped);
+        const mergedTotal = Number.isInteger(data.total)
+          ? Math.max(Number.isInteger(reqTotal) ? reqTotal : 0, data.total)
+          : (Number.isInteger(reqTotal) ? reqTotal : (start + trimmed.messages.length));
         const nextPaging = {
           sessionId,
           hasMore: start > 0,
           beforeCursor: trimmed.messages.length ? start : null,
           loaded: trimmed.messages.length,
-          total: Number.isInteger(data.total) ? data.total : (start + trimmed.messages.length),
+          total: mergedTotal,
           loading: false,
           capped: start > 0 && (trimmed.dropped > 0 || trimmed.messages.length >= HISTORY_LOADED_MAX),
           anchorMode: false,
@@ -6724,7 +6740,7 @@ export const useStore = create((set, get) => ({
       // 场景 1：处于 anchorMode 且点击末尾区回合 → 退回常规尾页；若尾页因 8MiB 截断不含目标，同代次接力 untilUuid -> anchorUuid
       if (inAnchorNow && isNearTail) {
         const tailData = await fetchJsonWithGuard(
-          `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
+          `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
         );
         if (!tailData) return { ok: false, reason: 'aborted' };
         const { msgs: tailMsgs, nextPaging: tailPaging } = applyRegularTailResult(tailData, HISTORY_PAGE_SIZE);
@@ -6733,13 +6749,14 @@ export const useStore = create((set, get) => ({
         }
         const tailBefore = Number.isInteger(tailPaging.beforeCursor) ? tailPaging.beforeCursor : null;
         if (tailBefore !== null && tailBefore > 0 && (targetMsgIdx === null || (tailBefore - targetMsgIdx) <= HISTORY_LOADED_MAX)) {
-          return await runUntilFetch(tailBefore, tailMsgs);
+          return await runUntilFetch(tailBefore, tailMsgs, tailPaging.total);
         }
         return await runAnchorFetch();
       }
 
       // 场景 2：常规态且目标位于当前 beforeCursor 左侧 <= 2000 条内 → 单跳 untilUuid（超 16MiB 自动切 anchorUuid）
       const curBefore = Number.isInteger(pagingNow?.beforeCursor) ? pagingNow.beforeCursor : null;
+      const curTotal = Number.isInteger(pagingNow?.total) ? pagingNow.total : null;
       if (
         !inAnchorNow
         && curBefore !== null
@@ -6749,7 +6766,7 @@ export const useStore = create((set, get) => ({
         && (curBefore - targetMsgIdx) <= HISTORY_LOADED_MAX
         && (curMsgs.length + (curBefore - targetMsgIdx)) <= HISTORY_LOADED_MAX
       ) {
-        return await runUntilFetch(curBefore, curMsgs);
+        return await runUntilFetch(curBefore, curMsgs, curTotal);
       }
 
       // 场景 3：超远距离或 anchorMode 窗外早/中期回合 → 一步直达 anchorUuid
@@ -6787,7 +6804,7 @@ export const useStore = create((set, get) => ({
 
     try {
       const res = await fetch(
-        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
         { signal: ctrl.signal, cache: 'no-store' },
       );
       if (!stillJumpCurrent()) {

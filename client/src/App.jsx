@@ -7660,7 +7660,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 三重去重：① uuid 精确匹配；② messageUuid 精确匹配；③ 尾部最近 2 轮归一化文本 + 相近时间戳兜底
         if (seenUuids.has(m.uuid)) continue;
         if (typeof m.messageUuid === 'string' && m.messageUuid && seenUuids.has(m.messageUuid)) continue;
-        const localText = normPromptText(m.displayText || (typeof m.text === 'string' ? m.text : ''));
+        const localText = normPromptText(typeof m.displayText === 'string' ? m.displayText : (typeof m.text === 'string' ? m.text : ''));
         const localTsMs = parseTsMs(m.timestamp);
         const dupRecent = localText.length > 0 && tailRecent.some((rt) => {
           if (!rt.text || rt.text !== localText) return false;
@@ -7690,7 +7690,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     for (let i = 0; i < merged.length; i += 1) {
       const m = merged[i];
       if (!isRoundPrompt(m) || !m.uuid) continue;
-      const text = normPromptText(m.displayText || (typeof m.text === 'string' ? m.text : '')) || '[图片/附件]';
+      const text = normPromptText(typeof m.displayText === 'string' ? m.displayText : (typeof m.text === 'string' ? m.text : '')) || '[图片/附件]';
       turns.push({
         turnIndex: turns.length,
         msgIndex: i < finalizedMessages.length ? i : null,
@@ -9196,7 +9196,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             markSelfWrite(sid0);
             if (res.ok) {
               await fetchMessagesForTab(
-                sid0, selectedSession.projectHash, { silent: true },
+                sid0, selectedSession.projectHash, { silent: true, forceReload: true },
               );
               // Only surface the banner when we actually stripped something —
               // otherwise the user sees "已剥离 0 条" which is misleading
@@ -11333,7 +11333,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                   markSelfWrite(_s.sessionId);
                   await runHistoryOp(_s.sessionId, 'strip-thinking', { projectHash: _s.projectHash });
                   markSelfWrite(_s.sessionId);
-                  await fetchMessagesForTab(_s.sessionId, _s.projectHash, { silent: true });
+                  await fetchMessagesForTab(_s.sessionId, _s.projectHash, { silent: true, forceReload: true });
                 } catch {}
                 // 透传原 opts(工具重做带的 appendSystemPrompt/hiddenUserMessage 必须保留),
                 // 只追加守卫位防无限重试。剥离期间切走 → 提示与重发都放弃(提示会落在别的会话上)。

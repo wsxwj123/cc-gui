@@ -22,8 +22,14 @@ const NON_WHITESPACE_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 const CTX_ENVELOPE_START = '<<<CGUI_CTX_V1>>>';
 const CTX_ENVELOPE_END = '<<<END_CGUI_CTX_V1>>>';
 
-/** 剥离用户消息中的 CGUI_CTX_V1 结构化上下文信封，避免绝对路径或内部元数据泄漏至 turnIndex 摘要。 */
-function stripContextEnvelope(raw) {
+/** 剔除非空白 ASCII 控制字符（0x00–0x08、0x0B–0x0C、0x0E–0x1F、0x7F），保留常规空白（\t/\n/\r/空格）。 */
+export function stripNonWhitespaceControlChars(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  return raw.replace(NON_WHITESPACE_CTRL_RE, '');
+}
+
+/** 剥离用户消息中的 CGUI_CTX_V1 结构化上下文信封，避免绝对路径或内部元数据泄漏至 turnIndex / 搜索摘要。 */
+export function stripContextEnvelope(raw) {
   if (typeof raw !== 'string' || !raw || !raw.includes(CTX_ENVELOPE_START)) return raw || '';
   let out = raw;
   let guard = 0;
@@ -42,14 +48,22 @@ function stripContextEnvelope(raw) {
   return out;
 }
 
-/** 针对未挂 displayText 的旧记录剥离上下文信封与 parseAttachmentPrompt 附件路径段。 */
-function stripLegacyPromptArtifacts(raw) {
+const ATTACHMENT_TRUNCATED_HEAD = '\n\n附件:\n@';
+
+/** 剥离用户消息中的上下文信封与 parseAttachmentPrompt 附件路径段（兼容被截断的前 200 字符画像串）。 */
+export function stripLegacyPromptArtifacts(raw) {
   if (typeof raw !== 'string' || !raw) return '';
   let cleaned = stripContextEnvelope(raw);
   const parsed = parseAttachmentPrompt(cleaned);
   if (parsed) {
     const body = String(parsed.text || '').trim();
     cleaned = body === ATTACHMENT_DEFAULT_TEXT ? '' : body;
+  } else {
+    const truncAt = cleaned.indexOf(ATTACHMENT_TRUNCATED_HEAD);
+    if (truncAt >= 0) {
+      const body = cleaned.slice(0, truncAt).trim();
+      cleaned = body === ATTACHMENT_DEFAULT_TEXT ? '' : body;
+    }
   }
   return cleaned;
 }
@@ -134,7 +148,7 @@ export function utf8ByteLength(str) {
 /** 将多行/多空白文本归一化为单行、剔除非空白 ASCII 控制符并截断至 maxLen 字符（不劈断 UTF-16 代理对）。 */
 export function normalizeSingleLine(raw, maxLen) {
   if (typeof raw !== 'string' || !raw) return '';
-  const sanitized = raw.replace(NON_WHITESPACE_CTRL_RE, '');
+  const sanitized = stripNonWhitespaceControlChars(raw);
   const collapsed = sanitized.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
   const cap = Number.isFinite(maxLen) && maxLen > 0 ? Math.floor(maxLen) : 120;

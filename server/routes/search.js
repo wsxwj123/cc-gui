@@ -12,6 +12,10 @@ import { isPathWithinRoot } from '../utils/safe-path.js';
 import { taskkillExePath } from '../utils/win-cmd.js';
 import { getCachedEntry } from '../services/session-index.js';
 import {
+  stripLegacyPromptArtifacts,
+  stripNonWhitespaceControlChars,
+} from '../utils/turn-index.js';
+import {
   normalizeRelKey,
   normalizeContent,
   isLocalCommandEcho,
@@ -92,7 +96,7 @@ function makeSnippet(text, idx, q) {
   const end = Math.min(text.length, idx + q.length + SNIPPET_RADIUS);
   const prefix = start > 0 ? '…' : '';
   const suffix = end < text.length ? '…' : '';
-  return prefix + text.slice(start, end).replace(/\s+/g, ' ').trim() + suffix;
+  return prefix + stripNonWhitespaceControlChars(text.slice(start, end)).replace(/\s+/g, ' ').trim() + suffix;
 }
 
 /** 构造 rg 最小白名单子进程环境（显式剥离 RIPGREP_CONFIG_PATH、代理、密钥与 CLAUDE_* / CGUI_*）。 */
@@ -411,14 +415,15 @@ export async function scanSessionFileForSearch(cand, q, signal) {
 
       // 续聊摘要行映射为 matchSource: 'prompt', role: 'user'
       if (obj.type === 'summary' && typeof obj.summary === 'string') {
-        const sIdx = obj.summary.toLowerCase().indexOf(qLower);
+        const cleanSummary = stripNonWhitespaceControlChars(stripLegacyPromptArtifacts(obj.summary));
+        const sIdx = cleanSummary.toLowerCase().indexOf(qLower);
         if (sIdx !== -1 && !summaryPromptHit) {
           summaryPromptHit = {
             projectHash: cand.projectHash,
             sessionId: cand.sessionId,
             role: 'user',
             timestamp: obj.timestamp || obj.created_at || fallbackIso,
-            snippet: makeSnippet(obj.summary, sIdx, q),
+            snippet: makeSnippet(cleanSummary, sIdx, q),
             matchSource: 'prompt',
             mtimeMs: cand.mtimeMs,
           };
@@ -451,7 +456,12 @@ export async function scanSessionFileForSearch(cand, q, signal) {
             isOpeningUser = true;
           }
         }
+        // r364: 用户消息匹配与摘录前统一剥离 CGUI_CTX_V1 信封、附件 @绝对路径 段与非空白控制符，杜绝绝对路径泄露
+        searchText = stripNonWhitespaceControlChars(stripLegacyPromptArtifacts(searchText));
+      } else {
+        searchText = stripNonWhitespaceControlChars(searchText);
       }
+      if (!searchText.trim()) return undefined;
 
       const tIdx = searchText.toLowerCase().indexOf(qLower);
       if (tIdx === -1) return undefined;
@@ -478,7 +488,7 @@ export async function scanSessionFileForSearch(cand, q, signal) {
   if (aborted) return [];
 
   // 定稿：最后生效标题优先占 1 额（customTitle 覆盖 aiTitle，空串代表清空）
-  const effectiveTitle = latestCustomTitle || latestAiTitle || '';
+  const effectiveTitle = stripNonWhitespaceControlChars(latestCustomTitle || latestAiTitle || '');
   let titleHit = null;
   if (effectiveTitle) {
     const titleIdx = effectiveTitle.toLowerCase().indexOf(qLower);
@@ -513,9 +523,11 @@ function collectStage1MetaHits(cand, q, qLower) {
   if (!prof) return null;
 
   const fallbackIso = isoFromMs(cand.mtimeMs);
-  const effectiveTitle = (typeof prof.customTitle === 'string' && prof.customTitle.trim())
+  const effectiveTitle = stripNonWhitespaceControlChars(
+    (typeof prof.customTitle === 'string' && prof.customTitle.trim())
     || (typeof prof.aiTitle === 'string' && prof.aiTitle.trim())
-    || '';
+    || '',
+  );
 
   let titleHit = null;
   if (effectiveTitle) {
@@ -534,9 +546,10 @@ function collectStage1MetaHits(cand, q, qLower) {
   }
 
   let promptHit = null;
-  const promptText = (typeof prof.firstUserText200 === 'string' && prof.firstUserText200)
+  const rawPromptText = (typeof prof.firstUserText200 === 'string' && prof.firstUserText200)
     || (typeof prof.continuationPrompt200 === 'string' && prof.continuationPrompt200)
     || '';
+  const promptText = stripNonWhitespaceControlChars(stripLegacyPromptArtifacts(rawPromptText));
   if (promptText) {
     const idx = promptText.toLowerCase().indexOf(qLower);
     if (idx !== -1) {

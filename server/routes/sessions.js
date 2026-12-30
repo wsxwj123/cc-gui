@@ -654,9 +654,9 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
     if (prepared?.conflict) {
       return res.status(409).json({ ok: false, code: 'AGENT_OWNER_UNRESOLVED', error: '子代理归属与请求的工作区不一致' });
     }
-    res.setHeader('Cache-Control', 'private, no-cache');
-    res.setHeader('ETag', prepared.etag);
     if (matchesIfNoneMatch(req.headers['if-none-match'], prepared.etag)) {
+      res.setHeader('Cache-Control', 'private, no-cache');
+      res.setHeader('ETag', prepared.etag);
       return res.status(304).end();
     }
 
@@ -685,6 +685,8 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
       // 子代理转写确实存在,但不在请求给的项目下 —— 归属不可靠,不能拿它当"这个项目的历史"渲染。
       return res.status(409).json({ ok: false, code: 'AGENT_OWNER_UNRESOLVED', error: '子代理归属与请求的工作区不一致' });
     }
+    res.setHeader('Cache-Control', 'private, no-cache');
+    res.setHeader('ETag', prepared.etag);
     res.json(result);
   } catch (err) {
     // r168:断开引起的中止不是故障,而且已经没人收回执。
@@ -698,6 +700,7 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
     res.status(500).json({ ok: false, code: 'HISTORY_READ_FAILED', error: '读取会话历史失败' });
   } finally {
     deadline?.clear();
+    res.off('close', onResponseClose);
   }
 });
 
