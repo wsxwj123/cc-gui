@@ -16,7 +16,31 @@ const WIN_DOUBLE_SEP_RE = /^[/\\]{2}/;
 const WIN_DEVICE_PREFIX_RE = /^(?:\\\\[.?]\\|\\\?\?\\|\\Device\\)/i;
 const WINDOWS_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
 const LINE_FRAGMENT_RE = /^#(?:L(\d+)(?:-L?(\d+))?|(\d+)-(\d+))$/i;
-const COLON_LINE_RANGE_RE = /:(\d+)(?::(\d+)(?:-L?(\d+)(?::(\d+))?)?|-L?(\d+)(?::(\d+))?)?$/;
+const ANCHORED_COLON_LINE_RANGE_RE = /^:(\d+)(?::(\d+)(?:-L?(\d+)(?::(\d+))?)?|-L?(\d+)(?::(\d+))?)?$/;
+
+function isAsciiDigitCode(code) {
+  return code >= 48 && code <= 57;
+}
+
+/** 严格 O(N) 剥离尾部连续 `/`（避免 `/\/+$/` 未锚定尾部量词正则的多项式回溯）。 */
+export function stripTrailingForwardSlashes(str) {
+  if (typeof str !== 'string' || !str) return '';
+  let end = str.length;
+  while (end > 0 && str.charCodeAt(end - 1) === 47) end -= 1;
+  return end === str.length ? str : str.slice(0, end);
+}
+
+/** 严格 O(N) 剥离尾部连续 `/` 或 `\`（避免 `/[/\\]+$/` 未锚定尾部量词正则的多项式回溯）。 */
+export function stripTrailingSlashes(str) {
+  if (typeof str !== 'string' || !str) return '';
+  let end = str.length;
+  while (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code === 47 || code === 92) end -= 1;
+    else break;
+  }
+  return end === str.length ? str : str.slice(0, end);
+}
 export const FORBIDDEN_URI_SCHEMES = Object.freeze(new Set([
   'javascript', 'vbscript', 'data', 'blob', 'about', 'chrome', 'edge',
   'view-source', 'ftp', 'ftps', 'smb', 'ssh', 'git', 'ws', 'wss',
@@ -146,12 +170,42 @@ export function stripTrailingColonLineRange(decodedPath) {
     return { path: decodedPath, startLine: null, endLine: null, matched: false };
   }
 
-  const m = COLON_LINE_RANGE_RE.exec(tail);
+  // 严格 O(N) 倒扫连续 `[0-9L:-]` 并提取末尾最多 3 个 `:` 位置，再以首尾双锚正则验证，彻底消除无前锚 `$` 回溯
+  const tailLen = tail.length;
+  if (tailLen < 3 || !isAsciiDigitCode(tail.charCodeAt(tailLen - 1))) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+  const candColons = [];
+  for (let p = tailLen - 1; p >= 0; p -= 1) {
+    const code = tail.charCodeAt(p);
+    if (code === 58) { // ':'
+      candColons.push(p);
+      if (candColons.length === 3) break;
+    } else if (!isAsciiDigitCode(code) && code !== 76 && code !== 45) { // 'L', '-'
+      break;
+    }
+  }
+  if (candColons.length === 0) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+
+  let m = null;
+  let matchIdx = -1;
+  for (let k = candColons.length - 1; k >= 0; k -= 1) {
+    const idx = candColons[k];
+    if (idx <= 0) continue;
+    const hit = ANCHORED_COLON_LINE_RANGE_RE.exec(tail.slice(idx));
+    if (hit) {
+      m = hit;
+      matchIdx = idx;
+      break;
+    }
+  }
   if (!m) {
     return { path: decodedPath, startLine: null, endLine: null, matched: false };
   }
 
-  const baseTail = tail.slice(0, m.index);
+  const baseTail = tail.slice(0, matchIdx);
   if (!baseTail) {
     return { path: decodedPath, startLine: null, endLine: null, matched: false };
   }
@@ -612,7 +666,7 @@ export function normalizeAbsoluteLexicalPath(rawPath) {
   if (trailingSlash && !normalized.endsWith('/')) {
     normalized += '/';
   }
-  const noTrail = normalized.length > rootPrefix.length ? normalized.replace(/\/+$/, '') : normalized;
+  const noTrail = normalized.length > rootPrefix.length ? stripTrailingForwardSlashes(normalized) : normalized;
   const compareKey = isWin ? noTrail.toLowerCase() : noTrail;
 
   return {
@@ -646,7 +700,7 @@ export function isPathWithinRoot(targetPath, rootPath) {
  */
 export function parentDirOfPath(filePath) {
   if (typeof filePath !== 'string' || !filePath.trim()) return '';
-  const cleaned = filePath.trim().replace(/[/\\]+$/, '');
+  const cleaned = stripTrailingSlashes(filePath.trim());
   if (!cleaned) return '';
   const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
   if (idx < 0) return '';
@@ -839,7 +893,7 @@ const DEFAULT_FILE_ICON_SPEC = Object.freeze({
  */
 export function fileLinkIconSpec(filePath) {
   if (typeof filePath !== 'string' || !filePath.trim()) return DEFAULT_FILE_ICON_SPEC;
-  const stripped = filePath.trim().replace(/[/\\]+$/, '');
+  const stripped = stripTrailingSlashes(filePath.trim());
   const base = stripped.split(/[/\\]+/).filter(Boolean).pop() || '';
   const dot = base.lastIndexOf('.');
   if (dot <= 0 || dot === base.length - 1) return DEFAULT_FILE_ICON_SPEC;
@@ -1007,7 +1061,7 @@ export function readPendingFileSelect(now = Date.now()) {
 export function normalizePathKeyForCompare(p) {
   if (typeof p !== 'string' || !p.trim()) return '';
   const trimmed = p.trim();
-  const unified = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  const unified = stripTrailingForwardSlashes(trimmed.replace(/\\/g, '/'));
   const isWin = /^[A-Za-z]:/.test(unified) || /^[/\\]{2}[^/\\]/.test(trimmed) || trimmed.includes('\\');
   const key = isWin ? unified.toLowerCase() : unified;
   if (/^[a-z]:$/.test(key)) return `${key}/`;
@@ -1019,7 +1073,7 @@ export function normalizePathKeyForCompare(p) {
 /** 跨平台按 `[/\\]` 取文件短名（忽略尾斜杠）。 */
 export function basenameOfFilePath(filePath) {
   if (typeof filePath !== 'string' || !filePath.trim()) return '';
-  const stripped = filePath.trim().replace(/[/\\]+$/, '');
+  const stripped = stripTrailingSlashes(filePath.trim());
   if (!stripped) return '';
   const parts = stripped.split(/[/\\]+/).filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : '';
@@ -1040,12 +1094,13 @@ export function formatShortFileNameWithLine(filePath, startLine = null, endLine 
 
 function normalizeRelForCompare(p, ignoreCase = false) {
   if (typeof p !== 'string') return '';
-  const s = p
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^(?:\.\/)+/, '')
-    .replace(/\/{2,}/g, '/')
-    .replace(/\/+$/, '');
+  const s = stripTrailingForwardSlashes(
+    p
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^(?:\.\/)+/, '')
+      .replace(/\/{2,}/g, '/'),
+  );
   return ignoreCase ? s.toLowerCase() : s;
 }
 
@@ -1061,10 +1116,6 @@ function indexHasConflictingRelPath(indexEntry, relPathNorm, ignoreCase) {
 
 const SPOOF_ZERO_WIDTH_RE = /[\p{Cf}\u034F\u115F\u1160\u180E\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
 const ANCHORED_SPOOF_HASH_LINE_RE = /^#(?:L\d+(?:-L?\d+)?|\d+-\d+)$/i;
-
-function isAsciiDigitCode(code) {
-  return code >= 48 && code <= 57;
-}
 
 function isColonLineTailCharCode(code) {
   return (code >= 48 && code <= 57) // 0-9
@@ -1137,9 +1188,9 @@ export function isPathLikeSpoofLabel(labelPath) {
   if (!s || s.length > 512) return false;
   if (/[\r\n\t]/.test(s) || HARD_SPOOF_CODE_OP_RE.test(s) || SPOOF_CJK_PUNCT_RE.test(s)) return false;
   if (/\s\/\s|\s\/|\/\s/.test(s)) return false;
-  if (/\s{2,}/.test(s)) return false;
+  if (/\s\s/.test(s)) return false;
 
-  const normalized = s.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normalized = stripTrailingForwardSlashes(s.replace(/\\/g, '/'));
   if (!normalized) return false;
   const hasSlash = normalized.includes('/');
   const segs = normalized.split('/').filter(Boolean);
@@ -1157,7 +1208,7 @@ export function isPathLikeSpoofLabel(labelPath) {
 
   // 非含斜杠单段文件名：避免把整句如 "请查看 README.md" 误判为文件名欺骗
   if (!hasSlash) {
-    if (/[\u4E00-\u9FFF]\s+/.test(lastSeg) || /\s+[\u4E00-\u9FFF]/.test(lastSeg)) return false;
+    if (/[\u4E00-\u9FFF]\s|\s[\u4E00-\u9FFF]/.test(lastSeg)) return false;
     // 最多允许 3 个内部单空格构成真实文件名（如 `my notes.md`、`Screenshot (1).png`）
     if ((lastSeg.match(/\s/g) || []).length > 3) return false;
   }

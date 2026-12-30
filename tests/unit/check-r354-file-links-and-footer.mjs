@@ -1010,6 +1010,93 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
     assert.equal(rOver.matchCount, 0, `超限含空格反例 "${blockedOverflow}" 必须严格 0 命中`);
   }
 
+  // (c5) Security R6 [I-01] 64KB 病理输入严格 O(N) 无多项式 ReDoS（< 20ms）且不破坏超长零宽前缀欺骗检测
+  for (const patho64k of [
+    `${'/'.repeat(65536)}x`,
+    `${'\\'.repeat(65536)}x`,
+    `a${'/'.repeat(65536)}x%2f`,
+    `${'.'.repeat(65536)}x`,
+    `${' '.repeat(65536)}x`,
+    `src/App.jsx${':1'.repeat(32768)}x`,
+  ]) {
+    const t064 = performance.now();
+    chatLinks.parseLocalPathInput(patho64k, 'md-encoded-label');
+    chatLinks.formatFileLinkDisplay({
+      rawLabel: patho64k,
+      resolvedRelPath: '.env',
+      indexEntry: idxSpoof,
+      workspaceRoot: '/ws',
+    });
+    const dt64 = performance.now() - t064;
+    assert.ok(dt64 < 20, `64KB 病理输入耗时须 < 20ms，实际 ${dt64.toFixed(2)}ms`);
+  }
+  const longZwSpoof = chatLinks.formatFileLinkDisplay({
+    rawLabel: `${'\u200B'.repeat(4096)}src/App.jsx`,
+    resolvedRelPath: '.env',
+    indexEntry: idxSpoof,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(longZwSpoof.isSpoof, true, '超长零宽前缀欺骗标签仍须命中 isSpoof');
+  assert.equal(longZwSpoof.targetHint, '.env', '超长零宽前缀欺骗标签 targetHint 须为 .env');
+
+  // (c6) Security R6 [S-01] 超限含空格首词带点形态（z999.v2 notes.md / docs/z999.v2 notes.md）整体拒 + 同名真实文件与普通短名不误伤
+  const filesDotOverflow = [];
+  for (let n = 1; n <= 500; n += 1) {
+    filesDotOverflow.push(`a${String(n).padStart(4, '0')} notes.md`);
+  }
+  filesDotOverflow.push('z999.v2 notes.md', 'docs/z999.v2 notes.md', 'notes.md');
+  const idxDotOverflow = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', filesDotOverflow, false);
+  for (const blockedDot of [
+    '查看 z999.v2 notes.md 结束',
+    '查看 docs/z999.v2 notes.md 结束',
+  ]) {
+    const rDot = chatFileRefs.scanBareFileRefs(blockedDot, {
+      workspaceRoot: '/ws',
+      indexEntry: idxDotOverflow,
+      isRestricted: false,
+    });
+    assert.equal(rDot.matchCount, 0, `带点超限含空格反例 "${blockedDot}" 必须 0 命中`);
+  }
+  const rDotNormalEng = chatFileRefs.scanBareFileRefs('Open notes.md now', {
+    workspaceRoot: '/ws',
+    indexEntry: idxDotOverflow,
+    isRestricted: false,
+  });
+  assert.deepEqual(
+    rDotNormalEng.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+    ['notes.md'],
+    '带点超限工作区下普通英文短名 notes.md 仍须正常点亮',
+  );
+  // 若工作区同时存在同名真实无空格文件，则不得误吞真实文件后的 notes.md
+  const idxDotRealRoot = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    ...filesDotOverflow,
+    'z999.v2',
+  ], false);
+  const rDotRealRoot = chatFileRefs.scanBareFileRefs('查看 z999.v2 notes.md 结束', {
+    workspaceRoot: '/ws',
+    indexEntry: idxDotRealRoot,
+    isRestricted: false,
+  });
+  assert.deepEqual(
+    rDotRealRoot.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+    ['z999.v2', 'notes.md'],
+    '存在真实唯一文件 z999.v2 时，z999.v2 与后方 notes.md 均须正常点亮',
+  );
+  const idxDotRealSub = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    ...filesDotOverflow,
+    'docs/z999.v2',
+  ], false);
+  const rDotRealSub = chatFileRefs.scanBareFileRefs('查看 docs/z999.v2 notes.md 结束', {
+    workspaceRoot: '/ws',
+    indexEntry: idxDotRealSub,
+    isRestricted: false,
+  });
+  assert.deepEqual(
+    rDotRealSub.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+    ['docs/z999.v2', 'notes.md'],
+    '存在真实子目录文件 docs/z999.v2 时，docs/z999.v2 与后方 notes.md 均须正常点亮',
+  );
+
   // (d) 16KB 病理输入 ReDoS 线性耗时守卫（全部 < 50ms）
   const pathologicalInputs = [
     '../a '.repeat(3277),

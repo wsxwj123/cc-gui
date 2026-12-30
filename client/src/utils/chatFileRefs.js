@@ -10,6 +10,8 @@ import {
   isPathWithinRoot,
   normalizeAbsoluteLexicalPath,
   parseLocalPathInput,
+  stripTrailingForwardSlashes,
+  stripTrailingSlashes,
   validateDecodedLocalPath,
 } from './chatLinks.js';
 
@@ -139,7 +141,7 @@ export function normalizeWorkspaceRootForPrefix(workspaceRoot) {
   const posix = normalizePosixSlashes(trimmed);
   if (posix === '/') return '/';
   if (/^[A-Za-z]:\/+$/.test(posix)) return `${posix[0]}:/`;
-  return posix.replace(/\/+$/, '');
+  return stripTrailingForwardSlashes(posix);
 }
 
 export function workspaceRootKey(workspaceRoot) {
@@ -190,7 +192,7 @@ function isPathContinuationChar(ch) {
  */
 export function hasValidFileExt(pathStr) {
   if (typeof pathStr !== 'string' || !pathStr) return false;
-  const clean = pathStr.replace(/[/\\]+$/, '');
+  const clean = stripTrailingSlashes(pathStr);
   const lastSlash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
   const base = lastSlash >= 0 ? clean.slice(lastSlash + 1) : clean;
   if (!base) return false;
@@ -1372,13 +1374,25 @@ export function scanBareFileRefs(text, {
         const isBackslashPath = tokenStr.startsWith('\\')
           || (WIN_DRIVE_ABS_RE.test(tokenStr) && tokenStr.includes('\\'))
           || (isEscapingRel && tokenStr.includes('\\'));
+        const tokenRelNoDot = tokenStr.replace(/^\.\//, '').replace(/\\/g, '/');
+        const tokenSlashIdx = tokenRelNoDot.lastIndexOf('/');
+        const tokenLower = tokenRelNoDot.toLowerCase();
+        const tokenBaseLower = tokenSlashIdx >= 0 ? tokenLower.slice(tokenSlashIdx + 1) : tokenLower;
+        const tokenInIndex = Boolean(
+          lookupExactRelPath(indexEntry, tokenRelNoDot, winFold)
+          || (tokenSlashIdx < 0 && lookupUniqueBasename(indexEntry, tokenRelNoDot, winFold)),
+        );
         const isOverflowSpacedFirstWord = Boolean(
-          indexEntry?.overflowSpacedFirstWords?.size
-          && indexEntry.overflowSpacedFirstWords.has(tokenStr.toLowerCase()),
+          !tokenInIndex
+          && indexEntry?.overflowSpacedFirstWords?.size
+          && (
+            indexEntry.overflowSpacedFirstWords.has(tokenLower)
+            || indexEntry.overflowSpacedFirstWords.has(tokenBaseLower)
+          ),
         );
         const tokenHasExt = hasValidFileExt(tokenStr);
 
-        if (!tokenHasExt && (looksSlashOrDot || isAbsStart || isEscapingRel || isOverflowSpacedFirstWord)) {
+        if (isOverflowSpacedFirstWord || (!tokenHasExt && (looksSlashOrDot || isAbsStart || isEscapingRel))) {
           const spacedEnd = probeSpacedTailEnd(text, candEnd, {
             allowSlash: isAbsStart || isEscapingRel,
           });
