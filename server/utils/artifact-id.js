@@ -4,6 +4,16 @@
 
 export const ARTIFACT_ID_RE = /^[a-z]+:[A-Za-z0-9_-]{1,64}$/;
 export const PLAN_ARTIFACT_ID = 'plan:session';
+export const TASK_ARTIFACT_ID = 'task:session';
+export const DIFF_ARTIFACT_ID = 'diff:session';
+export const ALLOWED_ARTIFACT_ID_PREFIXES = Object.freeze(new Set([
+  'plan',
+  'task',
+  'diff',
+  'file',
+  'fence',
+  'media',
+]));
 
 const WINDOWS_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
 const WIN_LOCAL_LONG_RE = /^\\\\\?\\([A-Za-z]:\\.*)$/;
@@ -139,6 +149,17 @@ export function contentHashOf(text) {
  */
 export function isValidArtifactId(id) {
   return typeof id === 'string' && ARTIFACT_ID_RE.test(id);
+}
+
+/**
+ * 校验已知命名空间前缀的产物标识（兼容 plan/task/diff/file/fence/media 六类合法前缀）。
+ */
+export function isKnownArtifactId(id) {
+  if (!isValidArtifactId(id)) return false;
+  const colonIdx = id.indexOf(':');
+  if (colonIdx <= 0) return false;
+  const prefix = id.slice(0, colonIdx);
+  return ALLOWED_ARTIFACT_ID_PREFIXES.has(prefix);
 }
 
 // ── 路径安全预检与跨平台纯 JS 路径归一化 ────────────────────────────────────────────
@@ -289,6 +310,25 @@ export function fileArtifactId(rawPath) {
  */
 export function fenceArtifactId(langFamily, mergeKey) {
   return `fence:${langFamily}_${sha256Hex16(mergeKey)}`;
+}
+
+/**
+ * Write 零拷贝媒体产物确定性 ID：`media:<sha256_16("write:" + canonicalPathKey)>`。
+ */
+export function writeMediaArtifactId(rawPath) {
+  const key = normalizeArtifactPathKey(rawPath);
+  if (!key) return null;
+  return `media:${sha256Hex16(`write:${key}`)}`;
+}
+
+/**
+ * 归档上传媒体产物确定性 ID：`media:<sha256_16("stored:" + fileNameLower)>`。
+ */
+export function storedMediaArtifactId(fileName) {
+  if (typeof fileName !== 'string') return null;
+  const lower = fileName.trim().toLowerCase();
+  if (!lower) return null;
+  return `media:${sha256Hex16(`stored:${lower}`)}`;
 }
 
 // ── 可预览围栏语言族与 4 级标题 / mergeKey 提取 ──────────────────────────────────────

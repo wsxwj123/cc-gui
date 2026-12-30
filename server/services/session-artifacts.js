@@ -9,16 +9,30 @@ import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js
 import {
   artifactBasename,
   contentHashOf,
+  DIFF_ARTIFACT_ID,
   extractPreviewFences,
   fileArtifactId,
   hasUnsafeDotSegments,
   hasWindowsReservedOrAds,
+  isKnownArtifactId,
   isValidArtifactId,
   normalizeArtifactPathKey,
   PLAN_ARTIFACT_ID,
   sha256Hex,
   stripLocalWinLongPrefix,
+  TASK_ARTIFACT_ID,
+  writeMediaArtifactId,
 } from '../utils/artifact-id.js';
+import {
+  formatTodosMarkdown,
+  rebuildTodosFromTaskCalls,
+  TASK_TOOL_NAMES,
+} from '../utils/session-todos.js';
+import {
+  ALLOWED_MEDIA_SPECS,
+  readSessionArtifactMetadataBatch,
+  runLazyExpiredMediaCleanup,
+} from './artifact-store.js';
 import { scanJsonlRange } from '../utils/jsonl-parser.js';
 import { diffStats, lineDiffWithMeta, unifiedDiff, unifiedDiffWithMeta, unifiedMultiEditDiff } from '../utils/line-diff.js';
 import {
@@ -122,6 +136,31 @@ export const DELIVERABLE_FILE_KINDS = new Map([
 ]);
 
 const MARKDOWN_EXTS = Object.freeze(new Set(['.md', '.mdx', '.markdown']));
+const WALKTHROUGH_MD_RE = /^walkthrough.*\.md$/i;
+
+function isWalkthroughDeliverableName(repPath) {
+  const base = artifactBasename(repPath);
+  if (!base || base.startsWith('.')) return false;
+  return WALKTHROUGH_MD_RE.test(base);
+}
+
+function classifyWriteMediaFile(repPath) {
+  const base = artifactBasename(repPath);
+  if (!base || base.startsWith('.')) return null;
+  const lower = base.toLowerCase();
+  const dotIdx = lower.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === lower.length - 1) return null;
+  const ext = lower.slice(dotIdx + 1);
+  if (!Object.hasOwn(ALLOWED_MEDIA_SPECS, ext)) return null;
+  return ALLOWED_MEDIA_SPECS[ext];
+}
+
+function interactiveSubtypeOf(renderKind) {
+  if (renderKind === 'html') return 'html';
+  if (renderKind === 'svg') return 'svg';
+  if (renderKind === 'mermaid') return 'chart';
+  return 'react';
+}
 
 // 分层项目元文件黑名单（大小写不敏感，仅针对 .md/.mdx/.markdown 剥离末后缀的 stem）
 // 全目录排除（任意层级均不收录）
@@ -1863,6 +1902,11 @@ async function buildSessionIndex({
   const fileEventsByKey = new Map();  // canonicalPathKey → Array<FileEvent>
   const planEvents = [];
   const fenceEvents = [];
+  const taskToolCalls = [];
+  let lastTaskTimestamp = null;
+  let lastTaskTurnIndex = 0;
+  let lastTaskTurnUuid = null;
+  let lastTaskTurnPrompt = '';
 
   let turnIndex = 0;
   let turnUuid = null;
@@ -1991,6 +2035,17 @@ async function buildSessionIndex({
               timestamp: record.timestamp || null,
             });
           }
+        } else if (TASK_TOOL_NAMES.has(name)) {
+          if (result?.isError) continue;
+          taskToolCalls.push({
+            name,
+            input,
+            result: result ? { toolUseId, content: result.text || result.content || '', isError: false } : null,
+          });
+          if (record.timestamp) lastTaskTimestamp = record.timestamp;
+          lastTaskTurnIndex = turnIndex;
+          lastTaskTurnUuid = turnUuid;
+          lastTaskTurnPrompt = turnPrompt;
         }
       } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
         const extracted = extractPreviewFences(block.text, {
@@ -2192,9 +2247,10 @@ async function buildSessionIndex({
     || (a.tuple[2] - b.tuple[2])
     || (a.tuple[3] - b.tuple[3]);
 
-  // 7A. 落盘文件制品四步顺序：
+  // 7A. 落盘文件产物四步顺序：
   //     ① 纯内存受保护凭据预检（恒 403）→ ② 纯内存收录资格过滤（零磁盘 I/O）→
-  //     ③ 候选交付物磁盘安全预检（403）→ ④ 三层快照重建
+  //     ③ 候选交付物磁盘安全预检（403）→ ④ 三层快照重建（含零拷贝媒体与代码变更聚合）
+  const codeDiffFiles = new Map(); // canonicalKey -> latest timestamp
   for (const [canonicalKey, events] of fileEventsByKey) {
     events.sort(cmpTuple);
     // 选代表展示路径：优先最新不含 \\?\ 前缀的路径，否则剥离 \\?\ 后的路径
@@ -2208,26 +2264,107 @@ async function buildSessionIndex({
     }
     const artifactId = fileArtifactId(repPath);
     if (!artifactId) continue;
+    const mediaSpec = classifyWriteMediaFile(repPath);
+    const mediaId = mediaSpec ? writeMediaArtifactId(repPath) : null;
 
     // 第 1 步（纯内存安全预检，最高优先级）：受保护凭据直接记入 forbiddenArtifactIds
     if (events.some((e) => isProtectedArtifactPath(e.rawPath, null, { home }))
       || isProtectedArtifactPath(repPath, null, { home })) {
       forbiddenSet.add(artifactId);
+      if (mediaId) forbiddenSet.add(mediaId);
       continue;
     }
 
     // 第 2 步（纯内存收录资格判定，零磁盘 I/O）
     const workspaceCwd = pickWorkspaceCwd(repPath, events, headCwd);
     const isPlanFile = isClaudePlanFilePath(repPath, { home, configDir });
+    const excludedMaint = !isPlanFile && isInExcludedMaintenanceDir(repPath, { workspaceCwd, home, configDir });
+
+    // ③ 媒体产物（Write 零拷贝复用 /api/files/inline-media，不含音频与 .svg）
+    if (!isPlanFile && mediaSpec && mediaId) {
+      if (excludedMaint) continue;
+      const writeEvs = events.filter((e) => e.kind === 'write');
+      if (writeEvs.length === 0) continue;
+      const headCwdReal = await resolveCwdRealCached(workspaceCwd, cwdRealCache);
+      const diskProbe = await probeDiskFileStatus(repPath, {
+        home,
+        projectsDir,
+        configDir,
+        isPlanFile: false,
+        headCwd: workspaceCwd,
+        headCwdReal,
+      });
+      if (diskProbe.forbiddenNow) {
+        forbiddenSet.add(mediaId);
+        continue;
+      }
+      const lastEv = writeEvs[writeEvs.length - 1];
+      artifactsById.set(mediaId, {
+        id: mediaId,
+        sourceType: 'file',
+        category: 'preview',
+        artifactKind: 'media',
+        artifactSubtype: mediaSpec.subtype,
+        renderKind: mediaSpec.subtype,
+        title: artifactBasename(repPath),
+        subtitle: computeFileSubtitle(repPath, workspaceCwd, home),
+        filePath: repPath,
+        mediaUrl: `/api/files/inline-media?path=${encodeURIComponent(repPath)}`,
+        mimeType: mediaSpec.mime,
+        language: mediaSpec.ext,
+        latestVersion: 1,
+        versionCount: 1,
+        versionsTruncated: false,
+        updatedAt: lastEv.timestamp || null,
+        versions: [
+          {
+            version: 1,
+            turnIndex: lastEv.turnIndex,
+            turnUuid: lastEv.turnUuid,
+            turnPrompt: lastEv.turnPrompt,
+            timestamp: lastEv.timestamp,
+            op: 'write',
+            snapshotQuality: 'full',
+            content: null,
+            contentHash: null,
+            byteLength: null,
+            oversized: false,
+            diffFromPrev: '',
+            additions: 0,
+            deletions: 0,
+            hasDiff: false,
+            subagent: lastEv.subagent,
+            approved: null,
+            _rawEdit: null,
+          },
+        ],
+        _isPlanFile: false,
+        _workspaceCwd: workspaceCwd,
+        _tailSegStart: 1,
+        _staticReconstructableFrom: -1,
+        _singleVersionOnly: true,
+        _noDiff: true,
+      });
+      continue;
+    }
+
     let kindMeta;
+    let isWalkthrough = false;
     if (isPlanFile) {
       kindMeta = { category: 'plan', renderKind: 'markdown', language: 'markdown' };
     } else {
       kindMeta = classifyDeliverableFile(repPath, { workspaceCwd });
-      if (!kindMeta) continue;
-      if (isInExcludedMaintenanceDir(repPath, { workspaceCwd, home, configDir })) continue;
-      // 仅本会话首次成功操作为 Write 新建的交付文件收录
-      if (events[0].kind !== 'write') continue;
+      isWalkthrough = Boolean(kindMeta && kindMeta.category === 'document' && isWalkthroughDeliverableName(repPath));
+      if (!kindMeta || excludedMaint || (events[0].kind !== 'write' && !isWalkthrough)) {
+        if (!excludedMaint && !hasUnsafeDotSegments(repPath)) {
+          let latestTs = null;
+          for (let i = events.length - 1; i >= 0; i -= 1) {
+            if (events[i].timestamp) { latestTs = events[i].timestamp; break; }
+          }
+          codeDiffFiles.set(canonicalKey, latestTs);
+        }
+        continue;
+      }
     }
 
     // 第 3 步（候选交付文件磁盘安全预检）
@@ -2433,10 +2570,17 @@ async function buildSessionIndex({
       }
     }
 
+    const artifactKind = kindMeta.category === 'preview' ? 'interactive_preview' : 'plan_doc';
+    const artifactSubtype = kindMeta.category === 'preview'
+      ? interactiveSubtypeOf(kindMeta.renderKind)
+      : (isPlanFile ? 'plan' : (isWalkthrough ? 'walkthrough' : 'document'));
+
     artifactsById.set(artifactId, {
       id: artifactId,
       sourceType: 'file',
       category: kindMeta.category,
+      artifactKind,
+      artifactSubtype,
       renderKind: kindMeta.renderKind,
       title: artifactBasename(repPath),
       subtitle: computeFileSubtitle(repPath, workspaceCwd, home),
@@ -2452,6 +2596,91 @@ async function buildSessionIndex({
       _tailSegStart: adjustedTailStart,
       _staticReconstructableFrom: adjustedRevFrom,
     });
+  }
+
+  // 7A-2. 代码变更薄聚合摘要（diff:session，前端切至「代码变更」按需拉取 /file-changes 完整差异）
+  if (codeDiffFiles.size > 0) {
+    let diffUpdatedAt = null;
+    for (const ts of codeDiffFiles.values()) {
+      if (ts && (!diffUpdatedAt || Date.parse(ts) > Date.parse(diffUpdatedAt))) {
+        diffUpdatedAt = ts;
+      }
+    }
+    artifactsById.set(DIFF_ARTIFACT_ID, {
+      id: DIFF_ARTIFACT_ID,
+      sourceType: 'file',
+      category: 'document',
+      artifactKind: 'code_diff',
+      artifactSubtype: 'diff_snapshot',
+      renderKind: 'text',
+      title: '代码变更',
+      subtitle: `涉及 ${codeDiffFiles.size} 个文件`,
+      filePath: null,
+      language: 'diff',
+      changedFileCount: codeDiffFiles.size,
+      latestVersion: 1,
+      versionCount: 0,
+      versionsTruncated: false,
+      updatedAt: diffUpdatedAt,
+      versions: [],
+      _tailSegStart: 0,
+      _staticReconstructableFrom: -1,
+      _noVersions: true,
+      _noDiff: true,
+    });
+  }
+
+  // 7A-3. 任务清单产物（task:session，复用跨端 session-todos.js 纯算法与既有 JSONL 缓存）
+  if (taskToolCalls.length > 0) {
+    const rebuiltTodos = rebuildTodosFromTaskCalls(taskToolCalls);
+    if (Array.isArray(rebuiltTodos) && rebuiltTodos.length > 0) {
+      const mdContent = formatTodosMarkdown(rebuiltTodos);
+      const completedCount = rebuiltTodos.filter((t) => t?.status === 'completed').length;
+      const byteLength = Buffer.byteLength(mdContent, 'utf-8');
+      artifactsById.set(TASK_ARTIFACT_ID, {
+        id: TASK_ARTIFACT_ID,
+        sourceType: 'plan',
+        category: 'plan',
+        artifactKind: 'plan_doc',
+        artifactSubtype: 'task',
+        renderKind: 'markdown',
+        title: '任务清单',
+        subtitle: `已完成 ${completedCount} / ${rebuiltTodos.length} 项`,
+        filePath: null,
+        language: 'markdown',
+        todos: rebuiltTodos,
+        latestVersion: 1,
+        versionCount: 1,
+        versionsTruncated: false,
+        updatedAt: lastTaskTimestamp,
+        versions: [
+          {
+            version: 1,
+            turnIndex: lastTaskTurnIndex,
+            turnUuid: lastTaskTurnUuid,
+            turnPrompt: lastTaskTurnPrompt,
+            timestamp: lastTaskTimestamp,
+            op: 'plan',
+            snapshotQuality: 'full',
+            content: mdContent,
+            contentHash: contentHashOf(mdContent),
+            byteLength,
+            oversized: byteLength > MAX_DETAIL_CONTENT_BYTES,
+            diffFromPrev: '',
+            additions: 0,
+            deletions: 0,
+            hasDiff: false,
+            subagent: null,
+            approved: null,
+            _rawEdit: null,
+          },
+        ],
+        _tailSegStart: 1,
+        _staticReconstructableFrom: -1,
+        _singleVersionOnly: true,
+        _noDiff: true,
+      });
+    }
   }
 
   // 7B. 实施计划书（plan:session，仅紧邻等价折叠，保留回滚版）
@@ -2510,6 +2739,8 @@ async function buildSessionIndex({
         id: PLAN_ARTIFACT_ID,
         sourceType: 'plan',
         category: 'plan',
+        artifactKind: 'plan_doc',
+        artifactSubtype: 'plan',
         renderKind: 'markdown',
         title: extractPlanTitle(latestPlan.content),
         subtitle: '实施计划',
@@ -2588,6 +2819,8 @@ async function buildSessionIndex({
         id: aid,
         sourceType: 'fence',
         category: 'preview',
+        artifactKind: 'interactive_preview',
+        artifactSubtype: interactiveSubtypeOf(latestMeta.renderKind),
         renderKind: latestMeta.renderKind,
         title: latestMeta.title,
         subtitle: FENCE_SUBTITLE_MAP[latestMeta.langFamily] || latestMeta.langFamily,
@@ -2935,36 +3168,42 @@ export async function listSessionArtifacts({
   });
 
   const allArtifacts = [...index.artifactsById.values()];
-  const fileArtifacts = allArtifacts.filter((a) => a.sourceType === 'file');
+  const fileArtifacts = allArtifacts.filter((a) => a.sourceType === 'file' && typeof a.filePath === 'string' && a.filePath.length > 0);
 
   // 对本轮去重 workspaceCwd 单次异步限时解析复用 headCwdReal
   const cwdRealCache = new Map();
   // 8 并发实时 lstat 与动态符号链复核（动态受限仅在当次响应隐藏，绝不污染静态缓存）
-  const probeResults = await mapLimit(
-    fileArtifacts,
-    LIST_LSTAT_CONCURRENCY,
-    async (a) => {
-      const headCwdReal = await resolveCwdRealCached(a._workspaceCwd, cwdRealCache);
-      return probeDiskFileStatus(a.filePath, {
-        home: effHome,
-        projectsDir: effProjectsDir,
-        configDir: effConfigDir,
-        isPlanFile: a._isPlanFile === true,
-        headCwd: a._workspaceCwd || null,
-        headCwdReal,
-      });
-    },
-  );
+  // 并行一次性读取审阅状态、评论计数与归档媒体清单（零 N+1 读盘）
+  const [probeResults, metaBatch] = await Promise.all([
+    mapLimit(
+      fileArtifacts,
+      LIST_LSTAT_CONCURRENCY,
+      async (a) => {
+        const headCwdReal = await resolveCwdRealCached(a._workspaceCwd, cwdRealCache);
+        return probeDiskFileStatus(a.filePath, {
+          home: effHome,
+          projectsDir: effProjectsDir,
+          configDir: effConfigDir,
+          isPlanFile: a._isPlanFile === true,
+          headCwd: a._workspaceCwd || null,
+          headCwdReal,
+        });
+      },
+    ),
+    readSessionArtifactMetadataBatch(projectHash, sessionId, { home: effHome }),
+  ]);
   const probeById = new Map();
   fileArtifacts.forEach((a, i) => {
     probeById.set(a.id, probeResults[i]);
   });
 
+  const { reviewMap, commentCounts, storedMedia } = metaBatch;
   const items = [];
+  const seenIds = new Set();
 
   for (const a of allArtifacts) {
     let existsOnDisk = false;
-    if (a.sourceType === 'file') {
+    if (a.sourceType === 'file' && typeof a.filePath === 'string' && a.filePath.length > 0) {
       const p = probeById.get(a.id);
       if (p?.forbiddenNow) continue; // 当次响应隐藏
       existsOnDisk = p?.existsOnDisk === true;
@@ -2998,15 +3237,29 @@ export async function listSessionArtifacts({
       };
     });
 
+    const fallbackKind = a.category === 'preview' ? 'interactive_preview' : 'plan_doc';
+    const fallbackSubtype = a.category === 'preview'
+      ? interactiveSubtypeOf(a.renderKind)
+      : (a.category === 'plan' ? 'plan' : 'document');
+
+    seenIds.add(a.id);
     items.push({
       id: a.id,
       sourceType: a.sourceType,
       category: a.category,
+      artifactKind: a.artifactKind || fallbackKind,
+      artifactSubtype: a.artifactSubtype || fallbackSubtype,
+      reviewState: reviewMap.get(a.id)?.reviewState || 'draft',
+      pendingCommentCount: commentCounts.get(a.id) || 0,
       renderKind: a.renderKind,
       title: a.title,
       subtitle: a.subtitle,
       filePath: a.filePath,
       language: a.language,
+      ...(a.mediaUrl ? { mediaUrl: a.mediaUrl } : {}),
+      ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+      ...(typeof a.changedFileCount === 'number' ? { changedFileCount: a.changedFileCount } : {}),
+      ...(Array.isArray(a.todos) ? { todos: a.todos } : {}),
       latestVersion: a.latestVersion,
       versionCount: a.versionCount,
       versionsTruncated: a.versionsTruncated,
@@ -3016,11 +3269,65 @@ export async function listSessionArtifacts({
     });
   }
 
+  // 合并 POST .../media 归档媒体条目（filePath 恒为 null，绝不泄露本机真实路径）
+  for (const m of storedMedia) {
+    if (seenIds.has(m.artifactId)) continue;
+    seenIds.add(m.artifactId);
+    items.push({
+      id: m.artifactId,
+      sourceType: 'file',
+      category: 'preview',
+      artifactKind: 'media',
+      artifactSubtype: m.subtype,
+      reviewState: reviewMap.get(m.artifactId)?.reviewState || 'draft',
+      pendingCommentCount: commentCounts.get(m.artifactId) || 0,
+      renderKind: m.subtype,
+      title: m.fileName,
+      subtitle: m.subtype === 'video' ? '视频' : '图片',
+      filePath: null,
+      language: m.fileName.slice(m.fileName.lastIndexOf('.') + 1),
+      mediaUrl: m.mediaUrl,
+      mimeType: m.mimeType,
+      sizeBytes: m.sizeBytes,
+      latestVersion: 1,
+      versionCount: 1,
+      versionsTruncated: false,
+      updatedAt: m.updatedAt,
+      existsOnDisk: true,
+      versions: [
+        {
+          version: 1,
+          turnIndex: 0,
+          turnUuid: null,
+          turnPrompt: '',
+          timestamp: m.updatedAt,
+          op: 'write',
+          snapshotQuality: 'full',
+          contentHash: null,
+          byteLength: m.sizeBytes,
+          additions: 0,
+          deletions: 0,
+          hasDiff: false,
+          oversized: false,
+          subagent: null,
+          approved: null,
+        },
+      ],
+    });
+  }
+
   sortArtifactsDesc(items);
 
   let truncated = index.scanTruncated;
   if (items.length > MAX_ARTIFACTS_RETURN) truncated = true;
   const selected = items.slice(0, MAX_ARTIFACTS_RETURN);
+
+  // 非阻塞惰性触发 30 天过期缓存清理（内部 10 分钟节流 + 游标分批）
+  void runLazyExpiredMediaCleanup({
+    home: effHome,
+    projectsDir: effProjectsDir,
+    currentSessionId: sessionId,
+  }).catch(() => {});
 
   return {
     ok: true,
@@ -3069,14 +3376,58 @@ export async function getSessionArtifactVersion({
     throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物属于受保护路径，禁止访问');
   }
 
-  const artifact = index.artifactsById.get(artifactId);
+  let artifact = index.artifactsById.get(artifactId);
+  if (!artifact && artifactId.startsWith('media:')) {
+    const metaBatch = await readSessionArtifactMetadataBatch(projectHash, sessionId, { home: effHome });
+    const hit = metaBatch.storedMedia.find((m) => m.artifactId === artifactId);
+    if (hit) {
+      if (version !== 1) {
+        throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物版本');
+      }
+      return {
+        ok: true,
+        artifactId: hit.artifactId,
+        sourceType: 'file',
+        artifactKind: 'media',
+        artifactSubtype: hit.subtype,
+        renderKind: hit.subtype,
+        title: hit.fileName,
+        filePath: null,
+        mediaUrl: hit.mediaUrl,
+        mimeType: hit.mimeType,
+        language: hit.fileName.slice(hit.fileName.lastIndexOf('.') + 1),
+        version: 1,
+        latestVersion: 1,
+        turnIndex: 0,
+        turnUuid: null,
+        timestamp: hit.updatedAt,
+        op: 'write',
+        snapshotQuality: 'full',
+        content: null,
+        truncated: false,
+        oversized: false,
+        byteLength: hit.sizeBytes,
+        diffFromPrev: '',
+        additions: 0,
+        deletions: 0,
+        existsOnDisk: true,
+        approved: null,
+      };
+    }
+  }
   if (!artifact) {
     throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物');
+  }
+  if (artifact._noVersions === true) {
+    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '该产物分类不支持版本详情查询');
+  }
+  if (artifact._singleVersionOnly === true && version !== 1) {
+    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物版本');
   }
 
   // 对落盘文件实时 lstat + 动态符号链复核（绝不改写静态缓存）
   let existsOnDisk = false;
-  if (artifact.sourceType === 'file') {
+  if (artifact.sourceType === 'file' && typeof artifact.filePath === 'string' && artifact.filePath.length > 0) {
     const headCwdReal = await resolveCwdRealCached(artifact._workspaceCwd, null);
     const probe = await probeDiskFileStatus(artifact.filePath, {
       home: effHome,
@@ -3145,9 +3496,13 @@ export async function getSessionArtifactVersion({
     ok: true,
     artifactId: artifact.id,
     sourceType: artifact.sourceType,
+    artifactKind: artifact.artifactKind || (artifact.category === 'preview' ? 'interactive_preview' : 'plan_doc'),
+    artifactSubtype: artifact.artifactSubtype || (artifact.category === 'preview' ? interactiveSubtypeOf(artifact.renderKind) : (artifact.category === 'plan' ? 'plan' : 'document')),
     renderKind: artifact.renderKind,
     title: artifact.title,
     filePath: artifact.filePath,
+    ...(artifact.mediaUrl ? { mediaUrl: artifact.mediaUrl } : {}),
+    ...(artifact.mimeType ? { mimeType: artifact.mimeType } : {}),
     language: artifact.language,
     version: targetVer.version,
     latestVersion: artifact.latestVersion,
@@ -3207,12 +3562,12 @@ export async function getSessionArtifactDiff({
   }
 
   const artifact = index.artifactsById.get(artifactId);
-  if (!artifact) {
-    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物');
+  if (!artifact || artifact._noDiff === true || artifact._noVersions === true) {
+    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到可对比的产物差异');
   }
 
   let existsOnDisk = false;
-  if (artifact.sourceType === 'file') {
+  if (artifact.sourceType === 'file' && typeof artifact.filePath === 'string' && artifact.filePath.length > 0) {
     const headCwdReal = await resolveCwdRealCached(artifact._workspaceCwd, null);
     const probe = await probeDiskFileStatus(artifact.filePath, {
       home: effHome,
@@ -3300,4 +3655,60 @@ export async function getSessionArtifactDiff({
     'ARTIFACT_DIFF_UNAVAILABLE',
     '所选版本缺少完整快照，无法生成跨版本差异对比',
   );
+}
+
+/**
+ * 1.4 校验目标 artifactId 是否存在于当前会话（含归档媒体），供 PUT .../review 前置校验。
+ */
+export async function assertSessionArtifactExists({
+  sessionId,
+  projectHash,
+  artifactId,
+  signal,
+  home,
+  projectsDir,
+  configDir,
+  sdkRead,
+}) {
+  if (!isKnownArtifactId(artifactId)) {
+    throw new ArtifactServiceError(400, 'ARTIFACT_INVALID_PARAM', 'artifactId 格式无效');
+  }
+  const { index, effHome, effProjectsDir, effConfigDir } = await resolveSessionIndex({
+    sessionId,
+    projectHash,
+    needPayload: false,
+    signal,
+    home,
+    projectsDir,
+    configDir,
+    sdkRead,
+  });
+  if (index.forbiddenArtifactIds.has(artifactId)) {
+    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物属于受保护路径，禁止访问');
+  }
+  const artifact = index.artifactsById.get(artifactId);
+  if (artifact) {
+    if (artifact.sourceType === 'file' && typeof artifact.filePath === 'string' && artifact.filePath.length > 0) {
+      const headCwdReal = await resolveCwdRealCached(artifact._workspaceCwd, null);
+      const probe = await probeDiskFileStatus(artifact.filePath, {
+        home: effHome,
+        projectsDir: effProjectsDir,
+        configDir: effConfigDir,
+        isPlanFile: artifact._isPlanFile === true,
+        headCwd: artifact._workspaceCwd || null,
+        headCwdReal,
+      });
+      if (probe.forbiddenNow) {
+        throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物当前指向受保护或越界路径，禁止访问');
+      }
+    }
+    return true;
+  }
+  if (artifactId.startsWith('media:')) {
+    const metaBatch = await readSessionArtifactMetadataBatch(projectHash, sessionId, { home: effHome });
+    if (metaBatch.storedMedia.some((m) => m.artifactId === artifactId)) {
+      return true;
+    }
+  }
+  throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物');
 }

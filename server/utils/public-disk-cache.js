@@ -81,7 +81,7 @@ async function ensureSafeCacheDir(dir, { create = false } = {}) {
   }
 }
 
-async function renameWithWinRetry(src, dest) {
+export async function renameWithWinRetry(src, dest) {
   let lastErr;
   const maxAttempts = process.platform === 'win32' ? WIN_RENAME_DELAYS_MS.length + 1 : 1;
   for (let i = 0; i < maxAttempts; i += 1) {

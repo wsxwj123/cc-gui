@@ -10,7 +10,11 @@ import { checkWorkspacePath, isWindowsNetworkPath } from '../utils/safe-path.js'
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import { isLocalReq } from '../services/auth.js';
-import { isRemoteSensitiveHomePath, sendSensitiveLocalOnly } from '../services/local-only-gate.js';
+import {
+  isRemoteSensitiveHomePath,
+  rejectTunnelRestrictedReadQuery,
+  sendSensitiveLocalOnly,
+} from '../services/local-only-gate.js';
 import { gitIn } from '../services/launch-gate.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listSubagentTranscripts } from '../services/subagent-usage.js';
@@ -789,6 +793,7 @@ export async function hydrateWriteOverwriteDiffs(changes, records, sessionId, op
 // GET /api/sessions/:sessionId/file-changes — file changes in a session
 router.get('/sessions/:sessionId/file-changes', async (req, res) => {
   try {
+    if (rejectTunnelRestrictedReadQuery(req, res)) return;
     const { projectHash } = req.query;
     if (!projectHash) {
       return res.status(400).json({ error: 'projectHash required' });

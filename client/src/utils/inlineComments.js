@@ -18,6 +18,263 @@ export const MAX_INLINE_LINE_LABEL_LEN = 64;
 export const MAX_INLINE_ELEMENT_SELECTOR_LEN = 200;
 export const MAX_INLINE_ELEMENT_TAG_LEN = 32;
 export const INLINE_COMMENTS_SYNC_EVENT = 'cgui:inline-comments-sync';
+export const PLAN_REVIEW_FILL_COMMENTS_EVENT = 'cgui:plan-review-fill-comments';
+export const CHAT_MESSAGE_SENT_EVENT = 'cgui:chat-sent';
+
+export const ARTIFACT_REVIEW_STATES = Object.freeze([
+  'draft',
+  'in_review',
+  'approved',
+  'changes_requested',
+  'resolved',
+]);
+
+export const ARTIFACT_REVIEW_STATE_OPTIONS = Object.freeze([
+  { value: 'draft', label: '草稿' },
+  { value: 'in_review', label: '审阅中' },
+  { value: 'approved', label: '已通过' },
+  { value: 'changes_requested', label: '需修改' },
+  { value: 'resolved', label: '已解决' },
+]);
+
+// Unicode 双向控制字符（防隐藏方向覆盖欺骗）
+const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F]/g;
+
+/**
+ * 剥离 Unicode 双向控制字符（LRE/RLE/PDF/LRO/RLO/LRI/RLI/FSI/PDI/LRM/RLM）。
+ */
+export function stripBidiControlChars(text) {
+  if (typeof text !== 'string' || !text) return '';
+  return text.replace(BIDI_CONTROL_RE, '');
+}
+
+function maxRunLength(str, ch) {
+  let max = 0;
+  let cur = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === ch) {
+      cur += 1;
+      if (cur > max) max = cur;
+    } else {
+      cur = 0;
+    }
+  }
+  return max;
+}
+
+function codePointSlice(str, maxCp) {
+  if (typeof str !== 'string') return '';
+  const cps = [...str];
+  return cps.length > maxCp ? cps.slice(0, maxCp).join('') : str;
+}
+
+/**
+ * 动态选取不会与内容内连续反引号或波浪线（~~~）冲突的 Markdown 围栏，
+ * 同时剥离 bidi 控制字符，避免评论正文或引用片段闭合逃逸。
+ */
+export function wrapSafeUntrustedFence(text, lang = '', { preferTilde = false } = {}) {
+  const clean = stripBidiControlChars(String(text ?? ''));
+  const maxTicks = maxRunLength(clean, '`');
+  const maxTildes = maxRunLength(clean, '~');
+  const useTilde = preferTilde ? (maxTildes === 0 || maxTildes <= maxTicks) : (maxTicks > 0 && maxTildes === 0);
+  const fenceChar = useTilde ? '~' : '`';
+  const fenceLen = Math.max(3, (useTilde ? maxTildes : maxTicks) + 1);
+  const fence = fenceChar.repeat(fenceLen);
+  const safeLang = stripBidiControlChars(String(lang || '')).replace(/[`~\s\r\n]/g, '');
+  const header = safeLang ? `${fence}${safeLang}` : fence;
+  return `${header}\n${clean}\n${fence}`;
+}
+
+/**
+ * 判定当前远端访问鉴权状态是否允许对产物执行写/审阅/提交/清理操作（严格 Fail-Closed）。
+ * 判定顺序：未解析拒绝 → 隧道来源优先（仅 lan-parity 放行，含异常 isLocal+viaTunnel 混合态均拦截）→ 本机直连或局域网（LAN）直连放行。
+ */
+export function isArtifactWriteAllowedByAuth(remoteAuth) {
+  if (!remoteAuth || remoteAuth.resolved !== true) return false;
+  if (remoteAuth.viaTunnel === true) return remoteAuth.accessProfile === 'lan-parity';
+  if (remoteAuth.isLocal === true) return true;
+  return remoteAuth.viaTunnel === false;
+}
+
+/**
+ * 同窗口评论持久化串行写队列状态机（零 React 依赖，供 useInlineComments 与白盒单测共用）：
+ * - 在途期间收到新快照仅保留最新一帧待发，待前次 PUT 拿到新 revision 后再串行发送，杜绝同窗口并发自触发 409；
+ * - 切会话/卸载调用 reset() 或收到外部 409/失败时立即清空待发队列，不残留脏请求。
+ */
+export function createSerialCommentSyncQueue(sendFn) {
+  let inFlight = false;
+  let hasPending = false;
+  let pendingArgs = null;
+  let epoch = 0;
+
+  const drain = async (drainEpoch) => {
+    if (inFlight) return { queued: true };
+    inFlight = true;
+    let lastResult = { ok: true };
+    try {
+      while (hasPending && drainEpoch === epoch) {
+        const next = pendingArgs;
+        hasPending = false;
+        pendingArgs = null;
+        lastResult = await sendFn(next.list, next.expectedRevOverride, drainEpoch);
+        if (drainEpoch !== epoch) {
+          // 旧会话请求已被 reset() 淘汰：绝不触碰新 epoch 的排队状态
+          break;
+        }
+        if (!lastResult || lastResult.ok !== true) {
+          hasPending = false;
+          pendingArgs = null;
+          break;
+        }
+      }
+    } finally {
+      if (drainEpoch === epoch) {
+        inFlight = false;
+      }
+    }
+    return lastResult;
+  };
+
+  return {
+    enqueue(list, expectedRevOverride = null) {
+      pendingArgs = { list, expectedRevOverride };
+      hasPending = true;
+      return drain(epoch);
+    },
+    reset() {
+      epoch += 1;
+      inFlight = false;
+      hasPending = false;
+      pendingArgs = null;
+    },
+    getEpoch() {
+      return epoch;
+    },
+    getState() {
+      return { inFlight, hasPending, epoch };
+    },
+  };
+}
+
+/**
+ * 查找指定会话当前是否存在挂起的计划审查卡（ExitPlanMode）。
+ */
+export function detectPendingPlanReview(pendingPermissions, sessionId) {
+  if (!Array.isArray(pendingPermissions) || pendingPermissions.length === 0) return null;
+  const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
+  for (const req of pendingPermissions) {
+    if (!req || req.toolName !== 'ExitPlanMode') continue;
+    if (!sid || !req.sessionId || req.sessionId === sid) return req;
+  }
+  return null;
+}
+
+/**
+ * 安全合并计划审查卡修改意见（保留用户既有手写文本，避免静默覆写）。
+ */
+export function mergePlanRefineFeedback(existingFeedback, incomingText) {
+  const prev = typeof existingFeedback === 'string' ? existingFeedback.trim() : '';
+  const next = stripBidiControlChars(typeof incomingText === 'string' ? incomingText.trim() : '');
+  if (!next) return prev;
+  if (!prev) return next;
+  if (prev.includes(next)) return prev;
+  return `${prev}\n\n${next}`;
+}
+
+/**
+ * 判定任务清单（task:session）评论的引用片段是否已与最新正文失配（「原文已变更」）。
+ */
+export function isTaskCommentOutdated(comment, currentTaskMarkdown) {
+  if (!comment || comment.targetId !== 'task:session') return false;
+  const snippet = typeof comment.snippet === 'string' ? comment.snippet.trim() : '';
+  if (!snippet) return false;
+  const body = typeof currentTaskMarkdown === 'string' ? currentTaskMarkdown : '';
+  if (!body) return false;
+  return !body.includes(snippet);
+}
+
+/**
+ * 将前端行内评论对象转换为后端持久化评论白名单 Schema（严格 6 字段）。
+ */
+export function toServerArtifactComment(item) {
+  const clean = normalizeInlineComment(item, { requireId: true });
+  if (!clean) return null;
+  const artifactId = clean.targetId;
+  if (!/^(?:plan|task|diff|file|fence|media):[A-Za-z0-9_-]{1,64}$/.test(artifactId)) return null;
+  const id = codePointSlice(clean.id, 64);
+  const commentText = codePointSlice(clean.comment.trim(), MAX_INLINE_COMMENT_LEN);
+  if (!id || !commentText) return null;
+
+  const out = {
+    id,
+    artifactId,
+    comment: commentText,
+    createdAt: Number.isFinite(clean.createdAt) ? clean.createdAt : Date.now(),
+  };
+  if (typeof clean.snippet === 'string' && clean.snippet.length > 0) {
+    out.selectedText = codePointSlice(clean.snippet, MAX_INLINE_SNIPPET_LEN);
+  }
+  const anchor = {};
+  if (Number.isInteger(clean.startLine) && clean.startLine >= 0) {
+    anchor.lineStart = clean.startLine;
+  }
+  if (Number.isInteger(clean.endLine) && clean.endLine >= 0) {
+    anchor.lineEnd = Math.max(clean.endLine, anchor.lineStart ?? 0);
+  }
+  if (clean.elementSelector) {
+    anchor.selector = codePointSlice(clean.elementSelector, 256);
+  }
+  if (Object.keys(anchor).length > 0) {
+    out.anchor = anchor;
+  }
+  return out;
+}
+
+/**
+ * 将后端持久化评论还原为前端行内评论对象。
+ */
+export function fromServerArtifactComment(serverItem, artifactMetaMap = null) {
+  if (!serverItem || typeof serverItem !== 'object') return null;
+  const artifactId = typeof serverItem.artifactId === 'string' ? serverItem.artifactId : '';
+  const meta = artifactMetaMap && typeof artifactMetaMap.get === 'function'
+    ? artifactMetaMap.get(artifactId)
+    : null;
+  const anchor = serverItem.anchor && typeof serverItem.anchor === 'object' ? serverItem.anchor : null;
+  const startLine = Number.isInteger(anchor?.lineStart) && anchor.lineStart > 0 ? anchor.lineStart : null;
+  const endLine = Number.isInteger(anchor?.lineEnd) && anchor.lineEnd > 0 ? anchor.lineEnd : startLine;
+  const elementSelector = typeof anchor?.selector === 'string' ? anchor.selector : '';
+  return normalizeInlineComment({
+    id: serverItem.id,
+    sourceType: 'artifact',
+    targetId: artifactId,
+    filePath: meta?.filePath || '',
+    displayName: meta?.title || artifactId,
+    startLine,
+    endLine,
+    elementSelector,
+    snippet: typeof serverItem.selectedText === 'string' ? serverItem.selectedText : '',
+    comment: serverItem.comment,
+    createdAt: serverItem.createdAt,
+  }, { requireId: true });
+}
+
+/**
+ * 冲突解决：合并服务端与本地评论（按 id 去重保留全部不重复项，截断至 100 条）。
+ */
+export function mergeServerAndLocalComments(serverList, localList) {
+  const merged = [];
+  const seen = new Set();
+  for (const src of [serverList, localList]) {
+    if (!Array.isArray(src)) continue;
+    for (const item of src) {
+      const clean = normalizeInlineComment(item, { requireId: true });
+      if (!clean || seen.has(clean.id)) continue;
+      seen.add(clean.id);
+      merged.push(clean);
+    }
+  }
+  return clampInlineComments(merged, MAX_INLINE_COMMENTS_PER_SESSION, { requireId: true });
+}
 
 // 使用无原型对象存储扩展名映射，防御 __proto__ / constructor / toString 等原型键查询。
 const EXT_TO_FENCE_LANG = Object.freeze(Object.assign(Object.create(null), {
@@ -134,7 +391,7 @@ function safePositiveInt(v) {
 
 function sanitizeSingleLineMeta(val, maxLen) {
   if (typeof val !== 'string') return '';
-  return val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
+  return stripBidiControlChars(val).replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
 }
 
 /**
@@ -260,16 +517,84 @@ function formatUntrustedElementBlock(item, fallbackLang) {
 export function formatSingleInlineComment(entry) {
   const clean = normalizeInlineComment(entry);
   if (!clean) return '';
-  const target = resolveTargetLabel(clean);
-  const loc = clean.lineLabel || '选段';
+  const target = stripBidiControlChars(resolveTargetLabel(clean));
+  const loc = stripBidiControlChars(clean.lineLabel || '选段');
+  const safeComment = stripBidiControlChars(clean.comment);
   const lang = fenceLangForFile(clean.filePath || clean.displayName);
-  const lines = [`关于 ${wrapSafeInlineCode(target)} **${loc}**：${clean.comment}`];
+  const lines = [`关于 ${wrapSafeInlineCode(target)} **${loc}**：${safeComment}`];
   if (clean.elementSelector) {
     lines.push(...formatUntrustedElementBlock(clean, lang || 'html'));
   } else if (clean.snippet.trim().length > 0) {
-    lines.push(wrapSafeCodeBlock(clean.snippet, lang));
+    const safeSnippet = stripBidiControlChars(clean.snippet);
+    lines.push(wrapSafeCodeBlock(safeSnippet, lang));
   }
   return lines.join('\n');
+}
+
+/**
+ * 格式化产物审阅评论用于「继续执行并提交 / 带回计划审查卡」：
+ * 覆盖评论正文、selectedText、产物标题与位置标识全字段，
+ * 剥离 Unicode bidi 控制字符，并动态选取不碰撞的反引号与波浪线（~~~）围栏防护闭合逃逸。
+ */
+export function formatArtifactReviewCommentsForPrompt(comments, { artifactMetaMap = null } = {}) {
+  if (!Array.isArray(comments) || comments.length === 0) return '';
+  const valid = [];
+  for (let i = 0; i < comments.length; i += 1) {
+    const clean = normalizeInlineComment(comments[i]);
+    if (clean) valid.push({ ...clean, _order: i });
+  }
+  if (valid.length === 0) return '';
+
+  const groupsMap = new Map();
+  for (const item of valid) {
+    const meta = artifactMetaMap && typeof artifactMetaMap.get === 'function'
+      ? artifactMetaMap.get(item.targetId)
+      : null;
+    const rawLabel = meta?.title || resolveTargetLabel(item);
+    const displayTarget = stripBidiControlChars(rawLabel) || '(未指定产物)';
+    const key = displayTarget.toLowerCase();
+    if (!groupsMap.has(key)) {
+      groupsMap.set(key, {
+        key,
+        displayTarget,
+        lang: fenceLangForFile(item.filePath || displayTarget),
+        items: [],
+      });
+    }
+    groupsMap.get(key).items.push(item);
+  }
+
+  const groups = [...groupsMap.values()].sort((a, b) => a.key.localeCompare(b.key));
+  const sections = ['请根据以下产物审阅评论进行修改或回复：'];
+  for (const group of groups) {
+    group.items.sort((a, b) => (
+      (numericOrInf(a.startLine) - numericOrInf(b.startLine))
+      || (numericOrInf(a.endLine) - numericOrInf(b.endLine))
+      || (a.createdAt - b.createdAt)
+      || (a._order - b._order)
+    ));
+    const lines = [`### ${wrapSafeInlineCode(group.displayTarget)}`];
+    group.items.forEach((item, idx) => {
+      const loc = stripBidiControlChars(item.lineLabel || '选段');
+      const safeComment = stripBidiControlChars(item.comment);
+      const needsCommentFence = /[\r\n`~]/.test(safeComment);
+      if (needsCommentFence) {
+        lines.push(`${idx + 1}. **${wrapSafeInlineCode(loc)}**：`);
+        lines.push(wrapSafeUntrustedFence(safeComment, 'text', { preferTilde: true }));
+      } else {
+        lines.push(`${idx + 1}. **${wrapSafeInlineCode(loc)}**：${safeComment}`);
+      }
+      if (item.elementSelector) {
+        lines.push(`元素定位：${wrapSafeInlineCode(stripBidiControlChars(item.elementSelector))}`);
+      }
+      if (item.snippet && item.snippet.trim().length > 0) {
+        const lang = fenceLangForFile(item.filePath || group.displayTarget) || group.lang;
+        lines.push(wrapSafeUntrustedFence(item.snippet, lang, { preferTilde: true }));
+      }
+    });
+    sections.push(lines.join('\n'));
+  }
+  return sections.join('\n\n');
 }
 
 /**
@@ -314,16 +639,16 @@ export function formatInlineCommentsForPrompt(comments) {
       || (a._order - b._order)
     ));
 
-    const lines = [`### ${wrapSafeInlineCode(group.displayTarget)}`];
+    const lines = [`### ${wrapSafeInlineCode(stripBidiControlChars(group.displayTarget))}`];
     group.items.forEach((item, idx) => {
-      const loc = item.lineLabel ? `**${item.lineLabel}**：` : '';
-      lines.push(`${idx + 1}. ${loc}${item.comment}`);
+      const loc = item.lineLabel ? `**${stripBidiControlChars(item.lineLabel)}**：` : '';
+      lines.push(`${idx + 1}. ${loc}${stripBidiControlChars(item.comment)}`);
       if (item.elementSelector) {
         const lang = fenceLangForFile(item.filePath || item.displayName) || group.lang || 'html';
         lines.push(...formatUntrustedElementBlock(item, lang));
       } else if (item.snippet.trim().length > 0) {
         const lang = fenceLangForFile(item.filePath || item.displayName) || group.lang;
-        lines.push(wrapSafeCodeBlock(item.snippet, lang));
+        lines.push(wrapSafeCodeBlock(stripBidiControlChars(item.snippet), lang));
       }
     });
     sections.push(lines.join('\n'));

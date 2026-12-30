@@ -88,6 +88,158 @@ export function hasAnyQueryParam(req) {
   return false;
 }
 
+const ARTIFACT_READ_SINGLE_HASH_KEYS = Object.freeze(new Set(['projectHash']));
+const ARTIFACT_READ_DIFF_KEYS = Object.freeze(new Set(['projectHash', 'from', 'to']));
+const EMPTY_QUERY_KEYS = Object.freeze(new Set());
+
+const ARTIFACT_READ_SINGLE_HASH_PATTERNS = [
+  /^\/api\/sessions\/[^/]+\/artifacts$/,
+  /^\/api\/sessions\/[^/]+\/artifacts\/comments$/,
+  /^\/api\/sessions\/[^/]+\/artifacts\/media\/[^/]+$/,
+  /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/versions\/[^/]+$/,
+  /^\/api\/sessions\/[^/]+\/file-changes$/,
+];
+const ARTIFACT_READ_DIFF_PATTERN = /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/diff$/;
+const ARTIFACT_WRITE_RESTRICTED_PATTERNS = [
+  { method: 'PUT', re: /^\/api\/sessions\/[^/]+\/artifacts\/comments$/ },
+  { method: 'PUT', re: /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/review$/ },
+  { method: 'POST', re: /^\/api\/sessions\/[^/]+\/artifacts\/media$/ },
+  { method: 'DELETE', re: /^\/api\/sessions\/[^/]+\/artifacts\/storage$/ },
+  { method: 'POST', re: /^\/api\/artifacts\/export$/ },
+];
+
+/**
+ * r375: 精确原始 query 串单值白名单校验（静/动态受限公网双链路共用）。
+ * 拦截空段（?projectHash=a&）、裸键（?projectHash）、重复键、未列入参数、编码键名与嵌套键（不解码直接比对）。
+ */
+export function validateStrictRawQuery(rawUrlOrReq, allowedKeys, { allowEmpty = true } = {}) {
+  const rawUrl = typeof rawUrlOrReq === 'string'
+    ? rawUrlOrReq
+    : (typeof rawUrlOrReq?.originalUrl === 'string' ? rawUrlOrReq.originalUrl : (rawUrlOrReq?.url || ''));
+  const queryObj = (rawUrlOrReq && typeof rawUrlOrReq === 'object') ? rawUrlOrReq.query : null;
+
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx < 0) {
+    if (queryObj && typeof queryObj === 'object' && Object.keys(queryObj).length > 0) {
+      for (const k of Object.keys(queryObj)) {
+        if (!allowedKeys || !allowedKeys.has(k) || typeof queryObj[k] !== 'string') {
+          return { ok: false, reason: 'query_obj_mismatch' };
+        }
+      }
+      if (!allowedKeys || allowedKeys.size === 0) return { ok: false, reason: 'disallowed_query' };
+      return { ok: true };
+    }
+    return allowEmpty ? { ok: true } : { ok: false, reason: 'missing_query' };
+  }
+
+  const hashIdx = rawUrl.indexOf('#', qIdx + 1);
+  const rawQuery = hashIdx >= 0 ? rawUrl.slice(qIdx + 1, hashIdx) : rawUrl.slice(qIdx + 1);
+  if (rawQuery.length === 0) {
+    return { ok: false, reason: 'empty_segment' };
+  }
+  if (!allowedKeys || allowedKeys.size === 0) {
+    return { ok: false, reason: 'disallowed_query' };
+  }
+
+  const parts = rawQuery.split('&');
+  const seen = new Set();
+  for (const seg of parts) {
+    if (!seg) return { ok: false, reason: 'empty_segment' };
+    const eqIdx = seg.indexOf('=');
+    if (eqIdx <= 0) return { ok: false, reason: 'bare_key' };
+    const rawKey = seg.slice(0, eqIdx);
+    if (!allowedKeys.has(rawKey)) return { ok: false, reason: 'unknown_or_encoded_key' };
+    if (seen.has(rawKey)) return { ok: false, reason: 'duplicate_key' };
+    seen.add(rawKey);
+    if (queryObj && Object.prototype.hasOwnProperty.call(queryObj, rawKey) && typeof queryObj[rawKey] !== 'string') {
+      return { ok: false, reason: 'non_string_query' };
+    }
+  }
+  if (queryObj && typeof queryObj === 'object') {
+    for (const k of Object.keys(queryObj)) {
+      if (!allowedKeys.has(k) || typeof queryObj[k] !== 'string') {
+        return { ok: false, reason: 'query_obj_mismatch' };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * 解析产物与 file-changes 只读 GET/HEAD 路径对应的精确允许查询键集合；不匹配返回 null。
+ */
+export function resolveArtifactReadAllowedQueryKeys(method, rawPath) {
+  const m = String(method || 'GET').toUpperCase();
+  if (m !== 'GET' && m !== 'HEAD') return null;
+  const p = normalizeGatePath(rawPath);
+  if (!p) return null;
+  if (ARTIFACT_READ_DIFF_PATTERN.test(p)) return ARTIFACT_READ_DIFF_KEYS;
+  for (const re of ARTIFACT_READ_SINGLE_HASH_PATTERNS) {
+    if (re.test(p)) return ARTIFACT_READ_SINGLE_HASH_KEYS;
+  }
+  return null;
+}
+
+/**
+ * 判断是否命中公网受限态下禁止执行的产物写/清理/导出操作。
+ */
+export function isRestrictedArtifactWriteEndpoint(method, rawPath) {
+  const m = String(method || 'GET').toUpperCase();
+  const p = normalizeGatePath(rawPath);
+  if (!p) return false;
+  for (const rule of ARTIFACT_WRITE_RESTRICTED_PATTERNS) {
+    if (rule.method === m && rule.re.test(p)) return true;
+  }
+  return false;
+}
+
+/**
+ * 统一检验受限公网访问下的产物与 file-changes 只读 GET/HEAD 精确 query 白名单。
+ * 返回 { ok: true } 或 { ok: false, reason }。
+ */
+export function checkStrictArtifactReadQuery(method, normPath, literalPath, rawUrlOrReq) {
+  const allowedNorm = resolveArtifactReadAllowedQueryKeys(method, normPath);
+  const allowedLit = literalPath && literalPath !== normPath
+    ? resolveArtifactReadAllowedQueryKeys(method, literalPath)
+    : null;
+  if (!allowedNorm && !allowedLit) return { ok: true };
+  if (allowedNorm) {
+    const v = validateStrictRawQuery(rawUrlOrReq, allowedNorm, { allowEmpty: true });
+    if (!v.ok) return v;
+  }
+  if (allowedLit) {
+    const v = validateStrictRawQuery(rawUrlOrReq, allowedLit, { allowEmpty: true });
+    if (!v.ok) return v;
+  }
+  return { ok: true };
+}
+
+export function hasArtifactExportAnyQuery(rawUrlOrReq) {
+  return !validateStrictRawQuery(rawUrlOrReq, EMPTY_QUERY_KEYS, { allowEmpty: true }).ok;
+}
+
+/**
+ * r375 [S1]: 路由级公网受限只读 GET/HEAD 查询参数精确白名单双检（与全局中间件同源，消除独立挂载单点风险）。
+ * 违规时写入 403 LOCAL_ONLY 响应并返回 true。
+ */
+export function rejectTunnelRestrictedReadQuery(req, res, { allowDiffParams = false } = {}) {
+  if (!isTunnelRestrictedReq(req)) return false;
+  const allowed = allowDiffParams ? ARTIFACT_READ_DIFF_KEYS : ARTIFACT_READ_SINGLE_HASH_KEYS;
+  const v = validateStrictRawQuery(req, allowed, { allowEmpty: true });
+  if (v.ok) return false;
+  res.setHeader('Cache-Control', 'no-store');
+  if (String(req?.method || 'GET').toUpperCase() === 'HEAD') {
+    res.status(403).end();
+    return true;
+  }
+  res.status(403).json({
+    ok: false,
+    code: 'LOCAL_ONLY',
+    error: '公网受限访问仅允许携带受限白名单查询参数',
+  });
+  return true;
+}
+
 function collapseRawReqPath(raw) {
   return normalizeGatePath(raw);
 }
@@ -394,7 +546,7 @@ export function evaluateManagedTunnelPolicy(
   method,
   rawNormPath,
   rawLiteralPath = rawNormPath,
-  { hasDotDotSegment = false, hasQuery = false } = {},
+  { hasDotDotSegment = false, hasQuery = false, rawUrl = null, query = null } = {},
 ) {
   const m = String(method || 'GET').toUpperCase();
   const isRead = m === 'GET' || m === 'HEAD';
@@ -424,6 +576,19 @@ export function evaluateManagedTunnelPolicy(
   if (lit !== normPath) {
     const vLit = evaluateSingleManagedTunnelPath(profile, m, isRead, lit, { hasQuery });
     if (!vLit.allowed) return vLit;
+  }
+
+  // r375: 全部产物及 file-changes 只读 GET/HEAD 端点执行精确原始 query 白名单校验
+  if (isRead && (rawUrl !== null || query !== null)) {
+    const urlStr = typeof rawUrl === 'string' ? rawUrl : (typeof rawNormPath === 'string' ? rawNormPath : '');
+    const qCheck = checkStrictArtifactReadQuery(m, normPath, lit, { originalUrl: urlStr, query });
+    if (!qCheck.ok) {
+      return {
+        allowed: false,
+        code: 'TUNNEL_SCOPE_RESTRICTED',
+        error: '当前公网访问模式仅允许携带受限白名单查询参数',
+      };
+    }
   }
   return { allowed: true };
 }
@@ -946,7 +1111,12 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
       req.method,
       rawNormPath,
       rawLiteralPath,
-      { hasDotDotSegment: req.hasDotDotSegment === true, hasQuery },
+      {
+        hasDotDotSegment: req.hasDotDotSegment === true,
+        hasQuery,
+        rawUrl: typeof req.originalUrl === 'string' ? req.originalUrl : req.url,
+        query: req.query,
+      },
     );
     if (!verdict.allowed) {
       res.setHeader('Cache-Control', 'no-store');
@@ -960,6 +1130,29 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
         ok: false,
         code: verdict.code,
         error: verdict.error,
+      });
+    }
+  } else if (isTunnelRestrictedRead(req)) {
+    // 静态外置隧道：写/清理/导出与非白名单只读 query 均拦 403 LOCAL_ONLY
+    const blockedWrite = isRestrictedArtifactWriteEndpoint(req.method, normPath)
+      || (literalPath !== normPath && isRestrictedArtifactWriteEndpoint(req.method, literalPath));
+    const qCheck = blockedWrite
+      ? { ok: false, reason: 'restricted_write' }
+      : checkStrictArtifactReadQuery(req.method, normPath, literalPath, req);
+    if (blockedWrite || !qCheck.ok) {
+      res.setHeader('Cache-Control', 'no-store');
+      recordAuditEvent({
+        event: 'local_only_blocked',
+        source: 'tunnel',
+        req,
+        detail: `${req.method} ${normPath} (${qCheck.reason || 'restricted'})`,
+      });
+      return res.status(403).json({
+        ok: false,
+        code: 'LOCAL_ONLY',
+        error: blockedWrite
+          ? '该功能仅限电脑本机操作，公网受限访问已拦截'
+          : '公网受限访问仅允许携带受限白名单查询参数',
       });
     }
   }
