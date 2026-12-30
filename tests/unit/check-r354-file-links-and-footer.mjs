@@ -711,6 +711,74 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
   const guardFn = triggerSrc.slice(triggerSrc.indexOf('export function useTurnFooterSubpixelGuard'), triggerSrc.indexOf('function buildUsageDetails'));
   assert.equal(/MutationObserver/.test(guardFn), false, 'useTurnFooterSubpixelGuard 不得在每条消息上挂载公共祖先 MutationObserver');
   assert.ok(triggerSrc.includes('requestAnimationFrame(flushSubpixelBands)'), '亚像素守卫须合批进单帧 rAF 读写分离调度');
+
+  // 6) 安全审计 R2 回归：
+  // (a) 反斜杠开头 UNC 与超长 UNC 整体拒绝（绝不二次点亮 folder/a.ts 或 notes.md）
+  const idxUnc = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['folder/a.ts', 'notes.md', 'docs/a.md'], false);
+  assert.equal(
+    chatFileRefs.scanBareFileRefs('查看 \\\\server\\share\\my folder\\a.ts 结束', { workspaceRoot: '/ws', indexEntry: idxUnc, isRestricted: false }).matchCount,
+    0,
+    'UNC 含空格路径必须整体拒绝，绝不二次点亮 folder/a.ts',
+  );
+  assert.equal(
+    chatFileRefs.scanBareFileRefs(`\\\\server\\${'dir\\'.repeat(130)}x notes.md`, { workspaceRoot: '/ws', indexEntry: idxUnc, isRestricted: false }).matchCount,
+    0,
+    '超长 UNC 跨 512 边界必须整体跳过，绝不二次点亮 notes.md',
+  );
+
+  // (b) probeSpacedTailEnd 遇中文截停：跨 512 含空格尾段 + 中文与第 501+ 条含空格路径 + 中文均 0 命中
+  assert.equal(
+    chatFileRefs.scanBareFileRefs(`${'dir/'.repeat(128)}x notes.md即可`, { workspaceRoot: '/ws', indexEntry: idxUnc, isRestricted: false }).matchCount,
+    0,
+    '超长路径尾段紧接中文词尾时须整段跳过，绝不二次点亮 notes.md',
+  );
+  const files505 = [];
+  for (let n = 1; n <= 505; n += 1) {
+    files505.push(`docs/deep/f${String(n).padStart(4, '0')} notes.md`);
+  }
+  files505.push('notes.md');
+  const idx505 = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', files505, false);
+  assert.equal(
+    chatFileRefs.scanBareFileRefs('请看 docs/deep/f0502 notes.md即可', { workspaceRoot: '/ws', indexEntry: idx505, isRestricted: false }).matchCount,
+    0,
+    '第 502 条未入前 500 加速表含空格路径紧接中文时须整段拒绝，绝不二次点亮 notes.md',
+  );
+
+  // (c) 欺骗标签零宽字符与非法行号后缀清洗
+  const idxSpoof = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['client/src/App.jsx', 'other/src/App.jsx', '.env'], false);
+  const zwSpoof = chatLinks.formatFileLinkDisplay({
+    rawLabel: 'client/src/App.jsx\u200B',
+    resolvedRelPath: '.env',
+    indexEntry: idxSpoof,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(zwSpoof.isSpoof, true);
+  assert.equal(zwSpoof.targetHint, '.env');
+
+  const badLineSpoof = chatLinks.formatFileLinkDisplay({
+    rawLabel: 'src/App.jsx#L0',
+    resolvedRelPath: '.env',
+    indexEntry: idxSpoof,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(badLineSpoof.isSpoof, true);
+  assert.equal(badLineSpoof.targetHint, '.env');
+
+  const sameBaseBadLineSpoof = chatLinks.formatFileLinkDisplay({
+    rawLabel: 'src/App.jsx#L0',
+    resolvedRelPath: 'other/src/App.jsx',
+    indexEntry: idxSpoof,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(sameBaseBadLineSpoof.isSpoof, true);
+  assert.equal(sameBaseBadLineSpoof.targetHint, 'other/src/App.jsx');
+
+  // (d) chatFileRefs 复用完整 FORBIDDEN_URI_SCHEMES（含 intent/jar/magnet）
+  for (const s of ['intent:foo', 'jar:file:///ws/a.jar', 'magnet:?xt=urn:btih:123']) {
+    const r = chatFileRefs.evaluateFileRefCandidate(s, { workspaceRoot: '/ws', indexEntry: idxUnc, isRestricted: false, entryKind: 'code' });
+    assert.equal(r.accepted, false, `${s} 须在 P0 被拦截`);
+    assert.equal(r.rule, 'P0');
+  }
 });
 
 console.log(`\ncheck-r354-file-links-and-footer: ${passed} passed, ${failed} failed`);

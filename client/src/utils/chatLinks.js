@@ -17,12 +17,12 @@ const WIN_DEVICE_PREFIX_RE = /^(?:\\\\[.?]\\|\\\?\?\\|\\Device\\)/i;
 const WINDOWS_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
 const LINE_FRAGMENT_RE = /^#(?:L(\d+)(?:-L?(\d+))?|(\d+)-(\d+))$/i;
 const COLON_LINE_RANGE_RE = /:(\d+)(?::(\d+)(?:-L?(\d+)(?::(\d+))?)?|-L?(\d+)(?::(\d+))?)?$/;
-const FORBIDDEN_URI_SCHEMES = new Set([
+export const FORBIDDEN_URI_SCHEMES = Object.freeze(new Set([
   'javascript', 'vbscript', 'data', 'blob', 'about', 'chrome', 'edge',
   'view-source', 'ftp', 'ftps', 'smb', 'ssh', 'git', 'ws', 'wss',
   'tel', 'sms', 'callto', 'facetime', 'urn', 'cid', 'mid', 'filesystem',
   'jar', 'magnet', 'intent',
-]);
+]));
 const PCT_RUN_RE = /(?:%[0-9A-Fa-f]{2})+/g;
 const RAW_ENCODED_SEP_RE = /%2f|%5c/i;
 const VALID_FILE_EXT_RE = /^[a-z0-9][a-z0-9_-]{0,11}$/i;
@@ -1059,14 +1059,36 @@ function indexHasConflictingRelPath(indexEntry, relPathNorm, ignoreCase) {
   return false;
 }
 
+const SPOOF_ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u2060]/g;
+const SPOOF_HASH_LINE_SUFFIX_RE = /#(?:L\d+(?:-L?\d+)?|\d+-\d+)$/i;
+
+function stripSpoofInvisibleAndLineSuffix(labelPath) {
+  if (typeof labelPath !== 'string') return '';
+  let s = labelPath.replace(SPOOF_ZERO_WIDTH_RE, '').trim();
+  if (!s) return '';
+  // 先剥离末尾合法或非法 #L / #start-end 行号后缀（如 #L0、#L10-L5、#10-20）
+  s = s.replace(SPOOF_HASH_LINE_SUFFIX_RE, '');
+  // 再剥离末尾合法或非法冒号行号后缀（如 :0、:10-5、:42，排除单字母盘符 C:）
+  const lastSlash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  const tail = s.slice(lastSlash + 1);
+  if (!(lastSlash < 0 && /^[A-Za-z]:/.test(tail))) {
+    const colonIdx = tail.search(COLON_LINE_RANGE_RE);
+    if (colonIdx > 0) {
+      s = s.slice(0, lastSlash + 1 + colonIdx);
+    }
+  }
+  return s.trim();
+}
+
 /**
  * 判定未命中安全折叠的显式 Markdown 标签是否属于「路径型欺骗标签」：
+ * - 先剥离零宽不可见字符（\u200B-\u200D/\uFEFF/\u2060）与尾部行号后缀（含非法 #L0 / :0），防止欺骗绕过；
  * - 允许合法内部单空格路径（如 `docs/my notes.md`、`assets/hero banner.png`）；
  * - 排除明显概念型短语（含 ` / ` 两侧空格，或无扩展名且非 dotfile/惯例文件如 `前端/后端架构`、`HTTP/HTTPS 说明`）。
  */
 export function isPathLikeSpoofLabel(labelPath) {
   if (typeof labelPath !== 'string') return false;
-  const s = labelPath.trim();
+  const s = stripSpoofInvisibleAndLineSuffix(labelPath);
   if (!s || s.length > 512) return false;
   if (/[\r\n\t]/.test(s) || HARD_SPOOF_CODE_OP_RE.test(s) || SPOOF_CJK_PUNCT_RE.test(s)) return false;
   if (/\s\/\s|\s\/|\/\s/.test(s)) return false;
@@ -1218,9 +1240,14 @@ export function formatFileLinkDisplay({
     };
   }
 
-  // 4. 路径型欺骗标签检测（允许合法内部单空格路径如 `[docs/my notes.md](./.env)`）
+  // 4. 路径型欺骗标签检测（允许合法内部单空格路径如 `[docs/my notes.md](./.env)`，防零宽字符与非法行号绕过）
   if (isPathLikeSpoofLabel(decodedLabel)) {
-    const targetHint = sameBase ? (cleanRel || targetBase) : targetBase;
+    const cleanedSpoofBase = basenameOfFilePath(stripSpoofInvisibleAndLineSuffix(decodedLabel));
+    const sameSpoofBase = Boolean(
+      cleanedSpoofBase && targetBase
+      && (ignoreCase ? cleanedSpoofBase.toLowerCase() === targetBase.toLowerCase() : cleanedSpoofBase === targetBase),
+    );
+    const targetHint = (sameBase || sameSpoofBase) ? (cleanRel || targetBase) : targetBase;
     return {
       folded: false,
       displayText: null,

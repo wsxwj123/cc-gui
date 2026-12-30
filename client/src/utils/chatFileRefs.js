@@ -5,6 +5,7 @@
 // 3. 互斥优先级裁决表 P0 -> P8（首条命中即停）；
 // 4. 单趟 O(L) 线性扫描状态机（边界采集与裁决分离 + SKIP_OVERLONG 含空格延续 + 中文邻接/平衡括号保护）。
 import {
+  FORBIDDEN_URI_SCHEMES,
   determinePathSourceKind,
   isPathWithinRoot,
   normalizeAbsoluteLexicalPath,
@@ -33,7 +34,14 @@ export const CONVENTIONAL_EXTLESS_FILES = Object.freeze(new Set([
 ]));
 
 const PROTOCOL_HEAD_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
-const FORBIDDEN_SCHEME_HEAD_RE = /^(?:javascript|vbscript|data|blob|mailto|tel|sms|about|chrome|edge|view-source|ftp|ftps|smb|ssh|git|ws|wss):/i;
+const SCHEME_COLON_HEAD_RE = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+
+function hasForbiddenSchemePrefix(str) {
+  const m = SCHEME_COLON_HEAD_RE.exec(str);
+  if (!m) return false;
+  const scheme = m[1].toLowerCase();
+  return scheme === 'mailto' || FORBIDDEN_URI_SCHEMES.has(scheme);
+}
 const PURE_NUMBER_OR_VERSION_RE = /^v?\d+(?:\.\d+)*$/i;
 const DOT_ONLY_RE = /^\.{1,2}\/?$/;
 const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
@@ -560,7 +568,7 @@ export function evaluateFileRefCandidate(rawCandidate, {
     hasLineFragment = parsedUri.hasLineFragment;
   } else {
     // 拦截其他协议与双斜杠 UNC
-    if (PROTOCOL_HEAD_RE.test(trimmed) || FORBIDDEN_SCHEME_HEAD_RE.test(trimmed)) {
+    if (PROTOCOL_HEAD_RE.test(trimmed) || hasForbiddenSchemePrefix(trimmed)) {
       return reject('P0', 'forbidden-protocol');
     }
     if (trimmed.startsWith('//') || trimmed.startsWith('\\\\') || trimmed.startsWith('\\')) {
@@ -798,7 +806,7 @@ export function quickPrecheckInlineFileRef(rawText, workspaceRoot = '') {
     };
   }
 
-  if (PROTOCOL_HEAD_RE.test(trimmed) || FORBIDDEN_SCHEME_HEAD_RE.test(trimmed)) return null;
+  if (PROTOCOL_HEAD_RE.test(trimmed) || hasForbiddenSchemePrefix(trimmed)) return null;
   if (trimmed.startsWith('//') || trimmed.startsWith('\\\\') || trimmed.startsWith('\\')) return null;
   if (DOT_ONLY_RE.test(trimmed)) return null;
   if (RAW_ENCODED_SEP_RE.test(trimmed)) return null;
@@ -970,7 +978,7 @@ function probeSpacedTailEnd(text, pos, { maxSegments = 6, maxAdvance = 128, allo
     // 连续双空格为硬边界
     if (cur + 1 >= limit || text[cur + 1] === ' ' || isHardStopChar(text[cur + 1])) break;
     const tokStart = cur + 1;
-    const tokEnd = scanNoSpacePathToken(text, tokStart, { stopOnCjk: false, maxEnd: limit });
+    const tokEnd = scanNoSpacePathToken(text, tokStart, { stopOnCjk: true, maxEnd: limit });
     if (tokEnd <= tokStart) break;
     const cleanEnd = stripTrailingBarePunct(text, tokStart, tokEnd);
     const token = text.slice(tokStart, cleanEnd);
@@ -1153,7 +1161,7 @@ export function scanBareFileRefs(text, {
       // 其它协议 URL（http://, https://, javascript:, data:, mailto: 等）整串跳过
       if (isAsciiAlphaNum(ch.charCodeAt(0))) {
         const headSlice = text.slice(i, Math.min(len, i + 20));
-        if (PROTOCOL_HEAD_RE.test(headSlice) || FORBIDDEN_SCHEME_HEAD_RE.test(headSlice)) {
+        if (PROTOCOL_HEAD_RE.test(headSlice) || hasForbiddenSchemePrefix(headSlice)) {
           const urlEnd = scanNoSpacePathToken(text, i, { stopOnCjk: true, maxEnd: i + MAX_CANDIDATE_LEN + 2 });
           if (urlEnd - i > MAX_CANDIDATE_LEN) {
             i = skipOverlongCandidate(text, i, urlEnd);
@@ -1284,7 +1292,7 @@ export function scanBareFileRefs(text, {
       continue;
     }
 
-    if (!isPathWordPrevBlocker(prevCh) && (ch === '/' || ch === '.' || isAsciiAlphaNum(chCode) || ch === '_')) {
+    if (!isPathWordPrevBlocker(prevCh) && (ch === '/' || ch === '\\' || ch === '.' || isAsciiAlphaNum(chCode) || ch === '_')) {
       const rawEnd = scanNoSpacePathToken(text, i, { stopOnCjk: true, maxEnd: i + MAX_CANDIDATE_LEN + 2 });
       if (rawEnd - i > MAX_CANDIDATE_LEN) {
         i = skipOverlongCandidate(text, i, rawEnd);
@@ -1294,8 +1302,8 @@ export function scanBareFileRefs(text, {
       let candEnd = stripTrailingBarePunct(text, i, rawEnd);
       const tokenStr = text.slice(i, candEnd);
 
-      // 孤立 `/` 或 `.`（例如 `packages/a/index.ts / packages/b/index.ts` 中间的 `/`）绝非路径起点，直接步进 1，严禁触发含空格前瞻吞掉后续路径
-      if (!tokenStr || tokenStr === '/' || tokenStr === '.') {
+      // 孤立 `/`、`\` 或 `.`（例如 `packages/a/index.ts / packages/b/index.ts` 中间的 `/`）绝非路径起点，直接步进 1，严禁触发含空格前瞻吞掉后续路径
+      if (!tokenStr || tokenStr === '/' || tokenStr === '\\' || tokenStr === '.') {
         i = Math.max(rawEnd, i + 1);
         continue;
       }
@@ -1315,8 +1323,8 @@ export function scanBareFileRefs(text, {
           }
         }
       } else if (candEnd < len && text[candEnd] === ' ' && !hasValidFileExt(tokenStr)) {
-        // 未收录含空格前瞻：前段无有效扩展名（如 `/ws/my`、`docs/v1.2`、`f0501`、`Screenshot`、工作区外含空格绝对路径 `/tmp/my ws2/a.ts`）
-        const isAbsStart = tokenStr.startsWith('/') || WIN_DRIVE_ABS_RE.test(tokenStr);
+        // 未收录含空格前瞻：前段无有效扩展名（如 `/ws/my`、`\\server\share\my`、`docs/v1.2`、`f0501`、`Screenshot`、工作区外含空格绝对路径 `/tmp/my ws2/a.ts`）
+        const isAbsStart = tokenStr.startsWith('/') || tokenStr.startsWith('\\') || WIN_DRIVE_ABS_RE.test(tokenStr);
         const spacedEnd = probeSpacedTailEnd(text, candEnd, { allowSlash: isAbsStart });
         if (spacedEnd > candEnd) {
           if (spacedEnd - i > MAX_CANDIDATE_LEN) {
