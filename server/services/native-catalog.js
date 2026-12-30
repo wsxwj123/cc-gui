@@ -26,7 +26,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { resolveCatalogCli, getSdkCliVersion, resolveDeliveryModes } from '../utils/claude-resolver.js';
-import { checkWorkspacePath, canonicalCwdWithin, isWindowsNetworkPath, realpathOutcome, REALPATH_TIMEOUT_MS } from '../utils/safe-path.js';
+import { checkWorkspacePath, canonicalCwdWithin, cliConfigDir, isWindowsNetworkPath, realpathOutcome, REALPATH_TIMEOUT_MS } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { readRegularFileCapped, MCP_JSON_MAX_BYTES, normalizeReadKey } from '../utils/read-capped.js';
@@ -63,24 +63,8 @@ export function cleanupDaysFromText(text) {
   return Math.min(v, CLEANUP_DAYS_MAX);
 }
 
-/**
- * 命令行的配置目录(r230 方案 1.6)。E5 实测:带 CLAUDE_CONFIG_DIR 时,命令行的个人设置、插件登记、会话记录与
- * .claude.json 都在该目录下,家目录的 ~/.claude 一概不碰;取数层算错目录,就会按另一份设置的保留天数清理记录(R229-10)。
- * env 传子进程环境(取数层一律用 d.env(),与命令行进程拿到的是同一份)。
- *   非空绝对路径 → { dir, settingsFile: <dir>/settings.json, globalConfigFile: <dir>/.claude.json };
- *   非空相对路径 → { unsafe: true }:命令行按哪个目录解释未实测,调用方按读不出处理(清理天数 36500 等);
- *   没有或为空   → { dir: <home>/.claude, settingsFile: <home>/.claude/settings.json, globalConfigFile: <home>/.claude.json }。
- * 绝对路径按本平台判断(path.isAbsolute,Windows 上认盘符路径与 UNC 路径)。
- */
-export function cliConfigDir(env, home) {
-  const raw = env && typeof env === 'object' ? env.CLAUDE_CONFIG_DIR : undefined;
-  if (typeof raw === 'string' && raw !== '') {
-    if (!path.isAbsolute(raw)) return { unsafe: true };
-    return { dir: raw, settingsFile: path.join(raw, 'settings.json'), globalConfigFile: path.join(raw, '.claude.json') };
-  }
-  const dir = path.join(home, '.claude');
-  return { dir, settingsFile: path.join(dir, 'settings.json'), globalConfigFile: path.join(home, '.claude.json') };
-}
+// cliConfigDir 已下沉至零上游依赖的 utils/safe-path.js，此处原名转出保持既有导出面零破坏。
+export { cliConfigDir };
 
 /**
  * 平台感知路径比较(r262 / R229-7):

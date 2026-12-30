@@ -1046,6 +1046,30 @@ export function isSessionUuid(s) {
   return typeof s === 'string' && SESSION_UUID_RE.test(s);
 }
 
+/**
+ * 命令行的配置目录（从 services/native-catalog.js 下沉至零上游依赖纯工具，消除 ESM 静态循环导入）：
+ *   非空绝对路径 → { dir, settingsFile: <dir>/settings.json, globalConfigFile: <dir>/.claude.json };
+ *   非空相对路径 → { unsafe: true };
+ *   没有或为空   → { dir: <home>/.claude, settingsFile: <home>/.claude/settings.json, globalConfigFile: <home>/.claude.json }。
+ */
+export function cliConfigDir(env, home = homedir()) {
+  const raw = env && typeof env === 'object' ? env.CLAUDE_CONFIG_DIR : undefined;
+  if (typeof raw === 'string' && raw !== '') {
+    if (!nodePath.isAbsolute(raw)) return { unsafe: true };
+    return {
+      dir: raw,
+      settingsFile: join(raw, 'settings.json'),
+      globalConfigFile: join(raw, '.claude.json'),
+    };
+  }
+  const dir = join(home, '.claude');
+  return {
+    dir,
+    settingsFile: join(dir, 'settings.json'),
+    globalConfigFile: join(home, '.claude.json'),
+  };
+}
+
 /** r249a 信任快照用:projects/<目录名> 登记的工作目录(.cgui-meta.json 优先,否则最新会话记录开头的 cwd);取不到 null。 */
 export async function registeredCwdOnDisk(projectDir) {
   return (await registeredRecordOnDisk(projectDir, lstatPromise)).cwd;
