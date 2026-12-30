@@ -1,4 +1,5 @@
 // r362-browser-ux-redesign Playwright UI 端到端纯黑盒辅助（零内部模块导入，仅经公开页面 DOM/ARIA/HTTP 驱动）
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
@@ -22,6 +23,7 @@ export const ALL_18_SETTINGS_LABELS = [
 
 const WEBKIT_NAV_ABORT_NOISE = /due to access control checks/i;
 const expectedConsoleAllowMap = new WeakMap();
+const teardownHooksMap = new WeakMap();
 
 export function allowExpectedConsoleError(page, pattern) {
   let list = expectedConsoleAllowMap.get(page);
@@ -30,6 +32,21 @@ export function allowExpectedConsoleError(page, pattern) {
     expectedConsoleAllowMap.set(page, list);
   }
   list.push(pattern);
+}
+
+/**
+ * 注册页面级资源清理钩子（如 srv.stop / target.close / edge.close）。
+ * 严格在测试结束、全部页面控制台/异常断言完成并关闭页面后按 LIFO 顺序执行，
+ * 避免提前停服导致页面活跃 WS/轮询产生断连 console.error 误红，且确保异常路径同样零泄漏。
+ */
+export function registerTeardown(page, fn) {
+  if (!page || typeof fn !== 'function') return;
+  let list = teardownHooksMap.get(page);
+  if (!list) {
+    list = [];
+    teardownHooksMap.set(page, list);
+  }
+  list.push(fn);
 }
 
 export function urlMatchesPath(url, pathname) {
@@ -90,22 +107,47 @@ export const test = base.extend({
       });
     });
 
-    await use(page);
-
+    let assertErr = null;
     try {
-      const res = await page.evaluate(() => ({
-        unhandled: window.__r362Unhandled || [],
-        resizeLoop: window.__r362ResizeLoop || [],
-      }));
-      unhandled.push(...res.unhandled);
-      resizeLoopErrors.push(...res.resizeLoop);
-    } catch { /* 页面已关闭 */ }
+      await use(page);
 
-    expect(nativeDialogs, '严禁弹出浏览器原生 alert/confirm/prompt').toEqual([]);
-    expect(resizeLoopErrors, '严禁出现 ResizeObserver 环路告警').toEqual([]);
-    expect(pageErrors, '页面运行期间不得出现未捕获异常 (pageerror)').toEqual([]);
-    expect(unhandled, '页面运行期间不得出现未处理 Promise 拒绝').toEqual([]);
-    expect(consoleErrors, '页面运行期间不得出现未预期 console.error').toEqual([]);
+      try {
+        const res = await page.evaluate(() => ({
+          unhandled: window.__r362Unhandled || [],
+          resizeLoop: window.__r362ResizeLoop || [],
+        }));
+        unhandled.push(...res.unhandled);
+        resizeLoopErrors.push(...res.resizeLoop);
+      } catch { /* 页面已关闭 */ }
+
+      expect(nativeDialogs, '严禁弹出浏览器原生 alert/confirm/prompt').toEqual([]);
+      expect(resizeLoopErrors, '严禁出现 ResizeObserver 环路告警').toEqual([]);
+      expect(pageErrors, '页面运行期间不得出现未捕获异常 (pageerror)').toEqual([]);
+      expect(unhandled, '页面运行期间不得出现未处理 Promise 拒绝').toEqual([]);
+      expect(consoleErrors, '页面运行期间不得出现未预期 console.error').toEqual([]);
+    } catch (err) {
+      assertErr = err;
+    } finally {
+      // 先关闭当前上下文所有页面切断活跃 /ws 与后台轮询，再按 LIFO 顺序停止所有已注册服务/测试站点
+      try {
+        const pages = page.context().pages();
+        for (const p of pages) {
+          if (!p.isClosed()) await p.close().catch(() => {});
+        }
+      } catch {
+        if (!page.isClosed()) await page.close().catch(() => {});
+      }
+
+      const hooks = teardownHooksMap.get(page) || [];
+      teardownHooksMap.delete(page);
+      for (let i = hooks.length - 1; i >= 0; i -= 1) {
+        try {
+          await hooks[i]();
+        } catch { /* 逐项容错，确保其余清理钩子全部执行 */ }
+      }
+    }
+
+    if (assertErr) throw assertErr;
   },
 });
 
@@ -131,7 +173,80 @@ export async function seedWorkspace(srv) {
     path.join(projDir, '.cgui-meta.json'),
     `${JSON.stringify({ cwd: wsPath, addedAt: new Date().toISOString() })}\n`,
   );
+  const cjPath = path.join(srv.home, '.claude.json');
+  let cj = {};
+  try { cj = JSON.parse(fs.readFileSync(cjPath, 'utf8')); } catch { cj = {}; }
+  cj.projects = cj.projects || {};
+  cj.projects[wsPath] = { ...(cj.projects[wsPath] || {}), hasTrustDialogAccepted: true };
+  fs.writeFileSync(cjPath, `${JSON.stringify(cj, null, 2)}\n`);
   await srv.api('POST', '/api/projects', { cwd: wsPath, path: wsPath }).catch(() => {});
+  return { wsPath, wsName: path.basename(wsPath), projDir };
+}
+
+/** 在隔离目录预置 1 条会话（遵循公开 .jsonl 历史格式），供回归用例直接进入真实会话输入区 */
+export async function seedSession(srv, title = 'R362_REGRESSION_SESSION') {
+  const { wsPath, wsName, projDir } = await seedWorkspace(srv);
+  const sid = crypto.randomUUID();
+  const uId = `u-${sid}`;
+  const aId = `a-${sid}`;
+  const baseRec = { sessionId: sid, cwd: wsPath, version: '2.1.358', userType: 'external', isSidechain: false };
+  const lines = [
+    { type: 'summary', summary: title, leafUuid: aId },
+    { type: 'custom-title', customTitle: title, sessionId: sid },
+    {
+      ...baseRec,
+      parentUuid: null,
+      type: 'user',
+      uuid: uId,
+      timestamp: new Date(Date.now() - 90_000).toISOString(),
+      message: { role: 'user', content: title },
+    },
+    {
+      ...baseRec,
+      parentUuid: uId,
+      type: 'assistant',
+      uuid: aId,
+      timestamp: new Date(Date.now() - 85_000).toISOString(),
+      message: {
+        id: `msg-${sid}`,
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: `历史消息 ${title}` }],
+        usage: { input_tokens: 10, output_tokens: 8 },
+      },
+    },
+  ];
+  fs.writeFileSync(path.join(projDir, `${sid}.jsonl`), `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+  return { sid, title, wsPath, wsName, projDir };
+}
+
+/** 在侧栏打开已预置会话并确认主对话输入框可见 */
+export async function openSeededSession(page, sessionTitle, workspaceName) {
+  const targetRow = page.locator('[data-cgui="session-row"]').filter({ hasText: sessionTitle }).first();
+  if (!(await targetRow.isVisible().catch(() => false))) {
+    const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: workspaceName }).first();
+    await expect(projRow, `侧栏须展示工作区 ${workspaceName}`).toBeVisible({ timeout: 20_000 });
+    if ((await projRow.getAttribute('aria-expanded').catch(() => '')) !== 'true') {
+      await projRow.click();
+      await page.waitForTimeout(150);
+    }
+  }
+  await expect(targetRow, `侧栏须展示预置会话「${sessionTitle}」`).toBeVisible({ timeout: 20_000 });
+  await targetRow.click();
+  return ensureChatTextareaVisible(page);
+}
+
+/** 打开可视化标注悬浮工具条（遵循 r347 公开工具条契约） */
+export async function openVisualToolbar(scope) {
+  const toolbar = scope.locator('[data-testid="visual-anno-toolbar"]').first();
+  if (await toolbar.isVisible().catch(() => false)) return toolbar;
+  const toggle = scope.locator('[data-testid="browser-annotation-toggle"]').first();
+  await expect(toggle, '顶栏须可见标注开关 [data-testid="browser-annotation-toggle"]').toBeVisible({ timeout: 10_000 });
+  await toggle.click();
+  await expect(toolbar, '开启标注后须弹出可视化标注工具条 [data-testid="visual-anno-toolbar"]').toBeVisible({ timeout: 8_000 });
+  return toolbar;
 }
 
 /** 启动应用并经公开入口跳过首启向导与新手导览 */
