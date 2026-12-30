@@ -245,6 +245,9 @@ test('T28 [§4] 非本机公网受限态下切换控件隐藏或置为不可用'
   const srv = await startIsolatedServer({ tag: 't28', enableFakeCloudflared: true });
   registerTeardown(page, () => srv.stop());
   allowExpectedConsoleError(page, /Failed to load resource: the server responded with a status of 403/i);
+  allowExpectedConsoleError(page, /net::ERR_CONNECTION_REFUSED/i);
+  allowExpectedConsoleError(page, /Failed to load resource: Could not connect to the server\./i);
+  allowExpectedConsoleError(page, /WebSocket connection to 'ws:\/\/127\.0\.0\.1:\d+\/ws' failed/i);
   const ws = srv.createWorkspace('t28-ws');
   const sess = srv.seedSession(ws, { title: 'T28公网受限态' });
 
