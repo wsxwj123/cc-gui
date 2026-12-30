@@ -11,13 +11,17 @@ import {
   WORKTREE,
 } from './helpers/harness.mjs';
 import {
+  allowExpectedConsoleError,
   attachStrictRuntimeGuards,
   bootApp,
+  enableShowWorktreeProjects,
   openSessionRow,
   openSidebarForkMenuItem,
   messageForkButton,
   forkChoiceDialog,
   composerInput,
+  registerTeardown,
+  runTeardowns,
 } from './helpers/ui-helpers.mjs';
 
 const DIST_INDEX = path.join(WORKTREE, 'client', 'dist', 'index.html');
@@ -26,8 +30,13 @@ const test = base.extend({
   page: async ({ page }, use) => {
     const guards = attachStrictRuntimeGuards(page);
     await guards.installPromise;
-    await use(page);
-    await guards.assertClean('r373-ui');
+    try {
+      await use(page);
+      await guards.assertClean('r373-ui');
+    } finally {
+      await page.close().catch(() => {});
+      await runTeardowns(page);
+    }
   },
 });
 
@@ -47,7 +56,8 @@ test('R373-U01 [清单#17] 双入口弹窗、默认原位、零原生 select、I
   const srv = await startIsolatedServer({ tag: 'ui-u01' });
   const releaseFile = path.join(srv.ctl, 'u01-release.flag');
   const srvHold = await startIsolatedServer({ tag: 'ui-u01-hold', holdReleaseFile: releaseFile });
-  try {
+  registerTeardown(page, () => Promise.all([srv.stop(), srvHold.stop()]));
+  {
     const ws = srvHold.createWorkspace('u01-git', { initGit: true, withCommit: true, trusted: true });
     const sess = srvHold.seedSession(ws, { title: 'U01 双入口会话', turns: twoTurns('U01') });
 
@@ -100,53 +110,49 @@ test('R373-U01 [清单#17] 双入口弹窗、默认原位、零原生 select、I
 
     fs.writeFileSync(releaseFile, 'release');
     await expect(page.getByText('R373_HOLD_RELEASED').first()).toBeVisible({ timeout: 15_000 });
-  } finally {
-    await Promise.all([srv.stop(), srvHold.stop()]);
   }
 });
 
 test('R373-U02 [清单#2,#4,#17] 切独立分支提交打开新会话、顶栏呈现独立分支状态与收尾入口并继续对话', async ({ page }) => {
   const srv = await startIsolatedServer({ tag: 'ui-u02' });
-  try {
-    const ws = srv.createWorkspace('u02-wt', { initGit: true, withCommit: true, trusted: true });
-    const sess = srv.seedSession(ws, { title: 'U02 主线会话', turns: twoTurns('U02') });
+  registerTeardown(page, () => srv.stop());
+  const ws = srv.createWorkspace('u02-wt', { initGit: true, withCommit: true, trusted: true });
+  const sess = srv.seedSession(ws, { title: 'U02 主线会话', turns: twoTurns('U02') });
 
-    await bootApp(page, { baseURL: srv.base });
-    await openSessionRow(page, ws.name, sess.title);
+  await bootApp(page, { baseURL: srv.base });
+  await openSessionRow(page, ws.name, sess.title);
 
-    const { forkItem } = await openSidebarForkMenuItem(page, ws.name, sess.title);
-    await forkItem.click();
-    const dlg = forkChoiceDialog(page);
-    await expect(dlg).toBeVisible({ timeout: 10_000 });
+  const { forkItem } = await openSidebarForkMenuItem(page, ws.name, sess.title);
+  await forkItem.click();
+  const dlg = forkChoiceDialog(page);
+  await expect(dlg).toBeVisible({ timeout: 10_000 });
 
-    await dlg.getByRole('radio', { name: /分叉到独立分支|Worktree/i }).first().click();
-    const expandBtn = dlg.getByRole('button', { name: /自定义名称|分支名称/ }).first();
-    if (await expandBtn.isVisible().catch(() => false)) await expandBtn.click();
-    const nameInput = dlg.locator('input[type="text"], input[placeholder*="名称"], input[placeholder*="分支"]').first();
-    await expect(nameInput).toBeVisible({ timeout: 8_000 });
-    await nameInput.fill('ui-branch-01');
+  await dlg.getByRole('radio', { name: /分叉到独立分支|Worktree/i }).first().click();
+  const expandBtn = dlg.getByRole('button', { name: /自定义名称|分支名称/ }).first();
+  if (await expandBtn.isVisible().catch(() => false)) await expandBtn.click();
+  const nameInput = dlg.locator('input[type="text"], input[placeholder*="名称"], input[placeholder*="分支"]').first();
+  await expect(nameInput).toBeVisible({ timeout: 8_000 });
+  await nameInput.fill('ui-branch-01');
 
-    await dlg.getByRole('button', { name: /确定|分叉|创建/ }).last().click();
-    await expect(dlg).toBeHidden({ timeout: 15_000 });
+  await dlg.getByRole('button', { name: /确定|分叉|创建/ }).last().click();
+  await expect(dlg).toBeHidden({ timeout: 15_000 });
 
-    // 自动打开新会话且顶栏展示独立分支标识
-    await expect(page.locator('[data-cgui="topbar"], header').first()).toContainText(/gui\/ui-branch-01|ui-branch-01/, { timeout: 15_000 });
+  // 自动打开新会话且顶栏展示独立分支标识
+  await expect(page.locator('[data-cgui="topbar"], header').first()).toContainText(/gui\/ui-branch-01|ui-branch-01/, { timeout: 15_000 });
 
-    // 继续发消息收到假 CLI 回复，验证工作目录为新工作树
-    const input = composerInput(page);
-    await input.fill('U02 新分支续聊');
-    await input.press('Enter');
-    await expect(page.getByText(/R373_FAKE_REPLY.*ui-branch-01/).first()).toBeVisible({ timeout: 15_000 });
-  } finally {
-    await srv.stop();
-  }
+  // 继续发消息收到假 CLI 回复，验证工作目录为新工作树
+  const input = composerInput(page);
+  await input.fill('U02 新分支续聊');
+  await input.press('Enter');
+  await expect(page.getByText(/R373_FAKE_REPLY.*ui-branch-01/).first()).toBeVisible({ timeout: 15_000 });
 });
 
 test('R373-U03 [清单#10] 非 Git 目录免弹窗直接原位分叉且运行中照常弹出确认框', async ({ page }) => {
   const srv = await startIsolatedServer({ tag: 'ui-u03' });
   const releaseFile = path.join(srv.ctl, 'u03-release.flag');
   const srvHold = await startIsolatedServer({ tag: 'ui-u03-hold', holdReleaseFile: releaseFile });
-  try {
+  registerTeardown(page, () => Promise.all([srv.stop(), srvHold.stop()]));
+  {
     const plain = srvHold.createWorkspace('u03-plain', { initGit: false, trusted: true });
     const sess = srvHold.seedSession(plain, { title: 'U03 非Git会话', turns: twoTurns('U03') });
 
@@ -175,14 +181,13 @@ test('R373-U03 [清单#10] 非 Git 目录免弹窗直接原位分叉且运行中
 
     fs.writeFileSync(releaseFile, 'release');
     await expect(page.getByText('R373_HOLD_RELEASED').first()).toBeVisible({ timeout: 15_000 });
-  } finally {
-    await Promise.all([srv.stop(), srvHold.stop()]);
   }
 });
 
 test('R373-U04 [清单#9,#12] 未提交改动透明提示与无提交空仓/已移除工作树置灰说明', async ({ page }) => {
   const srv = await startIsolatedServer({ tag: 'ui-u04' });
-  try {
+  registerTeardown(page, () => srv.stop());
+  {
     // 1) 脏工作区：显示 dirtyFileCount 并提示不会带入
     const dirtyWs = srv.createWorkspace('u04-dirty', { initGit: true, withCommit: true, trusted: true });
     fs.writeFileSync(path.join(dirtyWs.cwd, 'wip-1.txt'), 'a');
@@ -193,13 +198,12 @@ test('R373-U04 [清单#9,#12] 未提交改动透明提示与无提交空仓/已�
     const emptyWs = srv.createWorkspace('u04-empty', { initGit: true, withCommit: false, trusted: true });
     const emptySess = srv.seedSession(emptyWs, { title: 'U04 空仓库', turns: twoTurns('U04E') });
 
-    // 3) 已移除工作树
+    // 3) 已移除工作树（先保留目录以便冷启动列出并打开会话，再在点击分叉前外部移除目录）
     const goneMain = srv.createWorkspace('u04-main', { initGit: true, withCommit: true, trusted: true });
     const goneWtDir = path.join(`${goneMain.cwd}-worktrees`, 'u04-gone');
     runGit(goneMain.cwd, ['worktree', 'add', '-q', '-b', 'gui/u04-gone', goneWtDir]);
     const goneProj = srv.registerExistingDir(goneWtDir, { trusted: true });
     const goneSess = srv.seedSession(goneProj, { title: 'U04 残树', turns: twoTurns('U04G') });
-    fs.rmSync(goneWtDir, { recursive: true, force: true });
 
     await bootApp(page, { baseURL: srv.base });
 
@@ -219,21 +223,23 @@ test('R373-U04 [清单#9,#12] 未提交改动透明提示与无提交空仓/已�
     await expect(dlgEmpty).toContainText(/提交|HEAD|空/);
     await page.keyboard.press('Escape');
 
+    await enableShowWorktreeProjects(page);
     await openSessionRow(page, goneProj.name, goneSess.title);
+    allowExpectedConsoleError(page, /Failed to load resource: the server responded with a status of 400/i);
+    fs.rmSync(goneWtDir, { recursive: true, force: true });
     await messageForkButton(page).click();
     const dlgGone = forkChoiceDialog(page);
     await expect(dlgGone).toBeVisible({ timeout: 10_000 });
     await expect(dlgGone.getByRole('radio', { name: /分叉到独立分支|Worktree/i }).first()).toBeDisabled();
     await expect(dlgGone).toContainText(/移除|不存在|清理/);
     await page.keyboard.press('Escape');
-  } finally {
-    await srv.stop();
   }
 });
 
 test('R373-U05 [清单#11] 未信任仓库就地「信任此工作区」单步解锁与外部未直信树操作指引不循环', async ({ page }) => {
   const srv = await startIsolatedServer({ tag: 'ui-u05' });
-  try {
+  registerTeardown(page, () => srv.stop());
+  {
     // 1) 未信任普通主仓（支持原地信任）
     const untrusted = srv.createWorkspace('u05-untrust', { initGit: true, withCommit: true, trusted: false });
     const uSess = srv.seedSession(untrusted, { title: 'U05 未信任主仓', turns: twoTurns('U05U') });
@@ -254,10 +260,14 @@ test('R373-U05 [清单#11] 未信任仓库就地「信任此工作区」单步�
     const trustBtn = dlg1.getByRole('button', { name: /信任此工作区|信任工作区/ }).first();
     await expect(trustBtn, '支持原地信任场景应展示就地信任按钮').toBeVisible({ timeout: 8_000 });
     await trustBtn.click();
+    const trustConfirmDlg = page.getByRole('dialog').filter({ hasText: /信任此工作区/ }).first();
+    await expect(trustConfirmDlg, '点击后应弹出工作区信任确认对话框').toBeVisible({ timeout: 8_000 });
+    await trustConfirmDlg.getByRole('button', { name: /^信任$/ }).click();
     await expect(dlg1.getByRole('radio', { name: /分叉到独立分支|Worktree/i }).first(), '信任完成后应原地重探并解锁独立分支选项').toBeEnabled({ timeout: 10_000 });
     await page.keyboard.press('Escape');
 
     // 外部未直信树：展示清晰指引且不陷入重复弹框循环
+    await enableShowWorktreeProjects(page);
     await openSessionRow(page, extProj.name, extSess.title);
     await messageForkButton(page).click();
     const dlg2 = forkChoiceDialog(page);
@@ -266,14 +276,13 @@ test('R373-U05 [清单#11] 未信任仓库就地「信任此工作区」单步�
     await page.keyboard.press('Escape');
     await page.waitForTimeout(250);
     await expect(forkChoiceDialog(page), '关闭弹窗后不得循环再弹').toHaveCount(0);
-  } finally {
-    await srv.stop();
   }
 });
 
 test('R373-U06 [清单#12,#16] 探测失败/超时降级弹窗、「重新检测」防连点与并发切会话仅最后一次生效', async ({ page }) => {
   const srv = await startIsolatedServer({ tag: 'ui-u06' });
-  try {
+  registerTeardown(page, () => srv.stop());
+  {
     const wsA = srv.createWorkspace('u06-a', { initGit: true, withCommit: true, trusted: true });
     const sessA = srv.seedSession(wsA, { title: 'U06 会话甲', turns: twoTurns('U06A') });
     const wsB = srv.createWorkspace('u06-b', { initGit: true, withCommit: true, trusted: true });
@@ -324,6 +333,7 @@ test('R373-U06 [清单#12,#16] 探测失败/超时降级弹窗、「重新检测
       });
     });
 
+    allowExpectedConsoleError(page, /Failed to load resource: the server responded with a status of 500/i);
     await bootApp(page, { baseURL: srv.base });
     await openSessionRow(page, wsA.name, sessA.title);
 
@@ -351,15 +361,17 @@ test('R373-U06 [清单#12,#16] 探测失败/超时降级弹窗、「重新检测
     await expect(dlgB).toBeVisible({ timeout: 10_000 });
     await sleep(750);
     await expect(dlgB.getByRole('radio', { name: /分叉到独立分支|Worktree/i }).first(), '过期甲响应不得覆写乙的可用状态').toBeEnabled();
-  } finally {
-    await srv.stop();
   }
 });
 
 test('R373-U07 [清单#14] 公网受限与鉴权未就绪态禁用所有分叉入口且零探测/分叉请求', async ({ page }) => {
   const srv = await startIsolatedServer({ tag: 'ui-u07', enableFakeCloudflared: true });
   let edge = null;
-  try {
+  registerTeardown(page, async () => {
+    if (edge) await edge.close().catch(() => {});
+    await srv.stop();
+  });
+  {
     const ws = srv.createWorkspace('u07-tunnel', { initGit: true, withCommit: true, trusted: true });
     const sess = srv.seedSession(ws, { title: 'U07 受限会话', turns: twoTurns('U07') });
     const tun = await srv.startTunnelAndLogin('standard', 'r373-ui-gate', 'R373!UiGate#2026', '203.0.113.88');
@@ -372,6 +384,7 @@ test('R373-U07 [清单#14] 公网受限与鉴权未就绪态禁用所有分叉�
       if (req.url().includes('forFork=1')) probeCalls += 1;
     });
 
+    allowExpectedConsoleError(page, /Failed to load resource: the server responded with a status of 403/i);
     await bootApp(page, { baseURL: edge.base });
     await openSessionRow(page, ws.name, sess.title);
 
@@ -386,8 +399,5 @@ test('R373-U07 [清单#14] 公网受限与鉴权未就绪态禁用所有分叉�
 
     expect(probeCalls, '公网受限态不得发起 forFork=1 探测请求').toBe(0);
     expect(forkCalls, '公网受限态不得发起 POST /api/fork 请求').toBe(0);
-  } finally {
-    if (edge) await edge.close();
-    await srv.stop();
   }
 });

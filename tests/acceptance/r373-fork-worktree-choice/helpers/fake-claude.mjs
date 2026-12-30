@@ -105,6 +105,7 @@ if (['plugin', 'mcp', 'config', 'doctor', 'update', 'auth', 'setup-token'].inclu
 const resumeSid = argOf('--resume');
 const sid = argOf('--session-id') || resumeSid || crypto.randomUUID();
 const MODEL = argOf('--model') || 'claude-sonnet-4-6';
+let curMode = argOf('--permission-mode') || 'default';
 const projDir = path.join(CONFIG_DIR, 'projects', projectHashOf(cwd));
 const transcriptPath = path.join(projDir, `${sid}.jsonl`);
 const USAGE = { input_tokens: 60, output_tokens: 18, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
@@ -314,9 +315,21 @@ rl.on('line', (line) => {
             models: [{ value: MODEL, displayName: MODEL }],
             account: {},
             can_use_tool: true,
+            claude_code_version: '2.1.358',
+            current_permission_mode: curMode,
+            session_state: 'idle',
+            capabilities: ['ui_surface_v1', 'interrupt_cancel_queued_v1'],
+            work_in_flight: { background_tasks: 0, session_crons: 0, session_cron_list: [], busy: false },
+            settings_applied: true,
+            mcp_servers_applied: true,
           },
         },
       });
+      return;
+    }
+    if (req.subtype === 'set_permission_mode') {
+      if (typeof req.mode === 'string' && req.mode) curMode = req.mode;
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode: curMode, permission_mode: curMode } } });
       return;
     }
     if (req.subtype === 'interrupt') {

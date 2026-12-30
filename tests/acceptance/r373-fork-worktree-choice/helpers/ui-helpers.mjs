@@ -1,6 +1,36 @@
 // r373-fork-worktree-choice Playwright UI 纯黑盒公共助手
 import { expect } from '@playwright/test';
 
+const expectedConsoleAllowMap = new WeakMap();
+const teardownHooksMap = new WeakMap();
+
+export function allowExpectedConsoleError(page, pattern) {
+  let list = expectedConsoleAllowMap.get(page);
+  if (!list) {
+    list = [];
+    expectedConsoleAllowMap.set(page, list);
+  }
+  list.push(pattern);
+}
+
+export function registerTeardown(page, fn) {
+  if (!page || typeof fn !== 'function') return;
+  let list = teardownHooksMap.get(page);
+  if (!list) {
+    list = [];
+    teardownHooksMap.set(page, list);
+  }
+  list.push(fn);
+}
+
+export async function runTeardowns(page) {
+  const list = teardownHooksMap.get(page) || [];
+  teardownHooksMap.delete(page);
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    await Promise.resolve(list[i]()).catch(() => {});
+  }
+}
+
 export function attachStrictRuntimeGuards(page) {
   const pageErrors = [];
   const consoleErrors = [];
@@ -15,6 +45,8 @@ export function attachStrictRuntimeGuards(page) {
       resizeObserverLoops.push(text);
     }
     if (msg.type() === 'error') {
+      const allowed = expectedConsoleAllowMap.get(page) || [];
+      if (allowed.some((re) => re.test(text))) return;
       consoleErrors.push(text);
     }
   });
@@ -95,8 +127,10 @@ export async function bootApp(page, { baseURL, cleanStorage = true } = {}) {
 export async function ensureProjectExpanded(page, workspaceName) {
   const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: workspaceName }).first();
   await expect(projRow, `工作区行「${workspaceName}」须可见`).toBeVisible({ timeout: 15_000 });
-  if ((await projRow.getAttribute('aria-expanded')) === 'false') {
+  const expanded = await projRow.getAttribute('aria-expanded');
+  if (expanded === 'false') {
     await projRow.click();
+    await expect(projRow, `工作区行「${workspaceName}」点击后应展开`).toHaveAttribute('aria-expanded', 'true', { timeout: 8_000 });
   }
   return projRow;
 }
@@ -104,10 +138,6 @@ export async function ensureProjectExpanded(page, workspaceName) {
 export async function openSessionRow(page, workspaceName, titleText) {
   await ensureProjectExpanded(page, workspaceName);
   const row = page.locator('[data-cgui="session-row"]').filter({ hasText: titleText }).first();
-  if (!(await row.isVisible().catch(() => false))) {
-    const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: workspaceName }).first();
-    await projRow.click();
-  }
   await expect(row, `侧栏应展示会话「${titleText}」`).toBeVisible({ timeout: 15_000 });
   await row.click();
   await expect(page.locator('[data-cgui="composer"]').first(), '打开会话后输入区须可见').toBeVisible({ timeout: 15_000 });
@@ -130,7 +160,7 @@ export async function openSidebarForkMenuItem(page, workspaceName, titleText) {
 }
 
 export function messageForkButton(page) {
-  return page.locator('button[title^="从这条消息分叉"], button[title^="从这条回复分叉"], button[aria-label*="分叉"]').first();
+  return page.locator('[data-testid="turn-actions"] button[aria-label*="分叉"], [data-testid="turn-actions"] button[title*="分叉"]').first();
 }
 
 export function forkChoiceDialog(page) {
@@ -138,32 +168,27 @@ export function forkChoiceDialog(page) {
 }
 
 export async function enableShowWorktreeProjects(page) {
-  const searchBox = page.getByPlaceholder(/搜索设置/).first();
-  if (!(await searchBox.isVisible().catch(() => false))) {
+  const settingsDlg = page.getByRole('dialog', { name: /设置中心/ }).first();
+  if (!(await settingsDlg.isVisible().catch(() => false))) {
     const settingsBtn = page.locator('[data-cgui="settings-btn"]').first();
     if (await settingsBtn.isVisible().catch(() => false)) {
       await settingsBtn.click();
     } else {
       await page.keyboard.press(process.platform === 'darwin' ? 'Meta+0' : 'Control+0');
     }
-    await expect(searchBox).toBeVisible({ timeout: 12_000 });
+    await expect(settingsDlg, '设置中心对话框应可见').toBeVisible({ timeout: 12_000 });
   }
-  const sessTab = page.getByRole('tab', { name: /^会话$/ })
-    .or(page.getByRole('button', { name: '会话', exact: true }))
-    .first();
-  await expect(sessTab, '设置面板应包含「会话」页签').toBeVisible({ timeout: 10_000 });
-  await sessTab.click();
-  const stateRe = /^已(开启|关闭)$/;
-  const row = page.locator('body *').filter({ hasText: /在工作区列表显示\s*worktree\s*工作区/i })
-    .filter({ has: page.getByRole('button', { name: stateRe }) }).last();
-  const toggle = row.getByRole('button', { name: stateRe });
-  await expect(toggle, '设置「会话」应包含「在工作区列表显示 worktree 工作区」开关').toBeVisible({ timeout: 10_000 });
-  if ((await row.getByRole('button', { name: '已关闭', exact: true }).count()) > 0) {
+  const gitTab = settingsDlg.getByRole('tab', { name: /Hooks\s*与\s*Git/i }).first();
+  await expect(gitTab, '设置中心应包含「Hooks 与 Git」页签').toBeVisible({ timeout: 10_000 });
+  await gitTab.click();
+  const toggle = settingsDlg.getByRole('switch', { name: /在工作区列表显示.*(?:隔离工作树目录|worktree\s*工作区)/i }).first();
+  await expect(toggle, '设置「Hooks 与 Git」应包含「在工作区列表显示隔离工作树目录」开关').toBeVisible({ timeout: 10_000 });
+  if ((await toggle.getAttribute('aria-checked')) !== 'true') {
     await toggle.click();
-    await expect(row.getByRole('button', { name: '已开启', exact: true })).toBeVisible({ timeout: 8_000 });
+    await expect(toggle).toHaveAttribute('aria-checked', 'true', { timeout: 8_000 });
   }
   await page.keyboard.press('Escape');
-  await expect(searchBox).toBeHidden({ timeout: 8_000 });
+  await expect(settingsDlg).toBeHidden({ timeout: 8_000 });
 }
 
 export function composerInput(scope) {
