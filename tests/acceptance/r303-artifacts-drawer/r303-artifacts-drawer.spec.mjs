@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
+import { selectUiOption } from '../ui-select-helper.mjs';
 import { createSessionBuilder, writeDiskFile } from './fixtures.mjs';
 
 const pageErrorGuards = new WeakMap();
@@ -608,18 +609,18 @@ test('U-05 [B-10/B-02(b)] 版本切换、盘面反推提示、源码/Diff 基线
   await expect(reconNotice, '盘面反推版本应显示 artifact-reconstructed-notice').toBeVisible({ timeout: 8_000 });
 
   // 切回 v1（full）
-  await verSelect.selectOption('1');
+  await selectUiOption(page, verSelect, { value: '1' });
   await expect(body).toContainText('VER1_ONLY_TEXT', { timeout: 10_000 });
   await expect(reconNotice, '切回完整权威快照 v1 后应隐藏反推提示条').toHaveCount(0);
 
   // 切到 v2（reconstructed）
-  await verSelect.selectOption('2');
+  await selectUiOption(page, verSelect, { value: '2' });
   await expect(body).toContainText('VER2_RECON_TEXT', { timeout: 10_000 });
   await expect(body).toContainText('LINE_TWO_INIT');
   await expect(reconNotice, '切到反推版 v2 应重新显示反推提示条').toBeVisible({ timeout: 8_000 });
 
   // 切回 v3，测源码态与差异对比态
-  await verSelect.selectOption('3');
+  await selectUiOption(page, verSelect, { value: '3' });
   await expect(body).toContainText('VER3_FINAL_TEXT', { timeout: 10_000 });
 
   await page.getByTestId('artifact-mode-code').click();
@@ -631,12 +632,12 @@ test('U-05 [B-10/B-02(b)] 版本切换、盘面反推提示、源码/Diff 基线
   await expect(baseSelect, '对比态应显示基线版本选择器').toBeVisible({ timeout: 8_000 });
 
   // 基线选 v2（仅 LINE_TWO_INIT -> VER3_FINAL_TEXT 变化）
-  await baseSelect.selectOption('2');
+  await selectUiOption(page, baseSelect, { value: '2' });
   await expect(panel).toContainText('LINE_TWO_INIT', { timeout: 8_000 });
   await expect(panel).toContainText('VER3_FINAL_TEXT');
 
   // 基线改选 v1（应额外出现 VER1_ONLY_TEXT 变更行）
-  await baseSelect.selectOption('1');
+  await selectUiOption(page, baseSelect, { value: '1' });
   await expect(panel).toContainText('VER1_ONLY_TEXT', { timeout: 8_000 });
 
   // 落盘存在文件：6 个动作按钮全可见

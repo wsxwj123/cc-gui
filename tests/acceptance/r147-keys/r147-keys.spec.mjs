@@ -9,6 +9,7 @@
 //
 // "回合被停"的可观测信号(探路实测):会话级 Esc 停止生效时,停止按钮在 1 秒内消失、这一轮的 CLI 进程被收掉。
 import { test, expect } from '@playwright/test';
+import { findUiSelectByOption, selectUiOption } from '../ui-select-helper.mjs';
 import { NAV, R147, live } from './helpers/fixtures.mjs';
 import {
   boot, expectTurnKeepsRunning, imeKeydown, openRightPanel, openSessionBySearch, recordWsSent, releaseAllRuns,
@@ -96,7 +97,9 @@ test('K3 工具权限卡:焦点在「拒绝」上按 Enter = 拒绝;选了「始
   // ② 记住选了「始终允许」:焦点在「拒绝」上按 Enter 不得写入永久规则
   await perms.push({ id: 'r147-k3-b', toolName: 'Bash', toolInput: { command: 'git status' } });
   await expect(deny, '第二张工具权限卡应出现').toBeVisible({ timeout: 15_000 });
-  await page.locator('select').filter({ has: page.locator('option[value="always"]') }).first().selectOption('always');
+  const rememberSel = await findUiSelectByOption(page, page, { value: 'always' });
+  expect(rememberSel, '权限卡须包含含 always 选项的记住下拉').toBeTruthy();
+  await selectUiOption(page, rememberSel, { value: 'always' });
   await deny.focus();
   await page.keyboard.press('Enter');
   await expect.poll(() => perms.answersFor('r147-k3-b').length, { message: '第二张卡应收到一次应答', timeout: 10_000 }).toBeGreaterThan(0);

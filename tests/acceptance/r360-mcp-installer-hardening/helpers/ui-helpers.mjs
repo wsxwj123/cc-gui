@@ -181,23 +181,21 @@ export async function openAddMcpModal(page, panel) {
   return page.locator('body');
 }
 
+import { UI_SELECT_SELECTOR, readUiSelectOptions, selectUiOption } from '../../ui-select-helper.mjs';
+
 export async function selectBuiltinTemplate(container, templateLabelRe) {
-  // 1) 兼容原生 <select> 快速模板下拉框（扫描其中 <option> 文本匹配目标模板）
-  const selects = container.locator('select');
+  const page = container.page();
+  // 1) 兼容自定义 role="combobox" 与原生 <select> 快速模板下拉框
+  const selects = container.locator(UI_SELECT_SELECTOR);
   const selCount = await selects.count();
   for (let i = 0; i < selCount; i += 1) {
     const sel = selects.nth(i);
     if (!(await sel.isVisible().catch(() => false))) continue;
-    const matchedValue = await sel.evaluate((el, patSrc) => {
-      const re = new RegExp(patSrc.source, patSrc.flags);
-      for (const opt of el.options) {
-        if (re.test(opt.textContent || '') || re.test(opt.value || '')) return opt.value;
-      }
-      return null;
-    }, { source: templateLabelRe.source, flags: templateLabelRe.flags });
-    if (matchedValue !== null) {
-      await sel.selectOption(matchedValue);
-      await container.page().waitForTimeout(180);
+    const opts = await readUiSelectOptions(page, sel).catch(() => []);
+    const matched = opts.find((o) => templateLabelRe.test(o.text || '') || templateLabelRe.test(o.value || ''));
+    if (matched) {
+      await selectUiOption(page, sel, { value: matched.value });
+      await page.waitForTimeout(180);
       return sel;
     }
   }

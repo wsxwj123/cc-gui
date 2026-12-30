@@ -72,8 +72,14 @@ export const baseInput = (page) => imagePanel(page).getByPlaceholder('https://ap
 export const modelInput = (page) => imagePanel(page).getByPlaceholder('gpt-image-2').first();
 export const keyInput = (page) => imagePanel(page).getByPlaceholder('sk-…').first();
 export const nameInput = (page) => imagePanel(page).getByPlaceholder('我的 gpt-image').first();
-/** 协议下拉 = 含 mj-proxy 选项的那个 select。 */
-export const protocolSelect = (page) => imagePanel(page).locator('select').filter({ has: page.locator('option[value="mj-proxy"]') }).first();
+import { findUiSelectByOption, selectUiOption } from '../../ui-select-helper.mjs';
+
+export const protocolSelect = (page) => findUiSelectByOption(page, imagePanel(page), { value: 'mj-proxy' });
+export async function pickProtocol(page, value) {
+  const sel = await protocolSelect(page);
+  expect(sel, '生图表单须包含含 mj-proxy 选项的协议下拉').toBeTruthy();
+  await selectUiOption(page, sel, { value });
+}
 export const finalUrl = (page) => page.locator('[data-testid="image-final-url"]');
 export const addV1Button = (page) => page.locator('[data-testid="image-add-v1"]');
 
@@ -94,8 +100,13 @@ export const clearButton = (page) => imagePanel(page).getByRole('button', { name
 export const imageTab = (page) => imagePanel(page).getByRole('button', { name: '生图', exact: true }).first();
 export const promptBox = (page) => imagePanel(page).getByPlaceholder('描述你想要的画面…').first();
 export const generateButton = (page) => imagePanel(page).getByRole('button', { name: '生成', exact: true }).first();
-/** 生图页的提供方下拉 = 含某个提供方 id 选项的那个 select。 */
-export const providerSelect = (page, providerId) => imagePanel(page).locator('select').filter({ has: page.locator(`option[value="${providerId}"]`) }).first();
+/** 生图页的提供方下拉 = 含某个提供方 id 选项的那个下拉框。 */
+export const providerSelect = (page, providerId) => findUiSelectByOption(page, imagePanel(page), { value: providerId });
+export async function pickProvider(page, providerId) {
+  const sel = await providerSelect(page, providerId);
+  expect(sel, `生图页的提供方下拉里应有 ${providerId}`).toBeTruthy();
+  await selectUiOption(page, sel, { value: providerId });
+}
 export const readDismissKey = (page) => page.evaluate((k) => localStorage.getItem(k), DISMISS_KEY);
 /** 导航前预置该键(null = 删掉这个键)。注意会在每次导航(含刷新)前重放。 */
 export async function presetDismissKey(page, value) {

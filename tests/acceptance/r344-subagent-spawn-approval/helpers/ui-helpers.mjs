@@ -135,26 +135,25 @@ export async function setSplitCount(page, count) {
   await expect(page.locator('[data-testid="pane"]')).toHaveCount(count, { timeout: 10_000 });
 }
 
+import { readUiSelectOptions, selectUiOption } from '../../ui-select-helper.mjs';
+
 /** 选中 model-select 中的「跟随默认」选项（匹配 value === "" 或包含「跟随默认」文本的 option）。 */
 export async function selectFollowDefaultOption(selectLocator) {
-  const optVal = await selectLocator.evaluate((sel) => {
-    const opts = Array.from(sel.options || []);
-    const byText = opts.find((o) => /跟随默认|默认/.test(o.textContent || ''));
-    if (byText) return byText.value;
-    const byEmpty = opts.find((o) => o.value === '' || o.value === 'default');
-    return byEmpty ? byEmpty.value : '';
-  });
-  await selectLocator.selectOption(optVal);
+  const page = selectLocator.page();
+  const opts = await readUiSelectOptions(page, selectLocator);
+  const byText = opts.find((o) => /跟随默认|默认/.test(o.text || ''));
+  const byEmpty = opts.find((o) => o.value === '' || o.value === 'default');
+  const optVal = byText ? byText.value : (byEmpty ? byEmpty.value : '');
+  await selectUiOption(page, selectLocator, { value: optVal });
 }
 
 /** 选中 model-select 中对应档位（opus / sonnet / haiku / fable）。 */
 export async function selectTierOption(selectLocator, tier) {
-  const optVal = await selectLocator.evaluate((sel, target) => {
-    const opts = Array.from(sel.options || []);
-    const exact = opts.find((o) => o.value.toLowerCase() === target.toLowerCase());
-    if (exact) return exact.value;
-    const byText = opts.find((o) => new RegExp(target, 'i').test(o.textContent || ''));
-    return byText ? byText.value : target;
-  }, tier);
-  await selectLocator.selectOption(optVal);
+  const page = selectLocator.page();
+  const opts = await readUiSelectOptions(page, selectLocator);
+  const exact = opts.find((o) => String(o.value).toLowerCase() === tier.toLowerCase());
+  const byText = opts.find((o) => new RegExp(targetOrText(tier), 'i').test(o.text || ''));
+  const optVal = exact ? exact.value : (byText ? byText.value : tier);
+  await selectUiOption(page, selectLocator, { value: optVal });
 }
+const targetOrText = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

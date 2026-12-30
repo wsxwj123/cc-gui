@@ -1,5 +1,6 @@
 // r125 探路脚本第三批(不是验收判据):三个弹层的最小容器 DOM / 「取消」行为 / 空 models 建项。
 import { test } from '@playwright/test';
+import { findUiSelectByOption, selectUiOption } from '../ui-select-helper.mjs';
 import { req, createCustomProvider, createImageProvider, switchProvider } from './helpers/api.mjs';
 import { boot, openImagePanel, imagePanel } from './helpers/ui.mjs';
 
@@ -70,9 +71,9 @@ test('探路 P10 生图勾选弹窗 DOM / 新建表单里全不勾时确认 / pr
   await boot(page);
   await openImagePanel(page);
   const panel = imagePanel(page);
-  const sel = panel.locator('select').filter({ has: page.locator(`option[value="${p.id}"]`) }).first();
-  dump('生图页 provider select 数', await sel.count());
-  if (await sel.count()) await sel.selectOption(p.id);
+  const sel = await findUiSelectByOption(page, panel, { value: p.id });
+  dump('生图页 provider select 数', sel ? 1 : 0);
+  if (sel) await selectUiOption(page, sel, { value: p.id });
   await panel.locator('button[title="编辑"]').first().click({ force: true });
   await page.waitForTimeout(500);
   await page.route((url) => url.pathname === '/api/image-providers/fetch-models', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, models: ['r125-img-old-a', 'r125-img-old-b', 'r125-img-new-c'] }) }));

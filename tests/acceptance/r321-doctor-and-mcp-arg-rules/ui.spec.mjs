@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
+import { findUiSelectByOption, readUiSelectOptions } from '../ui-select-helper.mjs';
 import {
   WORKTREE,
   createIsolatedServer,
@@ -145,9 +146,10 @@ test('T21 [前端·权限规则页] 三栏实时校验与告警、MCP参数快�
     await expect(page.getByText(/mcp__/).first()).toBeVisible();
 
     // 2) MCP 参数级规则快捷构造器（仅允许选 deny / ask，不含 allow）
-    const builderSelect = page.locator('select').filter({ hasText: /拒绝.*deny|询问.*ask/i }).first();
+    const builderSelect = await findUiSelectByOption(page, page, (o) => /拒绝.*deny|询问.*ask/i.test(o.text) || o.value === 'deny' || o.value === 'ask');
+    expect(builderSelect, '应提供 MCP 参数规则快捷构造器的目标列表选择框').toBeTruthy();
     await expect(builderSelect, '应提供 MCP 参数规则快捷构造器的目标列表选择框').toBeVisible({ timeout: 10_000 });
-    const builderOpts = await builderSelect.locator('option').allTextContents();
+    const builderOpts = (await readUiSelectOptions(page, builderSelect)).map((o) => o.text);
     expect(builderOpts.some((t) => /allow|允许/i.test(t)), `快捷构造器不得包含 allow 选项: ${JSON.stringify(builderOpts)}`).toBe(false);
 
     // 填写服务器名、工具名、参数名、匹配模式并添加

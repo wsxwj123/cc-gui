@@ -1,6 +1,7 @@
 // r241 前台会话(真命令行 + 本机假模型):行为清单第 1–8 条。
 // 只走界面 / 权限应答接口 / 文件 / 假模型收到的工具结果。「卡」的种类按标题区分:普通确认卡(Claude 想使用…,有「记住」下拉)与工作区外路径卡(Claude 想访问工作目录之外的路径…)。
 import { test, expect } from '@playwright/test';
+import { UI_SELECT_SELECTOR, selectUiOption } from '../ui-select-helper.mjs';
 import path from 'node:path';
 import fs from 'node:fs';
 import { scene, startTurn, awaitResults, expectNormalCard, expectAnyCard, rememberOptions, clickAllow, clickDeny, denyCurrent, allowCurrent, cardText, cardKind,
@@ -39,7 +40,7 @@ test('A02 逐步确认_先选本会话内允许Bash放行curl_之后cd sub && rm
   const w = await scene(page, 'a02', { mode: 'default', files: { 'sub/f.txt': 'keep' } });
   await startTurn(page, [bash(`curl -s http://127.0.0.1:${mockPort()}/x`), bash('cd sub && rm f.txt')]);
   const card1 = await nextCardWith(page, 'curl', 'curl');
-  await card1.loc.locator('select').selectOption({ label: '本会话内允许 Bash' });
+  await selectUiOption(page, card1.loc.locator(UI_SELECT_SELECTOR).first(), { label: '本会话内允许 Bash' });
   await clickAllow(card1.loc);
   const card2 = await nextCardWith(page, 'cd sub && rm f.txt', '选过「本会话内允许 Bash」之后的 cd sub && rm(仍应弹卡)');
   await expectNoAlways(card2.loc, 'cd sub && rm 卡');
@@ -106,7 +107,7 @@ test('A07a 接受编辑_标准多行提交写法_卡上有始终允许_选它允
     const opts = await rememberOptions(card);
     const always = opts.find((o) => o.includes('始终允许'));
     expect(always, `「记住」下拉里应有「始终允许（写入权限规则）」,实际选项:${JSON.stringify(opts)}`).toBe('始终允许（写入权限规则）');
-    await card.locator('select').selectOption({ label: always });
+    await selectUiOption(page, card.locator(UI_SELECT_SELECTOR).first(), { label: always });
     await clickAllow(card);
     const { results } = await awaitResults(page, w.t0, 1);
     expect(results[0].is_error, '提交应成功').toBe(false);

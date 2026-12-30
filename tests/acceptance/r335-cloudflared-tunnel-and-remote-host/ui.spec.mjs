@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
+import { findUiSelectByOption, selectUiOption } from '../ui-select-helper.mjs';
 import {
   WORKTREE,
   startIsolatedServer,
@@ -157,10 +158,13 @@ test('T22 [UI·公网加密隧道全流程] 设置搜索直达、强口令禁用
     const infOption = tunnelSection.getByRole('button', { name: /不限时长|不自动关闭/ })
       .or(tunnelSection.locator('option', { hasText: /不限时长|不自动关闭/ }))
       .first();
-    if (await infOption.evaluate((el) => el.tagName === 'OPTION').catch(() => false)) {
+    const infOptSel = await findUiSelectByOption(page, tunnelSection, (o) => /不限时长|不自动关闭/.test(o.text));
+    if (infOptSel) {
+      await selectUiOption(page, infOptSel, { label: /不限时长|不自动关闭/ });
+    } else if (await infOption.evaluate((el) => el.tagName === 'OPTION').catch(() => false)) {
       const sel = infOption.locator('xpath=..');
       const val = await infOption.getAttribute('value');
-      await sel.selectOption(val ?? '');
+      await selectUiOption(page, sel, { value: val ?? '' });
     } else if (await infOption.isVisible().catch(() => false)) {
       await infOption.click();
     }
@@ -312,9 +316,9 @@ test('T24 [UI·远程主机 SSH 管理、连通测试、右侧 SSH 终端与危�
     if (await keyModeOpt.isVisible().catch(() => false)) {
       await keyModeOpt.click();
     }
-    const keySelect = formScope.locator('select').filter({ hasText: /id_ed25519_ui/ }).first();
-    if (await keySelect.isVisible().catch(() => false)) {
-      await keySelect.selectOption({ label: /id_ed25519_ui/ });
+    const keySelect = await findUiSelectByOption(page, formScope, (o) => /id_ed25519_ui/.test(o.text) || /id_ed25519_ui/.test(o.value));
+    if (keySelect && await keySelect.isVisible().catch(() => false)) {
+      await selectUiOption(page, keySelect, { label: /id_ed25519_ui/ });
     } else {
       const keyInput = formScope.getByLabel(/私钥/).or(formScope.getByPlaceholder(/~\/\.ssh/)).first();
       if (await keyInput.isVisible().catch(() => false)) await keyInput.fill('~/.ssh/id_ed25519_ui');

@@ -1,6 +1,7 @@
 // r225 「接受编辑」档:行为清单第 1–7 条。工作区都是真 CLI 会话(real-*),模型回复由本机假接口按脚本给出。
 // 「弹确认卡」类断言接受两种卡:普通确认卡(有「记住」下拉)或工作区外路径卡;要求必须有「记住」下拉的只有 N03b。
 import { test, expect } from '@playwright/test';
+import { UI_SELECT_SELECTOR, selectUiOption } from '../ui-select-helper.mjs';
 import path from 'node:path';
 import fs from 'node:fs';
 import { scene, startTurn, awaitResults, expectNormalCard, expectAnyCard, rememberOptions, clickAllow, allowCurrent, denyCurrent, waitCard, waitCardWith, waitCardWithout,
@@ -82,7 +83,7 @@ test('N03b 接受编辑_本会话内允许Bash后再rm另一个文件_仍弹确�
   const w = await scene(page, 'n03b', { mode: 'acceptEdits', files: { 'a.txt': 'a', 'b.txt': 'b' } });
   await startTurn(page, [bash('rm a.txt'), bash('rm b.txt')]);
   const card1 = await expectNormalCard(page, '第一次 rm(要求是带「记住」下拉的普通卡)');
-  await card1.locator('select').selectOption({ label: '本会话内允许 Bash' });
+  await selectUiOption(page, card1.locator(UI_SELECT_SELECTOR).first(), { label: '本会话内允许 Bash' });
   await clickAllow(card1);
   await expect.poll(() => w.exists('a.txt'), { timeout: 30_000, message: '第一个文件应在允许后被删除' }).toBe(false);
   const k = await waitCard(page, 40_000);

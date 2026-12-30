@@ -116,7 +116,13 @@ export async function waitCardWithout(page, frag, ms = 30_000) {
   while (Date.now() - t < ms) { if (!(await cardText(page)).includes(frag)) return true; await sleep(300); }
   return false;
 }
-export const rememberOptions = (card) => card.locator('select option').allTextContents();
+import { UI_SELECT_SELECTOR, readUiSelectOptions } from '../../ui-select-helper.mjs';
+
+export const rememberOptions = async (card) => {
+  const sel = card.locator(UI_SELECT_SELECTOR).first();
+  const opts = await readUiSelectOptions(card.page(), sel);
+  return opts.map((o) => o.text);
+};
 export const clickDeny = (card) => card.getByRole('button', { name: '拒绝', exact: true }).click();
 export const clickAllow = (card) => card.getByRole('button', { name: /^允许/ }).click();
 

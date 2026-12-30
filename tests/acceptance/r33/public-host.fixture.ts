@@ -43,6 +43,15 @@ export async function choosePublicOption(page: Page, control: Locator, optionNam
   }
 
   await control.click();
+  const controlsId = await control.getAttribute('aria-controls');
+  if (controlsId) {
+    const escaped = controlsId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const lb = page.locator(`[id="${escaped}"]`).first();
+    if ((await lb.count()) > 0) {
+      await lb.getByRole('option', { name: optionName, exact: true }).click();
+      return;
+    }
+  }
   await page.getByRole('option', { name: optionName, exact: true }).click();
 }
 

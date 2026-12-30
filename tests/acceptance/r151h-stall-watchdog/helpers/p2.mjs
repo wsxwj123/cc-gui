@@ -216,14 +216,20 @@ export async function openMoreMenu(page) {
   }
   return false;
 }
-/** 在 xs-inbound-select 里选 label("等你确认" / "自动处理"):是 <select> 就按选项文字选,否则点里面这段文字。 */
+import { readUiSelectText, selectUiOption } from '../../ui-select-helper.mjs';
+
+/** 在 xs-inbound-select 里选 label("等你确认" / "自动处理")：兼容自定义 role="combobox" 与原生 <select>。 */
 export async function chooseInbound(page, label) {
   const el = page.getByTestId('xs-inbound-select').first();
+  const role = await el.getAttribute('role');
   const tag = await el.evaluate((e) => e.tagName);
-  if (tag === 'SELECT') await el.selectOption({ label });
-  else await el.getByText(label, { exact: true }).first().click();
+  if (tag === 'SELECT' || role === 'combobox') {
+    await selectUiOption(page, el, { label });
+  } else {
+    await el.getByText(label, { exact: true }).first().click();
+  }
 }
 export async function inboundValue(page) {
   const el = page.getByTestId('xs-inbound-select').first();
-  return el.evaluate((e) => (e.tagName === 'SELECT' ? (e.options[e.selectedIndex] || {}).text : (e.querySelector('[aria-checked="true"],[aria-selected="true"],[data-selected="true"]') || {}).textContent || e.getAttribute('data-value') || ''));
+  return readUiSelectText(el);
 }

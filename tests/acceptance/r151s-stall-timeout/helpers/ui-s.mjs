@@ -54,31 +54,25 @@ export async function openSettingsWithSearch(page) {
   return box;
 }
 
-/** 下拉当前显示:{ kind, text, value, options|null }。原生 <select> 读 options;自绘下拉读 data-value / 文字。 */
+import { readUiSelectOptions, readUiSelectText, readUiSelectValue, selectUiOption } from '../../ui-select-helper.mjs';
+
+/** 下拉当前显示：{ kind, text, value, options }。兼容原生 <select> 与自定义 role="combobox"。 */
 export async function readSelect(el) {
-  return el.evaluate((e) => {
-    if (e.tagName === 'SELECT') {
-      const opt = e.options[e.selectedIndex];
-      return {
-        kind: 'select', value: e.value, text: opt ? opt.textContent.trim() : '',
-        options: [...e.options].map((o) => ({ text: o.textContent.trim(), value: o.value })),
-      };
-    }
-    const picked = e.querySelector('[aria-checked="true"],[aria-selected="true"],[data-selected="true"]');
-    return {
-      kind: e.tagName.toLowerCase(), options: null,
-      value: e.getAttribute('data-value') || (picked && picked.getAttribute('data-value')) || e.getAttribute('value') || '',
-      text: ((picked && picked.textContent) || e.textContent || '').trim(),
-    };
-  });
+  const tag = await el.evaluate((e) => e.tagName);
+  const value = await readUiSelectValue(el);
+  const text = await readUiSelectText(el);
+  const options = await readUiSelectOptions(el.page(), el).catch(() => null);
+  return {
+    kind: tag === 'SELECT' ? 'select' : tag.toLowerCase(),
+    options: options ? options.map((o) => ({ text: o.text, value: o.value })) : null,
+    value,
+    text,
+  };
 }
 
-/** 在下拉里按文字选一项:原生 <select> 用 selectOption;自绘下拉点开后点选项。 */
+/** 在下拉里按文字选一项（兼容自定义 role="combobox" 与原生 <select>）。 */
 export async function chooseOption(page, el, label) {
-  const tag = await el.evaluate((e) => e.tagName);
-  if (tag === 'SELECT') { await el.selectOption({ label }); return; }
-  await el.click();
-  await page.getByRole('option', { name: label, exact: true }).first().click();
+  await selectUiOption(page, el, { label });
 }
 
 // ---------------- 共享实例的偏好文件(只动临时 HOME 里的文件) ----------------
