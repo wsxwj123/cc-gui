@@ -551,7 +551,7 @@ export function MarkdownLink({
           <FileLinkBadge spec={iconSpec} />
           {renderedLabel}
           {targetHint ? (
-            <span className="cgui-file-target-hint" data-cgui="file-link-target-hint">
+            <span className="cgui-file-target-hint" data-file-target-hint="1">
               {` → ${targetHint}`}
             </span>
           ) : null}
