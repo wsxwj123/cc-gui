@@ -19,10 +19,10 @@
 | T05 | B05 | 非等宽预设下代码块/行内代码/终端独立等宽；断外网 `JetBrains Mono` 加载真实斜体字面 |
 | T06 | B06 | `Google Sans Flex` 非代码区 `no-contextual`、代码/工具输出/终端保持 `normal`，切回其他预设恢复 `normal` |
 | T07 | B07 | 中英文大小写不敏感检索（`ANTIGRAVITY`、`codex`、`Claude`、`无障碍`、`  SF Pro  `）、「衬线」/「无衬线」精确隔离、收藏置顶保序持久 |
-| T08 | B08 | `/api/system-fonts` stub 去重边界：同名开源字体仅出现一次，`System UI` 不误隐藏 `SF Pro Text`/`Segoe UI` |
+| T08 | B08 | `window.queryLocalFonts` 桩去重边界：同名开源字体仅出现一次，`System UI` 不误隐藏 `SF Pro Text`/`Segoe UI` |
 | T09 | B09 | 首屏仅 1 条 `DM Sans` 字体 preload、控制台零未使用 preload 警告、未打开选择器前零新增字体请求 |
 | T10 | B10 | 断外网离线加载 `Inter`、`Atkinson Hyperlegible Next`、`Google Sans Code`（正/斜 400/700）、`Google Sans Flex`（正 400/700）、`JetBrains Mono`（斜 400），响应同源 `200 font/woff2` |
-| T11 | B11 | 同源 HTTP 响应核查 SIL OFL 1.1 许可证文本、零外网字体服务域名、零专有/OS 字体文件 |
+| T11 | B11 | 同源 HTTP 响应核查 7 份 `/fonts/OFL-*.txt`（SIL OFL 1.1）、零外网字体服务域名、`/fonts/` 零专有/OS 字体文件（跳过 `/assets/KaTeX_*.woff2`） |
 | T12 | B12 | 设置中心/顶栏弹层/移动端外观页三端同步，刷新首帧即锁定生效计算栈无跳变 |
 | T13 | B13 | `Google Sans Flex` / `Atkinson` 与明暗主题、配色家族及皮肤启停共存不被清空 |
 | T14 | B14 | 恶意/超长/控制字符注入安全回退默认无衬线不入样式；`localStorage` 抛 `SecurityError` 时首屏正常可用 |

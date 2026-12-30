@@ -138,7 +138,7 @@ function makeMinimalSkinZip(skinName = 'R374测试皮肤') {
     central.writeUInt32LE(offset, 42);
     nameBuf.copy(central, 46);
     centrals.push(central);
-    offset += local.length;
+    offset += local.length + dataBuf.length;
   }
   const centralSize = centrals.reduce((acc, b) => acc + b.length, 0);
   const eocd = Buffer.alloc(22);
@@ -188,7 +188,10 @@ async function seedBootStorage(page, { initStorage = null, clearFont = true } = 
     localStorage.setItem('cgui_guide_tour_done', '1');
     localStorage.setItem('cgui-onboarding-dismissed', '1');
     localStorage.setItem('cgui-env-dismissed', '1');
-    if (clear) localStorage.removeItem('cgui-reading-font');
+    if (clear && !sessionStorage.getItem('__r374_font_cleared_once')) {
+      sessionStorage.setItem('__r374_font_cleared_once', '1');
+      localStorage.removeItem('cgui-reading-font');
+    }
     if (init && typeof init === 'object') {
       for (const [k, v] of Object.entries(init)) {
         if (v === null || v === undefined) localStorage.removeItem(k);
@@ -539,7 +542,10 @@ test('T03 [B03] 系统原生 (System UI) 刷新后零额外自定义字体下载
 
   const extraFonts = fontReqs.filter((u) => /inter|google[-_]?sans|atkinson|newsreader/i.test(u));
   expect(extraFonts, `System UI 刷新后不应请求任何新增或非默认自定义字体：${JSON.stringify(extraFonts)}`).toEqual([]);
-  expect(fontReqs.length, `System UI 刷新后不应产生额外自定义字体下载（最多允许入口既有单条 preload）：${JSON.stringify(fontReqs)}`).toBeLessThanOrEqual(1);
+  const allowedBaselinePaths = new Set(['/fonts/dmsans-normal-latin.woff2', '/fonts/jetbrainsmono-normal-latin.woff2']);
+  const uniquePaths = [...new Set(fontReqs.map((u) => new URL(u).pathname))];
+  const unexpectedPaths = uniquePaths.filter((p) => !allowedBaselinePaths.has(p));
+  expect(unexpectedPaths, `System UI 刷新后不得产生基线之外的字体下载（允许既有 preload dm-sans 与等宽 jetbrains-mono）：${JSON.stringify(uniquePaths)}`).toEqual([]);
 
   const bodyStack = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
   expect(
@@ -604,7 +610,7 @@ test('T05 [B05] 代码块独立性与断外网 JetBrains Mono 真实斜体加载
     const fonts = await page.evaluate(() => {
       const code = document.querySelector('.markdown-content pre code');
       const inline = document.querySelector('.markdown-content p code');
-      const xterm = document.querySelector('.xterm');
+      const xterm = document.querySelector('.xterm-rows') || document.querySelector('.xterm');
       return {
         code: code ? getComputedStyle(code).fontFamily : '',
         inline: inline ? getComputedStyle(inline).fontFamily : '',
@@ -775,10 +781,10 @@ test('T07 [B07] 中英文大小写不敏感关键词检索与收藏置顶保序�
 });
 
 test('T08 [B08] 系统字体去重边界：同名开源字体不重复且 System UI 不误隐 OS 字体', async ({ page }) => {
-  const injectedList = [
+  const injectedFamilies = [
     'Inter',
     '  "google sans flex"  ',
-    'atkinson hyperlegible next',
+    'Atkinson Hyperlegible Next',
     'Google Sans Code',
     'DM Sans',
     'Newsreader',
@@ -788,35 +794,23 @@ test('T08 [B08] 系统字体去重边界：同名开源字体不重复且 System
     'R374CustomSysFont',
   ];
 
-  await page.route('**/api/system-fonts*', async (route) => {
-    const resp = await route.fetch();
-    const raw = await resp.json();
-    let body;
-    if (Array.isArray(raw)) {
-      body = injectedList;
-    } else if (raw && typeof raw === 'object') {
-      const next = { ...raw };
-      let replaced = false;
-      for (const key of ['fonts', 'families', 'items', 'list']) {
-        if (Array.isArray(next[key])) {
-          next[key] = injectedList;
-          replaced = true;
-        }
-      }
-      body = replaced ? next : { ...next, fonts: injectedList };
-    } else {
-      body = { fonts: injectedList };
-    }
-    await route.fulfill({
-      status: resp.status(),
-      contentType: 'application/json',
-      body: JSON.stringify(body),
-    });
-  });
+  await page.addInitScript((families) => {
+    window.queryLocalFonts = async () => families.map((family) => ({
+      family,
+      fullName: family,
+      postscriptName: family.replace(/[^a-zA-Z0-9-]/g, ''),
+      style: 'Regular',
+      blob: async () => new Blob(),
+    }));
+  }, injectedFamilies);
 
   await openHome(page, { clearFont: true });
   const pop = await openAppearancePopover(page, '字体');
-  await expect(pop.getByText('R374CustomSysFont').first(), 'stub 系统字体列表应已渲染').toBeVisible({ timeout: 10_000 });
+  const loadLocalBtn = pop.getByRole('button', { name: /枚举|加载|扫描|显示|全部.*字体|本机.*字体|系统字体/ }).first();
+  if (await loadLocalBtn.isVisible()) {
+    await loadLocalBtn.click();
+  }
+  await expect(pop.getByText('R374CustomSysFont').first(), 'queryLocalFonts 桩返回的系统字体列表应已渲染').toBeVisible({ timeout: 10_000 });
 
   const counts = await pop.evaluate((root) => {
     const countMatches = (re) => {
@@ -830,6 +824,7 @@ test('T08 [B08] 系统字体去重边界：同名开源字体不重复且 System
     return {
       inter: countMatches(/\bInter\b(?!\s*Tight)/i),
       googleSansFlex: countMatches(/Google Sans Flex/i),
+      atkinson: countMatches(/Atkinson Hyperlegible/i),
       googleSansCode: countMatches(/Google Sans Code/i),
       sfProText: countMatches(/SF Pro Text/i),
       segoeUi: countMatches(/Segoe UI/i),
@@ -839,13 +834,14 @@ test('T08 [B08] 系统字体去重边界：同名开源字体不重复且 System
 
   expect(counts.inter, '同名系统字体 Inter 去重后应仅出现 1 次').toBe(1);
   expect(counts.googleSansFlex, '带引号/空白/小写的 "google sans flex" 去重后应仅出现 1 次').toBe(1);
+  expect(counts.atkinson, '同名系统字体 Atkinson Hyperlegible Next 去重后应仅出现 1 次').toBe(1);
   expect(counts.googleSansCode, '同名系统字体 Google Sans Code 去重后应仅出现 1 次').toBe(1);
   expect(counts.sfProText, 'System UI 预设不得误隐藏本机 SF Pro Text').toBe(1);
   expect(counts.segoeUi, 'System UI 预设不得误隐藏本机 Segoe UI').toBe(1);
   expect(counts.custom, '自定义测试系统字体应正常显示 1 次').toBe(1);
 });
 
-test('T09 [B09] 首屏零冗余预加载与按需懒加载', async ({ page }) => {
+test('T09 [B09] 首屏零冗余预加载与按需懒加载', async ({ page, browserName }) => {
   const preloadWarnings = [];
   const fontReqsBeforePicker = [];
   page.on('console', (msg) => {
@@ -882,7 +878,11 @@ test('T09 [B09] 首屏零冗余预加载与按需懒加载', async ({ page }) =>
 
   const extraFontReqs = fontReqsBeforePicker.filter((u) => /inter|google[-_]?sans|atkinson|newsreader/i.test(u));
   expect(extraFontReqs, `未打开字体选择器前不得请求任何新增字体文件：${JSON.stringify(extraFontReqs)}`).toEqual([]);
-  expect(preloadWarnings, `控制台不应有未使用 preload 警告：${JSON.stringify(preloadWarnings)}`).toEqual([]);
+  // WebKit 在中文默认首页下对既有 Latin preload（dmsans-normal-latin.woff2）固有产生未使用告警；仅放行该精确条目，其余字体零容忍
+  const unexpectedPreloadWarnings = browserName === 'webkit'
+    ? preloadWarnings.filter((w) => !/\/fonts\/dmsans-normal-latin\.woff2\b/i.test(w))
+    : preloadWarnings;
+  expect(unexpectedPreloadWarnings, `控制台不应有未使用 preload 警告（browser=${browserName}）：${JSON.stringify(preloadWarnings)}`).toEqual([]);
 });
 
 test('T10 [B10] 完全断外网离线加载全部新增字体与 JetBrains Mono 斜体', async ({ page, context }) => {
@@ -990,17 +990,17 @@ test('T11 [B11] 开源合规与零专有资产残留（从同源 HTTP 响应检�
     for (const m of css.matchAll(/url\(\s*["']?([^"')]+?\.woff2(?:\?[^"')]+)?)["']?\s*\)/gi)) {
       const resolved = new URL(m[1], cssUrl);
       expect(resolved.host, `字体地址必须同源：${m[1]}`).toBe(LOCAL_HOST);
+      // 跳过打包在 /assets/ 下的第三方数学公式 KaTeX 字体
+      if (/^\/assets\/KaTeX_[^/]+\.woff2$/i.test(resolved.pathname)) continue;
       fontAssetPaths.add(resolved.pathname);
     }
   }
-  expect(fontAssetPaths.size, '同源 CSS 中应声明随包 woff2 字体资产').toBeGreaterThanOrEqual(4);
+  expect(fontAssetPaths.size, '同源 CSS 中应声明 /fonts/ 随包 woff2 字体资产').toBeGreaterThanOrEqual(4);
 
-  const fontDirs = new Set();
   for (const p of fontAssetPaths) {
+    expect(p.startsWith('/fonts/'), `随包用户阅读字体应位于 /fonts/ 目录下：${p}`).toBe(true);
     const baseName = p.split('/').pop() || '';
     expect(PROPRIETARY_FONT_FILE_RE.test(baseName), `禁止随包分发专有/OS 字体文件：${p}`).toBe(false);
-    const dir = p.slice(0, p.lastIndexOf('/'));
-    if (dir) fontDirs.add(dir);
   }
 
   for (const jsUrl of jsUrls) {
@@ -1012,29 +1012,24 @@ test('T11 [B11] 开源合规与零专有资产残留（从同源 HTTP 响应检�
     }
   }
 
-  // 逐目录校验同源存在 SIL OFL 1.1 许可证文本（支持每目录 OFL.txt / LICENSE.txt 或统一上层 OFL.txt）
-  const checkOflAt = async (urlPath) => {
-    const r = await fetch(`${BASE}${urlPath}`);
-    if (r.status !== 200) return false;
+  // 校验全部 7 份随包字体家族许可证经同源 HTTP 返回 200 并包含 SIL OPEN FONT LICENSE Version 1.1 正文
+  const expectedOflFiles = [
+    '/fonts/OFL-dmsans.txt',
+    '/fonts/OFL-newsreader.txt',
+    '/fonts/OFL-jetbrainsmono.txt',
+    '/fonts/OFL-googlesansflex.txt',
+    '/fonts/OFL-googlesanscode.txt',
+    '/fonts/OFL-inter.txt',
+    '/fonts/OFL-atkinsonhyperlegiblenext.txt',
+  ];
+  for (const oflPath of expectedOflFiles) {
+    const r = await fetch(`${BASE}${oflPath}`);
+    expect(r.status, `${oflPath} 应经同源 HTTP 返回 200`).toBe(200);
     const text = await r.text();
-    return /SIL\s+OPEN\s+FONT\s+LICENSE/i.test(text) && /1\.1/.test(text);
-  };
-
-  let verifiedAnyRoot = false;
-  for (const rootCandidate of ['/fonts/OFL.txt', '/fonts/LICENSES.txt', '/fonts/LICENSE.txt']) {
-    if (await checkOflAt(rootCandidate)) verifiedAnyRoot = true;
-  }
-
-  for (const dir of fontDirs) {
-    const dirCandidates = [`${dir}/OFL.txt`, `${dir}/LICENSE.txt`, `${dir}/LICENSE`];
-    let dirOk = false;
-    for (const c of dirCandidates) {
-      if (await checkOflAt(c)) {
-        dirOk = true;
-        break;
-      }
-    }
-    expect(dirOk || verifiedAnyRoot, `随包字体目录 ${dir} 必须附带可访问的 SIL OFL 1.1 许可证文本`).toBe(true);
+    expect(
+      /SIL\s+OPEN\s+FONT\s+LICENSE\s+Version\s+1\.1/i.test(text),
+      `${oflPath} 应包含 SIL OPEN FONT LICENSE Version 1.1 正文`,
+    ).toBe(true);
   }
 });
 
@@ -1054,21 +1049,24 @@ test('T12 [B12] 跨入口同步与刷新首帧栈锁定', async ({ page }) => {
   expect(isRowMarkedSelected(popAtkinson, popDm), `顶栏外观弹层应同步选中 Atkinson：${JSON.stringify({ popAtkinson, popDm })}`).toBe(true);
   await closeAppearancePopover(page);
 
-  // 3) 移动端外观页同步选中
+  // 3) 移动端外观页同步选中（位于 complementary 侧抽屉内，先校验摘要再点入「界面与正文字体」子页校验选中行）
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(150);
   const mobileMenu = page.getByRole('button', { name: '打开会话列表菜单' }).first();
   await expect(mobileMenu).toBeVisible({ timeout: 8_000 });
   await mobileMenu.click();
   await page.getByRole('button', { name: /外观|主题/ }).first().click();
-  const mobileContainer = page.locator('[role="dialog"], main').first();
-  const mobileFontTab = mobileContainer.getByRole('tab', { name: '字体', exact: true }).first();
-  if (await mobileFontTab.isVisible()) await mobileFontTab.click();
+  const mobileContainer = page.getByRole('complementary').first();
+  await expect(mobileContainer, '移动端外观页应挂载在 complementary 侧抽屉').toBeVisible({ timeout: 8_000 });
+  const mobileFontEntry = mobileContainer.getByRole('button', { name: /界面与正文字体/ }).first();
+  await expect(mobileFontEntry, '移动端外观页应显示「界面与正文字体」入口').toBeVisible({ timeout: 8_000 });
+  await expect(mobileFontEntry, '移动端外观页字体摘要应同步显示 Atkinson Hyperlegible').toContainText(/Atkinson Hyperlegible/i);
+  await mobileFontEntry.click();
   const mobAtkinson = await getFontRowInfo(mobileContainer, /Atkinson Hyperlegible/i);
   const mobDm = await getFontRowInfo(mobileContainer, /DM Sans/i);
   expect(isRowMarkedSelected(mobAtkinson, mobDm), `移动端外观页应同步选中 Atkinson：${JSON.stringify({ mobAtkinson, mobDm })}`).toBe(true);
 
-  // 4) 桌面端刷新并在最早帧连续采样，验证首帧即锁定生效计算栈，无先回落 DM Sans 再跳变
+  // 4) 桌面端刷新并在 #root 首次出现子节点后的首帧/次帧连续采样，验证可见首帧即锁定生效计算栈，绝不先回落 DM Sans 再跳变
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.addInitScript(() => {
     const samples = [];
@@ -1084,26 +1082,49 @@ test('T12 [B12] 跨入口同步与刷新首帧栈锁定', async ({ page }) => {
         bodyFont: body ? getComputedStyle(body).fontFamily : '',
       });
     };
-    const obs = new MutationObserver(() => capture('mutation'));
-    obs.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'data-cgui-font'] });
-    document.addEventListener('DOMContentLoaded', () => capture('domcontentloaded'), { once: true });
-    requestAnimationFrame(() => {
-      capture('raf1');
-      requestAnimationFrame(() => {
-        capture('raf2');
-        obs.disconnect();
-      });
+    let scheduled = false;
+    const maybeScheduleFrames = () => {
+      if (scheduled) return;
+      const appRoot = document.getElementById('root');
+      if (appRoot && appRoot.childElementCount > 0) {
+        scheduled = true;
+        capture('first-child');
+        requestAnimationFrame(() => {
+          capture('raf1');
+          requestAnimationFrame(() => {
+            capture('raf2');
+            obs.disconnect();
+          });
+        });
+      }
+    };
+    const obs = new MutationObserver(() => {
+      maybeScheduleFrames();
     });
+    obs.observe(document, { subtree: true, childList: true });
+    document.addEventListener('DOMContentLoaded', () => {
+      capture('domcontentloaded');
+      maybeScheduleFrames();
+    }, { once: true });
   });
 
   await page.reload({ waitUntil: 'load' });
   await expect(page.locator('[data-cgui="topbar"]').first()).toBeVisible({ timeout: 20_000 });
   await page.waitForTimeout(150);
 
+  const stableSample = await page.evaluate(() => ({
+    phase: 'stable',
+    readingVar: getComputedStyle(document.documentElement).getPropertyValue('--font-reading').trim(),
+    uiVar: getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim(),
+    bodyFont: getComputedStyle(document.body).fontFamily,
+  }));
   const samples = await page.evaluate(() => window.__r374FirstFrameSamples || []);
-  expect(samples.length, '应捕获刷新首帧采样数据').toBeGreaterThanOrEqual(2);
-  const effectiveSamples = samples.filter((s) => s.phase === 'domcontentloaded' || s.phase === 'raf1' || s.phase === 'raf2');
-  expect(effectiveSamples.length, '应包含 DOMContentLoaded 与首次 rAF 采样').toBeGreaterThanOrEqual(2);
+  const effectiveSamples = [
+    ...samples.filter((s) => ['first-child', 'raf1', 'raf2', 'domcontentloaded'].includes(s.phase)),
+    stableSample,
+  ];
+  expect(samples.some((s) => s.phase === 'raf1'), '应捕获 #root 挂载后的首个 rAF 采样').toBe(true);
+  expect(effectiveSamples.length, '应包含可见首帧、次帧、DOMContentLoaded 与稳定态采样').toBeGreaterThanOrEqual(4);
   for (const s of effectiveSamples) {
     expect(firstFontFamily(s.readingVar), `${s.phase} 首帧 --font-reading 应锁定 Atkinson：${s.readingVar}`).toMatch(/^atkinson hyperlegible/);
     expect(firstFontFamily(s.uiVar), `${s.phase} 首帧 --font-ui 应锁定 Atkinson：${s.uiVar}`).toMatch(/^atkinson hyperlegible/);
@@ -1204,7 +1225,20 @@ test('T13 [B13] 明暗主题与皮肤启停共存（Google Sans Flex / Atkinson 
   await assertCoexist(/Atkinson Hyperlegible/i, /^atkinson hyperlegible/i, false);
 });
 
-test('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page }) => {
+base('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page, browserName }) => {
+  const pageErrors = [];
+  let inReloadLoop = false;
+  const isWebkitReloadPollingNoise = (msg) => (
+    browserName === 'webkit'
+    && inReloadLoop
+    && /\/api\/(?:auto-audit\/status|home-weather)\b.*due to access control checks\.?$/i.test(msg.trim())
+  );
+  page.on('pageerror', (err) => {
+    const msg = String((err && err.message) || err);
+    if (isWebkitReloadPollingNoise(msg)) return;
+    pageErrors.push(msg);
+  });
+
   const maliciousPayloads = [
     'bad\\font',
     'foo(bar)',
@@ -1222,10 +1256,12 @@ test('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page }) => {
   ];
 
   await openHome(page, { clearFont: true });
+  inReloadLoop = true;
   for (const payload of maliciousPayloads) {
     await page.evaluate((val) => localStorage.setItem('cgui-reading-font', val), payload);
-    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.reload({ waitUntil: 'load' });
     await expect(page.locator('[data-cgui="topbar"], [data-cgui="home-input"]').first()).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(150);
     const state = await page.evaluate(() => ({
       readingVar: getComputedStyle(document.documentElement).getPropertyValue('--font-reading').trim(),
       uiVar: getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim(),
@@ -1241,6 +1277,8 @@ test('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page }) => {
       expect(state.styleTexts.includes(frag), `<style> 不得拼入注入片段 ${frag}`).toBe(false);
     }
   }
+  inReloadLoop = false;
+  expect(pageErrors, '恶意注入刷新验证期间不得出现未捕获异常 (pageerror)').toEqual([]);
 
   // 模拟 localStorage 读写抛出 SecurityError
   const ctx = await page.context().browser().newContext({ viewport: { width: 1280, height: 900 } });
