@@ -5,7 +5,17 @@
 import { test as base, expect } from '@playwright/test';
 
 const BASE = process.env.R374_BASE_URL || 'http://127.0.0.1:6750';
-const LOCAL_HOST = new URL(BASE).host;
+const LOCAL_URL = new URL(BASE);
+const LOCAL_HOST = LOCAL_URL.host;
+const LOCAL_ORIGIN = LOCAL_URL.origin;
+const ESCAPED_LOCAL_ORIGIN = LOCAL_ORIGIN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// WebKit 在页面 reload()/导航中止在途同源 /api/ 轮询请求时，会将网络取消上报为 pageerror；
+// 仅在 WebKit 且严格匹配当前同源 127.0.0.1:<port>/api/<path> 取消文案时过滤，其余异常一律保留。
+const WEBKIT_SAME_ORIGIN_API_ABORT_RE = new RegExp(
+  `^(?:(?:Fetch API|XMLHttpRequest) cannot load )?${ESCAPED_LOCAL_ORIGIN}\\/api\\/[A-Za-z0-9._~/%-]+(?:\\?[A-Za-z0-9._~=&%-]*)? due to access control checks\\.?$`,
+  'i',
+);
+const IS_LOOPBACK_IPV4_ORIGIN = /^https?:\/\/127\.0\.0\.1:\d+$/i.test(LOCAL_ORIGIN);
 const READING_FONT_KEY = 'cgui-reading-font';
 const FORBIDDEN_FONT_HOSTS = [
   'fonts.googleapis.com',
@@ -39,10 +49,18 @@ const NEW_PRESETS = BUILTIN_PRESETS.filter((p) => [
 ].includes(p.key));
 
 const test = base.extend({
-  page: async ({ page }, use) => {
+  page: async ({ page, browserName }, use) => {
     const pageErrors = [];
     page.on('pageerror', (err) => {
-      pageErrors.push(String((err && err.message) || err));
+      const msg = String((err && err.message) || err);
+      if (
+        browserName === 'webkit'
+        && IS_LOOPBACK_IPV4_ORIGIN
+        && WEBKIT_SAME_ORIGIN_API_ABORT_RE.test(msg.trim())
+      ) {
+        return;
+      }
+      pageErrors.push(msg);
     });
     await use(page);
     expect(pageErrors, '页面不得出现未捕获异常 (pageerror)').toEqual([]);
@@ -1225,20 +1243,7 @@ test('T13 [B13] 明暗主题与皮肤启停共存（Google Sans Flex / Atkinson 
   await assertCoexist(/Atkinson Hyperlegible/i, /^atkinson hyperlegible/i, false);
 });
 
-base('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page, browserName }) => {
-  const pageErrors = [];
-  let inReloadLoop = false;
-  const isWebkitReloadPollingNoise = (msg) => (
-    browserName === 'webkit'
-    && inReloadLoop
-    && /\/api\/(?:auto-audit\/status|home-weather)\b.*due to access control checks\.?$/i.test(msg.trim())
-  );
-  page.on('pageerror', (err) => {
-    const msg = String((err && err.message) || err);
-    if (isWebkitReloadPollingNoise(msg)) return;
-    pageErrors.push(msg);
-  });
-
+test('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page }) => {
   const maliciousPayloads = [
     'bad\\font',
     'foo(bar)',
@@ -1256,7 +1261,6 @@ base('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page, browser
   ];
 
   await openHome(page, { clearFont: true });
-  inReloadLoop = true;
   for (const payload of maliciousPayloads) {
     await page.evaluate((val) => localStorage.setItem('cgui-reading-font', val), payload);
     await page.reload({ waitUntil: 'load' });
@@ -1277,8 +1281,6 @@ base('T14 [B14] 恶意注入拦截与受限存储兜底', async ({ page, browser
       expect(state.styleTexts.includes(frag), `<style> 不得拼入注入片段 ${frag}`).toBe(false);
     }
   }
-  inReloadLoop = false;
-  expect(pageErrors, '恶意注入刷新验证期间不得出现未捕获异常 (pageerror)').toEqual([]);
 
   // 模拟 localStorage 读写抛出 SecurityError
   const ctx = await page.context().browser().newContext({ viewport: { width: 1280, height: 900 } });
