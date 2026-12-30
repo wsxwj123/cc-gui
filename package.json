@@ -10,7 +10,7 @@
     "server": "node server/index.js",
     "client": "cd client && npx vite --port 5173",
     "build": "node scripts/public-build.cjs build",
-    "build:local": "node scripts/gen-release-notes.mjs && cd client && npx eslint src && npx vite build",
+    "build:local": "node scripts/gen-release-notes.mjs && node scripts/run-eslint-cached.mjs && cd client && npx vite build",
     "build:media-key": "node scripts/build-darwin-media-key.mjs",
     "prepare:runtime": "node scripts/prepare-bundled-runtime.mjs",
     "verify:runtime": "node scripts/prepare-bundled-runtime.mjs --verify-only",

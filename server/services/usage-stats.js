@@ -7,6 +7,7 @@ import { periodFor } from '../utils/pricing-rules.js';
 import { localDayKey, localHour, dayKeyOf, computeStreaks, shiftDayKey } from '../utils/usage-calendar.js';
 import { isUserMessage } from '../utils/usage-record.js';
 import { broadcast } from '../broadcast.js';
+import { registerShutdownTask } from '../utils/shutdown.js';
 
 const PROJECTS_DIR = join(homedir(), '.claude', 'projects');
 
@@ -609,5 +610,12 @@ async function recompute(jsonlFiles, sig) {
 }
 
 // 启动预热:延迟后台跑一次全盘聚合,填充 mtime 缓存,使用户首次进用量面板即秒回
-// (否则首次要全盘 parse ≈9s)。不阻塞启动。
-setTimeout(() => { getUsageStats().catch(() => {}); }, 10000);
+// (否则首次要全盘 parse ≈9s)。不阻塞启动。.unref() 避免独立脚本/单测导入后拖延 10s 退出。
+const _warmupTimer = setTimeout(() => { getUsageStats().catch(() => {}); }, 10000);
+_warmupTimer.unref?.();
+
+export function stopUsageStatsWarmup() {
+  clearTimeout(_warmupTimer);
+}
+
+registerShutdownTask('usage-stats-warmup', stopUsageStatsWarmup, { phase: 'kill' });
