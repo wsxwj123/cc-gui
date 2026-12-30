@@ -78,7 +78,10 @@ import clientLogRoutes, {
 } from './routes/client-log.js';
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
 import automationsRoutes, { automationsBodyErrorHandler } from './routes/automations.js'; // r300 定时自动化任务
-import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.js'; // r303/r375 会话专属 Artifacts 聚合、审阅评论、媒体归档与安全导出
+import artifactsRoutes, {
+  artifactsBodyErrorHandler,
+  isArtifactRouteScopedJsonParserPath,
+} from './routes/artifacts.js'; // r303/r375 会话专属 Artifacts 聚合、审阅评论、媒体归档与安全导出
 import { startPeriodicArtifactCleanup } from './services/artifact-store.js';
 import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制面
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
@@ -610,36 +613,6 @@ const chatJsonParser = express.json({
 });
 // r223 第二批第 19 条:排队交付、⚡ 并入与 /api/chat/steer 的正文最终同样整段交给命令行,与 POST /api/chat 共用这个上限(见 isQueueBodyPath)。
 // 第三批第 29 条:POST /api/chat 同样按归一后的路径认(/API/chat、/api/chat/ 也进它的处理函数,原先的精确比较让它们走了 25MB 解析器)。
-const ARTIFACT_MEDIA_POST_RE = /^\/api\/sessions\/[^/]+\/artifacts\/media$/i;
-const ARTIFACT_COMMENTS_PUT_RE = /^\/api\/sessions\/[^/]+\/artifacts\/comments$/i;
-const ARTIFACT_REVIEW_PUT_RE = /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/review$/i;
-
-function isArtifactRouteScopedJsonParserPath(req) {
-  const m = String(req?.method || '').toUpperCase();
-  if (m !== 'POST' && m !== 'PUT') return false;
-  const rawUrl = typeof req.originalUrl === 'string' ? req.originalUrl : (req.url || '');
-  const rawPathOnly = rawUrl.split('?')[0];
-  const candidates = [
-    req.normalizedPath || '',
-    req.literalPath || '',
-    (req.path || '').toLowerCase().replace(/\/+$/, ''),
-    rawPathOnly.toLowerCase().replace(/\/{2,}/g, '/').replace(/\/+$/, ''),
-  ].filter(Boolean);
-
-  if (m === 'POST') {
-    for (const c of candidates) {
-      if (ARTIFACT_MEDIA_POST_RE.test(c)) return true;
-    }
-    // 拦截对 media 关键段进行百分号编码（如 %6dedia）或编码分隔符尝试落回全局 25mb 解析器
-    if (/^\/api\/sessions\/[^/]+\/artifacts\/[^/]*%/i.test(rawPathOnly)) return true;
-    return false;
-  }
-  for (const c of candidates) {
-    if (ARTIFACT_COMMENTS_PUT_RE.test(c) || ARTIFACT_REVIEW_PUT_RE.test(c)) return true;
-  }
-  return false;
-}
-
 app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';

@@ -1698,6 +1698,7 @@ export function ArtifactsPanel() {
   // 跨平台安全双通道导出：始终仅以清洗后的纯文件名作为建议名（严禁传原计划文件路径），
   // 浏览器态 Blob 下载，Tauri 态经 save() + POST /api/artifacts/export 按服务端实际 path 提示。
   const handleExport = useCallback(async () => {
+    if (!canMutateArtifacts) return;
     if (!activeArtifact || exporting) return;
     const contentToExport = isPatchOnly
       ? (versionDetail?.diffFromPrev || '')
@@ -1776,7 +1777,7 @@ export function ArtifactsPanel() {
     } finally {
       setExporting(false);
     }
-  }, [activeArtifact, exporting, isPatchOnly, versionDetail?.diffFromPrev, displayContent, effectiveVersionNum]);
+  }, [canMutateArtifacts, activeArtifact, exporting, isPatchOnly, versionDetail?.diffFromPrev, displayContent, effectiveVersionNum]);
 
   const filePathOnDisk = activeArtifact?.sourceType === 'file'
     && (versionDetail?.existsOnDisk ?? activeArtifact.existsOnDisk)

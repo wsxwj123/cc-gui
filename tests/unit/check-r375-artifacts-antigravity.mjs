@@ -42,6 +42,8 @@ import {
   getArtifactStoreRuntimeStats,
   getSessionArtifactComments,
   hasPolyglotMarkupPrefix,
+  isPlainObjectNoProto,
+  reconcileGlobalMediaBytes,
   resetArtifactStoreRuntimeStateForTest,
   runLazyExpiredMediaCleanup,
   saveArtifactReviewState,
@@ -56,13 +58,24 @@ import {
   getSessionArtifactVersion,
   listSessionArtifacts,
 } from '../../server/services/session-artifacts.js';
-import { createArtifactsRouter, artifactsBodyErrorHandler } from '../../server/routes/artifacts.js';
+import {
+  createArtifactsRouter,
+  artifactsBodyErrorHandler,
+  isArtifactRouteScopedJsonParserPath,
+  mapScopedBodyError,
+} from '../../server/routes/artifacts.js';
+import fileChangesRouter from '../../server/routes/file-changes.js';
+import { setActiveManagedTunnel } from '../../server/services/auth.js';
 import {
   checkStrictArtifactReadQuery,
   evaluateManagedTunnelPolicy,
   isRestrictedArtifactWriteEndpoint,
   validateStrictRawQuery,
 } from '../../server/services/local-only-gate.js';
+import {
+  createSerialCommentSyncQueue,
+  isArtifactWriteAllowedByAuth,
+} from '../../client/src/utils/inlineComments.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r375-unit-'));
@@ -143,6 +156,7 @@ app.use('/api', createArtifactsRouter({
   getHome: () => HOME,
   getConfigDir: () => CLAUDE_DIR,
 }));
+app.use('/api', fileChangesRouter);
 app.use('/api-small-quota', createArtifactsRouter({
   getHome: () => HOME,
   getConfigDir: () => CLAUDE_DIR,
@@ -822,6 +836,347 @@ try {
       'artifact-store.js 不得含任何同步 FS 调用',
     );
     assert.equal(stripped.replace(/复制品/g, '').includes('制品'), false, 'artifact-store.js 不得残留「制品」术语');
+  });
+
+  await check('11. [M1] isArtifactWriteAllowedByAuth 判定顺序（viaTunnel 优先于 isLocal）与局域网直连放行', async () => {
+    // Fail-Closed：未解析态、静态隧道、受限动态隧道、异常混合态、缺失 viaTunnel 均返回 false
+    assert.equal(isArtifactWriteAllowedByAuth(null), false);
+    assert.equal(isArtifactWriteAllowedByAuth(undefined), false);
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: false, isLocal: true, viaTunnel: false }), false);
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: null }), false);
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' }), false);
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'readonly-approve' }), false);
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: true, viaTunnel: true, accessProfile: 'standard' }), false, '异常混合态必须 Fail-Closed');
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: true, viaTunnel: true, accessProfile: null }), false, '异常混合静态隧道态必须 Fail-Closed');
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false }), false, '缺失 viaTunnel 的非本机态必须 Fail-Closed');
+
+    // 放行：本机直连、局域网直连、动态 lan-parity
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: true, viaTunnel: false, accessProfile: null }), true);
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: false, accessProfile: null }), true, '局域网 LAN 直连必须放行');
+    assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'lan-parity' }), true);
+  });
+
+  await check('12. [M2] 30 天惰性清理未显式传 home/projectsDir 时兼容 CLAUDE_CONFIG_DIR 归档豁免', async () => {
+    const envHome = path.join(TMP, 'm2-env-home');
+    const customConfigDir = path.join(TMP, 'm2-custom-claude-config');
+    fs.mkdirSync(path.join(envHome, '.claude', 'projects', PROJ_HASH), { recursive: true });
+    fs.mkdirSync(path.join(customConfigDir, 'projects', PROJ_HASH), { recursive: true });
+
+    const sidArchivedInCustom = nextSid();
+    const sidExpired = nextSid();
+    const nowMs = Date.now();
+    const oldDate = new Date(nowMs - 35 * 24 * 60 * 60 * 1000);
+
+    for (const s of [sidArchivedInCustom, sidExpired]) {
+      await saveSessionArtifactMedia(PROJ_HASH, s, {
+        fileName: 'stale.png',
+        mimeType: 'image/png',
+        contentBase64: PNG_BYTES.toString('base64'),
+      }, { home: envHome });
+      const d = path.join(envHome, '.claude-gui', 'artifacts', PROJ_HASH, s);
+      const mf = JSON.parse(fs.readFileSync(path.join(d, 'manifest.json'), 'utf8'));
+      mf.updatedAt = oldDate.getTime();
+      fs.writeFileSync(path.join(d, 'manifest.json'), JSON.stringify(mf));
+      fs.utimesSync(path.join(d, 'stale.png'), oldDate, oldDate);
+    }
+
+    // 仅在自定义 CLAUDE_CONFIG_DIR/projects 下写归档标记，默认 ~/.claude/projects 下无标记
+    fs.writeFileSync(path.join(customConfigDir, 'projects', PROJ_HASH, `${sidArchivedInCustom}.jsonl.archived`), String(nowMs));
+
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    try {
+      process.env.HOME = envHome;
+      process.env.USERPROFILE = envHome;
+      process.env.CLAUDE_CONFIG_DIR = customConfigDir;
+      const sweep = await runLazyExpiredMediaCleanup({ nowMs, force: true });
+      assert.equal(sweep.ran, true);
+      assert.equal(sweep.cleanedSessions, 1);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile;
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    }
+
+    assert.equal(
+      fs.existsSync(path.join(envHome, '.claude-gui', 'artifacts', PROJ_HASH, sidArchivedInCustom, 'stale.png')),
+      true,
+      '自定义 CLAUDE_CONFIG_DIR 下的归档会话媒体必须豁免清理',
+    );
+    assert.equal(
+      fs.existsSync(path.join(envHome, '.claude-gui', 'artifacts', PROJ_HASH, sidExpired, 'stale.png')),
+      false,
+      '未归档过期媒体应被正常清理',
+    );
+  });
+
+  await check('13. [M3] createSerialCommentSyncQueue 同窗口评论串行排队（合并中间帧、零自触发 409、冲突与 reset 清空）', async () => {
+    let serverRev = 0;
+    let savedIds = [];
+    const sentCalls = [];
+    const gates = [];
+
+    const q = createSerialCommentSyncQueue(async (list) => {
+      const expected = serverRev;
+      sentCalls.push({ expected, ids: list.map((x) => x.id) });
+      await new Promise((resolve) => gates.push(resolve));
+      if (expected !== serverRev) {
+        return { ok: false, status: 409 };
+      }
+      serverRev += 1;
+      savedIds = list.map((x) => x.id);
+      return { ok: true, revision: serverRev };
+    });
+
+    // 连续触发 3 次快照，第 1 帧在途期间合并中间帧 2，仅补发最新帧 3
+    q.enqueue([{ id: 'c1' }]);
+    q.enqueue([{ id: 'c1' }, { id: 'c2' }]);
+    q.enqueue([{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }]);
+    assert.equal(q.getState().inFlight, true);
+    assert.equal(q.getState().hasPending, true);
+    assert.equal(sentCalls.length, 1);
+
+    // 释放第 1 次 PUT
+    gates.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sentCalls.length, 2);
+    assert.deepEqual(sentCalls[1], { expected: 1, ids: ['c1', 'c2', 'c3'] });
+
+    // 释放第 2 次 PUT
+    gates.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(q.getState().inFlight, false);
+    assert.equal(q.getState().hasPending, false);
+    assert.deepEqual(savedIds, ['c1', 'c2', 'c3']);
+    assert.equal(serverRev, 2);
+
+    // 场景 2：真实外部 409 冲突时立即停止续发并清空 pending
+    let conflictCalls = 0;
+    const conflictGates = [];
+    const qConflict = createSerialCommentSyncQueue(async () => {
+      conflictCalls += 1;
+      await new Promise((resolve) => conflictGates.push(resolve));
+      return { ok: false, status: 409 };
+    });
+    qConflict.enqueue([{ id: 'x1' }]);
+    qConflict.enqueue([{ id: 'x1' }, { id: 'x2' }]);
+    assert.equal(qConflict.getState().hasPending, true);
+    conflictGates.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(conflictCalls, 1, '收到外部 409 后不得继续重发排队帧');
+    assert.equal(qConflict.getState().hasPending, false);
+    assert.equal(qConflict.getState().inFlight, false);
+
+    // 场景 3：会话切换/卸载调用 reset() 清空原排队且允许新会话立刻入队发送而不被旧请求干扰
+    const resetSent = [];
+    const resetGates = [];
+    const qReset = createSerialCommentSyncQueue(async (list) => {
+      resetSent.push(list.map((x) => x.id));
+      await new Promise((resolve) => resetGates.push(resolve));
+      return { ok: true };
+    });
+    qReset.enqueue([{ id: 'old-1' }]);
+    qReset.enqueue([{ id: 'old-1' }, { id: 'old-2' }]);
+    qReset.reset();
+    assert.equal(qReset.getState().hasPending, false);
+    assert.equal(qReset.getState().inFlight, false);
+    // 切到新会话后立刻发新评论，不受旧会话尚未结束的请求阻塞
+    qReset.enqueue([{ id: 'new-1' }]);
+    assert.equal(resetSent.length, 2);
+    assert.deepEqual(resetSent[1], ['new-1']);
+    // 释放旧会话请求：不得清空或干扰新会话，也不得重发 old-2
+    resetGates.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(resetSent.length, 2, 'reset 后原会话排队快照不得继续发送');
+    assert.equal(qReset.getState().inFlight, true, '旧会话结束不得错误重置新会话 inFlight');
+    resetGates.shift()();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(qReset.getState().inFlight, false);
+  });
+
+  await check('14. [S1] 独立挂载 artifacts 与 file-changes 路由的受限公网 query 403 双检', async () => {
+    const sid = nextSid();
+    const tunnelHost = 'r375-s1-audit.trycloudflare.com';
+    setActiveManagedTunnel({
+      hostname: tunnelHost,
+      mode: 'quick',
+      accessProfile: 'standard',
+      startedAt: Date.now(),
+    });
+    try {
+      const restrictedEndpoints = [
+        `/api/sessions/${sid}/artifacts`,
+        `/api/sessions/${sid}/artifacts/comments`,
+        `/api/sessions/${sid}/artifacts/media/clip.mp4`,
+        `/api/sessions/${sid}/artifacts/plan:session/versions/1`,
+        `/api/sessions/${sid}/artifacts/plan:session/diff`,
+        `/api/sessions/${sid}/file-changes`,
+      ];
+      for (const base of restrictedEndpoints) {
+        for (const badQ of [
+          `?projectHash=${PROJ_HASH}&extra=1`,
+          `?%70rojectHash=${PROJ_HASH}`,
+          `?projectHash=${PROJ_HASH}&`,
+          '?projectHash',
+        ]) {
+          const rGet = await rawRequest('GET', `${base}${badQ}`, { headers: { Host: tunnelHost } });
+          assert.equal(rGet.status, 403, `GET ${base}${badQ} 必须被路由双检返 403`);
+          assert.equal(rGet.body?.code, 'LOCAL_ONLY');
+
+          const rHead = await rawRequest('HEAD', `${base}${badQ}`, { headers: { Host: tunnelHost } });
+          assert.equal(rHead.status, 403, `HEAD ${base}${badQ} 必须被路由双检返 403`);
+          assert.equal(rHead.buf.length, 0);
+        }
+      }
+
+      // 合法白名单参数不被误杀（不会返 403）
+      const okList = await rawRequest('GET', `/api/sessions/${sid}/artifacts?projectHash=${PROJ_HASH}`, { headers: { Host: tunnelHost } });
+      assert.notEqual(okList.status, 403);
+      const okComments = await rawRequest('GET', `/api/sessions/${sid}/artifacts/comments?projectHash=${PROJ_HASH}`, { headers: { Host: tunnelHost } });
+      assert.equal(okComments.status, 200);
+      const okDiff = await rawRequest('GET', `/api/sessions/${sid}/artifacts/plan:session/diff?projectHash=${PROJ_HASH}&from=1&to=2`, { headers: { Host: tunnelHost } });
+      assert.notEqual(okDiff.status, 403);
+      const okFc = await rawRequest('GET', `/api/sessions/${sid}/file-changes?projectHash=${PROJ_HASH}`, { headers: { Host: tunnelHost } });
+      assert.notEqual(okFc.status, 403);
+    } finally {
+      setActiveManagedTunnel(null);
+    }
+  });
+
+  await check('15. [S2] mutationEpoch 保护并发对账不覆写变更字节，且 manifest.json 写失败不漏算已落盘字节', async () => {
+    const s2Home = path.join(TMP, 's2-quota-home');
+    fs.mkdirSync(path.join(s2Home, '.claude-gui'), { recursive: true });
+    const sidA = nextSid();
+    const sidB = nextSid();
+
+    await saveSessionArtifactMedia(PROJ_HASH, sidA, {
+      fileName: 'a.png',
+      mimeType: 'image/png',
+      contentBase64: PNG_BYTES.toString('base64'),
+    }, { home: s2Home });
+    await saveSessionArtifactMedia(PROJ_HASH, sidB, {
+      fileName: 'b.png',
+      mimeType: 'image/png',
+      contentBase64: PNG_BYTES.toString('base64'),
+    }, { home: s2Home });
+    const statsBefore = getArtifactStoreRuntimeStats(s2Home);
+    assert.equal(statsBefore.globalMediaBytes, PNG_BYTES.length * 2);
+    const epochBefore = statsBefore.mutationEpoch;
+
+    // 填充 300 个空会话目录拉长串行异步扫盘窗口（仍在 RECONCILE_MAX_DIRS=500 完整对账范围内），确保并发清库在扫盘中途递增 mutationEpoch
+    const projArtDir = path.join(s2Home, '.claude-gui', 'artifacts', PROJ_HASH);
+    for (let i = 0; i < 300; i += 1) {
+      fs.mkdirSync(path.join(projArtDir, nextSid()), { recursive: true });
+    }
+
+    // 同一 tick 并发触发 60s 强制对账与清库扣减：对账期间发生 mutationEpoch 变化，旧扫盘结果不得覆写回 2 倍大小
+    const pRec = reconcileGlobalMediaBytes(s2Home, { force: true });
+    const clearRes = await clearSessionArtifactMediaStorage(PROJ_HASH, sidA, { home: s2Home });
+    const recRes = await pRec;
+    assert.equal(clearRes.deletedFiles, 1);
+    const statsAfter = getArtifactStoreRuntimeStats(s2Home);
+    assert.ok(statsAfter.mutationEpoch > epochBefore);
+    assert.equal(statsAfter.globalMediaBytes, PNG_BYTES.length, '并发对账不得把已扣减的 globalMediaBytes 覆写回旧值');
+    assert.equal(recRes.reconciled, false);
+    assert.equal(recRes.skippedByConcurrentMutation, true);
+
+    // 静默状态下再执行一次对账，应成功对账并保持准确字节数
+    const recClean = await reconcileGlobalMediaBytes(s2Home, { force: true });
+    assert.equal(recClean.reconciled, true);
+    assert.equal(recClean.bytes, PNG_BYTES.length);
+
+    // manifest.json 目标被占位为目录（导致 manifest.json 写入失败）：媒体落盘后仍须同步更新账本且 reservedBytes 归零
+    const sidFailMf = nextSid();
+    const mfBlockDir = path.join(s2Home, '.claude-gui', 'artifacts', PROJ_HASH, sidFailMf, 'manifest.json');
+    fs.mkdirSync(mfBlockDir, { recursive: true });
+    const saved = await saveSessionArtifactMedia(PROJ_HASH, sidFailMf, {
+      fileName: 'after-mf-fail.png',
+      mimeType: 'image/png',
+      contentBase64: PNG_BYTES.toString('base64'),
+    }, { home: s2Home });
+    assert.equal(saved.ok, true);
+    assert.equal(
+      fs.existsSync(path.join(s2Home, '.claude-gui', 'artifacts', PROJ_HASH, sidFailMf, 'after-mf-fail.png')),
+      true,
+    );
+    const statsAfterFailMf = getArtifactStoreRuntimeStats(s2Home);
+    assert.equal(statsAfterFailMf.reservedBytes, 0, 'manifest 写入失败时 reservedBytes 仍须清零');
+    assert.equal(statsAfterFailMf.globalMediaBytes, PNG_BYTES.length * 2, 'manifest 写入失败时已落盘媒体字节不得漏算');
+  });
+
+  await check('16. [S3] 非法原型拦截、媒体上传未知顶层键 400、encoding.unsupported 返 415 及 handleExport 首行权限守卫', async () => {
+    const sid = nextSid();
+    // 原型严格白名单：仅 Object.prototype 与 null 原型允许
+    assert.equal(isPlainObjectNoProto({ a: 1 }), true);
+    assert.equal(isPlainObjectNoProto(Object.create(null)), true);
+    assert.equal(isPlainObjectNoProto(new Date()), false);
+    assert.equal(isPlainObjectNoProto(new Map()), false);
+    assert.equal(isPlainObjectNoProto(/abc/), false);
+    assert.equal(isPlainObjectNoProto([]), false);
+    assert.equal(isPlainObjectNoProto(JSON.parse('{"__proto__":{"polluted":1}}')), false);
+
+    // saveSessionArtifactMedia 拒绝未知顶层字段
+    await assert.rejects(
+      () => saveSessionArtifactMedia(PROJ_HASH, sid, {
+        fileName: 'ok.png',
+        mimeType: 'image/png',
+        contentBase64: PNG_BYTES.toString('base64'),
+        extraEvilField: true,
+      }, { home: HOME }),
+      (e) => e?.status === 400 && e?.code === 'ARTIFACT_INVALID_PARAM',
+    );
+    const rExtra = await jsonCall('POST', `/api/sessions/${sid}/artifacts/media?projectHash=${PROJ_HASH}`, {
+      fileName: 'ok.png',
+      mimeType: 'image/png',
+      contentBase64: PNG_BYTES.toString('base64'),
+      unexpected: 123,
+    });
+    assert.equal(rExtra.status, 400);
+    assert.equal(rExtra.body?.code, 'ARTIFACT_INVALID_PARAM');
+
+    // mapScopedBodyError 显式映射 encoding.unsupported / charset.unsupported 为 415，其余 4xx 映射 400（不落入 500）
+    const eEnc = mapScopedBodyError({ type: 'encoding.unsupported', status: 415 }, 'media');
+    assert.equal(eEnc?.status, 415);
+    assert.equal(eEnc?.code, 'ARTIFACT_INVALID_PARAM');
+    const eCs = mapScopedBodyError({ type: 'charset.unsupported', status: 415 }, 'comments');
+    assert.equal(eCs?.status, 415);
+    assert.equal(eCs?.code, 'ARTIFACT_INVALID_PARAM');
+    const eOther = mapScopedBodyError({ type: 'request.aborted', status: 400 }, 'review');
+    assert.equal(eOther?.status, 400);
+    assert.equal(eOther?.code, 'ARTIFACT_INVALID_PARAM');
+
+    // HTTP 实测 Content-Encoding: br-unsupported 触发 express.json encoding.unsupported -> 415
+    const rEnc = await rawRequest('POST', `/api/sessions/${sid}/artifacts/media?projectHash=${PROJ_HASH}`, {
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'br-unsupported',
+      },
+      body: '{}',
+    });
+    assert.equal(rEnc.status, 415);
+    assert.equal(rEnc.body?.code, 'ARTIFACT_INVALID_PARAM');
+
+    // 静态检查 ArtifactsPanel.jsx handleExport 首行权限守卫
+    const panelSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/ArtifactsPanel.jsx'), 'utf8');
+    assert.match(
+      panelSrc,
+      /const handleExport = useCallback\(async \(\) => \{\s*if \(!canMutateArtifacts\) return;/,
+      'ArtifactsPanel.jsx handleExport 首行必须校验 canMutateArtifacts',
+    );
+  });
+
+  await check('17. [裁判建议 #4] isArtifactRouteScopedJsonParserPath 对 POST 与 PUT 编码段对称拦截', async () => {
+    const sid = nextSid();
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'POST', originalUrl: `/api/sessions/${sid}/artifacts/media?projectHash=${PROJ_HASH}` }), true);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'POST', originalUrl: `/api/sessions/${sid}/artifacts/%6dedia?projectHash=${PROJ_HASH}` }), true);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'PUT', originalUrl: `/api/sessions/${sid}/artifacts/comments?projectHash=${PROJ_HASH}` }), true);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'PUT', originalUrl: `/api/sessions/${sid}/artifacts/%63omments?projectHash=${PROJ_HASH}` }), true);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'PUT', originalUrl: `/api/sessions/${sid}/artifacts/plan:session/review?projectHash=${PROJ_HASH}` }), true);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'PUT', originalUrl: `/api/sessions/${sid}/artifacts/plan:session/%72eview?projectHash=${PROJ_HASH}` }), true);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'PUT', originalUrl: `/api/sessions/${sid}/artifacts/plan%3asession/%72eview` }), true);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'GET', originalUrl: `/api/sessions/${sid}/artifacts/%63omments` }), false);
+    assert.equal(isArtifactRouteScopedJsonParserPath({ method: 'PUT', originalUrl: `/api/sessions/${sid}/other` }), false);
   });
 } finally {
   server.close();

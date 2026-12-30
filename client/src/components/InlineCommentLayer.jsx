@@ -12,6 +12,7 @@ import {
   MAX_COMMENTABLE_CODE_LINES,
   MAX_INLINE_COMMENT_LEN,
   clampInlineComments,
+  createSerialCommentSyncQueue,
   formatCodeLineRangeLabel,
   formatInlineCommentsForPrompt,
   formatSingleInlineComment,
@@ -87,6 +88,7 @@ export function useInlineComments({
     init[storageKey] = loadStoredComments(storageKey);
     return init;
   });
+  const latestListByKeyRef = useRef(Object.create(null));
 
   const [serverRevision, setServerRevision] = useState(0);
   const serverRevisionRef = useRef(0);
@@ -101,14 +103,20 @@ export function useInlineComments({
 
   useEffect(() => {
     setByStorageKey((prev) => {
-      if (Object.prototype.hasOwnProperty.call(prev, storageKey)) return prev;
+      if (Object.prototype.hasOwnProperty.call(prev, storageKey)) {
+        latestListByKeyRef.current[storageKey] = prev[storageKey];
+        return prev;
+      }
+      const loaded = loadStoredComments(storageKey);
+      latestListByKeyRef.current[storageKey] = loaded;
       const next = Object.assign(Object.create(null), prev);
-      next[storageKey] = loadStoredComments(storageKey);
+      next[storageKey] = loaded;
       return next;
     });
   }, [storageKey]);
 
   const setListForKey = useCallback((nextList) => {
+    latestListByKeyRef.current[storageKey] = nextList;
     saveStoredComments(storageKey, nextList);
     setByStorageKey((prev) => {
       const nextMap = Object.assign(Object.create(null), prev);
@@ -158,7 +166,16 @@ export function useInlineComments({
     }
   }, [serverSyncEnabled, sessionId, projectHash, storageKey, setListForKey]);
 
+  const sendPutOnceRef = useRef(null);
+  const syncQueueRef = useRef(null);
+  if (!syncQueueRef.current) {
+    syncQueueRef.current = createSerialCommentSyncQueue((list, revOverride, reqEpoch) => (
+      sendPutOnceRef.current ? sendPutOnceRef.current(list, revOverride, reqEpoch) : Promise.resolve({ ok: true })
+    ));
+  }
+
   useEffect(() => {
+    syncQueueRef.current?.reset();
     setConflict(null);
     setSyncError('');
     offlineDirtyRef.current = false;
@@ -171,11 +188,15 @@ export function useInlineComments({
     }
     const ctrl = new AbortController();
     void reloadServerComments({ signal: ctrl.signal });
-    return () => ctrl.abort();
+    return () => {
+      ctrl.abort();
+      syncQueueRef.current?.reset();
+    };
   }, [serverSyncEnabled, sessionId, projectHash, reloadServerComments]);
 
-  const persistToServer = useCallback(async (nextList, expectedRevOverride = null) => {
+  const sendPutOnce = useCallback(async (nextList, expectedRevOverride = null, reqEpoch = null) => {
     if (!serverSyncEnabled || readOnly) return { ok: true };
+    const isStale = () => reqEpoch !== null && syncQueueRef.current?.getEpoch() !== reqEpoch;
     const expectedRevision = expectedRevOverride !== null ? expectedRevOverride : serverRevisionRef.current;
     const serverPayload = nextList
       .map((item) => toServerArtifactComment(item))
@@ -188,6 +209,7 @@ export function useInlineComments({
         body: JSON.stringify({ comments: serverPayload, expectedRevision }),
       });
       const data = await res.json().catch(() => ({}));
+      if (isStale()) return { ok: false, stale: true };
       if (res.status === 409 && data?.code === 'ARTIFACT_COMMENTS_CONFLICT') {
         const latestRev = Number.isSafeInteger(data.revision) ? data.revision : expectedRevision;
         setServerRevision(latestRev);
@@ -203,6 +225,7 @@ export function useInlineComments({
               .filter(Boolean);
           }
         } catch {}
+        if (isStale()) return { ok: false, stale: true };
         setConflict({
           serverRevision: latestRev,
           serverComments,
@@ -224,12 +247,19 @@ export function useInlineComments({
       setSyncError('');
       return { ok: true, revision: nextRev };
     } catch {
+      if (isStale()) return { ok: false, stale: true };
       // 短暂离线：保留 sessionStorage 草稿并标记待恢复对账
       offlineDirtyRef.current = true;
       setSyncError('服务暂时不可用，评论已暂存至当前窗口草稿');
       return { ok: false, offline: true };
     }
   }, [serverSyncEnabled, readOnly, sessionId, projectHash]);
+  sendPutOnceRef.current = sendPutOnce;
+
+  const persistToServer = useCallback((nextList, expectedRevOverride = null) => {
+    if (!serverSyncEnabled || readOnly) return Promise.resolve({ ok: true });
+    return syncQueueRef.current.enqueue(nextList, expectedRevOverride);
+  }, [serverSyncEnabled, readOnly]);
 
   // 同页签实时队列同步：使来源面板、ArtifactDock 与全屏模态共享同一会话评论队列与 #N 徽标
   useEffect(() => {
@@ -373,9 +403,11 @@ export function useInlineComments({
       return false;
     }
 
-    const current = Object.prototype.hasOwnProperty.call(byStorageKey, storageKey)
-      ? byStorageKey[storageKey]
-      : loadStoredComments(storageKey);
+    const current = Object.prototype.hasOwnProperty.call(latestListByKeyRef.current, storageKey)
+      ? latestListByKeyRef.current[storageKey]
+      : (Object.prototype.hasOwnProperty.call(byStorageKey, storageKey)
+        ? byStorageKey[storageKey]
+        : loadStoredComments(storageKey));
     const nextList = clampInlineComments([...current, entry]);
     setListForKey(nextList);
     if (serverSyncEnabled) void persistToServer(nextList);
@@ -384,9 +416,11 @@ export function useInlineComments({
 
   const deleteComment = useCallback((commentId) => {
     if (readOnly || !commentId) return;
-    const current = Object.prototype.hasOwnProperty.call(byStorageKey, storageKey)
-      ? byStorageKey[storageKey]
-      : loadStoredComments(storageKey);
+    const current = Object.prototype.hasOwnProperty.call(latestListByKeyRef.current, storageKey)
+      ? latestListByKeyRef.current[storageKey]
+      : (Object.prototype.hasOwnProperty.call(byStorageKey, storageKey)
+        ? byStorageKey[storageKey]
+        : loadStoredComments(storageKey));
     const nextList = current.filter((item) => item.id !== commentId);
     setListForKey(nextList);
     if (serverSyncEnabled) void persistToServer(nextList);

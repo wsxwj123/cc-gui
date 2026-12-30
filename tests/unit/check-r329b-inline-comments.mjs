@@ -429,13 +429,16 @@ test('r375: bidi 剥离、~~~ 与反引号双围栏逃逸防护、计划审查�
   assert.equal(detectPendingPlanReview([{ id: 'p2', toolName: 'ExitPlanMode', sessionId: 'sid-2' }], 'sid-1'), null);
   assert.equal(mergePlanRefineFeedback('原有意见', '新增评论\u202E'), '原有意见\n\n新增评论');
 
-  // remoteAuth Fail-Closed：未解析/静态隧道/standard/readonly-approve 全禁，仅本机与 lan-parity 放行
+  // remoteAuth Fail-Closed：未解析/静态隧道/standard/readonly-approve/异常混合态全禁，本机/局域网直连/lan-parity 放行
   assert.equal(isArtifactWriteAllowedByAuth(null), false);
   assert.equal(isArtifactWriteAllowedByAuth({ resolved: false, isLocal: true }), false);
   assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: null }), false);
   assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' }), false);
   assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'readonly-approve' }), false);
+  assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: true, viaTunnel: true, accessProfile: 'standard' }), false);
+  assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false }), false);
   assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: true, viaTunnel: false, accessProfile: null }), true);
+  assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: false, accessProfile: null }), true);
   assert.equal(isArtifactWriteAllowedByAuth({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'lan-parity' }), true);
 
   // 服务端持久化 Schema 互转、冲突合并与 task:session 原文变更检测

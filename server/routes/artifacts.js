@@ -24,6 +24,7 @@ import {
   hasArtifactExportAnyQuery,
   isRemoteSensitiveHomePath,
   isTunnelRestrictedReq,
+  rejectTunnelRestrictedReadQuery,
   sendSensitiveLocalOnly,
 } from '../services/local-only-gate.js';
 import {
@@ -72,7 +73,11 @@ function parsePositiveInt(val) {
   return Number.isSafeInteger(n) && n >= 1 ? n : null;
 }
 
-function validateRouteSessionQuery(req, res) {
+function validateRouteSessionQuery(req, res, { allowDiffParams = false } = {}) {
+  const m = String(req?.method || 'GET').toUpperCase();
+  if ((m === 'GET' || m === 'HEAD') && rejectTunnelRestrictedReadQuery(req, res, { allowDiffParams })) {
+    return null;
+  }
   const { projectHash } = req.query;
   if (typeof projectHash !== 'string' || !ARTIFACT_PROJECT_HASH_RE.test(projectHash)) {
     res.status(400).json({ ok: false, code: 'ARTIFACT_INVALID_PARAM', error: '缺少或非法的必填参数 projectHash' });
@@ -214,7 +219,7 @@ function runJsonParser(parser, req, res) {
   });
 }
 
-function mapScopedBodyError(err, kind) {
+export function mapScopedBodyError(err, kind) {
   if (!err || typeof err.type !== 'string' || !(err.status >= 400 && err.status < 500)) {
     return null;
   }
@@ -230,7 +235,47 @@ function mapScopedBodyError(err, kind) {
   if (err.type === 'entity.parse.failed') {
     return new ArtifactStoreError(400, 'ARTIFACT_INVALID_PARAM', '请求 JSON 格式错误');
   }
-  return null;
+  if (err.type === 'encoding.unsupported' || err.type === 'charset.unsupported' || err.status === 415) {
+    return new ArtifactStoreError(415, 'ARTIFACT_INVALID_PARAM', '不支持的请求内容编码或字符集');
+  }
+  return new ArtifactStoreError(400, 'ARTIFACT_INVALID_PARAM', '请求体无法解析或格式不合法');
+}
+
+const ARTIFACT_MEDIA_POST_PATH_RE = /^\/api\/sessions\/[^/]+\/artifacts\/media$/i;
+const ARTIFACT_COMMENTS_PUT_PATH_RE = /^\/api\/sessions\/[^/]+\/artifacts\/comments$/i;
+const ARTIFACT_REVIEW_PUT_PATH_RE = /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/review$/i;
+const ARTIFACT_ENCODED_POST_SEG_RE = /^\/api\/sessions\/[^/]+\/artifacts\/[^/]*%/i;
+const ARTIFACT_ENCODED_PUT_SEG_RE = /^\/api\/sessions\/[^/]+\/artifacts\/(?:[^/]*%|[^/]+\/[^/]*%)/i;
+
+/**
+ * 判断请求是否应跳过 server/index.js 全局 25mb JSON 解析器，交由产物路由级严格解析器处理。
+ * 对 POST 与 PUT 对称拦截关键段百分号编码变体（如 %6dedia / %63omments / %72eview），防止回落全局 25mb 解析器。
+ */
+export function isArtifactRouteScopedJsonParserPath(req) {
+  const m = String(req?.method || '').toUpperCase();
+  if (m !== 'POST' && m !== 'PUT') return false;
+  const rawUrl = typeof req.originalUrl === 'string' ? req.originalUrl : (req.url || '');
+  const rawPathOnly = rawUrl.split('?')[0];
+  const rawCollapsed = rawPathOnly.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  const candidates = [
+    req.normalizedPath || '',
+    req.literalPath || '',
+    (req.path || '').toLowerCase().replace(/\/+$/, ''),
+    rawCollapsed.toLowerCase(),
+  ].filter(Boolean);
+
+  if (m === 'POST') {
+    for (const c of candidates) {
+      if (ARTIFACT_MEDIA_POST_PATH_RE.test(c)) return true;
+    }
+    if (ARTIFACT_ENCODED_POST_SEG_RE.test(rawCollapsed)) return true;
+    return false;
+  }
+  for (const c of candidates) {
+    if (ARTIFACT_COMMENTS_PUT_PATH_RE.test(c) || ARTIFACT_REVIEW_PUT_PATH_RE.test(c)) return true;
+  }
+  if (ARTIFACT_ENCODED_PUT_SEG_RE.test(rawCollapsed)) return true;
+  return false;
 }
 
 export function createArtifactsRouter({
@@ -570,7 +615,7 @@ export function createArtifactsRouter({
 
   // 1.9 GET/HEAD /api/sessions/:sessionId/artifacts/:artifactId/diff?projectHash=...&from=vA&to=vB
   router.get('/sessions/:sessionId/artifacts/:artifactId/diff', async (req, res) => {
-    const parsed = validateRouteSessionQuery(req, res);
+    const parsed = validateRouteSessionQuery(req, res, { allowDiffParams: true });
     if (!parsed) return;
     const { from, to } = req.query;
     const fromVersion = parsePositiveInt(from);

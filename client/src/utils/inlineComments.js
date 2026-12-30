@@ -87,11 +87,73 @@ export function wrapSafeUntrustedFence(text, lang = '', { preferTilde = false } 
 
 /**
  * 判定当前远端访问鉴权状态是否允许对产物执行写/审阅/提交/清理操作（严格 Fail-Closed）。
- * 未解析（resolved !== true）、静态外置隧道、动态 standard / readonly-approve 一律返回 false。
+ * 判定顺序：未解析拒绝 → 隧道来源优先（仅 lan-parity 放行，含异常 isLocal+viaTunnel 混合态均拦截）→ 本机直连或局域网（LAN）直连放行。
  */
 export function isArtifactWriteAllowedByAuth(remoteAuth) {
   if (!remoteAuth || remoteAuth.resolved !== true) return false;
-  return remoteAuth.isLocal === true || remoteAuth.accessProfile === 'lan-parity';
+  if (remoteAuth.viaTunnel === true) return remoteAuth.accessProfile === 'lan-parity';
+  if (remoteAuth.isLocal === true) return true;
+  return remoteAuth.viaTunnel === false;
+}
+
+/**
+ * 同窗口评论持久化串行写队列状态机（零 React 依赖，供 useInlineComments 与白盒单测共用）：
+ * - 在途期间收到新快照仅保留最新一帧待发，待前次 PUT 拿到新 revision 后再串行发送，杜绝同窗口并发自触发 409；
+ * - 切会话/卸载调用 reset() 或收到外部 409/失败时立即清空待发队列，不残留脏请求。
+ */
+export function createSerialCommentSyncQueue(sendFn) {
+  let inFlight = false;
+  let hasPending = false;
+  let pendingArgs = null;
+  let epoch = 0;
+
+  const drain = async (drainEpoch) => {
+    if (inFlight) return { queued: true };
+    inFlight = true;
+    let lastResult = { ok: true };
+    try {
+      while (hasPending && drainEpoch === epoch) {
+        const next = pendingArgs;
+        hasPending = false;
+        pendingArgs = null;
+        lastResult = await sendFn(next.list, next.expectedRevOverride, drainEpoch);
+        if (drainEpoch !== epoch) {
+          // 旧会话请求已被 reset() 淘汰：绝不触碰新 epoch 的排队状态
+          break;
+        }
+        if (!lastResult || lastResult.ok !== true) {
+          hasPending = false;
+          pendingArgs = null;
+          break;
+        }
+      }
+    } finally {
+      if (drainEpoch === epoch) {
+        inFlight = false;
+      }
+    }
+    return lastResult;
+  };
+
+  return {
+    enqueue(list, expectedRevOverride = null) {
+      pendingArgs = { list, expectedRevOverride };
+      hasPending = true;
+      return drain(epoch);
+    },
+    reset() {
+      epoch += 1;
+      inFlight = false;
+      hasPending = false;
+      pendingArgs = null;
+    },
+    getEpoch() {
+      return epoch;
+    },
+    getState() {
+      return { inFlight, hasPending, epoch };
+    },
+  };
 }
 
 /**

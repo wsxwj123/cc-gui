@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rmdir, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import {
   isKnownArtifactId,
   storedMediaArtifactId,
@@ -90,6 +90,11 @@ const ALLOWED_COMMENTS_BODY_KEYS = Object.freeze(new Set([
 const ALLOWED_REVIEW_BODY_KEYS = Object.freeze(new Set([
   'reviewState',
 ]));
+const ALLOWED_MEDIA_BODY_KEYS = Object.freeze(new Set([
+  'fileName',
+  'mimeType',
+  'contentBase64',
+]));
 const METADATA_FILE_NAMES = Object.freeze(new Set([
   'comments.json',
   'review-state.json',
@@ -132,6 +137,8 @@ export function codePointLength(str) {
 
 export function isPlainObjectNoProto(val) {
   if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) return false;
   for (const key of Object.keys(val)) {
     if (PROTO_POLLUTION_KEYS.has(key)) return false;
   }
@@ -178,6 +185,7 @@ function getQuotaState(homeOverride = null, platform = process.platform) {
     state = {
       globalMediaBytes: 0,
       reservedBytes: 0,
+      mutationEpoch: 0,
       reconciledAt: 0,
       reconcileInflight: null,
       lastCleanupAt: 0,
@@ -193,6 +201,7 @@ export function getArtifactStoreRuntimeStats(homeOverride = null) {
   return {
     globalMediaBytes: state.globalMediaBytes,
     reservedBytes: state.reservedBytes,
+    mutationEpoch: state.mutationEpoch,
     reconciledAt: state.reconciledAt,
     activeMediaUploadCount,
     activeLockCount: activeSessionLockKeys.size,
@@ -626,6 +635,7 @@ export async function reconcileGlobalMediaBytes(homeOverride = null, {
   }
 
   const run = (async () => {
+    const epochBefore = state.mutationEpoch;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
@@ -642,9 +652,12 @@ export async function reconcileGlobalMediaBytes(homeOverride = null, {
         rootSt = await lstat(rootDir);
       } catch (err) {
         if (err?.code === 'ENOENT') {
-          state.globalMediaBytes = 0;
-          state.reconciledAt = Date.now();
-          return { reconciled: true, bytes: 0 };
+          if (epochBefore === state.mutationEpoch && state.reservedBytes === 0) {
+            state.globalMediaBytes = 0;
+            state.reconciledAt = Date.now();
+            return { reconciled: true, bytes: 0 };
+          }
+          return { reconciled: false, bytes: state.globalMediaBytes, skippedByConcurrentMutation: true };
         }
         return { reconciled: false, bytes: state.globalMediaBytes };
       }
@@ -697,10 +710,14 @@ export async function reconcileGlobalMediaBytes(homeOverride = null, {
       }
 
       if (complete) {
-        state.globalMediaBytes = Math.max(0, totalBytes);
-        state.reconciledAt = Date.now();
+        if (epochBefore === state.mutationEpoch && state.reservedBytes === 0) {
+          state.globalMediaBytes = Math.max(0, totalBytes);
+          state.reconciledAt = Date.now();
+          return { reconciled: true, bytes: state.globalMediaBytes };
+        }
+        return { reconciled: false, bytes: state.globalMediaBytes, skippedByConcurrentMutation: true };
       }
-      return { reconciled: complete, bytes: state.globalMediaBytes };
+      return { reconciled: false, bytes: state.globalMediaBytes };
     } catch {
       return { reconciled: false, bytes: state.globalMediaBytes };
     } finally {
@@ -1075,6 +1092,11 @@ export async function saveSessionArtifactMedia(projectHash, sessionId, payload, 
   if (!isPlainObjectNoProto(payload)) {
     throw new ArtifactStoreError(400, 'ARTIFACT_INVALID_PARAM', '媒体上传请求体必须为 JSON 对象');
   }
+  for (const key of Object.keys(payload)) {
+    if (!ALLOWED_MEDIA_BODY_KEYS.has(key)) {
+      throw new ArtifactStoreError(400, 'ARTIFACT_INVALID_PARAM', '媒体上传请求体包含未允许的字段');
+    }
+  }
   const maxFileBytes = limits.maxFileBytes ?? MAX_MEDIA_FILE_BYTES;
   const maxSessionBytes = limits.maxSessionBytes ?? MAX_SESSION_MEDIA_BYTES;
   const maxSessionFiles = limits.maxSessionFiles ?? MAX_SESSION_MEDIA_FILES;
@@ -1136,36 +1158,42 @@ export async function saveSessionArtifactMedia(projectHash, sessionId, payload, 
     try {
       await atomicWriteArtifactFile(check.sessDir, fileNameLower, buf);
 
-      // 同步更新 manifest.json
-      const manifestPath = join(check.sessDir, 'manifest.json');
-      const prevManifest = await readSmallJsonFileSafe(manifestPath);
-      const filesMap = Object.create(null);
-      if (prevManifest && isPlainObjectNoProto(prevManifest.files)) {
-        for (const [k, v] of Object.entries(prevManifest.files)) {
-          if (isManagedMediaFileName(k) && v && typeof v === 'object') {
-            filesMap[k.toLowerCase()] = v;
-          }
-        }
-      }
-      const nowMs = Date.now();
-      filesMap[fileNameLower] = {
-        fileName: fileNameLower,
-        mimeType: spec.mime,
-        subtype: spec.subtype,
-        sizeBytes: buf.length,
-        updatedAt: nowMs,
-      };
-      const nextManifest = {
-        schemaVersion: 1,
-        updatedAt: nowMs,
-        files: filesMap,
-      };
-      await atomicWriteArtifactFile(check.sessDir, 'manifest.json', JSON.stringify(nextManifest));
-
-      // 同步临界区扣减预留并按有符号 delta 更新全局配额（Math.max(0, ...) 兜底）
+      // 媒体文件原子 rename 成功后立即同步扣减预留并按有符号 delta 更新全局配额与 mutationEpoch，
+      // 避免后续 manifest.json 写失败导致已落盘字节漏算。
       state.reservedBytes = Math.max(0, state.reservedBytes - reserve);
       state.globalMediaBytes = Math.max(0, state.globalMediaBytes + delta);
+      state.mutationEpoch += 1;
       committed = true;
+
+      // 同步更新 manifest.json（写失败降级记脱敏日志，不回滚已落盘媒体与配额账本）
+      try {
+        const manifestPath = join(check.sessDir, 'manifest.json');
+        const prevManifest = await readSmallJsonFileSafe(manifestPath);
+        const filesMap = Object.create(null);
+        if (prevManifest && isPlainObjectNoProto(prevManifest.files)) {
+          for (const [k, v] of Object.entries(prevManifest.files)) {
+            if (isManagedMediaFileName(k) && v && typeof v === 'object') {
+              filesMap[k.toLowerCase()] = v;
+            }
+          }
+        }
+        const nowMs = Date.now();
+        filesMap[fileNameLower] = {
+          fileName: fileNameLower,
+          mimeType: spec.mime,
+          subtype: spec.subtype,
+          sizeBytes: buf.length,
+          updatedAt: nowMs,
+        };
+        const nextManifest = {
+          schemaVersion: 1,
+          updatedAt: nowMs,
+          files: filesMap,
+        };
+        await atomicWriteArtifactFile(check.sessDir, 'manifest.json', JSON.stringify(nextManifest));
+      } catch (manifestErr) {
+        console.warn(`[artifacts/media] 更新 manifest.json 失败已降级 code=${sanitizeLogToken(manifestErr?.code || manifestErr?.name)}`);
+      }
     } finally {
       if (!committed) {
         state.reservedBytes = Math.max(0, state.reservedBytes - reserve);
@@ -1269,7 +1297,7 @@ export async function clearSessionArtifactMediaStorage(projectHash, sessionId, {
 
     let deletedFiles = 0;
     let freedBytes = 0;
-    let freedMediaBytes = 0;
+    const state = getQuotaState(home);
 
     for (const fname of entries) {
       const isTmp = fname.startsWith('.tmp-');
@@ -1285,7 +1313,9 @@ export async function clearSessionArtifactMediaStorage(projectHash, sessionId, {
         await unlink(fullPath);
         if (isMedia) {
           deletedFiles += 1;
-          freedMediaBytes += st.size;
+          // unlink 成功后立即同步扣减全局账本并递增 mutationEpoch，消除 manifest 写入前的对账竞态窗口
+          state.globalMediaBytes = Math.max(0, state.globalMediaBytes - st.size);
+          state.mutationEpoch += 1;
         }
         freedBytes += st.size;
       } catch (err) {
@@ -1306,9 +1336,6 @@ export async function clearSessionArtifactMediaStorage(projectHash, sessionId, {
       const nextManifest = { schemaVersion: 1, updatedAt: Date.now(), files: {} };
       await atomicWriteArtifactFile(check.sessDir, 'manifest.json', JSON.stringify(nextManifest)).catch(() => {});
     }
-
-    const state = getQuotaState(home);
-    state.globalMediaBytes = Math.max(0, state.globalMediaBytes - freedMediaBytes);
 
     return { ok: true, deletedFiles, freedBytes };
   });
@@ -1350,7 +1377,7 @@ export async function deleteSessionArtifactStorage(projectHash, sessionId, { hom
 
     let deletedFiles = 0;
     let freedBytes = 0;
-    let freedMediaBytes = 0;
+    const state = getQuotaState(home);
 
     for (const fname of entries) {
       const isAllowed = METADATA_FILE_NAMES.has(fname)
@@ -1368,7 +1395,8 @@ export async function deleteSessionArtifactStorage(projectHash, sessionId, { hom
         deletedFiles += 1;
         freedBytes += st.size;
         if (isManagedMediaFileName(fname)) {
-          freedMediaBytes += st.size;
+          state.globalMediaBytes = Math.max(0, state.globalMediaBytes - st.size);
+          state.mutationEpoch += 1;
         }
       } catch (err) {
         if (err?.code !== 'ENOENT') {
@@ -1376,9 +1404,6 @@ export async function deleteSessionArtifactStorage(projectHash, sessionId, { hom
         }
       }
     }
-
-    const state = getQuotaState(home);
-    state.globalMediaBytes = Math.max(0, state.globalMediaBytes - freedMediaBytes);
 
     // 仅空目录时执行 rmdir，绝不递归盲删未知子目录
     await rmdir(check.sessDir).catch(() => {});
@@ -1391,22 +1416,45 @@ export async function deleteSessionArtifactStorage(projectHash, sessionId, { hom
 
 // ── 30 天惰性清理（10 分钟节流 + 二层轮转游标 + 归档 Fail-Safe）────────────────
 
-async function isSessionArchivedFailSafe(projectsDir, projectHash, sessionId) {
-  const archivedMarker = join(projectsDir, projectHash, `${sessionId}.jsonl.archived`);
-  try {
-    await lstat(archivedMarker);
-    return true; // 存在归档标记 → 豁免清理
-  } catch (err) {
-    if (err?.code === 'ENOENT') return false;
-    return true; // 读出错时 Fail-Safe 跳过，宁可不清理也不误清归档会话
+function resolveArchiveCheckProjectsDirs(effHome, explicitHome, explicitProjectsDir) {
+  if (typeof explicitProjectsDir === 'string' && explicitProjectsDir.trim()) {
+    return [explicitProjectsDir.trim()];
   }
+  const dirs = [join(effHome, '.claude', 'projects')];
+  const hasExplicitHome = typeof explicitHome === 'string' && explicitHome.trim().length > 0;
+  if (!hasExplicitHome) {
+    const envCfg = typeof process.env.CLAUDE_CONFIG_DIR === 'string' ? process.env.CLAUDE_CONFIG_DIR.trim() : '';
+    if (envCfg && isAbsolute(envCfg)) {
+      const customProjectsDir = join(envCfg, 'projects');
+      if (!dirs.includes(customProjectsDir)) {
+        dirs.push(customProjectsDir);
+      }
+    }
+  }
+  return dirs;
+}
+
+async function isSessionArchivedFailSafe(projectsDirs, projectHash, sessionId) {
+  const dirs = Array.isArray(projectsDirs) ? projectsDirs : [projectsDirs];
+  for (const pDir of dirs) {
+    if (!pDir) continue;
+    const archivedMarker = join(pDir, projectHash, `${sessionId}.jsonl.archived`);
+    try {
+      await lstat(archivedMarker);
+      return true; // 任一目录命中归档标记 → 豁免清理
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue;
+      return true; // 任一目录读出错（非 ENOENT）时 Fail-Safe 跳过，宁可不清理也不误清归档会话
+    }
+  }
+  return false;
 }
 
 /**
  * 30 天惰性过期缓存媒体清理：
  * - 全局 10 分钟节流（可通过 force: true 绕过节流供单测调用）；
  * - (projectHash, sessionId) 二层轮转游标，单次最多扫 20 项；
- * - 跳过 currentSessionId、写锁活跃项与归档会话（出错 Fail-Safe 跳过）；
+ * - 跳过 currentSessionId、写锁活跃项与归档会话（兼容 CLAUDE_CONFIG_DIR 与默认目录双查，出错 Fail-Safe 跳过）；
  * - 仅当 manifest.updatedAt、所有缓存媒体 mtime、comments.json mtime、review-state.json mtime 均超过 30 天时才清理缓存媒体。
  */
 export async function runLazyExpiredMediaCleanup({
@@ -1426,7 +1474,7 @@ export async function runLazyExpiredMediaCleanup({
   state.lastCleanupAt = nowMs;
 
   const effHome = (typeof home === 'string' && home) ? home : homedir();
-  const effProjectsDir = projectsDir || join(effHome, '.claude', 'projects');
+  const archiveCheckDirs = resolveArchiveCheckProjectsDirs(effHome, home, projectsDir);
   const rootDir = resolveArtifactsRoot(effHome);
 
   let rootSt;
@@ -1492,7 +1540,7 @@ export async function runLazyExpiredMediaCleanup({
 
       if (currentSessionId && sid.toLowerCase() === String(currentSessionId).toLowerCase()) continue;
       if (activeSessionLockKeys.has(`${hKey}\0${projHash}\0${sid}`)) continue;
-      if (await isSessionArchivedFailSafe(effProjectsDir, projHash, sid)) continue;
+      if (await isSessionArchivedFailSafe(archiveCheckDirs, projHash, sid)) continue;
 
       const res = await withSessionArtifactLock(effHome, projHash, sid, async () => {
         let check;
@@ -1543,13 +1591,13 @@ export async function runLazyExpiredMediaCleanup({
 
         let sDeleted = 0;
         let sFreed = 0;
-        let sFreedMedia = 0;
         for (const t of mediaTargets) {
           try {
             await unlink(t.full);
             sDeleted += 1;
             sFreed += t.size;
-            sFreedMedia += t.size;
+            state.globalMediaBytes = Math.max(0, state.globalMediaBytes - t.size);
+            state.mutationEpoch += 1;
           } catch { /* ignore */ }
         }
         for (const t of tmpTargets) {
@@ -1564,7 +1612,6 @@ export async function runLazyExpiredMediaCleanup({
         if (sDeleted > 0) {
           const nextManifest = { schemaVersion: 1, updatedAt: nowMs, files: {} };
           await atomicWriteArtifactFile(check.sessDir, 'manifest.json', JSON.stringify(nextManifest)).catch(() => {});
-          state.globalMediaBytes = Math.max(0, state.globalMediaBytes - sFreedMedia);
         }
         return { cleaned: sDeleted > 0, deletedFiles: sDeleted, freedBytes: sFreed };
       });

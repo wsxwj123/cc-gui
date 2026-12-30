@@ -218,6 +218,28 @@ export function hasArtifactExportAnyQuery(rawUrlOrReq) {
   return !validateStrictRawQuery(rawUrlOrReq, EMPTY_QUERY_KEYS, { allowEmpty: true }).ok;
 }
 
+/**
+ * r375 [S1]: 路由级公网受限只读 GET/HEAD 查询参数精确白名单双检（与全局中间件同源，消除独立挂载单点风险）。
+ * 违规时写入 403 LOCAL_ONLY 响应并返回 true。
+ */
+export function rejectTunnelRestrictedReadQuery(req, res, { allowDiffParams = false } = {}) {
+  if (!isTunnelRestrictedReq(req)) return false;
+  const allowed = allowDiffParams ? ARTIFACT_READ_DIFF_KEYS : ARTIFACT_READ_SINGLE_HASH_KEYS;
+  const v = validateStrictRawQuery(req, allowed, { allowEmpty: true });
+  if (v.ok) return false;
+  res.setHeader('Cache-Control', 'no-store');
+  if (String(req?.method || 'GET').toUpperCase() === 'HEAD') {
+    res.status(403).end();
+    return true;
+  }
+  res.status(403).json({
+    ok: false,
+    code: 'LOCAL_ONLY',
+    error: '公网受限访问仅允许携带受限白名单查询参数',
+  });
+  return true;
+}
+
 function collapseRawReqPath(raw) {
   return normalizeGatePath(raw);
 }
