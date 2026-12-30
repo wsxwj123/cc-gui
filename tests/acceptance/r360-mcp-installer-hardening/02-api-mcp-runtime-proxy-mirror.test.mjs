@@ -101,6 +101,7 @@ test('T05 [行为5·损坏旧随包不遮蔽系统npx且保留随包uvx兜底] �
       extraPathDirs: [sysBin],
       includeSystemPath: false,
       isolateNetwork: true,
+      hideHostUv: true,
       mockEmptyScutil: true,
     });
 
@@ -627,6 +628,44 @@ test('T20 [行为20·终局错误直接返回不盲目重试镜像] 401/403/404�
       const mirrorRetries = rows.filter((r) => r.mirrorDetected !== null);
       assert.equal(mirrorRetries.length, 0, `${c.name} 遇终局错误绝不得触发二阶段国内镜像重试，实际重试记录: ${JSON.stringify(mirrorRetries)}`);
     }
+
+    // 补充契约覆盖：CLI 返回 Status: - Not checked 时，已登记本地 stdio 自动接管直连返回 ok，未在本地配置条目返回 unknown
+    const obsNotChecked = path.join(tmp, 't20-not-checked-ok.jsonl');
+    const addNotChecked = await srv.api('POST', '/api/mcp', {
+      name: 't20-not-checked-ok',
+      scope: 'user',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [STDIO_MCP_SCRIPT],
+      env: { R360_OBSERVE_FILE: obsNotChecked },
+    });
+    assert.equal(addNotChecked.status, 200, addNotChecked.text);
+
+    srv.setCliConfig({
+      mcpGetOverrides: {
+        't20-not-checked-ok': { statusLine: '- Not checked' },
+        't20-not-checked-unlisted': {
+          statusLine: '- Not checked',
+          scope: 'Project config',
+          type: 'stdio',
+          command: 'npx -y r360-unlisted-mcp',
+        },
+      },
+    });
+
+    const pingTakeover = await srv.api('GET', '/api/mcp/t20-not-checked-ok/ping');
+    assert.equal(pingTakeover.status, 200, `Not checked 本地已登记 stdio ping 须返 200: ${pingTakeover.text}`);
+    assert.equal(pingTakeover.json?.status, 'ok', `CLI 返回 Not checked 时已登记本地 stdio 须自动接管直连握手并返回 ok: ${pingTakeover.text}`);
+    assert.equal(pingTakeover.json?.needsAuth, false, `Not checked 接管成功 needsAuth 须为 false: ${pingTakeover.text}`);
+    assert.equal(pingTakeover.json?.viaMirror, false, `Not checked 接管成功 viaMirror 须为 false: ${pingTakeover.text}`);
+    assert.ok(readObserveLines(obsNotChecked).length >= 1, 'Not checked 接管须真实启动本地 stdio MCP 完成直连握手');
+
+    const pingUnknown = await srv.api('GET', '/api/mcp/t20-not-checked-unlisted/ping');
+    assert.equal(pingUnknown.status, 200, `Not checked 未登记条目 ping 须返 200: ${pingUnknown.text}`);
+    assert.equal(pingUnknown.json?.name, 't20-not-checked-unlisted', `unknown 响应须包含对应 name: ${pingUnknown.text}`);
+    assert.equal(pingUnknown.json?.status, 'unknown', `未在本地 ~/.claude.json 配置的 Not checked 条目须返回 status=unknown: ${pingUnknown.text}`);
+    assert.equal(pingUnknown.json?.needsAuth, false, `unknown 路径 needsAuth 须为 false: ${pingUnknown.text}`);
+    assert.equal(pingUnknown.json?.viaMirror, false, `unknown 路径 viaMirror 须为 false: ${pingUnknown.text}`);
   } finally {
     if (srv) await srv.stop();
     rmDirSafe(tmp);

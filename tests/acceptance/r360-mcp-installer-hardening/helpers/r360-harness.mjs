@@ -781,6 +781,7 @@ function writeEmptyScutilShim(dir) {
 }
 
 let sandboxAvailableCache = null;
+let sandboxFileTestExistenceCache = null;
 function isSandboxExecAvailable() {
   if (!IS_MAC || !fs.existsSync('/usr/bin/sandbox-exec')) return false;
   if (sandboxAvailableCache !== null) return sandboxAvailableCache;
@@ -796,16 +797,105 @@ function isSandboxExecAvailable() {
   return sandboxAvailableCache;
 }
 
-function createSandboxProfile(runDir, allowPorts) {
-  if (!isSandboxExecAvailable()) return null;
-  const lines = ['(version 1)', '(allow default)', '(deny network-outbound (remote ip "*:*"))'];
-  for (const p of PROTECTED_PORTS) {
-    lines.push(`(deny network-outbound (remote ip "*:${p}"))`);
+function supportsSandboxFileTestExistence() {
+  if (!isSandboxExecAvailable()) return false;
+  if (sandboxFileTestExistenceCache !== null) return sandboxFileTestExistenceCache;
+  try {
+    const r = spawnSync('/usr/bin/sandbox-exec', [
+      '-p', '(version 1)(allow default)(deny file-test-existence (with errno ENOENT) (literal "/__r360_nonexistent__"))',
+      process.execPath, '-e', 'process.exit(0)',
+    ], { stdio: 'ignore', timeout: 5000 });
+    sandboxFileTestExistenceCache = r.status === 0;
+  } catch {
+    sandboxFileTestExistenceCache = false;
   }
-  for (const p of allowPorts) {
-    const n = Number(p);
-    if (Number.isInteger(n) && n > 0 && !PROTECTED_PORTS.has(n)) {
-      lines.push(`(allow network-outbound (remote ip "localhost:${n}"))`);
+  return sandboxFileTestExistenceCache;
+}
+
+function escapeSandboxLiteral(p) {
+  return String(p).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function isPathInside(target, root) {
+  if (!target || !root) return false;
+  const rel = path.relative(root, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function collectHostUvPaths(excludeRoots = []) {
+  const realExcludes = [];
+  for (const r of excludeRoots) {
+    if (!r) continue;
+    realExcludes.push(path.resolve(r));
+    try { realExcludes.push(fs.realpathSync(r)); } catch { /* ignore */ }
+  }
+  const hostHome = os.homedir();
+  const dirs = [
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/opt/local/bin',
+    '/usr/bin',
+  ];
+  if (hostHome) {
+    dirs.push(
+      path.join(hostHome, '.local', 'bin'),
+      path.join(hostHome, '.cargo', 'bin'),
+      path.join(hostHome, '.pyenv', 'shims'),
+      path.join(hostHome, '.asdf', 'shims'),
+      path.join(hostHome, '.mise', 'shims'),
+    );
+  }
+  const targets = new Set();
+  const maybeAdd = (p) => {
+    if (!p || !path.isAbsolute(p)) return;
+    if (realExcludes.some((ex) => isPathInside(p, ex))) return;
+    targets.add(p);
+  };
+  for (const dir of dirs) {
+    for (const bin of ['uv', 'uvx']) {
+      const full = path.join(dir, bin);
+      maybeAdd(full);
+      try {
+        maybeAdd(fs.realpathSync(full));
+      } catch { /* not present on host */ }
+    }
+  }
+  return [...targets];
+}
+
+function createSandboxProfile(runDir, allowPorts, { isolateNetwork = true, hideHostUv = false, excludeUvRoots = [] } = {}) {
+  if (!isSandboxExecAvailable()) return null;
+  if (!isolateNetwork && !hideHostUv) return null;
+  const lines = ['(version 1)', '(allow default)'];
+  if (isolateNetwork) {
+    lines.push('(deny network-outbound (remote ip "*:*"))');
+    for (const p of PROTECTED_PORTS) {
+      lines.push(`(deny network-outbound (remote ip "*:${p}"))`);
+    }
+    for (const p of allowPorts) {
+      const n = Number(p);
+      if (Number.isInteger(n) && n > 0 && !PROTECTED_PORTS.has(n)) {
+        lines.push(`(allow network-outbound (remote ip "localhost:${n}"))`);
+      }
+    }
+  }
+  if (hideHostUv) {
+    const hasFileTestExistence = supportsSandboxFileTestExistence();
+    const uvPaths = collectHostUvPaths([
+      runDir,
+      '/private/var/tmp',
+      os.tmpdir(),
+      process.env.R360_RUN_ROOT || '',
+      ...excludeUvRoots,
+    ]);
+    for (const uvPath of uvPaths) {
+      const lit = escapeSandboxLiteral(uvPath);
+      if (hasFileTestExistence) {
+        lines.push(`(deny file-test-existence (with errno ENOENT) (literal "${lit}"))`);
+      }
+      lines.push(`(deny file-read-metadata (with errno ENOENT) (literal "${lit}"))`);
+      lines.push(`(deny file-read* (with errno ENOENT) (literal "${lit}"))`);
+      lines.push(`(deny process-exec (with errno ENOENT) (literal "${lit}"))`);
     }
   }
   const profile = path.join(runDir, `sandbox-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.sb`);
@@ -834,6 +924,7 @@ export async function startIsolatedServer({
   extraPathDirs = [],
   includeSystemPath = true,
   isolateNetwork = false,
+  hideHostUv = false,
   sandboxAllowPorts = [],
   extraEnv = {},
   mockEmptyScutil = false,
@@ -928,7 +1019,13 @@ export async function startIsolatedServer({
   });
 
   const sbAllow = [port, oaPort, anPort, gmPort, ...sandboxAllowPorts];
-  const sbProfile = isolateNetwork ? createSandboxProfile(runDir, sbAllow) : null;
+  const sbProfile = (isolateNetwork || hideHostUv)
+    ? createSandboxProfile(runDir, sbAllow, {
+      isolateNetwork,
+      hideHostUv,
+      excludeUvRoots: [...extraPathDirs, path.dirname(nodeExecPath)],
+    })
+    : null;
   const cmd = sbProfile ? '/usr/bin/sandbox-exec' : nodeExecPath;
   const args = sbProfile ? ['-f', sbProfile, nodeExecPath, SERVER_ENTRY] : [SERVER_ENTRY];
 

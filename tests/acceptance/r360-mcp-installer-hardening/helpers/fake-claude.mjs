@@ -309,22 +309,26 @@ if (mcpIdx >= 0 && !argv.includes('--input-format')) {
     const { positional } = parseScopeAndPositional(rest);
     const name = positional[0];
     const found = findServer(name);
-    if (!found) {
+    const overrides = cfg.mcpGetOverrides || {};
+    const ov = Object.prototype.hasOwnProperty.call(overrides, name) ? overrides[name] : null;
+    if (!found && !ov) {
       process.stderr.write(`Server not found: ${name}\n`);
       process.exit(1);
     }
-    const s = found.entry;
-    const scopeLabel = found.scope === 'local' ? 'Local config' : (found.scope === 'project' ? 'Project config' : 'User config');
-    const transport = s.type || (s.url ? 'http' : 'stdio');
+    const s = found?.entry || null;
+    const scopeLabel = ov?.scope
+      || (found ? (found.scope === 'local' ? 'Local config' : (found.scope === 'project' ? 'Project config' : 'User config')) : 'Project config');
+    const transport = ov?.type || (s ? (s.type || (s.url ? 'http' : 'stdio')) : (ov?.url ? 'http' : 'stdio'));
     process.stdout.write(`${name}:\n`);
     process.stdout.write(`  Scope: ${scopeLabel}\n`);
     process.stdout.write(`  Type: ${transport}\n`);
 
-    const overrides = cfg.mcpGetOverrides || {};
-    if (overrides[name]) {
-      const ov = overrides[name];
-      if (s.url) process.stdout.write(`  URL: ${s.url}\n`);
-      else process.stdout.write(`  Command: ${[s.command, ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(' ')}\n`);
+    if (ov) {
+      if (ov.url || s?.url) process.stdout.write(`  URL: ${ov.url || s.url}\n`);
+      else if (ov.command || s) {
+        const cmdText = ov.command || [s.command, ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(' ');
+        process.stdout.write(`  Command: ${cmdText}\n`);
+      }
       if (ov.statusLine) process.stdout.write(`  Status: ${ov.statusLine}\n`);
       if (ov.serverMessage) process.stdout.write(`  Server message: ${ov.serverMessage}\n`);
       if (ov.stderr) process.stderr.write(`${ov.stderr}\n`);

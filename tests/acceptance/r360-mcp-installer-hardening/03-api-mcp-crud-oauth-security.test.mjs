@@ -241,6 +241,19 @@ test('T22 [行为22·Windows原生uvx.exe与失效旧随包路径编辑自愈] u
     assert.equal(String(fixedNpx?.command || '').includes('OldRemovedVersion'), false);
     const npxCliCount = (fixedNpx?.args || []).filter((a) => /npx-cli\.js$/i.test(String(a))).length;
     assert.equal(npxCliCount, 1, `修复后不得出现重复 npx-cli.js 参数: ${JSON.stringify(fixedNpx)}`);
+
+    const fixUvx = await srv.api('PUT', '/api/mcp/t22-stale-uvx/config', {
+      name: 't22-stale-uvx',
+      scope: 'user',
+      transport: 'stdio',
+      command: 'C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\uvx.exe',
+      args: ['--with', 'mcp<2', 'paper_search_mcp.server'],
+    });
+    assert.equal(fixUvx.status, 200, fixUvx.text);
+    const fixedUvx = srv.readClaudeJson().mcpServers?.['t22-stale-uvx'];
+    assert.equal(String(fixedUvx?.command || '').includes('OldRemovedVersion'), false, `旧失效 uvx 路径须重指向当前有效运行时: ${JSON.stringify(fixedUvx)}`);
+    assert.match(String(fixedUvx?.command || ''), /uvx\.exe$/i, `重指向后 command 须为原生 uvx.exe: ${JSON.stringify(fixedUvx)}`);
+    assert.deepEqual(fixedUvx?.args, ['--with', 'mcp<2', 'paper_search_mcp.server'], `重指向后须保留 mcp<2 参数: ${JSON.stringify(fixedUvx)}`);
   } finally {
     await srv.stop();
   }
