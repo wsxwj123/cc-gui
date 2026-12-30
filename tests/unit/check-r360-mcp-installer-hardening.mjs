@@ -1132,7 +1132,7 @@ rl.on('line', (line) => {
           env: { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` },
         },
         'mirror-srv': {
-          command: 'npx',
+          command: fakeNpx,
           args: ['mirror'],
           env: {},
         },
