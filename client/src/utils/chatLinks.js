@@ -87,26 +87,34 @@ export function safeDecodeSegment(seg) {
 }
 
 /**
- * 解析尾部 `#L行号`、`#L起-L止` 或省略 L 的区间 `#起-止`（1 <= line <= 1_000_000，逆序自动交换）。
+ * 解析尾部 `#L行号`、`#L起-L止` 或省略 L 的区间 `#起-止`（1 <= line <= 1_000_000）。
+ * - 非行号格式的普通文档锚点（如 `#overview`、`#section-1`）返回 `null`；
+ * - 命中行号格式但含零行号（`#L0`）、超上限（`#L99999999`）或逆序区间（`#L10-L5`、`#10-5`）时，
+ *   不再吞入 `docFragment` 或静默交换（除非调用方显式传入 `allowReverse: true`），
+ *   返回 `{ invalid: true, reversed, reason: 'invalid-line-range' }` 供上游按 P0 拦截。
  */
-export function parseLineFragment(fragment) {
+export function parseLineFragment(fragment, { allowReverse = false } = {}) {
   if (typeof fragment !== 'string' || !fragment) return null;
   const m = LINE_FRAGMENT_RE.exec(fragment);
   if (!m) return null;
-  const n1 = m[1] !== undefined ? Number(m[1]) : Number(m[3]);
-  const n2 = m[1] !== undefined
-    ? (m[2] !== undefined ? Number(m[2]) : n1)
-    : Number(m[4]);
-  if (
-    !Number.isInteger(n1) || !Number.isInteger(n2)
-    || n1 < 1 || n1 > MAX_CHAT_LINK_LINE_NUMBER
-    || n2 < 1 || n2 > MAX_CHAT_LINK_LINE_NUMBER
-  ) {
-    return null;
+  const s1 = m[1] !== undefined ? m[1] : m[3];
+  const s2 = m[1] !== undefined ? (m[2] !== undefined ? m[2] : m[1]) : m[4];
+  const hasSecond = m[1] !== undefined ? m[2] !== undefined : true;
+  if (!isValidLineOrColNumber(s1) || (hasSecond && !isValidLineOrColNumber(s2))) {
+    return { invalid: true, reversed: false, reason: 'invalid-line-range' };
+  }
+  const n1 = Number(s1);
+  const n2 = Number(s2);
+  if (hasSecond && n2 < n1) {
+    if (!allowReverse) {
+      return { invalid: true, reversed: true, reason: 'invalid-line-range' };
+    }
+    return { invalid: false, startLine: n2, endLine: n1 };
   }
   return {
-    startLine: Math.min(n1, n2),
-    endLine: Math.max(n1, n2),
+    invalid: false,
+    startLine: n1,
+    endLine: n2,
   };
 }
 
@@ -189,7 +197,7 @@ export function stripTrailingColonLineRange(decodedPath) {
  * ④ 返回不可变 `{ ok, decodedPath, lineRange, startLine, endLine, hasLineFragment, docFragment, sourceKind, reason }`，
  *    下游直接消费，严禁重入 ①②③。
  */
-export function parseLocalPathInput(raw, hintSourceKind = 'fs-literal') {
+export function parseLocalPathInput(raw, hintSourceKind = 'fs-literal', { allowReversedHashLine = false } = {}) {
   if (typeof raw !== 'string') {
     return { ok: false, reason: 'empty-file-path', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind: 'fs-literal' };
   }
@@ -227,7 +235,10 @@ export function parseLocalPathInput(raw, hintSourceKind = 'fs-literal') {
   }
 
   // 步骤 ②：先在解码前按原始字面提取 `#L` / `#start-end` 与 `?query`
-  const tail = splitTailFragmentAndQuery(rawBody);
+  const tail = splitTailFragmentAndQuery(rawBody, { allowReversedHashLine });
+  if (tail.invalidLineRange) {
+    return { ok: false, reason: 'invalid-line-range', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+  }
   let rawPathPart = tail.pathPart;
   let startLine = tail.startLine;
   let endLine = tail.endLine;
@@ -313,7 +324,7 @@ export function parseLocalPathInput(raw, hintSourceKind = 'fs-literal') {
 /**
  * 仅在最后一个 `/` 或 `\` 之后拆分 `#fragment` 与 `?query`，保护中间路径段中的 `#`（如 `C#/app.cs#L5`）。
  */
-function splitTailFragmentAndQuery(rawPath) {
+function splitTailFragmentAndQuery(rawPath, { allowReversedHashLine = false } = {}) {
   const lastSlash = Math.max(rawPath.lastIndexOf('/'), rawPath.lastIndexOf('\\'));
   const tailStart = lastSlash + 1;
   const prefix = rawPath.slice(0, tailStart);
@@ -323,25 +334,34 @@ function splitTailFragmentAndQuery(rawPath) {
   let endLine = null;
   let hasLineFragment = false;
   let docFragment = '';
+  let invalidLineRange = false;
 
   const hashIdx = tail.indexOf('#');
   if (hashIdx >= 0) {
     // 若末段含多个 `#`（例如文件名自带 `#` 又接 `#L5`），优先匹配末尾 `#L...`
     const lastHashIdx = tail.lastIndexOf('#');
     const lastFrag = tail.slice(lastHashIdx);
-    const parsedLast = parseLineFragment(lastFrag);
+    const parsedLast = parseLineFragment(lastFrag, { allowReverse: allowReversedHashLine });
     if (parsedLast) {
-      startLine = parsedLast.startLine;
-      endLine = parsedLast.endLine;
-      hasLineFragment = true;
+      if (parsedLast.invalid) {
+        invalidLineRange = true;
+      } else {
+        startLine = parsedLast.startLine;
+        endLine = parsedLast.endLine;
+        hasLineFragment = true;
+      }
       tail = tail.slice(0, lastHashIdx);
     } else {
       const frag = tail.slice(hashIdx);
-      const parsedFirst = parseLineFragment(frag);
+      const parsedFirst = parseLineFragment(frag, { allowReverse: allowReversedHashLine });
       if (parsedFirst) {
-        startLine = parsedFirst.startLine;
-        endLine = parsedFirst.endLine;
-        hasLineFragment = true;
+        if (parsedFirst.invalid) {
+          invalidLineRange = true;
+        } else {
+          startLine = parsedFirst.startLine;
+          endLine = parsedFirst.endLine;
+          hasLineFragment = true;
+        }
       } else {
         docFragment = frag;
       }
@@ -360,17 +380,43 @@ function splitTailFragmentAndQuery(rawPath) {
     endLine,
     hasLineFragment,
     docFragment,
+    invalidLineRange,
   };
+}
+
+function isSpaceCharCode(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 160;
 }
 
 /**
  * 双平台统一检测单段是否命中 Windows 保留设备名：
- * 严格按 `seg.replace(/[\s.]+$/g, '').split(/[.:]/)[0].replace(/\s+$/g, '')` 清洗后匹配。
+ * 倒序线性扫描去尾空白与点号再取首段，严格 O(N) 零正则回溯。
  */
 export function isWindowsReservedSegmentName(seg) {
   if (typeof seg !== 'string' || !seg || seg === '.' || seg === '..') return false;
-  const base = seg.replace(/[\s.]+$/g, '').split(/[.:]/)[0].replace(/\s+$/g, '');
-  if (!base) return false;
+  let end = seg.length;
+  while (end > 0) {
+    const code = seg.charCodeAt(end - 1);
+    if (code === 46 || isSpaceCharCode(code)) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  if (end === 0) return false;
+  let splitIdx = end;
+  for (let i = 0; i < end; i += 1) {
+    const code = seg.charCodeAt(i);
+    if (code === 46 || code === 58) {
+      splitIdx = i;
+      break;
+    }
+  }
+  while (splitIdx > 0 && isSpaceCharCode(seg.charCodeAt(splitIdx - 1))) {
+    splitIdx -= 1;
+  }
+  if (splitIdx === 0) return false;
+  const base = seg.slice(0, splitIdx);
   return WINDOWS_RESERVED_BASE_RE.test(base);
 }
 
@@ -444,7 +490,7 @@ export function classifyMarkdownHref(rawHref) {
 
   // 4. file:// URI（统一走 4 步不可重入流水线：原始串检 %2f/%5c → 原始字面提行号 → 单次逐段解码 → 后置复检）
   if (/^file:\/\//i.test(trimmed)) {
-    const parsed = parseLocalPathInput(trimmed, 'raw-uri');
+    const parsed = parseLocalPathInput(trimmed, 'raw-uri', { allowReversedHashLine: true });
     if (!parsed.ok) {
       return { kind: 'blocked', reason: parsed.reason };
     }
@@ -471,7 +517,8 @@ export function classifyMarkdownHref(rawHref) {
     return { kind: 'blocked', reason: 'ads-or-colon' };
   }
 
-  // 5. 拒绝其他带协议前缀（非单字母 Windows 盘符 X:/ 或 X:\，且排除本地相对文件名带冒号后缀如 README.md:120 / C:120 交由第 7 步统一安全裁决）
+  // 5. 拒绝其他带协议前缀（非单字母 Windows 盘符 X:/ 或 X:\；无路径分隔符且无 `.` 时，
+  // 仅允许 CONVENTIONAL_EXTLESS_LABELS 白名单惯例文件名如 Makefile:12 走本地路径，未知 scheme:数字如 ms-msdt:123 一律拦截）
   if (SCHEME_PREFIX_RE.test(trimmed) && !WIN_DRIVE_ABS_RE.test(trimmed)) {
     const colonIdx = trimmed.indexOf(':');
     const schemePart = trimmed.slice(0, colonIdx);
@@ -481,8 +528,7 @@ export function classifyMarkdownHref(rawHref) {
     const looksLikeBareDriveOrFileColon = !isExplicitProtocol && (
       schemePart.length === 1
       || schemePart.includes('.')
-      || colonProbe.matched
-      || colonProbe.invalidRange
+      || (CONVENTIONAL_EXTLESS_LABELS.has(schemeLower) && (colonProbe.matched || colonProbe.invalidRange))
     );
     if (!looksLikeBareDriveOrFileColon) {
       return { kind: 'blocked', reason: 'forbidden-protocol' };

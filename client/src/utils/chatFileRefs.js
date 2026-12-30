@@ -5,7 +5,6 @@
 // 3. 互斥优先级裁决表 P0 -> P8（首条命中即停）；
 // 4. 单趟 O(L) 线性扫描状态机（边界采集与裁决分离 + SKIP_OVERLONG 含空格延续 + 中文邻接/平衡括号保护）。
 import {
-  classifyMarkdownHref,
   determinePathSourceKind,
   isPathWithinRoot,
   normalizeAbsoluteLexicalPath,
@@ -529,14 +528,21 @@ export function evaluateFileRefCandidate(rawCandidate, {
   let hasLineFragment = false;
 
   if (sourceKind === 'raw-uri') {
-    const classified = classifyMarkdownHref(trimmed);
-    if (classified.kind !== 'local-file' || !classified.isFileUri) {
-      return reject('P0', classified.reason || 'invalid-file-uri');
+    const parsedUri = parseLocalPathInput(trimmed, 'raw-uri', { allowReversedHashLine: false });
+    if (!parsedUri.ok) {
+      return reject('P0', parsedUri.reason || 'invalid-file-uri');
     }
-    if (!isPathWithinRoot(classified.filePath, workspaceRoot)) {
+    if (parsedUri.docFragment) {
+      return reject('P0', 'invalid-doc-fragment');
+    }
+    const uriCheck = validateDecodedLocalPath(parsedUri.decodedPath);
+    if (!uriCheck.ok) {
+      return reject('P0', uriCheck.reason || 'invalid-file-uri');
+    }
+    if (!isPathWithinRoot(parsedUri.decodedPath, workspaceRoot)) {
       return reject('P0', 'outside-workspace');
     }
-    const targetNorm = normalizeAbsoluteLexicalPath(classified.filePath);
+    const targetNorm = normalizeAbsoluteLexicalPath(parsedUri.decodedPath);
     const rootNorm = normalizeAbsoluteLexicalPath(workspaceRoot);
     if (!targetNorm.ok || !rootNorm.ok) return reject('P0', 'outside-workspace');
     const prefix = rootNorm.noTrail.endsWith('/') ? rootNorm.noTrail : `${rootNorm.noTrail}/`;
@@ -549,9 +555,9 @@ export function evaluateFileRefCandidate(rawCandidate, {
     }
     relPath = targetStr.slice(prefix.length);
     hasExplicitPath = true;
-    startLine = classified.startLine;
-    endLine = classified.endLine;
-    hasLineFragment = classified.hasLineFragment;
+    startLine = parsedUri.startLine;
+    endLine = parsedUri.endLine;
+    hasLineFragment = parsedUri.hasLineFragment;
   } else {
     // 拦截其他协议与双斜杠 UNC
     if (PROTOCOL_HEAD_RE.test(trimmed) || FORBIDDEN_SCHEME_HEAD_RE.test(trimmed)) {
@@ -568,8 +574,8 @@ export function evaluateFileRefCandidate(rawCandidate, {
       return reject('P0', 'encoded-separator');
     }
 
-    // 4 步流水线（'fs-literal' 严格 0 次解码，提取字面行号并校验非法行号）
-    const parsed = parseLocalPathInput(trimmed, 'fs-literal');
+    // 4 步流水线（'fs-literal' 严格 0 次解码，提取字面行号并校验非法 #L 与冒号行号）
+    const parsed = parseLocalPathInput(trimmed, 'fs-literal', { allowReversedHashLine: false });
     if (!parsed.ok) {
       return reject('P0', parsed.reason || 'parse-failed');
     }
@@ -578,6 +584,39 @@ export function evaluateFileRefCandidate(rawCandidate, {
     hasLineFragment = parsed.hasLineFragment;
 
     let cleanPath = parsed.decodedPath;
+    // 裸文本与反引号入口严拒未知 #fragment（如 src/a.ts#notaline），
+    // 仅当完整原串字面命中工作区真实文件名（如 docs/note#L8.md）时保留字面路径
+    if (parsed.docFragment) {
+      const literalCandidate = `${parsed.decodedPath}${parsed.docFragment}`;
+      let literalRel = '';
+      if (literalCandidate.startsWith('/') || WIN_DRIVE_ABS_RE.test(literalCandidate)) {
+        const tNorm = normalizeAbsoluteLexicalPath(literalCandidate);
+        const rNorm = normalizeAbsoluteLexicalPath(workspaceRoot);
+        if (tNorm.ok && rNorm.ok && isPathWithinRoot(tNorm.noTrail, workspaceRoot)) {
+          const pfx = rNorm.noTrail.endsWith('/') ? rNorm.noTrail : `${rNorm.noTrail}/`;
+          const inside = winFold
+            ? tNorm.noTrail.toLowerCase().startsWith(pfx.toLowerCase())
+            : tNorm.noTrail.startsWith(pfx);
+          if (inside && tNorm.noTrail.length > pfx.length) {
+            literalRel = tNorm.noTrail.slice(pfx.length);
+          }
+        }
+      } else {
+        const relNorm = normalizeRelativeLexicalPath(literalCandidate);
+        if (relNorm.ok) literalRel = relNorm.normalized;
+      }
+      const literalExists = Boolean(
+        literalRel
+        && (
+          Boolean(lookupExactRelPath(indexEntry, literalRel, winFold))
+          || Boolean(matchTouchedFile(turnTouchedFiles, literalRel, true, winFold, true))
+        ),
+      );
+      if (!literalExists) {
+        return reject('P0', 'invalid-doc-fragment');
+      }
+      cleanPath = literalCandidate;
+    }
     if (!cleanPath || cleanPath.endsWith('/')) {
       return reject('P0', 'empty-or-dir');
     }
@@ -726,13 +765,15 @@ export function quickPrecheckInlineFileRef(rawText, workspaceRoot = '') {
 
   const sourceKind = determinePathSourceKind(trimmed, 'fs-literal');
   if (sourceKind === 'raw-uri') {
-    const classified = classifyMarkdownHref(trimmed);
-    if (classified.kind !== 'local-file' || !classified.isFileUri) return null;
-    if (workspaceRoot && !isPathWithinRoot(classified.filePath, workspaceRoot)) return null;
-    let rel = classified.filePath;
+    const parsedUri = parseLocalPathInput(trimmed, 'raw-uri', { allowReversedHashLine: false });
+    if (!parsedUri.ok || parsedUri.docFragment) return null;
+    const uriCheck = validateDecodedLocalPath(parsedUri.decodedPath);
+    if (!uriCheck.ok) return null;
+    if (workspaceRoot && !isPathWithinRoot(parsedUri.decodedPath, workspaceRoot)) return null;
+    let rel = parsedUri.decodedPath;
     let matchedWorkspacePrefix = false;
     if (workspaceRoot) {
-      const targetNorm = normalizeAbsoluteLexicalPath(classified.filePath);
+      const targetNorm = normalizeAbsoluteLexicalPath(parsedUri.decodedPath);
       const rootNorm = normalizeAbsoluteLexicalPath(workspaceRoot);
       if (targetNorm.ok && rootNorm.ok) {
         const prefix = rootNorm.noTrail.endsWith('/') ? rootNorm.noTrail : `${rootNorm.noTrail}/`;
@@ -750,9 +791,9 @@ export function quickPrecheckInlineFileRef(rawText, workspaceRoot = '') {
       hadDotSlash: false,
       hasSlash: rel.includes('/'),
       hasDot: rel.includes('.'),
-      startLine: classified.startLine,
-      endLine: classified.endLine,
-      hasLineFragment: classified.hasLineFragment,
+      startLine: parsedUri.startLine,
+      endLine: parsedUri.endLine,
+      hasLineFragment: parsedUri.hasLineFragment,
       sourceKind,
     };
   }
@@ -965,9 +1006,9 @@ function skipOverlongCandidate(text, start, currentPos) {
     while (i < len && text[i] !== ' ' && !isHardStopChar(text[i])) {
       i += 1;
     }
-    // 若在单空格停下，探查后方是否紧跟合法含空格文件尾段（如 ` notes.md`）
+    // 若在单空格停下，探查后方是否紧跟合法含空格/含斜杠文件尾段（如 ` notes.md`、` folder/notes.md`、` my folder/notes.md`）
     if (i < len && text[i] === ' ') {
-      const spacedEnd = probeSpacedTailEnd(text, i, { maxSegments: 6, maxAdvance: 256 });
+      const spacedEnd = probeSpacedTailEnd(text, i, { maxSegments: 6, maxAdvance: 256, allowSlash: true });
       if (spacedEnd > i) {
         i = spacedEnd;
         continue;

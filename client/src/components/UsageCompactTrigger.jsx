@@ -18,58 +18,81 @@ function isAnchorVisible(el) {
   return rect.width > 0 && rect.height > 0;
 }
 
+// 模块级共享单帧 rAF 读写分离批调度器：
+// 避免每条消息挂载公共祖先 MutationObserver 或在 ResizeObserver 回调内同步读写 DOM（杜绝 WKWebView RO loop 与 N 次同步回流）。
+const pendingSubpixelNodes = new Set();
+let subpixelFlushRafId = null;
+
+function computeSubpixelBand(width) {
+  if (width > 0) {
+    if (width >= 579.5 && width < 580) return 'mid';
+    if (width >= 319.5 && width < 320) return 'compact';
+    if (width >= 259.5 && width < 260) return 'tiny';
+  }
+  return '';
+}
+
+function flushSubpixelBands() {
+  subpixelFlushRafId = null;
+  if (pendingSubpixelNodes.size === 0) return;
+  const nodes = Array.from(pendingSubpixelNodes);
+  pendingSubpixelNodes.clear();
+
+  // Phase 1（纯读）：一次性批量测量所有脏节点宽度，避免读写交错触发强制同步回流
+  const plans = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    if (!node || !node.isConnected) continue;
+    plans.push([node, computeSubpixelBand(node.getBoundingClientRect().width)]);
+  }
+
+  // Phase 2（纯写）：统一提交属性变更
+  for (let i = 0; i < plans.length; i += 1) {
+    const [node, band] = plans[i];
+    if (band) {
+      if (node.getAttribute('data-footer-subpixel-band') !== band) {
+        node.setAttribute('data-footer-subpixel-band', band);
+      }
+    } else if (node.hasAttribute('data-footer-subpixel-band')) {
+      node.removeAttribute('data-footer-subpixel-band');
+    }
+  }
+}
+
+function scheduleSubpixelSync(node) {
+  if (!node || !node.isConnected) return;
+  pendingSubpixelNodes.add(node);
+  if (subpixelFlushRafId == null && typeof requestAnimationFrame === 'function') {
+    subpixelFlushRafId = requestAnimationFrame(flushSubpixelBands);
+  }
+}
+
 /**
  * r354 M3: 精准修正 Blink 1/64px `@container` 像素对齐偏差的轻量 Hook：
  * 仅在 `getBoundingClientRect().width` 落入半开区间上界 0.5px 亚像素窗口
- * (`[579.5, 580)` / `[319.5, 320)` / `[259.5, 260)`) 时写入 `data-footer-subpixel-band`，
- * 离开窗口即移除，保持常规宽度 100% 走纯 CSS Mobile-first `@container`。
+ * (`[579.5, 580)` / `[319.5, 320)` / `[259.5, 260)`) 时经模块级单帧 rAF 读写分离批调度写入
+ * `data-footer-subpixel-band`，离开窗口即移除，常规宽度 100% 走纯 CSS Mobile-first `@container`。
  */
 export function useTurnFooterSubpixelGuard(scopeRef) {
   useLayoutEffect(() => {
     const el = scopeRef?.current;
     if (!el || typeof window === 'undefined') return undefined;
 
-    const syncBand = () => {
-      const node = scopeRef.current;
-      if (!node || !node.isConnected) return;
-      const w = node.getBoundingClientRect().width;
-      let band = '';
-      if (w > 0) {
-        if (w >= 579.5 && w < 580) band = 'mid';
-        else if (w >= 319.5 && w < 320) band = 'compact';
-        else if (w >= 259.5 && w < 260) band = 'tiny';
-      }
-      if (band) {
-        if (node.getAttribute('data-footer-subpixel-band') !== band) {
-          node.setAttribute('data-footer-subpixel-band', band);
-        }
-      } else if (node.hasAttribute('data-footer-subpixel-band')) {
-        node.removeAttribute('data-footer-subpixel-band');
-      }
-    };
-
-    syncBand();
+    scheduleSubpixelSync(el);
     let ro = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(syncBand);
+      ro = new ResizeObserver(() => {
+        if (scopeRef.current) scheduleSubpixelSync(scopeRef.current);
+      });
       ro.observe(el);
     }
-    let mo = null;
-    if (typeof MutationObserver !== 'undefined') {
-      const targets = [
-        el,
-        el.closest?.('[data-cgui="message-assistant"]'),
-        el.closest?.('[data-cgui="message-list"]'),
-        el.closest?.('[data-testid="pane"]'),
-      ].filter(Boolean);
-      mo = new MutationObserver(syncBand);
-      for (const t of new Set(targets)) {
-        mo.observe(t, { attributes: true, attributeFilter: ['style', 'class'] });
-      }
-    }
     return () => {
+      pendingSubpixelNodes.delete(el);
+      if (pendingSubpixelNodes.size === 0 && subpixelFlushRafId != null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(subpixelFlushRafId);
+        subpixelFlushRafId = null;
+      }
       if (ro) ro.disconnect();
-      if (mo) mo.disconnect();
     };
   }, [scopeRef]);
 }

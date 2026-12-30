@@ -298,6 +298,41 @@ function extractPlainLabelText(children) {
 }
 
 /**
+ * 递归提取 React 元素/数组内的可见纯文本，供富文本内联格式链接（如 `[**client/src/App.jsx**](./.env)`）
+ * 执行路径欺骗检测（保留原有加粗/斜体/代码格式不强行折叠，仅在判定欺骗时附加可见目标提示）。
+ */
+export function extractVisibleLabelText(node) {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) {
+    let out = '';
+    for (let i = 0; i < node.length; i += 1) {
+      out += extractVisibleLabelText(node[i]);
+    }
+    return out;
+  }
+  if (React.isValidElement(node)) {
+    const ariaHidden = node.props?.['aria-hidden'];
+    if (ariaHidden === true || ariaHidden === 'true') return '';
+    return extractVisibleLabelText(node.props?.children);
+  }
+  return '';
+}
+
+const ANCHOR_SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+/**
+ * 禁止将任何协议形态 rawHref（如 `file://...`、`README.md:120`、`Makefile:12`、`C:/...`）
+ * 直接写入 `<a href>`，避免浏览器/WebView 右键或拖拽将其解释为外部自定义协议；
+ * 统一降级为安全本地占位 `#cgui-file`（点击事件始终走 handleLocalClick）。
+ */
+function buildSafeLocalFileAnchorHref(rawHref) {
+  if (typeof rawHref !== 'string') return '#cgui-file';
+  const trimmed = rawHref.trim();
+  if (!trimmed || ANCHOR_SCHEME_PREFIX_RE.test(trimmed)) return '#cgui-file';
+  return trimmed;
+}
+
+/**
  * AI 回复正文与 Markdown 预览通用链接组件：
  * - 普通 inline 流式折行，零 SSR 副作用；
  * - 本地文件链接渲染风格 1 无底原生微标（CSS ::before / aria-hidden SVG），复制纯文本零脏字符；
@@ -527,13 +562,34 @@ export function MarkdownLink({
         } else if (display.isSpoof && display.targetHint) {
           targetHint = display.targetHint;
         }
+      } else {
+        const visibleLabel = extractVisibleLabelText(children).trim();
+        if (visibleLabel) {
+          const display = formatFileLinkDisplay({
+            rawLabel: visibleLabel,
+            labelSourceKind: determinePathSourceKind(visibleLabel, 'md-encoded-label'),
+            resolvedRelPath: displayRel,
+            resolvedAbsPath: preResolved?.ok ? preResolved.targetPath : (classified.isAbsolute ? classified.filePath : ''),
+            lineRange,
+            indexEntry: ctx?.workspaceIndex || null,
+            workspaceRoot,
+          });
+          if (display.isSpoof && display.targetHint) {
+            targetHint = display.targetHint;
+          }
+        }
       }
     }
+
+    const safeAnchorHref = buildSafeLocalFileAnchorHref(classified.rawHref);
+    const labelTextChars = typeof renderedLabel === 'string' && renderedLabel.length > 0
+      ? Array.from(renderedLabel)
+      : null;
 
     return (
       <InsideLinkContext.Provider value={true}>
         <a
-          href={classified.rawHref}
+          href={safeAnchorHref}
           data-link-kind="local-file"
           data-file-category={iconSpec.category}
           data-code-file-ref={isCodeFileRef ? '1' : undefined}
@@ -548,8 +604,20 @@ export function MarkdownLink({
           title={hoverTitle}
           className={className ? `cgui-local-file-link ${className}` : 'cgui-local-file-link'}
         >
-          <FileLinkBadge spec={iconSpec} />
-          {renderedLabel}
+          {labelTextChars ? (
+            <>
+              <span className="whitespace-nowrap">
+                <FileLinkBadge spec={iconSpec} />
+                {labelTextChars[0]}
+              </span>
+              {labelTextChars.length > 1 ? labelTextChars.slice(1).join('') : null}
+            </>
+          ) : (
+            <>
+              <FileLinkBadge spec={iconSpec} />
+              {renderedLabel}
+            </>
+          )}
           {targetHint ? (
             <span className="cgui-file-target-hint" data-file-target-hint="1">
               {` → ${targetHint}`}

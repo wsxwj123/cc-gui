@@ -64,16 +64,34 @@ function isExcludedHastElement(node) {
 }
 
 /**
- * 精确末端偏移流式尾叶查找（绝不回溯跳过任何尾随元素）：
- * 仅当整棵 HAST 树的唯一最终叶节点为非排除子树内的 text 节点且
- * `node.position?.end?.offset === text.length` 时返回该叶子，否则返回 null。
+ * 精确末端偏移流式尾叶查找：
+ * - 仅跳过 remark-rehype 在 blockquote/ul/ol 末尾合成的「无 position 且仅含空白」的虚拟文本节点；
+ * - 绝不跳过任何带有 position 的真实元素或文本节点；
+ * - 仅当唯一最终真实叶节点为非排除子树内的 text 节点且 `node.position?.end?.offset === text.length` 时返回该叶子。
  */
 function findUniqueStreamTailLeaf(tree, textLength) {
   if (!tree || !Array.isArray(tree.children) || tree.children.length === 0) return null;
   let cur = tree;
   let inExcluded = false;
   while (cur && Array.isArray(cur.children) && cur.children.length > 0) {
-    cur = cur.children[cur.children.length - 1];
+    let idx = cur.children.length - 1;
+    while (idx >= 0) {
+      const candidate = cur.children[idx];
+      const isSyntheticWhitespace = Boolean(
+        candidate
+        && candidate.type === 'text'
+        && !candidate.position
+        && typeof candidate.value === 'string'
+        && /^\s*$/.test(candidate.value),
+      );
+      if (isSyntheticWhitespace) {
+        idx -= 1;
+        continue;
+      }
+      break;
+    }
+    if (idx < 0) return null;
+    cur = cur.children[idx];
     if (cur && cur.type === 'element' && isExcludedHastElement(cur)) {
       inExcluded = true;
     }

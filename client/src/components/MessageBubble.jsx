@@ -608,8 +608,8 @@ function UsageDisplay({ message }) {
         )}
         {showUnavailable && (
           <>
-            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
-            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost whitespace-nowrap" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+            <span className="text-ink-faint whitespace-nowrap" aria-hidden="true">·</span>
+            <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted whitespace-nowrap" title={`${unavailable.detail}（费用未知，不显示 0）`}>
               {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
             </span>
           </>

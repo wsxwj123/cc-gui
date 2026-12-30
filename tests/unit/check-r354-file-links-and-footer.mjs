@@ -513,10 +513,44 @@ await check('MarkdownRenderer SSR 真渲染：零嵌套 <a>、嵌套 blockquote 
     const htmlStreamAfterLink = mod.renderMd('请看 docs/a.md [外链](https://example.com)', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
     assert.equal((htmlStreamAfterLink.match(/data-link-kind="local-file"/g) || []).length, 1, '末尾为外链时前序路径应零防抖立即渲染');
 
-    // 4.6 5 类代码微标为空 <span aria-hidden="true" data-file-badge="TS" />，无真实字母文本节点
+    // 4.6 5 类代码微标为空 <span aria-hidden="true" data-file-badge="TS" />，无真实字母文本节点；且首字符与图标同包于 whitespace-nowrap 防窄屏孤立断行
     const htmlTs = mod.renderMd('查看 src/a.ts', { workspaceRoot: '/ws', indexEntry: idx });
     assert.ok(htmlTs.includes('data-file-badge="TS"'), 'TS 链接应带 data-file-badge="TS"');
-    assert.ok(htmlTs.includes('<span aria-hidden="true" data-file-badge="TS" data-file-tone="ts" class="cgui-file-link-badge cgui-file-badge"></span>'), 'TS 缩写微标必须为空 span 走 CSS ::before');
+    assert.ok(htmlTs.includes('<span class="whitespace-nowrap"><span aria-hidden="true" data-file-badge="TS" data-file-tone="ts" class="cgui-file-link-badge cgui-file-badge"></span>a</span>.ts'), 'TS 缩写微标应与首字 a 捆绑在 whitespace-nowrap 内且零脏字符');
+
+    // 4.7 安全审计 R1 回归：
+    // (a) 富文本内联格式欺骗链接保留原格式且仍显示 data-file-target-hint="1" 真实目标提示
+    const idxSpoofRich = mod.buildWorkspaceFileIndexEntry('/ws', ['client/src/App.jsx', 'src/App.jsx', 'other/src/App.jsx', 'docs/my notes.md', '.env'], false);
+    const richSpoofMd = [
+      '[**client/src/App.jsx**](./.env)',
+      '[*docs/my notes.md*](./.env)',
+      '[`client/src/App.jsx`](./.env)',
+      '[**src/App.jsx**](/ws/other/src/App.jsx)',
+    ].join('\n\n');
+    const htmlRichSpoof = mod.renderMd(richSpoofMd, { workspaceRoot: '/ws', indexEntry: idxSpoofRich });
+    assert.equal((htmlRichSpoof.match(/data-file-target-hint="1"/g) || []).length, 4, '全部 4 种富格式欺骗链接均须渲染真实目标提示');
+    assert.match(htmlRichSpoof, /<strong[^>]*>client\/src\/App\.jsx<\/strong>/, '加粗欺骗标签应保留 <strong> 格式不强行折叠');
+    assert.match(htmlRichSpoof, /<em[^>]*>docs\/my notes\.md<\/em>/, '斜体欺骗标签应保留 <em> 格式不强行折叠');
+    assert.ok(htmlRichSpoof.includes(' → .env'), '应展示真实目标 → .env');
+    assert.ok(htmlRichSpoof.includes(' → other/src/App.jsx'), '同名异目录欺骗应展示目录区分提示 → other/src/App.jsx');
+
+    // (b) 未知 scheme:数字（ms-msdt:123 / vscode:123 / slack:123）不得渲染为 <a>；file:// / README.md:120 / Makefile:12 的 <a href> 绝不直出协议形态 rawHref
+    const htmlSchemes = mod.renderMd('[x](ms-msdt:123) [y](vscode:123) [z](slack:123) [m](Makefile:12) [r](README.md:120) [f](file:///ws/src/a.ts)', {
+      workspaceRoot: '/ws',
+      indexEntry: idx,
+    });
+    assert.ok(!/href="ms-msdt:/i.test(htmlSchemes) && !/href="vscode:/i.test(htmlSchemes) && !/href="slack:/i.test(htmlSchemes), '未知 scheme:数字不得生成带协议 href 的 <a>');
+    assert.ok(!/href="file:\/\//i.test(htmlSchemes), 'local-file <a> 的 href 不得直出 file:// 原始协议');
+    assert.ok(!/href="(?:Makefile|README\.md):/i.test(htmlSchemes), '带冒号行号的 local-file <a> 不得直出 scheme:数字 形态 href');
+    assert.equal((htmlSchemes.match(/data-link-kind="local-file"/g) || []).length, 3, '仅 Makefile:12、README.md:120 与 file:///ws/src/a.ts 应作为本地文件链接');
+
+    // (c) blockquote 与无序列表流式尾叶防抖（跳过 remark-rehype 合成的无 position 空白节点）
+    const htmlStreamBq = mod.renderMd('> 请看 src/a.ts', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
+    assert.equal((htmlStreamBq.match(/data-link-kind="local-file"/g) || []).length, 0, '引用块末尾未闭合路径首帧应受 150ms 防抖保护');
+    const htmlStreamLi = mod.renderMd('- 请看 src/a.ts', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
+    assert.equal((htmlStreamLi.match(/data-link-kind="local-file"/g) || []).length, 0, '列表项末尾未闭合路径首帧应受 150ms 防抖保护');
+    const htmlStreamBqClosed = mod.renderMd('> 请看 **src/a.ts**', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
+    assert.equal((htmlStreamBqClosed.match(/data-link-kind="local-file"/g) || []).length, 1, '引用块末尾已闭合路径应零防抖立即点亮');
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
@@ -605,6 +639,78 @@ await check('index.css 16 类文件色板浅/深各 16 色互不重复 + 四段�
   assert.ok(footerSection.includes('@container turn-footer (min-width: 320px)'));
   assert.ok(footerSection.includes('@container turn-footer (min-width: 580px)'));
   assert.ok(!/\.98px|\.99px|@container[^{]*max-width/.test(footerSection), '底栏容器查询必须采用 Mobile-first min-width，严禁 max-width 查询或 .98px 缝隙');
+});
+
+console.log('\n7. 安全审计 R1 与视觉 R1 回归守卫');
+
+await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notaline P0 拒绝、SKIP_OVERLONG 含斜杠尾段与 O(N) 保留名检测', () => {
+  const idx = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    'src/a.ts',
+    'docs/note#L8.md',
+    'folder/notes.md',
+    'my folder/notes.md',
+    'notes.md',
+  ], false);
+
+  // 1) 未知 scheme:数字一律归类 forbidden-protocol；白名单惯例文件 Makefile:12 与带点文件名 README.md:120 放行
+  for (const badScheme of ['ms-msdt:123', 'vscode:123', 'slack:123', 'custom-app:42']) {
+    const res = chatLinks.classifyMarkdownHref(badScheme);
+    assert.equal(res.kind, 'blocked', `${badScheme} 必须被拦截`);
+    assert.equal(res.reason, 'forbidden-protocol', `${badScheme} 拦截原因应为 forbidden-protocol`);
+  }
+  assert.equal(chatLinks.classifyMarkdownHref('Makefile:12').kind, 'local-file');
+  assert.equal(chatLinks.classifyMarkdownHref('Dockerfile:5').kind, 'local-file');
+  assert.equal(chatLinks.classifyMarkdownHref('README.md:120').kind, 'local-file');
+  assert.equal(chatLinks.classifyMarkdownHref('src/a.ts#L9999').kind, 'local-file');
+  assert.equal(chatLinks.classifyMarkdownHref('docs/guide.md#section-1').kind, 'local-file');
+
+  // 2) 非法 #L 行号与裸文本/反引号未知 #fragment 严格 P0 拒绝（不吞入 docFragment，也不退回点亮前缀）
+  assert.equal(chatLinks.parseLineFragment('#L0')?.invalid, true);
+  assert.equal(chatLinks.parseLineFragment('#L99999999')?.invalid, true);
+  assert.equal(chatLinks.parseLineFragment('#L10-L5')?.invalid, true);
+  assert.equal(chatLinks.parseLineFragment('#10-5')?.invalid, true);
+  assert.equal(chatLinks.parseLineFragment('#L10-L20')?.startLine, 10);
+  assert.equal(chatLinks.parseLineFragment('#L9999')?.startLine, 9999);
+  assert.equal(chatLinks.parseLineFragment('#section-1'), null);
+
+  for (const badRef of [
+    'src/a.ts#L0',
+    'src/a.ts#L99999999',
+    'src/a.ts#L10-L5',
+    'src/a.ts#10-5',
+    'src/a.ts#notaline',
+    'file:///ws/src/a.ts#L0',
+    'file:///ws/src/a.ts#L10-L5',
+    'file:///ws/src/a.ts#notaline',
+  ]) {
+    const rCode = chatFileRefs.evaluateFileRefCandidate(badRef, { workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'code' });
+    assert.equal(rCode.accepted, false, `反引号 ${badRef} 必须被 P0 拒绝`);
+    assert.equal(rCode.rule, 'P0', `反引号 ${badRef} 拒绝规则应为 P0`);
+    const sBare = chatFileRefs.scanBareFileRefs(`查看 ${badRef} 结束`, { workspaceRoot: '/ws', indexEntry: idx, isRestricted: false });
+    assert.equal(sBare.matchCount, 0, `裸文本 ${badRef} 不得退回点亮前缀 src/a.ts`);
+  }
+
+  // 字面文件名自带 #（docs/note#L8.md）不受误杀
+  const rHashLiteral = chatFileRefs.evaluateFileRefCandidate('docs/note#L8.md', { workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'code' });
+  assert.equal(rHashLiteral.accepted, true, '工作区真实字面文件 docs/note#L8.md 须正常放行');
+
+  // 3) SKIP_OVERLONG 跨 512 边界含斜杠尾段整体跳过，0 命中
+  const overlongSlash1 = `${'dir/'.repeat(128)}x folder/notes.md`;
+  const overlongSlash2 = `/ws/${'a/'.repeat(260)}my folder/notes.md`;
+  assert.equal(chatFileRefs.scanBareFileRefs(overlongSlash1, { workspaceRoot: '/ws', indexEntry: idx, isRestricted: false }).matchCount, 0);
+  assert.equal(chatFileRefs.scanBareFileRefs(overlongSlash2, { workspaceRoot: '/ws', indexEntry: idx, isRestricted: false }).matchCount, 0);
+
+  // 4) isWindowsReservedSegmentName 对大段重复点/空白 O(N) 线性无回溯
+  const t0 = performance.now();
+  assert.equal(chatLinks.isWindowsReservedSegmentName(`CON${' .'.repeat(50000)}`), true);
+  assert.equal(chatLinks.isWindowsReservedSegmentName(`normal${' .'.repeat(50000)}`), false);
+  assert.ok(performance.now() - t0 < 50, 'isWindowsReservedSegmentName 须严格线性耗时');
+
+  // 5) useTurnFooterSubpixelGuard 源码不再挂载公共祖先 MutationObserver，采用单帧 rAF 批调度
+  const triggerSrc = fs.readFileSync(path.join(root, 'client/src/components/UsageCompactTrigger.jsx'), 'utf8');
+  const guardFn = triggerSrc.slice(triggerSrc.indexOf('export function useTurnFooterSubpixelGuard'), triggerSrc.indexOf('function buildUsageDetails'));
+  assert.equal(/MutationObserver/.test(guardFn), false, 'useTurnFooterSubpixelGuard 不得在每条消息上挂载公共祖先 MutationObserver');
+  assert.ok(triggerSrc.includes('requestAnimationFrame(flushSubpixelBands)'), '亚像素守卫须合批进单帧 rAF 读写分离调度');
 });
 
 console.log(`\ncheck-r354-file-links-and-footer: ${passed} passed, ${failed} failed`);
