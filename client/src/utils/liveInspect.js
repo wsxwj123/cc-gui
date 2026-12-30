@@ -104,3 +104,68 @@ export function collectInspectableLiveItems({
   }
   return dedupeWithHistory(items, historyIndex);
 }
+
+/** 规范化并入消息编号（去首尾空白 + 小写）。 */
+function normalizeSteerUuid(uuid) {
+  return typeof uuid === 'string' ? uuid.trim().toLowerCase() : '';
+}
+
+/** 拍摄 legacy 非 partial 思考/工具游标快照（零延迟，用于并入切口过滤前段旧内容）。 */
+export function snapshotLegacyOffset({ thinking = '', toolCalls = [] } = {}) {
+  const thinkingSnapshot = typeof thinking === 'string' ? thinking : '';
+  const list = Array.isArray(toolCalls) ? toolCalls : [];
+  return {
+    thinkingSnapshot,
+    thinkingLen: thinkingSnapshot.length,
+    toolIds: new Set(list.map((t) => t?.id).filter(Boolean).map(String)),
+    toolCount: list.length,
+  };
+}
+
+/**
+ * 写入并入预锚点（发送 POST /api/chat/steer 或 promote 之前由 store 同步认领触发，或作为兜底）。
+ * 绝不覆写已登记的预锚点或已被 SSE 吸收点冻结的锚点，防止晚到的 HTTP 200 把切口推到并入后新增块之后。
+ * @returns {boolean} 是否实际写入
+ */
+export function recordProvisionalSteerAnchor(state, uuid, cursor) {
+  const key = normalizeSteerUuid(uuid);
+  if (!key || !state?.anchors || !state?.offsets) return false;
+  if (state.frozen?.has(key) || Object.hasOwn(state.anchors, key)) return false;
+  const blocksLen = Number.isInteger(cursor?.blocksLen) && cursor.blocksLen >= 0 ? cursor.blocksLen : 0;
+  state.anchors[key] = blocksLen;
+  state.offsets[key] = snapshotLegacyOffset(cursor);
+  return true;
+}
+
+/**
+ * 在 SSE 同一有序流内收到 system/status(user_message_uuids) 吸收信号时，按当前流闭包精确光标
+ * 落定并冻结并入切口（严格早于并入后首个 message_start / assistant 事件）。
+ * 仅对已知并入条目生效，绝不污染主回合提问 uuid；已冻结条目幂等不覆写。
+ * @returns {boolean} 是否实际更新并冻结
+ */
+export function freezeSteerAnchorAtStreamPoint(state, uuid, cursor, { knownSteerIds = null } = {}) {
+  const key = normalizeSteerUuid(uuid);
+  if (!key || !state?.anchors || !state?.offsets || !state?.frozen) return false;
+  if (state.frozen.has(key)) return false;
+  const isKnown = Object.hasOwn(state.anchors, key) || Boolean(knownSteerIds && knownSteerIds.has(key));
+  if (!isKnown) return false;
+  const blocksLen = Number.isInteger(cursor?.blocksLen) && cursor.blocksLen >= 0 ? cursor.blocksLen : 0;
+  state.anchors[key] = blocksLen;
+  state.offsets[key] = snapshotLegacyOffset(cursor);
+  state.frozen.add(key);
+  return true;
+}
+
+/**
+ * 并入请求明确未进入 steering 态时清理未冻结预锚点；已被吸收冻结的锚点保留不动。
+ * @returns {boolean} 是否实际清理
+ */
+export function clearUnfrozenSteerAnchor(state, uuid) {
+  const key = normalizeSteerUuid(uuid);
+  if (!key || !state?.anchors || !state?.offsets) return false;
+  if (state.frozen?.has(key)) return false;
+  let removed = false;
+  if (Object.hasOwn(state.anchors, key)) { delete state.anchors[key]; removed = true; }
+  if (Object.hasOwn(state.offsets, key)) { delete state.offsets[key]; removed = true; }
+  return removed;
+}

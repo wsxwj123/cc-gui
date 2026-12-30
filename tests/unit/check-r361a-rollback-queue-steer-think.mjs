@@ -465,6 +465,133 @@ await check('streamStatus & liveStatus: 尾部纯空白 text 块不切断 WorkGr
   assert.equal(liveStatus.isLiveLineHostedByGroup({ blocks, stopping: false, compacting: false, chatMode: false }), true);
 });
 
+await check('liveInspect steerAnchor 状态机：发送前预锚定 + SSE 吸收点冻结 + 晚到 HTTP 绝不覆写 + 主提问零污染', () => {
+  const state = { anchors: {}, offsets: {}, frozen: new Set() };
+  const s1 = 'AAAAAAAA-1111-4111-8111-111111111111';
+  const s2 = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const mainPrompt = 'cccccccc-3333-4333-8333-333333333333';
+
+  // 1) 发送前（早于 fetch）同步写入预锚点（此时前段已有 2 块）
+  assert.equal(
+    liveInspect.recordProvisionalSteerAnchor(state, s1, {
+      blocksLen: 2,
+      thinking: '前段旧思考',
+      toolCalls: [{ id: 'tool_pre' }],
+    }),
+    true,
+  );
+  assert.equal(state.anchors[s1.toLowerCase()], 2);
+  assert.equal(state.offsets[s1.toLowerCase()].thinkingSnapshot, '前段旧思考');
+  assert.equal(state.offsets[s1.toLowerCase()].toolIds.has('tool_pre'), true);
+
+  // 2) 在吸收前前段又产出 1 块（blocksLen=3），SSE system/status(user_message_uuids) 在新块之前精确落定并冻结
+  assert.equal(
+    liveInspect.freezeSteerAnchorAtStreamPoint(state, s1.toLowerCase(), {
+      blocksLen: 3,
+      thinking: '前段旧思考+补充',
+      toolCalls: [{ id: 'tool_pre' }, { id: 'tool_pre2' }],
+    }),
+    true,
+  );
+  assert.equal(state.anchors[s1.toLowerCase()], 3);
+  assert.equal(state.frozen.has(s1.toLowerCase()), true);
+
+  // 3) 晚到的 HTTP 200 返回时，并入后的新思考与新工具已入流（blocksLen=5），绝不得覆写已冻结切口与偏移
+  assert.equal(
+    liveInspect.recordProvisionalSteerAnchor(state, s1, {
+      blocksLen: 5,
+      thinking: '前段旧思考+补充+并入后新思考',
+      toolCalls: [{ id: 'tool_pre' }, { id: 'tool_pre2' }, { id: 'tool_post' }],
+    }),
+    false,
+  );
+  assert.equal(state.anchors[s1.toLowerCase()], 3);
+  assert.equal(state.offsets[s1.toLowerCase()].toolIds.has('tool_post'), false);
+
+  // 4) SSE 重复或再次收到同 uuid 幂等不改写；主提问 uuid 不在 knownSteerIds 内绝不污染锚点
+  assert.equal(
+    liveInspect.freezeSteerAnchorAtStreamPoint(state, s1, { blocksLen: 6, thinking: 'x', toolCalls: [] }),
+    false,
+  );
+  assert.equal(
+    liveInspect.freezeSteerAnchorAtStreamPoint(state, mainPrompt, { blocksLen: 0, thinking: '', toolCalls: [] }, {
+      knownSteerIds: new Set([s1.toLowerCase()]),
+    }),
+    false,
+  );
+  assert.equal(Object.hasOwn(state.anchors, mainPrompt), false);
+
+  // 5) 连续第二条并入在第一条吸收后的新块末尾（blocksLen=5）预锚定；若失败退回则仅清未冻结项、不动已冻结 s1
+  assert.equal(liveInspect.recordProvisionalSteerAnchor(state, s2, { blocksLen: 5, thinking: '段2思考', toolCalls: [{ id: 'tool_post' }] }), true);
+  assert.equal(state.anchors[s2], 5);
+  assert.equal(liveInspect.clearUnfrozenSteerAnchor(state, s1), false);
+  assert.equal(state.anchors[s1.toLowerCase()], 3);
+  assert.equal(liveInspect.clearUnfrozenSteerAnchor(state, s2), true);
+  assert.equal(Object.hasOwn(state.anchors, s2), false);
+});
+
+await check('chat.js createSseTailFlusher：防抖合并 burst 并在静默期发出标准注释尾冲刷、关流零泄漏', async () => {
+  const chatMod = await import('../../server/routes/chat.js');
+  assert.equal(typeof chatMod.createSseTailFlusher, 'function');
+  let nextId = 1;
+  const scheduled = new Map();
+  let writes = 0;
+  let allowWrite = true;
+  const flusher = chatMod.createSseTailFlusher(
+    () => {
+      writes += 1;
+      return allowWrite;
+    },
+    {
+      delaysMs: [40, 250],
+      setTimer: (fn, ms) => {
+        const id = nextId++;
+        scheduled.set(id, { fn, ms });
+        return id;
+      },
+      clearTimer: (id) => {
+        scheduled.delete(id);
+      },
+    },
+  );
+  // 模拟 WebKit 触发场景：seq 11/12/13 三帧 burst 连续写入，防抖只保留最后一组 [40, 250]
+  flusher.onDataWritten();
+  flusher.onDataWritten();
+  flusher.onDataWritten();
+  assert.equal(flusher.pendingCount(), 2);
+  assert.deepEqual([...scheduled.values()].map((x) => x.ms), [40, 250]);
+
+  // 触发 40ms 第一级尾冲刷
+  const [firstId, firstEntry] = [...scheduled.entries()][0];
+  scheduled.delete(firstId);
+  firstEntry.fn();
+  assert.equal(writes, 1);
+  assert.equal(scheduled.size, 1);
+  assert.equal(flusher.pendingCount(), 1);
+
+  // 对端关闭（writeComment 返回 false）时立即取消后续 250ms 级联冲刷
+  flusher.onDataWritten();
+  assert.equal(flusher.pendingCount(), 2);
+  allowWrite = false;
+  const [nextTimerId, nextFirst] = [...scheduled.entries()][0];
+  scheduled.delete(nextTimerId);
+  nextFirst.fn();
+  assert.equal(flusher.pendingCount(), 0);
+  assert.equal(scheduled.size, 0);
+
+  // 显式 cancel 零定时器残留
+  allowWrite = true;
+  flusher.onDataWritten();
+  assert.equal(flusher.pendingCount(), 2);
+  flusher.cancel();
+  assert.equal(flusher.pendingCount(), 0);
+
+  // 同时校验 App.jsx 源码保留 content_block_start 初始入参与 assistant 快照无条件回填 orderedBlocks
+  const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /const initInput = \(cb\.input && typeof cb\.input === 'object' && !Array\.isArray\(cb\.input\)\) \? \{ \.\.\.cb\.input \} : \{\};/);
+  assert.match(appSrc, /if \(block\.id && block\.input && typeof block\.input === 'object'\) \{\s*let oi = -1;/);
+});
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
 if (failed.length) process.exit(1);

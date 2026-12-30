@@ -119,8 +119,8 @@ import {
   // 累积文本就等于把截断前后的两段拼在一起显示,故就地退役直播气泡,改由历史恢复。
   assert.equal((src.match(/setReattachStream\(/g) || []).length, 5,
     'setReattachStream 只应有 5 个调用点(起流置位 + finally 复位 + 溢出退回 + gap 退回 + r177 首读声明升级)');
-  assert.match(src, /if \(histRefreshInFlight\) return;/,
-    'reattach 历史刷新必须有 in-flight 去重,慢盘时别把 /messages 请求叠罗汉');
+  assert.match(src, /if \(histRefreshInFlight\) \{\s*if \(force\) pendingForceHistRefresh = true;\s*return;\s*\}/,
+    'reattach 历史刷新必须有 in-flight 去重,慢盘时别把 /messages 请求叠罗汉(在途遇 force 仅登记一次补刷)');
 }
 
 // ── ⑦ histSig:「历史真的长出新内容了吗」的判据(批J J2 的"上次更新 N 秒前")──

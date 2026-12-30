@@ -129,7 +129,13 @@ import { SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchCon
 const pendingSideBranchInitialPrompt = new Map();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
 import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, tailHistoryIndex, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
-import { hasRenderedLiveWorkGroup, collectInspectableLiveItems } from './utils/liveInspect.js';
+import {
+  hasRenderedLiveWorkGroup,
+  collectInspectableLiveItems,
+  recordProvisionalSteerAnchor,
+  freezeSteerAnchorAtStreamPoint,
+  clearUnfrozenSteerAnchor,
+} from './utils/liveInspect.js';
 import {
   stripSummary, tailBlockInfo, latestToolTitles,
   promoteLiveWorkGroupBucket, clearLiveWorkGroupBucket, commitLiveWorkGroupBucketToTurns,
@@ -6839,6 +6845,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 引导消息的流式切口必须在所有发送入口之前声明：队列按钮与 Cmd/Ctrl+Enter 共用。
   const steerAnchorRef = useRef({});
   const steerLegacyOffsetRef = useRef({});
+  const steerAnchorFrozenRef = useRef(new Set());
+  const liveStreamCursorRef = useRef(null);
+  const [steerAnchorRev, setSteerAnchorRev] = useState(0);
   // r308:本回合已被命令行在工具边界吸收(queue-lifecycle started/absorbed)出队、
   // 但回合仍在直播中的并入消息;快照与监听归 handleSend 流闭包独占,此 state 仅负责当前窗格渲染。
   // steerItemCacheRef 按小写 steerId 缓存已交付条目原文与附件(LRU 上限 64),供 WS 先于 HTTP 到达时即时命中。
@@ -6853,12 +6862,21 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     while (map.size > 64) map.delete(map.keys().next().value);
   }, []);
   const streamingBlocksRef = useRef(EMPTY_ARRAY);
-  useEffect(() => { streamingBlocksRef.current = streamingBlocks; }, [streamingBlocks]);
+  streamingBlocksRef.current = streamingBlocks;
   // r361a: 同步追踪 legacy 思考与工具数组，供 steerQueueItem 落切口时零延迟快照当前偏移。
   const streamingThinkingRef = useRef('');
   streamingThinkingRef.current = streamingThinking;
   const streamingToolCallsRef = useRef(EMPTY_ARRAY);
   streamingToolCallsRef.current = streamingToolCalls;
+  const readLiveStreamCursor = useCallback(() => {
+    const live = liveStreamCursorRef.current?.();
+    if (live) return live;
+    return {
+      blocksLen: (streamingBlocksRef.current || EMPTY_ARRAY).length,
+      thinking: streamingThinkingRef.current || '',
+      toolCalls: streamingToolCallsRef.current || EMPTY_ARRAY,
+    };
+  }, []);
   // H 转后台:用户主动把前台回合转后台(只断本端 SSE,进程照跑)。被 abort 的
   // handleSend finally 读它跳过排队消息外发——回合还在服务端跑,此刻外发会对同一
   // jsonl 双写。finally 末尾复位。
@@ -8342,34 +8360,70 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const promote = isDelivered(item);
     // 第二批第 25 条:带 fromReconcile 的本地待发条目并入前要再核,核对接口要会话的工作区路径(窗格还在这个会话上时才取得到)。
     const cwd = paneStillOn(queueKey) ? chatCwdFor(getLocalSession(), st.selectedProject) : null;
-    const r = promote ? await st.promoteDelivered(queueKey, queueId) : await st.steerNowQueued(queueKey, queueId, { cwd });
+    // r361a: 发起 HTTP 并入/提升之前先采样实时流光标，并在 store 同步写入新 delivery.uuid 时（早于 fetch）
+    // 即刻登记缓存与预锚点，防止 CLI 吸收并推送并入后新块早于 HTTP 200 返回导致切口错落到新块末尾。
+    const preCursor = paneStillOn(queueKey) ? readLiveStreamCursor() : null;
+    const prevDeliveryUuid = promote ? String(item.delivery?.uuid || '').toLowerCase() : '';
+    const anchorState = {
+      anchors: steerAnchorRef.current,
+      offsets: steerLegacyOffsetRef.current,
+      frozen: steerAnchorFrozenRef.current,
+    };
+    let claimedUuid = '';
+    const captureClaimed = (nextUuid) => {
+      if (typeof nextUuid !== 'string' || !nextUuid) return;
+      const lower = nextUuid.toLowerCase();
+      if (promote && lower === prevDeliveryUuid) return;
+      if (claimedUuid === nextUuid) return;
+      claimedUuid = nextUuid;
+      rememberSteerCache(nextUuid, {
+        steerId: nextUuid,
+        text: item.text,
+        steeredAt: Date.now(),
+        ...(item.opts ? { opts: item.opts } : {}),
+      });
+      if (paneStillOn(queueKey) && recordProvisionalSteerAnchor(anchorState, nextUuid, preCursor || readLiveStreamCursor())) {
+        setSteerAnchorRev((v) => v + 1);
+      }
+    };
+    const unsubClaim = useStore.subscribe((s) => {
+      if (claimedUuid) return;
+      const cur = (s.messageQueue[queueKey] || []).find((q) => q?.queueId === queueId);
+      const nextUuid = cur?.delivery?.uuid;
+      if (typeof nextUuid === 'string' && nextUuid) captureClaimed(nextUuid);
+    });
+    let r;
+    try {
+      r = promote ? await st.promoteDelivered(queueKey, queueId) : await st.steerNowQueued(queueKey, queueId, { cwd });
+    } finally {
+      unsubClaim();
+    }
     if (r.outcome === 'steering') {
       const uuid = promote ? r.body?.uuid : r.item?.delivery?.uuid;
       onQueueDelivered(queueKey, item, { uuid, body: r.body });
       if (uuid && paneStillOn(queueKey)) {
-        const lower = uuid.toLowerCase();
-        steerAnchorRef.current[lower] = streamingBlocksRef.current.length;
-        steerLegacyOffsetRef.current[lower] = {
-          thinkingSnapshot: streamingThinkingRef.current || '',
-          thinkingLen: (streamingThinkingRef.current || '').length,
-          toolIds: new Set((streamingToolCallsRef.current || []).map((t) => t?.id).filter(Boolean).map(String)),
-          toolCount: (streamingToolCallsRef.current || []).length,
-        };
         rememberSteerCache(uuid, {
           steerId: uuid,
           text: item.text,
           steeredAt: Date.now(),
           ...(item.opts ? { opts: item.opts } : {}),
         });
+        // 仅在尚未登记预锚点且未被 SSE 冻结时使用发送前光标兜底，绝不覆写已落定切口。
+        if (recordProvisionalSteerAnchor(anchorState, uuid, preCursor || readLiveStreamCursor())) {
+          setSteerAnchorRev((v) => v + 1);
+        }
       }
       void autoMoveToBackground(queueKey);
       return;
+    }
+    if (claimedUuid && clearUnfrozenSteerAnchor(anchorState, claimedUuid)) {
+      setSteerAnchorRev((v) => v + 1);
     }
     if (r.outcome === 'recheck-wait') showQueueNotice(queueKey, QUEUE_NOTICE.reconcilePending);
     else if (r.outcome === 'local' && !promote) showQueueNotice(queueKey, QUEUE_NOTICE.steerNoTurn);
     else if (r.outcome === 'started') showQueueNotice(queueKey, QUEUE_NOTICE.started);
     else if (r.outcome === 'restore') showQueueNotice(queueKey, QUEUE_NOTICE.promoteRejected);
-  }, [paneStillOn, getLocalSession, onQueueDelivered, rememberSteerCache, showQueueNotice, autoMoveToBackground]);
+  }, [paneStillOn, getLocalSession, readLiveStreamCursor, onQueueDelivered, rememberSteerCache, showQueueNotice, autoMoveToBackground]);
   // r223(接口 3.9.2):交付器的窗格侧上下文。页面认为有在跑的回合 = 本窗格还在这个会话上,且流已拿到进程号(连接中的窗口服务端
   // 还没有在跑的回合)或后台进程在跑;状态库另认「排队回合在跑」。交付被回 no-active-turn / internal-turn → 条目已转回本地待发,
   // 这一轮(同一条流、同一个后台进程)里不再交付,免得反复请求;no-active-turn 另清掉回合标记并立即按现有排空检查一次。
@@ -8629,6 +8683,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       roundUuidsRef.current = new Set();
       streamRunIdRef.current += 1;
       steerLegacyOffsetRef.current = {};
+      steerAnchorFrozenRef.current.clear();
     }
     // r251:速率缓存只记本流新收到的 uuid(重接不清 roundUuidsRef,不能拿它整批写缓存,否则历史回合被覆写成同一速率)
     const streamOwnUuids = new Set();
@@ -9060,7 +9115,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         || liveSteerItemsRef.current.find((it) => String(it?.steerId || '').toLowerCase() === key);
       if (!cached) return;
       streamAbsorbedSteers.push(cached);
+      // 跨通道 WS 兜底：若尚无预锚点则补记一次，绝不覆写已登记的发送前预锚点或已冻结切口。
       if (isCurrentTurn() && paneStillOn(sessionQueueKey, streamSid)) {
+        if (recordProvisionalSteerAnchor(
+          { anchors: steerAnchorRef.current, offsets: steerLegacyOffsetRef.current, frozen: steerAnchorFrozenRef.current },
+          ev.uuid,
+          { blocksLen: orderedBlocks.length, thinking: accumulatedThinking, toolCalls: currentToolCalls },
+        )) {
+          setSteerAnchorRev((v) => v + 1);
+        }
         setAbsorbedSteers([...streamAbsorbedSteers]);
       }
     };
@@ -9493,6 +9556,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       accumulatedThinking = seed?.thinking || '';
       currentToolCalls = seed?.toolCalls ? [...seed.toolCalls] : [];
       orderedBlocks = seed?.orderedBlocks ? [...seed.orderedBlocks] : [];
+      const streamCursorReader = () => ({
+        blocksLen: orderedBlocks.length,
+        thinking: accumulatedThinking,
+        toolCalls: currentToolCalls,
+      });
+      if (isCurrentTurn()) liveStreamCursorRef.current = streamCursorReader;
       streamAttached = true; // r146 R2 / r361b: 待 seed 缓冲恢复完毕后再置位，防止半初始化窗口写入空快照
       // Did we already render a visible error turn? Guards the empty-output
       // fallback below so we don't double-report.
@@ -9906,6 +9975,38 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // /compact 触发,原来只有 compact_boundary 一条分隔、压缩过程零反馈)。
           // requesting 每次 API 调用都发,太噪,不渲染;status:null=阶段结束,清行。
           if (event.type === 'system' && event.subtype === 'status') {
+            // r361a: CLI 吸收并入消息后在同一有序 SSE 流内发送 system/status(user_message_uuids)，
+            // 严格早于并入后首个 message_start / assistant，此处按当前流闭包精确落定并冻结切口与 legacy 偏移。
+            if (Array.isArray(event.user_message_uuids) && event.user_message_uuids.length > 0 && isCurrentTurn()) {
+              const mainPromptUuid = typeof userMessageUuid === 'string' ? userMessageUuid.toLowerCase() : '';
+              const knownSteerIds = new Set(steerItemCacheRef.current.keys());
+              for (const it of liveSteerItemsRef.current) {
+                if (typeof it?.steerId === 'string' && it.steerId) knownSteerIds.add(it.steerId.toLowerCase());
+              }
+              for (const it of streamAbsorbedSteers) {
+                if (typeof it?.steerId === 'string' && it.steerId) knownSteerIds.add(it.steerId.toLowerCase());
+              }
+              if (mainPromptUuid) knownSteerIds.delete(mainPromptUuid);
+              const curStreamCursor = {
+                blocksLen: orderedBlocks.length,
+                thinking: accumulatedThinking,
+                toolCalls: currentToolCalls,
+              };
+              const anchorState = {
+                anchors: steerAnchorRef.current,
+                offsets: steerLegacyOffsetRef.current,
+                frozen: steerAnchorFrozenRef.current,
+              };
+              let frozeAny = false;
+              for (const rawUuid of event.user_message_uuids) {
+                if (typeof rawUuid !== 'string' || !rawUuid) continue;
+                if (mainPromptUuid && rawUuid.toLowerCase() === mainPromptUuid) continue;
+                if (freezeSteerAnchorAtStreamPoint(anchorState, rawUuid, curStreamCursor, { knownSteerIds })) {
+                  frozeAny = true;
+                }
+              }
+              if (frozeAny) setSteerAnchorRev((v) => v + 1);
+            }
             // r11-⑥:自动压缩复用手动压缩的同一动画组件(CompactProgressBar,渲染见
             // liveStatus 行),文案标注「自动压缩」。起止全以真实事件为准(检测分支
             // autoCompactTransition,取证见 utils/compactStatus.js),不做定时假动画。
@@ -10407,7 +10508,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 scheduleStreamCommit(SC_BLOCKS);
               } else if (cb.type === 'tool_use') {
                 const orderIdx = orderedBlocks.length;
-                const newTc = { id: cb.id, name: cb.name, input: {}, result: null };
+                const initInput = (cb.input && typeof cb.input === 'object' && !Array.isArray(cb.input)) ? { ...cb.input } : {};
+                const newTc = { id: cb.id, name: cb.name, input: initInput, result: null };
                 orderedBlocks.push({ type: 'tool_use', toolCall: newTc });
                 blocks[ev.index] = { type: 'tool_use', toolId: cb.id, name: cb.name, jsonBuf: '', orderIdx };
                 currentToolCalls.push(newTc);
@@ -10625,10 +10727,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 } else {
                   // Reconcile final tool input from the snapshot.
                   currentToolCalls[idx] = { ...currentToolCalls[idx], input: block.input };
-                  // 同一 id 的快照重发只回填入参(与 partial 路径同款),不再往 orderedBlocks 里追加一份。
-                  if (snapshotBuildsBlocks) {
-                    const oi = orderedBlocks.findIndex((b) => b.type === 'tool_use' && b.toolCall?.id === block.id);
-                    if (oi !== -1) orderedBlocks[oi] = { ...orderedBlocks[oi], toolCall: { ...orderedBlocks[oi].toolCall, input: block.input } };
+                  // 同一 id 的快照重发无条件同步回填 orderedBlocks 最新匹配块的入参，兜底漏收或残缺的 input_json_delta，不追加重复块。
+                  if (block.id && block.input && typeof block.input === 'object') {
+                    let oi = -1;
+                    for (let k = orderedBlocks.length - 1; k >= 0; k -= 1) {
+                      if (orderedBlocks[k]?.type === 'tool_use' && orderedBlocks[k].toolCall?.id === block.id) { oi = k; break; }
+                    }
+                    if (oi !== -1) {
+                      orderedBlocks[oi] = { ...orderedBlocks[oi], toolCall: { ...orderedBlocks[oi].toolCall, input: block.input } };
+                      scheduleStreamCommit(SC_BLOCKS);
+                    }
                   }
                 }
                 scheduleStreamCommit(SC_TOOLS);
@@ -11624,6 +11732,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // r119 回合终止的强制 flush:合并器可能还挂着一帧(最后一批累积正文没进 state)。
         // 这里【同步、高优先级】提交 —— 此刻内容仍归本回合(下面的守卫更新才是可推迟的那组)。
         commitStream.flush();
+        liveStreamCursorRef.current = null;
         activeProcRef.current = null;
         abortRef.current = null;
         setLiveChatPid(null);
@@ -12504,7 +12613,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
     segs.push({ blocks: streamingBlocks.slice(from), steer: null });
     return segs;
-  }, [renderLiveSteerItems, streamingBlocks]);
+  }, [renderLiveSteerItems, streamingBlocks, steerAnchorRev]);
   // 条带:⚡并入切段时整轮被渲成 N 个 TurnBubble,头行只画在首段 —— 而摘要的 M/尾句
   // 若只按首段自己的 blocks 算,切口在途时这张摘要是残的(少算后面几段的过程块)。
   // 所以按**整轮**算好,经 StripRoundContext 注入首段(见下面 .map 里的 Provider)。
@@ -12632,6 +12741,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
         steerLegacyOffsetRef.current = {};
+        steerAnchorFrozenRef.current.clear();
+        liveStreamCursorRef.current = null;
         // R13:上一条流的连接状态/运行身份都属于刚切走的那个 owner,不能挂在新会话上。
         setStreamConnNotice(null);
         setStreamRunId(null);
@@ -13768,6 +13879,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
         steerLegacyOffsetRef.current = {};
+        steerAnchorFrozenRef.current.clear();
+        liveStreamCursorRef.current = null;
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
         try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
 
@@ -14330,7 +14443,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       tc && (tc.id ? !off.toolIds.has(String(tc.id)) : idx >= off.toolCount)
     ));
     return { thinking: nextThinking, toolCalls: nextToolCalls };
-  }, [liveSteerSegments, streamingThinking, streamingToolCalls]);
+  }, [liveSteerSegments, streamingThinking, streamingToolCalls, steerAnchorRev]);
   const inspectScopeKey = `${sessionQueueKey}:${streamRunId || streamStartRef.current || ''}`;
   const normalUpperHasWorkGroup = useMemo(() => hasRenderedLiveWorkGroup({
     liveSteerSegments,

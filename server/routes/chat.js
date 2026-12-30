@@ -8554,6 +8554,39 @@ export function sseFrame(line) {
   return (m ? `id: ${JSON.parse(m[1])}:${m[2]}\n` : '') + 'data: ' + line + '\n\n';
 }
 
+// r361a: 防抖 SSE 尾块冲刷器 —— WebKit/WKWebView 的 FetchResponse ReadableStream 在服务端连续写入
+// 多帧后进入静默期时，偶发将尾帧（如紧随 content_block_start 的 input_json_delta / content_block_stop
+// 或并入后的整块 assistant）滞留在内部缓冲中直至下一网络包（10s keep-alive）到来。每次写出真实帧后
+// 按短/中两级静默延迟补发 4 字节标准 SSE 注释帧 `: \n\n`（客户端按规范静默忽略、不增 seq、不进缓冲），
+// 及时冲出滞留尾帧且持续吐字期间防抖零开销。
+export function createSseTailFlusher(writeComment, {
+  delaysMs = [40, 250],
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+} = {}) {
+  const timers = new Set();
+  const normalizedDelays = Array.isArray(delaysMs)
+    ? delaysMs.filter((d) => Number.isFinite(d) && d >= 0)
+    : [];
+  const cancel = () => {
+    for (const id of timers) clearTimer(id);
+    timers.clear();
+  };
+  const onDataWritten = () => {
+    cancel();
+    for (const delay of normalizedDelays) {
+      const id = setTimer(() => {
+        timers.delete(id);
+        let ok = false;
+        try { ok = writeComment() !== false; } catch { ok = false; }
+        if (!ok) cancel();
+      }, delay);
+      timers.add(id);
+    }
+  };
+  return { onDataWritten, cancel, pendingCount: () => timers.size };
+}
+
 // 返回值:通过 = {afterSeq};不通过 = null,且响应已经写好 —— 游标/身份问题写 JSON 信封,
 // 游标过旧写一条 stream_gap 事件流后关流(该退化只用于超保留窗口)。
 export function streamCursorGate(req, res, slot) {
@@ -8604,6 +8637,7 @@ router.get('/chat/:pid/stream', (req, res) => {
     'Cache-Control': 'no-cache',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
+    'X-Content-Type-Options': 'nosniff',
   });
 
   // Safe write — 客户端中途断连后 res 不可写,写入会同步抛 EPIPE;吞掉避免崩进程。
@@ -8613,9 +8647,11 @@ router.get('/chat/:pid/stream', (req, res) => {
     if (closed || !res.writable) return false;
     try { res.write(data); return true; } catch { closed = true; return false; }
   };
+  const tailFlusher = createSseTailFlusher(() => safeWrite(': \n\n'));
   const safeEnd = () => {
     if (closed) return;
     closed = true;
+    tailFlusher.cancel();
     if (keepAlive) { clearInterval(keepAlive); keepAlive = null; }
     try { res.end(); } catch {}
   };
@@ -8626,11 +8662,14 @@ router.get('/chat/:pid/stream', (req, res) => {
     if (!safeWrite(sseFrame(stampStreamNotice(slot, line)))) return;
     // 行首前缀匹配(判官 S):子串匹配会把正文里讨论 {"type":"done"} 的消息行误当控制行收尾。
     if (line.startsWith('{"type":"done"')) {
-      try { if (JSON.parse(line).type === 'done') safeEnd(); } catch {}
+      try { if (JSON.parse(line).type === 'done') { safeEnd(); return; } } catch {}
     }
+    if (!closed) tailFlusher.onDataWritten();
   };
   // r313:ephemeral 实时帧(长 Hook 30s 心跳)不走 stampStreamNotice,省略 id: 行与 seq 字段直接写出。
-  onLine.ephemeral = (line) => { safeWrite('data: ' + line + '\n\n'); };
+  onLine.ephemeral = (line) => {
+    if (safeWrite('data: ' + line + '\n\n') && !closed) tailFlusher.onDataWritten();
+  };
 
   // r177:先判(依赖"此前没人读过"与溢出标记的原值),再无条件置"已读" —— 任何一次接上之后,
   // 下一个连接拿到的缓冲都不再是从回合起点起的全部内容。
@@ -8676,6 +8715,7 @@ router.get('/chat/:pid/stream', (req, res) => {
 
   req.on('close', () => {
     closed = true;
+    tailFlusher.cancel();
     if (keepAlive) { clearInterval(keepAlive); keepAlive = null; }
     // 后续消息回落 earlyLines,等重连回放。attached 只在自己仍是持有者时让位:
     // 被接管的老连接 close 晚到,不能把新连接的 attached 抹掉(否则下一个 attach 又踢人)。
