@@ -300,7 +300,14 @@ test('R366-T05 GET /api/subsession-proposals 参数校验与 canUseWorktree 充�
 
   await srv.proposeViaTurn(plainWs, sPlain, [{ title: '非Git', prompt: 'p' }]);
   await srv.proposeViaTurn(emptyGitWs, sEmpty, [{ title: '无提交', prompt: 'p' }]);
-  await srv.proposeViaTurn(untrustedWs, sUntrust, [{ title: '未信任', prompt: 'p' }]);
+  // 先以已信任态创建会话提案（绕过既有聊天入口工作区信任门禁），随后撤销信任并重启清除缓存再校验 canUseWorktree
+  srv.setWorkspaceTrusted(untrustedWs.cwd, true);
+  try {
+    await srv.proposeViaTurn(untrustedWs, sUntrust, [{ title: '未信任', prompt: 'p' }]);
+  } finally {
+    srv.setWorkspaceTrusted(untrustedWs.cwd, false);
+  }
+  await srv.restart();
   await srv.proposeViaTurn(gitWs, sGit, [{ title: '标准Git', prompt: 'p' }]);
 
   const [rPlain, rEmpty, rUntrust, rGit] = await Promise.all([
@@ -595,9 +602,9 @@ test('R366-T11 单会话 20 条上限与 PATCH 触及 2 MiB 返 413 PROPOSAL_STO
 
   // 另一母会话通过大正文 PATCH 逼近 2 MiB 上限
   const capParent = srv.seedSession(gitWs, { title: 'T11两兆上限母会话' });
-  const bigChunk = 'x'.repeat(32_000);
-  // 用多个回合灌满未决大文本（20 * 32k = 640k；用 4 字节 UTF-8 字符 32_000 码点 = 128 KiB，20 条即 2.5 MiB 触顶）
-  const mb4 = '😀'.repeat(31_000); // ~124 KiB UTF-8
+  // 4 字节 UTF-8 字符：30,000 码点 = 120,000 B；17 条约 2,040,000 B + 元数据 < 2 MiB，第 18 条触发上限；
+  // 后续逐条 PATCH 扩至 32,000 码点（128,000 B，17 条合计约 2,176,000 B + 元数据 > 2,097,152 B）必触及 413
+  const mb4 = '😀'.repeat(30_000);
   let hit413 = false;
   let hitLimit = false;
   for (let round = 0; round < 4; round += 1) {

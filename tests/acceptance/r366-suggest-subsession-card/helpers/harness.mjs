@@ -8,7 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -17,6 +17,7 @@ export const WORKTREE = path.resolve(SUITE_DIR, '..', '..', '..');
 export const SERVER_ENTRY = path.join(WORKTREE, 'server', 'index.js');
 export const FAKE_CLAUDE_SCRIPT = path.join(__dirname, 'fake-claude.mjs');
 export const FAKE_CF_SCRIPT = path.resolve(SUITE_DIR, '..', 'r345-side-branch-sessions', 'helpers', 'fake-cloudflared.mjs');
+export const CU_PRELOAD_SCRIPT = path.resolve(WORKTREE, 'tests', 'unit', 'q8-helpers', 'cu-preload.mjs');
 
 export const PROTECTED_PORTS = new Set([6677, 6689, 6710, 8788, 8789, 8798, 8799]);
 export const PORT_MIN = 6770;
@@ -420,7 +421,8 @@ export async function startIsolatedServer({
       ...extraEnv,
     });
 
-    child = spawn(process.execPath, [SERVER_ENTRY], {
+    // 通过 cu-preload.mjs 在模块加载前覆写 os.userInfo/os.homedir，确保面板令牌严格落在隔离目录
+    child = spawn(process.execPath, ['--import', pathToFileURL(CU_PRELOAD_SCRIPT).href, SERVER_ENTRY], {
       cwd: WORKTREE,
       env,
       stdio: ['ignore', logFd, logFd],
@@ -709,13 +711,13 @@ export async function startIsolatedServer({
       return inst.propApi('GET', `/api/subsession-proposals?parentSessionId=${encodeURIComponent(parentSessionId)}`, undefined, opts);
     },
 
-    openSse(pid) {
+    openSse(pid, { headers = {} } = {}) {
       const events = [];
       const ctrl = new AbortController();
       let ended = false;
       const done = (async () => {
         try {
-          const r = await fetch(`${base}/api/chat/${encodeURIComponent(pid)}/stream`, { signal: ctrl.signal });
+          const r = await fetch(`${base}/api/chat/${encodeURIComponent(pid)}/stream`, { headers, signal: ctrl.signal });
           if (!r.ok || !r.body) { ended = true; return; }
           const reader = r.body.getReader();
           const dec = new TextDecoder();
@@ -780,11 +782,11 @@ export async function startIsolatedServer({
       };
     },
 
-    async sendAndWaitDone(chatBody, { timeoutMs = 25_000 } = {}) {
-      const res = await inst.api('POST', '/api/chat', chatBody);
+    async sendAndWaitDone(chatBody, { timeoutMs = 25_000, headers = {} } = {}) {
+      const res = await inst.api('POST', '/api/chat', chatBody, { headers });
       assert.equal(res.status, 200, `POST /api/chat 应返回 200，实际 ${res.status}: ${res.text}`);
       assert.ok(res.json?.pid, `POST /api/chat 应返回 pid: ${res.text}`);
-      const sse = inst.openSse(res.json.pid);
+      const sse = inst.openSse(res.json.pid, { headers });
       try {
         const doneEv = await sse.waitEvent((e) => e && (e.type === 'done' || e.type === 'result'), timeoutMs);
         assert.ok(doneEv, `SSE 未在 ${timeoutMs}ms 内结束`);
@@ -795,11 +797,15 @@ export async function startIsolatedServer({
       }
     },
 
-    async proposeViaTurn(proj, session, proposals, { permissionMode = 'default', model = 'claude-sonnet-4-6', effort = undefined } = {}) {
+    async proposeViaTurn(proj, session, proposals, { permissionMode = 'default', model = 'claude-sonnet-4-6', effort = undefined, headers = undefined } = {}) {
       const scriptName = uniq('prop-');
       const steps = proposals.map((args, i) => ({ mcpCall: { tag: `${scriptName}_${i}`, tool: 'propose_subsession', args } }));
       steps.push({ say: `已提交 ${proposals.length} 条子会话建议` });
       inst.writeScript(scriptName, steps);
+      // 桌面托管模式下，作为桌面窗口内已授权主对话产出提案时须携带合法同源 Origin 与原生令牌
+      const reqHeaders = headers !== undefined
+        ? headers
+        : (managedByShell ? await inst.proposalHeaders({ isWrite: true, origin: base }) : {});
       const turn = await inst.sendAndWaitDone({
         sessionId: session.sid,
         cwd: proj.cwd,
@@ -807,7 +813,7 @@ export async function startIsolatedServer({
         permissionMode,
         model,
         ...(effort ? { effort } : {}),
-      });
+      }, { headers: reqHeaders });
       const logs = inst.readCliLogs().filter((e) => e.kind === 'mcp_call' && String(e.tag || '').startsWith(`${scriptName}_`));
       return { turn, logs, parsed: logs.map(parseMcpToolResult) };
     },

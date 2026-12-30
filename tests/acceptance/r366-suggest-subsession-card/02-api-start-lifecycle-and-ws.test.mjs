@@ -107,7 +107,14 @@ test('R366-T13 并发上限 429 PROPOSAL_BUSY 与前置校验失败保原态原 
 
   await srv.proposeViaTurn(plainWs, sPlain, [{ title: '非GitWT', prompt: 'p' }]);
   await srv.proposeViaTurn(emptyGitWs, sEmpty, [{ title: '无提交WT', prompt: 'p' }]);
-  await srv.proposeViaTurn(untrustedWs, sUntrust, [{ title: '未信任WT', prompt: 'p' }]);
+  // 先以已信任态创建提案，随后撤销信任并重启清除缓存再检验 PATCH/start 返回 403 WORKSPACE_NOT_TRUSTED
+  srv.setWorkspaceTrusted(untrustedWs.cwd, true);
+  try {
+    await srv.proposeViaTurn(untrustedWs, sUntrust, [{ title: '未信任WT', prompt: 'p' }]);
+  } finally {
+    srv.setWorkspaceTrusted(untrustedWs.cwd, false);
+  }
+  await srv.restart();
 
   for (const [label, sess, expectedStatus, expectedCode] of [
     ['non_git', sPlain, 400, 'NOT_GIT_REPO'],

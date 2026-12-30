@@ -178,8 +178,9 @@ appendLog({
   hasNoToolsArg: argv.includes('--tools') && argOf('--tools') === '',
 });
 
-// 支持模拟子会话在初始化前早退（触发提前回滚，不干等 20s）
-if (childRule?.exitBeforeInit) {
+// 支持模拟子会话在初始化前早退（触发提前回滚，不干等 20s）；早退时不监听 stdin，杜绝抢先输出 system:init 竞态
+const exitBeforeInit = Boolean(childRule?.exitBeforeInit);
+if (exitBeforeInit) {
   appendLog({ kind: 'child_exit_before_init', sid, code: childRule.exitCode ?? 1 });
   setTimeout(() => process.exit(childRule.exitCode ?? 1), Number(childRule.exitDelayMs) || 30);
 }
@@ -607,110 +608,112 @@ async function pump() {
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  if (!line.trim()) return;
-  let msg = null;
-  try { msg = JSON.parse(line); } catch { return; }
+if (!exitBeforeInit) {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let msg = null;
+    try { msg = JSON.parse(line); } catch { return; }
 
-  if (msg.type === 'control_request') {
-    const req = msg.request || {};
-    appendLog({ kind: 'control_req', sid, subtype: req.subtype || null });
-    if (req.subtype === 'initialize') {
-      if (Array.isArray(req.sdkMcpServers)) {
-        for (const n of req.sdkMcpServers) {
-          if (typeof n === 'string' && n) sdkMcpServersFromInit.add(n);
+    if (msg.type === 'control_request') {
+      const req = msg.request || {};
+      appendLog({ kind: 'control_req', sid, subtype: req.subtype || null });
+      if (req.subtype === 'initialize') {
+        if (Array.isArray(req.sdkMcpServers)) {
+          for (const n of req.sdkMcpServers) {
+            if (typeof n === 'string' && n) sdkMcpServersFromInit.add(n);
+          }
         }
-      }
-      if (childRule?.hangInitMs) {
-        setTimeout(() => {
-          out({
-            type: 'control_response',
-            response: {
-              subtype: 'success',
-              request_id: msg.request_id,
+        if (childRule?.hangInitMs) {
+          setTimeout(() => {
+            out({
+              type: 'control_response',
               response: {
-                commands: [],
-                output_style: 'default',
-                available_output_styles: ['default'],
-                claude_code_version: '2.1.358',
-                current_permission_mode: curMode,
-                session_state: 'idle',
-                capabilities: ['ui_surface_v1', 'interrupt_cancel_queued_v1'],
-                work_in_flight: { background_tasks: 0, session_crons: 0, session_cron_list: [], busy: false },
-                settings_applied: true,
-                mcp_servers_applied: true,
+                subtype: 'success',
+                request_id: msg.request_id,
+                response: {
+                  commands: [],
+                  output_style: 'default',
+                  available_output_styles: ['default'],
+                  claude_code_version: '2.1.358',
+                  current_permission_mode: curMode,
+                  session_state: 'idle',
+                  capabilities: ['ui_surface_v1', 'interrupt_cancel_queued_v1'],
+                  work_in_flight: { background_tasks: 0, session_crons: 0, session_cron_list: [], busy: false },
+                  settings_applied: true,
+                  mcp_servers_applied: true,
+                },
               },
+            });
+          }, Number(childRule.hangInitMs));
+          return;
+        }
+        out({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: msg.request_id,
+            response: {
+              commands: [],
+              output_style: 'default',
+              available_output_styles: ['default'],
+              claude_code_version: '2.1.358',
+              current_permission_mode: curMode,
+              session_state: 'idle',
+              capabilities: ['ui_surface_v1', 'interrupt_cancel_queued_v1'],
+              work_in_flight: { background_tasks: 0, session_crons: 0, session_cron_list: [], busy: false },
+              settings_applied: true,
+              mcp_servers_applied: true,
             },
-          });
-        }, Number(childRule.hangInitMs));
+          },
+        });
         return;
       }
-      out({
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: msg.request_id,
-          response: {
-            commands: [],
-            output_style: 'default',
-            available_output_styles: ['default'],
-            claude_code_version: '2.1.358',
-            current_permission_mode: curMode,
-            session_state: 'idle',
-            capabilities: ['ui_surface_v1', 'interrupt_cancel_queued_v1'],
-            work_in_flight: { background_tasks: 0, session_crons: 0, session_cron_list: [], busy: false },
-            settings_applied: true,
-            mcp_servers_applied: true,
-          },
-        },
-      });
-      return;
-    }
-    if (req.subtype === 'set_permission_mode') {
-      if (typeof req.mode === 'string' && req.mode) curMode = req.mode;
-      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode: curMode, permission_mode: curMode } } });
-      return;
-    }
-    if (req.subtype === 'set_model') {
-      if (typeof req.model === 'string' && req.model) curModel = req.model;
-      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { model: curModel } } });
-      return;
-    }
-    if (req.subtype === 'apply_flag_settings') {
-      if (req.settings && typeof req.settings.effortLevel === 'string') curEffort = req.settings.effortLevel;
+      if (req.subtype === 'set_permission_mode') {
+        if (typeof req.mode === 'string' && req.mode) curMode = req.mode;
+        out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode: curMode, permission_mode: curMode } } });
+        return;
+      }
+      if (req.subtype === 'set_model') {
+        if (typeof req.model === 'string' && req.model) curModel = req.model;
+        out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { model: curModel } } });
+        return;
+      }
+      if (req.subtype === 'apply_flag_settings') {
+        if (req.settings && typeof req.settings.effortLevel === 'string') curEffort = req.settings.effortLevel;
+        out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+        return;
+      }
+      if (req.subtype === 'interrupt') {
+        interrupted = true;
+        out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+        return;
+      }
       out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
       return;
     }
-    if (req.subtype === 'interrupt') {
-      interrupted = true;
-      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+
+    if (msg.type === 'control_response') {
+      handleControlResponse(msg);
       return;
     }
-    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
-    return;
-  }
 
-  if (msg.type === 'control_response') {
-    handleControlResponse(msg);
-    return;
-  }
+    if (msg.type === 'user') {
+      const content = msg.message?.content;
+      const text = typeof content === 'string'
+        ? content
+        : (Array.isArray(content) ? content.map((b) => b?.text || '').join('') : '');
+      queue.push({ text, uuid: msg.uuid || null });
+      void pump();
+    }
+  });
 
-  if (msg.type === 'user') {
-    const content = msg.message?.content;
-    const text = typeof content === 'string'
-      ? content
-      : (Array.isArray(content) ? content.map((b) => b?.text || '').join('') : '');
-    queue.push({ text, uuid: msg.uuid || null });
-    void pump();
-  }
-});
-
-rl.on('close', () => {
-  for (const [, entry] of pendingControlRequests.entries()) {
-    clearTimeout(entry.timer);
-    entry.reject(new Error('stdin closed'));
-  }
-  pendingControlRequests.clear();
-  process.exit(0);
-});
+  rl.on('close', () => {
+    for (const [, entry] of pendingControlRequests.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('stdin closed'));
+    }
+    pendingControlRequests.clear();
+    process.exit(0);
+  });
+}

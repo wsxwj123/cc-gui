@@ -205,7 +205,12 @@ test('R366-T24 在此处理仅填不发、重新填入与 promptTruncated 禁用
   const initialPs = (await srv.getProposals(parent.sid)).json.proposals;
   const truncTargetId = initialPs.find((x) => x.title === '截断禁用卡').id;
   await page.route('**/api/subsession-proposals?*', async (route) => {
-    const resp = await route.fetch();
+    const resp = await route.fetch({
+      headers: {
+        ...route.request().headers(),
+        'Sec-Fetch-Site': 'same-origin',
+      },
+    });
     const json = await resp.json();
     if (Array.isArray(json?.proposals)) {
       json.proposals = json.proposals.map((p) => (
@@ -342,10 +347,45 @@ test('R366-T27 桌面宿主运行期无令牌普通浏览器静默展示占位�
     const dParent = desk.seedSession(dWs, { title: 'T27桌面秘密母会话' });
     await desk.proposeViaTurn(dWs, dParent, [{ title: '机密提案标题XYZ', prompt: '绝密正文SECRET_999' }]);
 
+    // 仅对渲染侧栏工作区/会话列表所需的只读壳接口注入桌面令牌；
+    // 不转发会话历史正文（/api/sessions/<id>），且 /api/subsession-proposals* 绝不携带令牌，真实走后端 403 门禁
+    const deskTok = await desk.getGrantToken();
+    const SHELL_LIST_RE = /^\/api\/(?:projects|sessions)\/?$|^\/api\/projects\/[^/]+\/sessions\/?$/;
+    let propStatus = null;
+    let propCode = null;
+    let propSentToken = false;
+    await page.route('**/api/**', async (route) => {
+      const req = route.request();
+      const u = new URL(req.url());
+      if (req.method() === 'GET' && SHELL_LIST_RE.test(u.pathname)) {
+        const resp = await route.fetch({
+          headers: { ...req.headers(), 'X-CGUI-Grant-Token': deskTok, 'Sec-Fetch-Site': 'same-origin' },
+        });
+        return route.fulfill({ response: resp });
+      }
+      return route.continue();
+    });
+    page.on('request', (req) => {
+      const u = new URL(req.url());
+      if (u.pathname.startsWith('/api/subsession-proposals') && req.headers()['x-cgui-grant-token']) {
+        propSentToken = true;
+      }
+    });
+    page.on('response', async (resp) => {
+      const u = new URL(resp.url());
+      if (u.pathname === '/api/subsession-proposals') {
+        propStatus = resp.status();
+        try { propCode = (await resp.json())?.code ?? null; } catch { /* 忽略 */ }
+      }
+    });
+
     await bootApp(page, { baseURL: desk.base });
     await openSessionRow(page, dParent.title, { workspaceName: dWs.name });
 
     await expect(page.getByText('桌面客户端运行中，请在桌面窗口查看与操作')).toBeVisible({ timeout: 15_000 });
+    expect(propSentToken, '普通浏览器访问 /api/subsession-proposals 绝不得携带 X-CGUI-Grant-Token').toBe(false);
+    expect(propStatus, '普通浏览器无令牌访问 /api/subsession-proposals 须真实被后端拒绝为 403').toBe(403);
+    expect(propCode, '错误码须为 PROPOSAL_ORIGIN_DENIED').toBe('PROPOSAL_ORIGIN_DENIED');
     await expect(page.getByText('机密提案标题XYZ')).toHaveCount(0);
     await expect(page.getByText('SECRET_999')).toHaveCount(0);
   } finally {
