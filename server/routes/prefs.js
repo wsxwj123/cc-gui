@@ -33,6 +33,10 @@ import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 import { atomicWriteJson } from '../utils/atomic-json.js';
 import { isTunnelRestrictedRead, isTunnelRestrictedReq } from '../services/local-only-gate.js';
+import {
+  normalizeControlFeedPrefs,
+  normalizeControlFeedState,
+} from '../utils/control-feed-schema.js';
 
 // Server-side preferences that must be SHARED across devices (phone + Mac).
 // Today this is just the hidden-projects list: it used to live in each
@@ -70,6 +74,30 @@ export function readImageInlineSync() {
 export function readMediaLyricsEnabledSync() {
   try { return parsePrefsJson(readFileSync(prefsPath(), 'utf-8'))?.mediaLyricsEnabled !== false; }
   catch { return true; }
+}
+
+// r377: 总控推送更新偏好与防回放状态同步只读辅助（纯单向依赖 control-feed-schema.js，零循环导入）。
+export function readControlFeedBundleSync() {
+  try {
+    const parsed = parsePrefsJson(readFileSync(prefsPath(), 'utf-8'));
+    return {
+      prefs: normalizeControlFeedPrefs(parsed?.controlFeed),
+      state: normalizeControlFeedState(parsed?.controlFeedState),
+    };
+  } catch {
+    return {
+      prefs: normalizeControlFeedPrefs({}),
+      state: normalizeControlFeedState({}),
+    };
+  }
+}
+
+export function readControlFeedPrefsSync() {
+  return readControlFeedBundleSync().prefs;
+}
+
+export function readControlFeedStateSync() {
+  return readControlFeedBundleSync().state;
 }
 
 // r312:「禁用模型响应压缩」开关的同步读取实现位于零外部依赖的 utils/prefs-json.js，此处继续 re-export 保持既有导出面。

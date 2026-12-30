@@ -178,6 +178,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/ChatInput.jsx', what: '对话主输入框(composer-input, r361a)', within: 'function ChatInput(', anchor: 'const handleKeyDown = (e) =>', mode: 'fn', action: 'handleSend({' },
   { file: 'client/src/components/UiSelect.jsx', what: '全站统一下拉控件键盘交互(r370)', within: 'export function UiSelect(', anchor: 'const handleKeyDown = (e) =>', mode: 'fn', action: 'commitSelect(' },
   { file: 'client/src/components/SettingsPanel.jsx', what: '输入预测增强自定义轻量模型输入框(r372)', anchor: 'data-testid="input-predict-model-input"', action: 'commitModel()' },
+  { file: 'client/src/components/ControlFeedSettingsCard.jsx', what: '总控推送自定义 HTTPS 地址输入框(r377)', anchor: 'data-testid="control-feed-url-input"', action: 'handleSaveForm()' },
+  { file: 'client/src/components/ControlFeedSettingsCard.jsx', what: '总控推送受信任 Ed25519 公钥输入框(r377)', anchor: 'data-testid="control-feed-pubkey-input"', action: 'handleSaveForm()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

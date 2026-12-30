@@ -21,6 +21,7 @@ export const ALLOWED_DISK_CACHE_NAMESPACES = Object.freeze(new Set([
   'plugins-available',
   'mcp-registry-home',
   'skills-repos',
+  'control-feed',
 ]));
 
 export const MAX_DISK_CACHE_BYTES = 4 * 1024 * 1024;

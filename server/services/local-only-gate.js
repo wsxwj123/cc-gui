@@ -284,6 +284,8 @@ export function isAbsoluteLocalOnlyEndpoint(method, rawPath) {
       || normPath === '/api/skins/import'
       || normPath === '/api/skins/import-dir'
       || normPath === '/api/skins/import-inline'
+      || normPath === '/api/control-feed/refresh'
+      || normPath === '/api/control-feed/dismiss'
       || matchPrefix(normPath, '/api/claude-update')
       || matchPrefix(normPath, '/api/update-cleanup')
     ) {
@@ -291,7 +293,11 @@ export function isAbsoluteLocalOnlyEndpoint(method, rawPath) {
     }
   }
   if (m === 'PUT') {
-    if (normPath === '/api/claude-update-channel' || normPath === '/api/claude-active') {
+    if (
+      normPath === '/api/claude-update-channel'
+      || normPath === '/api/claude-active'
+      || normPath === '/api/prefs/control-feed'
+    ) {
       return true;
     }
   }
@@ -337,11 +343,13 @@ const TUNNEL_RESTRICTED_LOCAL_ONLY_PREFIXES = [
   '/api/request-traces',
 ];
 
-// r353: 公网受限态默认拒绝任意非空查询参数的 3 处只读端点（无参走受限脱敏/零外联路径，带参一律 403 LOCAL_ONLY）
+// r353/r377: 公网受限态默认拒绝任意非空查询参数的只读端点（无参走受限脱敏/零外联路径，带参一律 403 LOCAL_ONLY）
 const TUNNEL_RESTRICTED_NO_QUERY_EXACT = new Set([
   '/api/provider-quota',
   '/api/mcp',
   '/api/about',
+  '/api/control-feed',
+  '/api/prefs/control-feed',
 ]);
 
 /**
@@ -438,6 +446,8 @@ const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/prefs/display-name',
   '/api/prefs/busy-send-mode',
   '/api/prefs/input-predict',
+  '/api/control-feed',
+  '/api/prefs/control-feed',
 ]);
 
 const READONLY_APPROVE_READ_PREFIXES = [

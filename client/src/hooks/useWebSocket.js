@@ -689,6 +689,10 @@ export function useWebSocket() {
               // r372: 输入预测增强偏好跨窗口实时同步。
               window.dispatchEvent(new CustomEvent('cgui:input-predict-prefs', { detail: data }));
               break;
+            case 'control-feed:updated':
+              // r377: 总控推送更新与每日金句摘要变更轻量广播。
+              window.dispatchEvent(new CustomEvent('cgui:control-feed-updated', { detail: data }));
+              break;
             case 'workflow-progress-bg':
               // r114:工作流跨回合在后台跑时(回合的 SSE 已关),CLI 仍每 ~10s 往父流推
               // 一份全量阶段/助手表。服务端只在【无 SSE 监听】时经此类型兜底广播,

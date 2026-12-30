@@ -8,6 +8,8 @@ import { copyText } from '../utils/clipboard.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { useStore } from '../stores/sessionStore.js';
 import { useOnboardingStore } from '../stores/onboardingStore.js';
+import { isControlFeedRestricted, mergeGuiUpdateWithFeed, useControlFeed } from '../hooks/useControlFeed.js';
+import { ControlFeedReleaseBadgeBlock } from './ControlFeedUpdateCard.jsx';
 import {
   useUpdateStore,
   METHOD_LABEL,
@@ -145,7 +147,14 @@ function GuiUpdateCard({
   startGuiAutoUpdate,
   startGuiDownload,
   onClose,
+  mergedFeed = null,
+  isRestricted = true,
 }) {
+  // r377: 当存在远程推送更新且构建类型未知（localBuild !== false）时保守隐藏公开包一键覆盖升级按钮
+  const hasFeedRelease = Boolean(mergedFeed?.feedVersion);
+  const blockPublicOneClick = isLocalBuild || (hasFeedRelease && mergedFeed?.canPublicOneClick !== true);
+  const displayLatest = (hasFeedRelease && mergedFeed?.maxVersion) ? mergedFeed.maxVersion : guiLatest;
+  const effectiveGuiHasUpdate = guiHasUpdate || Boolean(hasFeedRelease && mergedFeed?.hasUpdate);
   return (
     <div
       data-testid="update-card-gui"
@@ -159,8 +168,8 @@ function GuiUpdateCard({
             {currentVersion && (
               <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">v{currentVersion}</span>
             )}
-            {!isLocalBuild && guiHasUpdate && guiLatest && (
-              <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent">→ v{guiLatest}</span>
+            {!isLocalBuild && effectiveGuiHasUpdate && displayLatest && (
+              <span className="font-mono text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent">→ v{displayLatest}</span>
             )}
           </div>
           {typeof __BUILD_VERSION__ !== 'undefined' && (
@@ -190,6 +199,10 @@ function GuiUpdateCard({
           </button>
         </div>
       </div>
+
+      {hasFeedRelease && (
+        <ControlFeedReleaseBadgeBlock merged={mergedFeed} isRestricted={isRestricted} />
+      )}
 
       {isLocalBuild ? (
         <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-2 space-y-1">
@@ -320,7 +333,7 @@ function GuiUpdateCard({
                 </div>
               )}
               <div className="flex items-center gap-2 flex-wrap">
-                {canAutoUpdate && guiAu.status !== 'none' && (
+                {!blockPublicOneClick && canAutoUpdate && guiAu.status !== 'none' && (
                   <button
                     type="button"
                     onClick={startGuiAutoUpdate}
@@ -336,7 +349,7 @@ function GuiUpdateCard({
                     )}
                   </button>
                 )}
-                {!canAutoUpdate && asset && guiDl.status !== 'done' && (
+                {!blockPublicOneClick && !canAutoUpdate && asset && guiDl.status !== 'done' && (
                   <button
                     type="button"
                     onClick={() => startGuiDownload(asset)}
@@ -384,7 +397,7 @@ function GuiUpdateCard({
               {guiAu.status === 'fallback' && (
                 <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-1.5 space-y-1">
                   <div>自动更新通道异常，已回落手动下载{guiAu.message ? `：${guiAu.message}` : ''}</div>
-                  {asset && (
+                  {!blockPublicOneClick && asset && (
                     <button
                       type="button"
                       onClick={() => startGuiDownload(asset)}
@@ -427,7 +440,7 @@ function GuiUpdateCard({
               {guiDl.status === 'err' && (
                 <div className="text-[length:var(--fs-ui)] leading-[1.2] text-error space-y-1">
                   <div>下载失败：{guiDl.message}</div>
-                  {asset && (
+                  {!blockPublicOneClick && asset && (
                     <button
                       type="button"
                       onClick={() => startGuiDownload(asset)}
@@ -1028,6 +1041,9 @@ function UpdatePopoverPanel({
   const runningSessionIds = useStore((s) => s.runningSessionIds);
   const runningCwds = useStore((s) => s.runningCwds);
   const pendingPermissions = useStore((s) => s.pendingPermissions);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestricted = isControlFeedRestricted(remoteAuth);
+  const { feed: controlFeed } = useControlFeed();
 
   const activeSessionStats = useMemo(() => {
     const runIds = new Set();
@@ -1163,12 +1179,21 @@ function UpdatePopoverPanel({
 
   const currentVersion = String(guiInfo?.currentVersion || appVersion || '').trim().replace(/^v/i, '');
   const isLocalBuild = guiInfo?.localBuild === true;
-  const guiLatest = guiInfo?.latestVersion || updateNotice?.gui || null;
+  const mergedFeed = useMemo(
+    () => mergeGuiUpdateWithFeed({
+      guiInfo,
+      updateNotice,
+      feedRelease: controlFeed?.release || null,
+      dismissedReleases: controlFeed?.dismissed?.release || [],
+    }),
+    [guiInfo, updateNotice, controlFeed],
+  );
+  const guiLatest = mergedFeed.maxVersion || guiInfo?.latestVersion || updateNotice?.gui || null;
   const ccLatest = ccInfo?.latestVersion || updateNotice?.cc || null;
   const asset = pickAssetForPlatform(guiInfo?.assets, guiInfo?.serverPlatform);
   const target = describeAssetTarget(asset, guiInfo?.serverPlatform);
   const canAutoUpdate = isTauri() && !isLocalBuild && guiAu.status !== 'fallback';
-  const guiHasUpdate = !isLocalBuild && Boolean(guiInfo?.hasUpdate || updateNotice?.gui);
+  const guiHasUpdate = !isLocalBuild && Boolean(guiInfo?.hasUpdate || updateNotice?.gui || mergedFeed.feedVersion);
   const ccHasUpdate = Boolean(ccInfo?.hasUpdate || updateNotice?.cc);
 
   const summary = useMemo(
@@ -1364,6 +1389,8 @@ function UpdatePopoverPanel({
           startGuiAutoUpdate={startGuiAutoUpdate}
           startGuiDownload={startGuiDownload}
           onClose={onClose}
+          mergedFeed={mergedFeed}
+          isRestricted={isRestricted}
         />
 
         <CliUpdateCard
@@ -1540,8 +1567,26 @@ export function SidebarUpdateControl({
   const ccRunning = useUpdateStore((s) => s.ccRunning);
   const ccResult = useUpdateStore((s) => s.ccResult);
   const cornerDismissed = useUpdateStore((s) => s.cornerDismissed);
+  const { feed: controlFeed } = useControlFeed();
 
   const currentVersion = String(guiInfo?.currentVersion || appVersion || '').trim().replace(/^v/i, '');
+
+  const mergedFeed = useMemo(
+    () => mergeGuiUpdateWithFeed({
+      guiInfo,
+      updateNotice,
+      feedRelease: controlFeed?.release || null,
+      dismissedReleases: controlFeed?.dismissed?.release || [],
+    }),
+    [guiInfo, updateNotice, controlFeed],
+  );
+  const effectiveNotice = useMemo(() => {
+    if (!mergedFeed.maxVersion && !updateNotice) return updateNotice;
+    if (mergedFeed.maxVersion && guiInfo?.localBuild !== true) {
+      return { ...(updateNotice || {}), gui: mergedFeed.maxVersion };
+    }
+    return updateNotice;
+  }, [mergedFeed.maxVersion, updateNotice, guiInfo?.localBuild]);
 
   const summary = useMemo(
     () => summarizeDualUpdateStatus(
@@ -1555,7 +1600,7 @@ export function SidebarUpdateControl({
         ccRunning,
         ccResult,
         cornerDismissed,
-        updateNotice,
+        updateNotice: effectiveNotice,
       },
       currentVersion,
     ),
@@ -1569,7 +1614,7 @@ export function SidebarUpdateControl({
       ccRunning,
       ccResult,
       cornerDismissed,
-      updateNotice,
+      effectiveNotice,
       currentVersion,
     ],
   );
