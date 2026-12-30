@@ -143,6 +143,9 @@ check('R355-08: HomeState 与 ChatInput 统一 Fail-Closed/readonly 门禁，Cha
 
   assert.match(chatInput, /if \(!t && !fillAttach && !fillChips && !fillUploadFiles\) return;/, 'ChatInput onFill 早退须放行 uploadFiles');
   assert.match(chatInput, /if \(fillUploadFiles && !targetKey\)/, 'ChatInput onFill 须强制 uploadFiles 携带 targetKey 防广播');
+  assert.match(chatInput, /if \(Number\.isInteger\(detail\.targetTabIndex\)\)\s*\{\s*if \(detail\.targetTabIndex !== tabIndex\) return;/, 'ChatInput onFill 须按 targetTabIndex 静默跳过非目标同 permKey 窗格');
+  assert.match(chatInput, /const activeIdx = useStore\.getState\(\)\.activeTabIndex \?\? 0;\s*if \(activeIdx !== tabIndex\) return;/, 'ChatInput onFill 未传 targetTabIndex 时须按 activeTabIndex 静默隔离非聚焦窗格');
+  assert.match(chatInput, /\}, \[permKey, sessionId, tabIndex, coveredBySubagent, disabled, rcLocked\]\);/, 'ChatInput onFill useEffect 须依赖 tabIndex 防分屏重排陈旧');
   assert.match(chatInput, /const writeBlocked = !stNow\.remoteAuth\?\.resolved \|\| stNow\.remoteAccessProfile === 'readonly-approve';/, 'ChatInput 须统一 Fail-Closed/readonly-approve 门禁口径');
   assert.match(chatInput, /if \(\(detail\.requireEditable \|\| fillUploadFiles\) && \(coveredBySubagent \|\| disabled \|\| rcLocked \|\| writeBlocked\)\)/, 'ChatInput onFill 须拦截 locked/只读/未落定态');
 
@@ -157,10 +160,11 @@ check('R355-08: HomeState 与 ChatInput 统一 Fail-Closed/readonly 门禁，Cha
 
   const quoteBlock = inlineMedia.slice(inlineMedia.indexOf('async function quoteMediaToActiveComposer'), inlineMedia.indexOf('function OutOfWorkspaceMediaCard'));
   assert.match(quoteBlock, /requireEditable:\s*true/, 'quoteMediaToActiveComposer 须附带 requireEditable: true');
+  assert.match(quoteBlock, /detail\.targetTabIndex = targetTabIndex/, 'quoteMediaToActiveComposer 须在 detail 中附带 targetTabIndex 隔离同 permKey 双窗格');
   assert.match(quoteBlock, /onHandled:\s*\(res\)/, 'quoteMediaToActiveComposer 须经 onHandled 回执判断结果');
   assert.match(quoteBlock, /当前输入框已锁定或不可编辑，无法引用/, '引用失败须给出告警提示');
   assert.match(quoteBlock, /当前图片暂不支持直接引用到输入框/, '转 File 失败时须提示不静默');
-  assert.match(quoteBlock, /const latestTargetKey = focusedComposerKey\(useStore\.getState\(\)\);/, 'fetch 完成后须重读最新 focusedComposerKey 防切窗漂移');
+  assert.match(quoteBlock, /const latestTargetKey = focusedComposerKey\(latestState\);[\s\S]*?const latestTabIndex = readActiveTabIndex\(latestState\);/, 'fetch 完成后须重读最新 focusedComposerKey 与 activeTabIndex 防切窗漂移');
   const pathBranch = quoteBlock.slice(quoteBlock.indexOf('if (path)'), quoteBlock.indexOf('if (!src)'));
   assert.equal(/if \(!targetKey\) return;/.test(pathBranch), false, 'path 分支空 targetKey 须统一交由 dispatchQuoteFill 弹出告警');
 });

@@ -95,20 +95,21 @@ function isCrossOriginUrl(src) {
 }
 
 async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRemote = false }) {
-  const dispatchQuoteFill = (payload, targetKey) => {
+  const readActiveTabIndex = (st) => (Number.isInteger(st?.activeTabIndex) ? st.activeTabIndex : 0);
+  const dispatchQuoteFill = (payload, targetKey, targetTabIndex) => {
     if (!targetKey) {
       showChatLinkNotice('当前输入框已锁定或不可编辑，无法引用', 'warn');
       return;
     }
     let handledRes = null;
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
-      detail: {
-        ...payload,
-        targetKey,
-        requireEditable: true,
-        onHandled: (res) => { handledRes = res || { ok: false }; },
-      },
-    }));
+    const detail = {
+      ...payload,
+      targetKey,
+      requireEditable: true,
+      onHandled: (res) => { handledRes = res || { ok: false }; },
+    };
+    if (Number.isInteger(targetTabIndex)) detail.targetTabIndex = targetTabIndex;
+    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail }));
     if (handledRes?.ok) {
       showChatLinkNotice('已引用到输入框', 'info');
     } else {
@@ -116,7 +117,9 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
     }
   };
   if (path) {
-    const targetKey = focusedComposerKey(useStore.getState());
+    const stNow = useStore.getState();
+    const targetKey = focusedComposerKey(stNow);
+    const targetTabIndex = readActiveTabIndex(stNow);
     const label = safeMediaBasename(path) || name || '图片';
     dispatchQuoteFill({
       chips: [{
@@ -126,7 +129,7 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
         label,
       }],
       appendChips: true,
-    }, targetKey);
+    }, targetKey, targetTabIndex);
     return;
   }
   if (!src) {
@@ -155,8 +158,10 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
     showChatLinkNotice('当前图片暂不支持直接引用到输入框', 'warn');
     return;
   }
-  const latestTargetKey = focusedComposerKey(useStore.getState());
-  dispatchQuoteFill({ uploadFiles: [file] }, latestTargetKey);
+  const latestState = useStore.getState();
+  const latestTargetKey = focusedComposerKey(latestState);
+  const latestTabIndex = readActiveTabIndex(latestState);
+  dispatchQuoteFill({ uploadFiles: [file] }, latestTargetKey, latestTabIndex);
 }
 
 // ── r352 M14: 工作区外 P1–P3 确定性媒体安全兜底卡（仅安全只读 reveal/复制路径；公网受限父层纵深脱敏仅传 basename） ──

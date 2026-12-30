@@ -717,6 +717,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         return;
       }
       if (targetKey && targetKey !== permKey) return;
+      const hasOwnTabIndex = Number.isInteger(tabIndex);
+      if (hasOwnTabIndex) {
+        if (Number.isInteger(detail.targetTabIndex)) {
+          if (detail.targetTabIndex !== tabIndex) return;
+        } else if (detail.requireEditable || fillUploadFiles) {
+          const activeIdx = useStore.getState().activeTabIndex ?? 0;
+          if (activeIdx !== tabIndex) return;
+        }
+      }
       const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
       const currentSid = sessionId ?? null;
       if (hasExpectedSession && detail.expectedSessionId !== currentSid) {
@@ -780,7 +789,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     };
     window.addEventListener('cgui:composer-fill', onFill);
     return () => window.removeEventListener('cgui:composer-fill', onFill);
-  }, [permKey, sessionId, coveredBySubagent, disabled, rcLocked]);
+  }, [permKey, sessionId, tabIndex, coveredBySubagent, disabled, rcLocked]);
 
   // 空闲态双击 Esc 清空输入框(对齐 CLI 的 "double tap esc to clear input")。判定和
   // 「清掉的文本」都在 SessionDetail 手里(它按 targetKey 定位窗格),这里只负责清;

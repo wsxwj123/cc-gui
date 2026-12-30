@@ -207,9 +207,14 @@ const EXPECTED = {
   // r342 同步(只读渲染,除 sidebar 外其余 6 场景长度与指纹逐字不变,总开关关时零 xs-*/xsession-* 守卫照旧生效):
   //   会话行快捷归档钮改用细线梯形盒带向下箭头图标 ArchiveBoxDown(含 data-icon="archive-box-down" 与 4 个线框元素)
   //   且 aria-label/title 改为「归档对话」,每行 +87 字节 × 2 = +174 字节:sidebar 15038→15212,testid/cgui 集合不变。
-  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5198, sha: '810c63c45e510a48' },
-  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5842, sha: '5f89f28582988c8c' },
-  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14644, sha: 'b32670077f1bc750' },
+  // r355 同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
+  //   ① R355-13: ChatInput 向上抽屉栈拆分内层 <aside class="cgui-upward-drawer-scroll"> 并移除外层失效动态 pointer-events-none
+  //      (净 +29 字节): input-idle 5198→5227、input-streaming 5842→5871;
+  //   ② R355-03: SessionItem 悬停操作组改全行高贴右实底并移除淡入 transition-opacity(2 行 × -19 = -38 字节):
+  //      sidebar 14644→14606; 其余 4 场景零字节变动,全部 7 场景 testid/cgui 集合完全不变。
+  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5227, sha: '8ed1e551e7d27c67' },
+  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5871, sha: '124c6fde1acc68c0' },
+  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14606, sha: 'f43b7532cef66011' },
   'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8209, sha: '5124257735b1dcc6' },
 };
 
