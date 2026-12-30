@@ -2379,6 +2379,9 @@ export async function startProposalById(proposalId, rawBody, {
   sessionCliPidsFn = sessionCliPids,
   procCliPidFn = procCliPid,
   killTreeFn = killTreeByPidAsync,
+  registerSideBranchFn = registerSideBranch,
+  readShardFn = readShardStrict,
+  writeShardFn = writeShardStrict,
 } = {}) {
   // 锁前校验序：未知键与非 userConfirmed 类型（缺/空/非字符串 nonce 返 400）→ userConfirmed !== true（403）→ 内存索引定位（404）
   if (!isPlainObject(rawBody) || !hasOnlyAllowedKeys(rawBody, START_ALLOWED_KEYS)) {
@@ -2612,8 +2615,11 @@ export async function startProposalById(proposalId, rawBody, {
   const { attempt, recSnapshot, parentMeta, parentCwd, wtName, forkAnchor, effectiveModel, effectiveMode, resolvedEffort } = step1;
   await broadcastProposalUpsert(pid, recSnapshot, { homeKey, parentCwd });
 
-  // ── 步 2–5（带统一 try/finally 显式拆卸监听与清理定时器） ──
+  // ── 步 2–5（带统一 try/catch/finally 兜底回滚、显式拆卸监听与清理定时器） ──
+  let rolledBack = false;
+  let committed = false;
   const failToRollback = async ({ status = 500, code = 'SUBSESSION_START_FAILED', message = '子会话启动失败，已自动回滚清理' } = {}) => {
+    rolledBack = true;
     await rollbackStartingExternalResources({
       procId: attempt.procId,
       pendingChildSessionId: attempt.pendingChildSessionId,
@@ -2776,23 +2782,49 @@ export async function startProposalById(proposalId, rawBody, {
 
       // 退 Worktree 队列后单独获母会话锁检 parentDeleted，未删落盘 pendingTrusted: true
       const wtStepCheck = await withParentLock(homeKey, pid, async () => {
-        const readRes = await readShardStrict(pid, homeKey);
-        if (!readRes.exists || !readRes.shard) return { aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除' };
+        let readRes;
+        try {
+          readRes = await readShardFn(pid, homeKey);
+        } catch (err) {
+          return {
+            ok: false,
+            aborted: true,
+            status: err?.status || 500,
+            code: err?.code || 'STORAGE_IO_FAILED',
+            message: err?.message || '提案存储读取失败',
+            isWriteFailure: false,
+          };
+        }
+        if (!readRes.exists || !readRes.shard) {
+          return { ok: false, aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除', isWriteFailure: false };
+        }
         const shard = readRes.shard;
         const rec = shard.proposals.find((r) => r.id === proposalId);
         if (!rec || rec.parentDeleted || attempt.abortController.signal.aborted) {
-          return { aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除' };
+          return { ok: false, aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除', isWriteFailure: false };
         }
         rec.pendingTrusted = true;
         rec.pendingWorktreePath = wtCreated.path;
         rec.pendingWorktreeBranch = wtCreated.branch;
         rec.pendingProjectHash = wtCreated.projectHash;
-        await writeShardStrict(pid, shard, homeKey);
-        syncShardIndexAfterWrite(st, pid, shard);
+        try {
+          await writeShardFn(pid, shard, homeKey, writeShardStrict);
+          syncShardIndexAfterWrite(st, pid, shard);
+        } catch (err) {
+          markShardCorrupt(st, pid, 'wt_step_write_failed');
+          return {
+            ok: false,
+            aborted: true,
+            status: err?.status || 500,
+            code: err?.code || 'STORAGE_IO_FAILED',
+            message: err?.message || '提案存储写入失败',
+            isWriteFailure: true,
+          };
+        }
         attempt.pendingTrusted = true;
-        return { aborted: false };
+        return { ok: true, aborted: false };
       });
-      if (wtStepCheck.aborted) {
+      if (!wtStepCheck.ok || wtStepCheck.aborted) {
         return await failToRollback(wtStepCheck);
       }
       recordTrustedManagedWorktree(wtReal, attempt.pendingMainRoot);
@@ -2822,35 +2854,50 @@ export async function startProposalById(proposalId, rawBody, {
 
       const forkPersist = await withParentLock(homeKey, pid, async () => {
         let readRes;
-        try { readRes = await readShardStrict(pid, homeKey); } catch {
+        try { readRes = await readShardFn(pid, homeKey); } catch (err) {
           await unlink(newJsonl).catch(() => {});
-          return { aborted: true, status: 500, code: 'STORAGE_IO_FAILED', message: '分叉后读写提案存储失败' };
+          return {
+            ok: false,
+            aborted: true,
+            status: err?.status || 500,
+            code: err?.code || 'STORAGE_IO_FAILED',
+            message: err?.message || '分叉后读写提案存储失败',
+            isWriteFailure: false,
+          };
         }
         if (!readRes.exists || !readRes.shard) {
           await unlink(newJsonl).catch(() => {});
-          return { aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除' };
+          return { ok: false, aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除', isWriteFailure: false };
         }
         const shard = readRes.shard;
         const rec = shard.proposals.find((r) => r.id === proposalId);
         if (!rec || rec.parentDeleted || attempt.abortController.signal.aborted) {
           await unlink(newJsonl).catch(() => {});
-          return { aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除' };
+          return { ok: false, aborted: true, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除', isWriteFailure: false };
         }
         rec.pendingChildSessionId = newChildSid;
         rec.pendingProjectHash = parentMeta.projectHash;
         try {
-          await writeShardStrict(pid, shard, homeKey);
+          await writeShardFn(pid, shard, homeKey, writeShardStrict);
           syncShardIndexAfterWrite(st, pid, shard);
-        } catch {
+        } catch (err) {
           await unlink(newJsonl).catch(() => {});
-          return { aborted: true, status: 500, code: 'STORAGE_IO_FAILED', message: '分叉落盘失败' };
+          markShardCorrupt(st, pid, 'fork_persist_write_failed');
+          return {
+            ok: false,
+            aborted: true,
+            status: err?.status || 500,
+            code: err?.code || 'STORAGE_IO_FAILED',
+            message: err?.message || '分叉落盘失败',
+            isWriteFailure: true,
+          };
         }
         attempt.pendingChildSessionId = newChildSid;
         attempt.pendingProjectHash = parentMeta.projectHash;
         st.pendingChildToAttempt.set(newChildSid, attempt);
-        return { aborted: false };
+        return { ok: true, aborted: false };
       });
-      if (forkPersist.aborted) {
+      if (!forkPersist.ok || forkPersist.aborted) {
         return await failToRollback(forkPersist);
       }
     }
@@ -2858,31 +2905,52 @@ export async function startProposalById(proposalId, rawBody, {
     // ── 步 3：锁内复核 + 注册 side-branches 映射 + 预挂监听 → 释锁 → 锁外起槽 ──
     const step3 = await withParentLock(homeKey, pid, async () => {
       if (attempt.abortController.signal.aborted) {
-        return { ok: false, status: attempt.abortStatus, code: attempt.abortCode, message: attempt.abortMessage };
+        return { ok: false, status: attempt.abortStatus, code: attempt.abortCode, message: attempt.abortMessage, isWriteFailure: false };
       }
-      const readRes = await readShardStrict(pid, homeKey);
+      let readRes;
+      try {
+        readRes = await readShardFn(pid, homeKey);
+      } catch (err) {
+        return {
+          ok: false,
+          status: err?.status || 500,
+          code: err?.code || 'STORAGE_IO_FAILED',
+          message: err?.message || '提案存储读取失败',
+          isWriteFailure: false,
+        };
+      }
       if (!readRes.exists || !readRes.shard) {
-        return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除' };
+        return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除', isWriteFailure: false };
       }
       const shard = readRes.shard;
       const rec = shard.proposals.find((r) => r.id === proposalId);
-      if (!rec) return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '提案不存在' };
+      if (!rec) return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '提案不存在', isWriteFailure: false };
 
       const recheck = await recheckInsideParentLock(rec, shard);
       if (!recheck.ok) return recheck;
 
-      await registerSideBranch({
-        sessionId: attempt.pendingChildSessionId,
-        parentSessionId: pid,
-        forkedFromSessionId: pid,
-        projectHash: attempt.pendingProjectHash,
-        parentProjectHash: parentMeta.projectHash,
-        forkedAtUuid: recSnapshot.context === 'fork' ? (forkAnchor?.upToUuid || null) : null,
-        parentPermissionMode: recheck.parentMode,
-        maxPermissionClass: permissionClass(recheck.effMode) || 'guarded',
-        notifyParent: false,
-        noTools: false,
-      });
+      try {
+        await registerSideBranchFn({
+          sessionId: attempt.pendingChildSessionId,
+          parentSessionId: pid,
+          forkedFromSessionId: pid,
+          projectHash: attempt.pendingProjectHash,
+          parentProjectHash: parentMeta.projectHash,
+          forkedAtUuid: recSnapshot.context === 'fork' ? (forkAnchor?.upToUuid || null) : null,
+          parentPermissionMode: recheck.parentMode,
+          maxPermissionClass: permissionClass(recheck.effMode) || 'guarded',
+          notifyParent: false,
+          noTools: false,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          status: err?.status || 500,
+          code: err?.code || 'STORAGE_IO_FAILED',
+          message: err?.message || '注册子会话支线映射失败',
+          isWriteFailure: false,
+        };
+      }
 
       let detached = false;
       const onInit = (initMsg) => {
@@ -2997,15 +3065,26 @@ export async function startProposalById(proposalId, rawBody, {
     // 匹配 init 到达后，获母会话锁再次按固定序复核并单次原子落盘 started
     const commitRes = await withParentLock(homeKey, pid, async () => {
       if (attempt.abortController.signal.aborted) {
-        return { ok: false, status: attempt.abortStatus, code: attempt.abortCode, message: attempt.abortMessage };
+        return { ok: false, status: attempt.abortStatus, code: attempt.abortCode, message: attempt.abortMessage, isWriteFailure: false };
       }
-      const readRes = await readShardStrict(pid, homeKey);
+      let readRes;
+      try {
+        readRes = await readShardFn(pid, homeKey);
+      } catch (err) {
+        return {
+          ok: false,
+          status: err?.status || 500,
+          code: err?.code || 'STORAGE_IO_FAILED',
+          message: err?.message || '提交前读取提案存储失败',
+          isWriteFailure: false,
+        };
+      }
       if (!readRes.exists || !readRes.shard) {
-        return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除' };
+        return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '母会话已删除', isWriteFailure: false };
       }
       const shard = readRes.shard;
       const rec = shard.proposals.find((r) => r.id === proposalId);
-      if (!rec) return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '提案不存在' };
+      if (!rec) return { ok: false, status: 404, code: 'PROPOSAL_NOT_FOUND', message: '提案不存在', isWriteFailure: false };
 
       const recheck = await recheckInsideParentLock(rec, shard);
       if (!recheck.ok) return recheck;
@@ -3057,8 +3136,20 @@ export async function startProposalById(proposalId, rawBody, {
         rec.lastTurnErrorCode = null;
       }
 
-      await writeShardStrict(pid, shard, homeKey);
-      syncShardIndexAfterWrite(st, pid, shard);
+      try {
+        await writeShardFn(pid, shard, homeKey, writeShardStrict);
+        syncShardIndexAfterWrite(st, pid, shard);
+      } catch (err) {
+        markShardCorrupt(st, pid, 'commit_write_failed');
+        return {
+          ok: false,
+          status: err?.status || 500,
+          code: err?.code || 'STORAGE_IO_FAILED',
+          message: err?.message || '提交写入提案启动状态失败',
+          isWriteFailure: true,
+        };
+      }
+      committed = true;
       deleteProposalNonce(st, rec.id);
       st.attemptsByProposalId.delete(proposalId);
       if (finalChildSid) {
@@ -3067,7 +3158,7 @@ export async function startProposalById(proposalId, rawBody, {
         st.childToProposal.set(finalChildSid.toLowerCase(), { parentSessionId: pid, proposalId: rec.id });
       }
 
-      const canUseWt = await evaluateCanUseWorktree(recheck.pmNow.cwd || shard.parentCwd);
+      const canUseWt = await evaluateCanUseWorktree(recheck.pmNow.cwd || shard.parentCwd).catch(() => false);
       const publicProposal = projectProposalForPublic(rec, {
         restricted: false,
         includeNonce: false,
@@ -3094,7 +3185,7 @@ export async function startProposalById(proposalId, rawBody, {
       return await failToRollback(commitRes);
     }
 
-    await broadcastProposalUpsert(pid, commitRes.rec, { homeKey, parentCwd: commitRes.parentCwd });
+    await broadcastProposalUpsert(pid, commitRes.rec, { homeKey, parentCwd: commitRes.parentCwd }).catch(() => {});
     if (commitRes.shouldAutoReportFirstTurn) {
       void triggerFirstTurnHandoffDelivery({
         parentSessionId: pid,
@@ -3114,6 +3205,19 @@ export async function startProposalById(proposalId, rawBody, {
       projectHash: commitRes.projectHash,
       worktreeBranch: commitRes.worktreeBranch,
     };
+  } catch (unexpectedErr) {
+    // r366 R4-重要 1: 兜底拦截步 2–4 任意未预期同步/异步异常，确保尚未提交且未执行过回滚时必定触发全量幂等回滚
+    if (!rolledBack && !committed) {
+      const errStatus = unexpectedErr instanceof ProposalError ? unexpectedErr.status : (Number.isInteger(unexpectedErr?.status) ? unexpectedErr.status : 500);
+      const errCode = unexpectedErr instanceof ProposalError
+        ? unexpectedErr.code
+        : (unexpectedErr?.code === 'STORAGE_IO_FAILED' ? 'STORAGE_IO_FAILED' : 'SUBSESSION_START_FAILED');
+      const errMsg = unexpectedErr instanceof ProposalError
+        ? unexpectedErr.message
+        : '子会话启动发生未预期异常，已自动回滚清理';
+      return await failToRollback({ status: errStatus, code: errCode, message: errMsg });
+    }
+    throw unexpectedErr;
   } finally {
     try { attempt.detachListeners?.(); } catch {}
     attempt.detachListeners = null;

@@ -49,8 +49,16 @@ function sendProposalError(res, err) {
   return res.status(500).json({ ok: false, code: 'STORAGE_IO_FAILED', error: '子会话提案服务内部错误' });
 }
 
+function isCanonicalProposalPath(p) {
+  if (typeof p !== 'string' || !p) return false;
+  const clean = p.split('?')[0];
+  return clean === '/api/subsession-proposals' || clean.startsWith('/api/subsession-proposals/');
+}
+
 function applyTauriCorsIfEligible(req, res) {
   if (!isTauriHost() || !isLocalReq(req)) return;
+  if (req?.hasDotDotSegment === true) return;
+  if (!isCanonicalProposalPath(req?.normalizedPath) || !isCanonicalProposalPath(req?.literalPath)) return;
   const origin = req?.headers?.origin;
   if (!isTauriDesktopOrigin(origin)) return;
   res.setHeader('Access-Control-Allow-Origin', origin);

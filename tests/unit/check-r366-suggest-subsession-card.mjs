@@ -1543,6 +1543,203 @@ try {
     const propSrc = fs.readFileSync(path.join(root, 'server/services/subsession-proposals.js'), 'utf8');
     assert.ok(propSrc.includes('while (!isGlobalCapSatisfiedNow() && rounds < 4)'), 'phase2 必须在 withGlobalCapQueue 内循环同步复检上限');
   });
+
+  // ── 23. R4-重要 1: WAL 步 3 / 步 4 锁内 I/O 异常均汇入 failToRollback（杀进程树/撤信任/删树/清槽/隔离） ──
+  await test('23. R4-重要 1 WAL 步 3（registerSideBranch 异常）与步 4（提交写盘异常）完整触发回滚、杀子进程树、撤受管信任与隔离分片', async () => {
+    const wtOpsMod = await import('../../server/services/worktree-ops.js');
+    const sbMod = await import('../../server/services/side-branches.js');
+    const capDir = path.join(tmpHome, '.claude-gui', 'subsession-proposals');
+    fs.rmSync(capDir, { recursive: true, force: true });
+    fs.mkdirSync(capDir, { recursive: true, mode: 0o700 });
+    proposals._resetSubsessionProposalsForTest();
+    await proposals.loadSubsessionProposals();
+
+    // 构造真实已信任带初始提交的 Git 仓库
+    const wtRepo = path.join(tmpHome, 'r366-r4-rollback-repo');
+    fs.mkdirSync(wtRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: wtRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: wtRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: wtRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(wtRepo, 'README.md'), 'r4 rollback test\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: wtRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: wtRepo, stdio: 'ignore' });
+    const realRepo = fs.realpathSync(wtRepo);
+    const repoTrustInfo = await trust.trustOf(realRepo, { fresh: true });
+    await trust.trustWorkspace(realRepo, repoTrustInfo.root);
+    const wtContainer = wtOpsMod.worktreeContainerFor(realRepo);
+
+    // (a) 步 3 registerSideBranch 抛 I/O 错误 -> 必须进入 failToRollback 撤销受管信任、删除 Worktree/分支并释放并发槽
+    const sidStep3 = crypto.randomUUID();
+    seedParentSession(tmpHome, realRepo, sidStep3);
+    const prop3 = await proposals.createProposalFromMcp(
+      { title: 'R4步3异常回滚', prompt: 'rollback on step3 registerSideBranch error', use_worktree: true },
+      { parentSessionId: sidStep3, runId: 'r4-s3', turnEpoch: 1, cwd: realRepo, guiMode: 'default' },
+    );
+    const item3 = (await proposals.listProposalsForParent(sidStep3)).find((x) => x.id === prop3.proposal_id);
+
+    let wtPath3 = null;
+    let trustedBeforeStep3Fail = false;
+    await assert.rejects(
+      () => proposals.startProposalById(
+        item3.id,
+        { userConfirmed: true, nonce: item3.nonce, expectedUpdatedAt: item3.updatedAt },
+        {
+          registerSideBranchFn: async (entry) => {
+            wtPath3 = path.join(wtContainer, `sub-${String(entry.sessionId).slice(0, 12)}`);
+            assert.equal(fs.existsSync(wtPath3), true, '步 3 抛错前 Worktree 目录应已创建');
+            const trustBefore = await trust.isManagedWorktreeTrustedForInternal({ mainCwd: realRepo, wtPath: wtPath3 });
+            trustedBeforeStep3Fail = trustBefore.trusted === true && trust.isTrustedSync(wtPath3) === true;
+            throw Object.assign(new Error('simulated EIO on registerSideBranch'), { code: 'STORAGE_IO_FAILED', status: 500 });
+          },
+        },
+      ),
+      (e) => e?.status === 500 && e?.code === 'STORAGE_IO_FAILED',
+    );
+    assert.equal(trustedBeforeStep3Fail, true, '步 3 抛错前受管 Worktree 应处于已登记内部信任态');
+    assert.ok(wtPath3 && !fs.existsSync(wtPath3), '步 3 异常回滚后新建 Worktree 目录必须已删除');
+    // 即使重新出现同路径目录，内存受管信任表也必须已由 revokeTrustedManagedWorktree 撤销
+    fs.mkdirSync(wtPath3, { recursive: true });
+    try {
+      assert.equal(trust.isTrustedSync(wtPath3), false, '步 3 异常回滚后内存受管信任表条目必须已撤销');
+    } finally {
+      fs.rmSync(wtPath3, { recursive: true, force: true });
+    }
+    const trustAfter3 = await trust.isManagedWorktreeTrustedForInternal({ mainCwd: realRepo, wtPath: wtPath3 });
+    assert.equal(trustAfter3.trusted, false, '步 3 异常回滚后受管 Worktree 信任必须已撤销');
+    const branchesAfter3 = execFileSync('git', ['branch', '--list', 'gui/sub-*'], { cwd: realRepo, encoding: 'utf8' }).trim();
+    assert.equal(branchesAfter3, '', '步 3 异常回滚后新建 gui/sub-* 分支必须已清理');
+    const stAfter3 = proposals._getSubsessionProposalInternalStateForTest();
+    assert.equal(stAfter3.attemptsByProposalId.size, 0, '步 3 异常回滚后 attemptsByProposalId 必须清空');
+    assert.equal(stAfter3.pendingChildToAttempt.size, 0, '步 3 异常回滚后 pendingChildToAttempt 必须清空');
+    assert.equal(stAfter3.corruptShards.has(sidStep3.toLowerCase()), false, '步 3 仅 registerSideBranch 失败不应误隔离提案分片');
+    const afterList3 = await proposals.listProposalsForParent(sidStep3);
+    assert.equal(afterList3.find((x) => x.id === item3.id)?.status, 'start_failed', '步 3 异常回滚后提案应转为 start_failed');
+
+    // (b) 步 4 真实拉起存活子进程并吐出 init 后，提交写盘 writeShardStrict 抛 I/O 错误 -> 强杀真实子进程树、撤受管信任、删树与分支、清槽并隔离分片
+    const sidStep4 = crypto.randomUUID();
+    seedParentSession(tmpHome, realRepo, sidStep4);
+    const prop4 = await proposals.createProposalFromMcp(
+      { title: 'R4步4写盘失败回滚', prompt: 'rollback on step4 commit write failure', use_worktree: true },
+      { parentSessionId: sidStep4, runId: 'r4-s4', turnEpoch: 1, cwd: realRepo, guiMode: 'default' },
+    );
+    const item4 = (await proposals.listProposalsForParent(sidStep4)).find((x) => x.id === prop4.proposal_id);
+
+    let liveChild = null;
+    let livePid = null;
+    let wtPath4 = null;
+    let childSid4 = null;
+    let stopTurnCalledWith = null;
+    try {
+      await assert.rejects(
+        () => proposals.startProposalById(
+          item4.id,
+          { userConfirmed: true, nonce: item4.nonce, expectedUpdatedAt: item4.updatedAt },
+          {
+            startTurnFn: async (_chatBody, internalCtx) => {
+              childSid4 = internalCtx.newSessionId;
+              wtPath4 = internalCtx.managedWorktree?.wtPath || null;
+              assert.ok(wtPath4 && fs.existsSync(wtPath4), '步 4 拉起子进程时 Worktree 应已存在');
+              liveChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+                detached: process.platform !== 'win32',
+                stdio: 'ignore',
+              });
+              livePid = liveChild.pid;
+              assert.ok(Number.isSafeInteger(livePid) && livePid > 0);
+              // 立即触发匹配的 init 帧进入步 4 提交落盘
+              internalCtx.onInit({ session_id: childSid4 });
+              return { status: 200, body: { pid: 'proc-r4-step4-live' } };
+            },
+            procCliPidFn: (id) => (id === 'proc-r4-step4-live' ? livePid : null),
+            sessionCliPidsFn: () => (livePid ? [livePid] : []),
+            stopTurnFn: (id) => { stopTurnCalledWith = id; },
+            closePersistentFn: async () => {},
+            writeShardFn: async (p, sh, hk, realWrite) => {
+              if (sh.proposals.some((r) => r.id === item4.id && r.status === 'started')) {
+                throw Object.assign(new Error('simulated EIO on step4 commit write'), { code: 'STORAGE_IO_FAILED', status: 500 });
+              }
+              return realWrite(p, sh, hk);
+            },
+          },
+        ),
+        (e) => e?.status === 500 && e?.code === 'STORAGE_IO_FAILED',
+      );
+
+      // 等待内核回收信号并断言真实子进程已被彻底终止
+      const killDeadline = Date.now() + 3000;
+      let stillAlive = true;
+      while (Date.now() < killDeadline) {
+        try {
+          process.kill(livePid, 0);
+          await new Promise((r) => setTimeout(r, 40));
+        } catch {
+          stillAlive = false;
+          break;
+        }
+      }
+      assert.equal(stopTurnCalledWith, 'proc-r4-step4-live', '步 4 写盘失败回滚必须调用 stopTurnFn');
+      assert.equal(stillAlive, false, `步 4 写盘失败回滚必须彻底强杀已拉起子进程 pid=${livePid}`);
+      assert.ok(wtPath4 && !fs.existsSync(wtPath4), '步 4 异常回滚后新建 Worktree 目录必须已删除');
+      fs.mkdirSync(wtPath4, { recursive: true });
+      try {
+        assert.equal(trust.isTrustedSync(wtPath4), false, '步 4 异常回滚后内存受管信任表条目必须已撤销');
+      } finally {
+        fs.rmSync(wtPath4, { recursive: true, force: true });
+      }
+      const trustAfter4 = await trust.isManagedWorktreeTrustedForInternal({ mainCwd: realRepo, wtPath: wtPath4 });
+      assert.equal(trustAfter4.trusted, false, '步 4 异常回滚后受管 Worktree 信任必须已撤销');
+      const branchesAfter4 = execFileSync('git', ['branch', '--list', 'gui/sub-*'], { cwd: realRepo, encoding: 'utf8' }).trim();
+      assert.equal(branchesAfter4, '', '步 4 异常回滚后新建 gui/sub-* 分支必须已清理');
+      assert.equal(await sbMod.getSideBranchAsync(childSid4), null, '步 4 异常回滚后已注册的 side-branches 映射必须已移除');
+      const stAfter4 = proposals._getSubsessionProposalInternalStateForTest();
+      assert.equal(stAfter4.attemptsByProposalId.size, 0, '步 4 异常回滚后 attemptsByProposalId 必须清空');
+      assert.equal(stAfter4.pendingChildToAttempt.size, 0, '步 4 异常回滚后 pendingChildToAttempt 必须清空');
+      assert.equal(stAfter4.corruptShards.has(sidStep4.toLowerCase()), true, '步 4 提交写盘失败必须标记分片损坏隔离');
+
+      const propSrc = fs.readFileSync(path.join(root, 'server/services/subsession-proposals.js'), 'utf8');
+      assert.ok(propSrc.includes('catch (unexpectedErr)'), '步 2–4 外层必须具备 catch 兜底防异常逃逸');
+      assert.ok(propSrc.includes('if (!rolledBack && !committed)'), '外层 catch 兜底须按 rolledBack/committed 幂等触发回滚');
+    } finally {
+      if (livePid) {
+        try { process.kill(livePid, 'SIGKILL'); } catch {}
+      }
+    }
+  });
+
+  // ── 24. R4-建议 1 & 裁判建议 2: worktree-ops 全链路 killTreeOnTimeout 透传与路由层 applyTauriCorsIfEligible 双轨收口 ──
+  await test('24. R4-建议 1 worktree-ops 全路径透传 killTreeOnTimeout 与裁判建议 2 路由 Tauri CORS 双轨核验', async () => {
+    const wtOpsSrc = fs.readFileSync(path.join(root, 'server/services/worktree-ops.js'), 'utf8');
+    assert.ok(wtOpsSrc.includes('export async function findGitRoot(start, { signal, timeoutMs = 5000, killTreeOnTimeout = false } = {})'));
+    assert.ok(wtOpsSrc.includes("gitIn(cwd, ['rev-parse', '--git-common-dir'], { timeout: timeoutMs, signal, killTreeOnTimeout })"));
+    assert.ok(wtOpsSrc.includes('export async function hasGitHead(root, { signal, timeoutMs = 5000, killTreeOnTimeout = false } = {})'));
+    assert.ok(wtOpsSrc.includes("gitIn(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { timeout: timeoutMs, signal, killTreeOnTimeout })"));
+    assert.ok(wtOpsSrc.includes('export async function verifyBaseRef(root, baseRef, { signal, timeoutMs = 5000, killTreeOnTimeout = false } = {})'));
+    assert.ok(wtOpsSrc.includes('{ timeout: timeoutMs, signal, killTreeOnTimeout }'));
+
+    const createStart = wtOpsSrc.indexOf('export async function createManagedWorktree(');
+    const createEnd = wtOpsSrc.indexOf('export async function inspectWorktreeChanges(');
+    const createSlice = wtOpsSrc.slice(createStart, createEnd);
+    assert.ok(createSlice.includes('findGitRoot(cwd, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout })'));
+    assert.ok(createSlice.includes('hasGitHead(root, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout })'));
+    assert.ok(createSlice.includes('verifyBaseRef(root, raw, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout })'));
+    assert.ok(createSlice.includes("gitIn(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], {\n      timeout: Math.min(timeoutMs, 5000),\n      signal,\n      killTreeOnTimeout,\n    })"));
+    assert.ok(createSlice.includes("gitIn(root, ['branch', '-D', '--', branch], { timeout: Math.min(timeoutMs, 10_000), signal, killTreeOnTimeout })"));
+    assert.ok(createSlice.includes("gitIn(target, ['rev-parse', 'HEAD'], { timeout: 5000, signal, killTreeOnTimeout })"));
+
+    const removeStart = wtOpsSrc.indexOf('export async function removeManagedWorktree(');
+    const removeEnd = wtOpsSrc.indexOf('export const gitIdentityEnv =');
+    const removeSlice = wtOpsSrc.slice(removeStart, removeEnd);
+    assert.ok(removeSlice.includes('findGitRoot(cwd, { signal, timeoutMs: 5000, killTreeOnTimeout })'));
+
+    const routeSrc = fs.readFileSync(path.join(root, 'server/routes/subsession-proposals.js'), 'utf8');
+    const corsIdx = routeSrc.indexOf('function applyTauriCorsIfEligible(');
+    const corsEnd = routeSrc.indexOf('function accessGuard(');
+    const corsSlice = routeSrc.slice(corsIdx, corsEnd);
+    assert.ok(corsSlice.includes('req?.hasDotDotSegment === true'), '路由 applyTauriCorsIfEligible 必须拒绝含 .. 段请求');
+    assert.ok(
+      corsSlice.includes('!isCanonicalProposalPath(req?.normalizedPath) || !isCanonicalProposalPath(req?.literalPath)'),
+      '路由 applyTauriCorsIfEligible 必须执行 normalizedPath 与 literalPath 双轨 AND 核验',
+    );
+  });
 } finally {
   proposals._resetSubsessionProposalsForTest();
   process.env.HOME = origHome;
