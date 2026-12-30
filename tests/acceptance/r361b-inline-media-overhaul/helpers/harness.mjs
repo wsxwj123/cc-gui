@@ -845,7 +845,7 @@ export async function startIsolatedServer({
         host: '127.0.0.1',
         port,
         method: 'GET',
-        path: `/api/chat/stream/${encodeURIComponent(String(pid))}`,
+        path: `/api/chat/${encodeURIComponent(String(pid))}/stream`,
         headers: { Accept: 'text/event-stream' },
       }, (res) => {
         let buf = '';

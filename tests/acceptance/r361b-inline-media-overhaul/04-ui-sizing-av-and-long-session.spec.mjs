@@ -383,14 +383,22 @@ test('T18 [B17] 音视频紧凑不自动播放、恶意 SVG 全通路静态隔�
   expect(mp3Box.width, `纯音频播放条在 1380px 宽屏下须保持紧凑宽度（实测 ${mp3Box.width}px）`).toBeLessThanOrEqual(520);
 
   // 4) 恶意 SVG 在正文、折叠行末缩略图、悬停预览、灯箱全通路零脚本零外联（外联由 ui-helpers 全局守卫验真）
+  await page.getByText('同时展示视频、纯音频WebM、MP3、PNG 与恶意 SVG').first().scrollIntoViewIfNeeded();
   await expect.poll(async () => (await inspectCollapsedThumbStrip(page)).thumbs.filter((t) => t.decoded).length, {
     timeout: 10_000,
     message: '过程自查 evil-thumb.svg 须经清洗在折叠行末缩略条安全展示',
   }).toBe(1);
+  const preThumb = (await inspectCollapsedThumbStrip(page)).thumbs[0];
+  if (preThumb?.src) {
+    await page.locator(`main img[src=${JSON.stringify(preThumb.src)}]`).first().scrollIntoViewIfNeeded();
+  }
   const svgThumb = (await inspectCollapsedThumbStrip(page)).thumbs[0];
+  expect(svgThumb.cy, `折叠行末恶意 SVG 缩略图须位于可视视口内（实测 cy=${svgThumb.cy}）`).toBeGreaterThan(0);
   await page.mouse.move(svgThumb.cx, svgThumb.cy);
-  await page.waitForTimeout(260);
-  await inspectHoverPreview(page);
+  await expect.poll(async () => {
+    const previews = await inspectHoverPreview(page);
+    return previews.filter((p) => p.decoded && p.inViewport).length;
+  }, { timeout: 3_000, message: '悬停折叠行末恶意 SVG 缩略图后须在视口安全边界内弹出已解码预览浮层' }).toBeGreaterThanOrEqual(1);
   await page.mouse.click(svgThumb.cx, svgThumb.cy);
   const dialog = page.locator('[role="dialog"][aria-modal="true"]').first();
   await expect(dialog).toBeVisible({ timeout: 8_000 });

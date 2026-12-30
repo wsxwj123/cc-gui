@@ -249,7 +249,7 @@ test('T03 [B08] 本机本会话白名单单文件授权（主/支线/子代理�
     const deliveredSend = writeFileEnsure(path.join(dirA, 'delivered-send.png'), pngBytes);
     const siblingPng = writeFileEnsure(path.join(dirA, 'sibling.png'), pngBytes);
     const dotDotTarget = writeFileEnsure(path.join(dirA, 'dotdot.png'), pngBytes);
-    const dotDotInput = path.join(dirA, 'sub', '..', 'dotdot.png');
+    const dotDotInput = `${dirA}${path.sep}sub${path.sep}..${path.sep}dotdot.png`;
     const subagentOut = writeFileEnsure(path.join(dirA, 'subagent-out.png'), pngBytes);
     const swapTarget = writeFileEnsure(path.join(dirSwap, 'target.png'), pngBytes);
     writeFileEnsure(path.join(dirSwapEvil, 'target.png'), makeSizedPng(32, 32, [0xdc, 0x26, 0x26]));
