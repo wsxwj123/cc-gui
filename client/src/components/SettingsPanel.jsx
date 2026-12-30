@@ -6,11 +6,8 @@ import {
   BookText, Bot, Wrench, Sparkles, Monitor, Clock, GitBranch, Cpu, Archive, Folder, HelpCircle,
   Globe, Image as ImageIcon,
 } from './Icon.jsx';
-import {
-  getChatWebLinkMode,
-  setChatWebLinkMode,
-  subscribeChatWebLinkMode,
-} from '../utils/chatLinks.js';
+import { ChatWebLinkModePicker } from './ChatWebLinkModePicker.jsx';
+import { BrowserSettingsTab } from './BrowserSettingsTab.jsx';
 import { isTauri } from '../utils/pickDirectory.js';
 import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -75,7 +72,7 @@ function EffectBadge({ level }) {
   );
 }
 
-// r352 M4: 6 大分组 · 17 项设置中心（合并原 MCP 与插件与技能为「扩展」三合一）
+// r362: 6 大分组 · 18 项设置中心（「集成」组新增独立「浏览器」选项卡）
 export const SETTINGS_GROUPS = Object.freeze([
   {
     id: 'prefs',
@@ -102,6 +99,7 @@ export const SETTINGS_GROUPS = Object.freeze([
     label: '集成',
     items: [
       { id: 'extensions', label: '扩展', icon: Wrench },
+      { id: 'browser', label: '浏览器', icon: Globe },
       { id: 'computer', label: '电脑操控', icon: Monitor },
       { id: 'automations', label: '自动化与远程', icon: Clock },
     ],
@@ -175,7 +173,7 @@ const TAB_LABELS = Object.fromEntries(
   SETTINGS_GROUPS.flatMap((g) => g.items.map((it) => [it.id, it.label])),
 );
 
-// 设置搜索索引:覆盖全部 6 组 17 项,命中后切到对应 tab（及子页签）并滚动高亮该设置组
+// 设置搜索索引:覆盖全部 6 组 18 项,命中后切到对应 tab（及子页签）并滚动高亮该设置组
 const SETTINGS_INDEX = [
   { id: 'gui-update', action: 'update-popover', title: '桌面客户端版本与更新', keys: 'update 升级 版本 检查更新 下载 软件更新' },
   { id: 'cc-update', action: 'update-popover', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径 软件更新 通道' },
@@ -208,6 +206,11 @@ const SETTINGS_INDEX = [
   { id: 'set-extensions-mcp', tab: 'extensions', subTab: 'mcp', title: '扩展 · MCP 服务器配置', keys: '扩展 mcp 服务器 工具 stdio http sse' },
   { id: 'set-extensions-skills', tab: 'extensions', subTab: 'skills', title: '扩展 · 技能管理与安全审计', keys: '扩展 技能 skill 安全 审计' },
   { id: 'set-extensions-plugins', tab: 'extensions', subTab: 'plugins', title: '扩展 · 已装插件与扩展市场', keys: '扩展 插件 plugin market 扩展市场 git url 安装 市场' },
+  { id: 'set-browser-homepage', tab: 'browser', title: '浏览器 · 主页、搜索引擎与网页链接', keys: '浏览器 主页 起始页 自定义主页 搜索引擎 bing google duckduckgo baidu 网页链接 browser homepage search engine' },
+  { id: 'set-browser-quick-ports', tab: 'browser', title: '浏览器 · 常用本地开发端口', keys: '浏览器 快捷端口 本地端口 开发服务 port localhost dev server vite' },
+  { id: 'set-browser-ai-takeover', tab: 'browser', title: '浏览器 · AI 桥接、钥匙串与接管外部浏览器', keys: '浏览器 ai 桥接 钥匙串 接管 已登录浏览器 takeover keychain chrome edge' },
+  { id: 'set-browser-data-privacy', tab: 'browser', title: '浏览器 · 资料导入与清理浏览数据', keys: '浏览器 导入 书签 清理 浏览数据 cookie 缓存 历史 隐私 clear data cache history' },
+  { id: 'set-browser-engine', tab: 'browser', title: '浏览器 · 浏览器内核与验签诊断', keys: '浏览器 内核 验签 chromium 下载 进程 engine kernel runtime' },
   { id: 'set-computer', tab: 'computer', title: '电脑操控与系统权限授权', keys: '电脑操控 computer use 授权 驱动 辅助功能 录屏 cua-driver' },
   { id: 'set-automations', tab: 'automations', title: '定时自动化策略与画布入口', keys: '自动化 定时 任务 cron automation 收件箱' },
   { id: 'set-tunnel', tab: 'automations', title: '加密公网隧道（手机远程访问 / 二维码）', keys: '隧道 tunnel cloudflared 公网 手机 远程 二维码 qrcode 强口令' },
@@ -799,7 +802,7 @@ export function SettingsPanel({
   // 首次加载或后台静默刷新 /api/settings 时均不阻塞主区交互，非阻塞页签统一传 settings ?? EMPTY_SETTINGS。
   const SETTINGS_INDEPENDENT_TABS = new Set([
     'provider', 'appearance', 'notifications', 'shortcuts', 'usage',
-    'agents', 'extensions', 'computer', 'automations', 'projects', 'about',
+    'agents', 'extensions', 'browser', 'computer', 'automations', 'projects', 'about',
     'data', 'runtime',
   ]);
   const safeSettings = settings ?? EMPTY_SETTINGS;
@@ -923,6 +926,8 @@ export function SettingsPanel({
             showNotice={showRestrictedNotice}
           />
         );
+      case 'browser':
+        return <BrowserSettingsTab isLocal={isLocal} authPending={authPending} />;
       case 'computer':
         return <ComputerControlTab isLocal={isLocal} authPending={authPending} isRestricted={isWriteRestricted} />;
       case 'automations':
@@ -1094,7 +1099,7 @@ export function SettingsPanel({
                   jumpFirstSearchHit();
                 }
               }}
-              placeholder="搜索 17 项设置…"
+              placeholder="搜索 18 项设置…"
               className="w-full bg-canvas border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
             />
           </div>
@@ -3229,60 +3234,6 @@ function ChatAvatarSettingsCard() {
             }`}
           />
         </button>
-      </div>
-    </div>
-  );
-}
-
-const CHAT_WEB_LINK_MODE_OPTIONS = [
-  { id: 'ask', testId: 'chat-link-mode-ask', label: '每次询问', desc: '点击链接时在旁弹出轻量气泡，自由选择内置或外部浏览器' },
-  { id: 'builtin', testId: 'chat-link-mode-builtin', label: '默认内置浏览器', desc: '点击网页链接直接于右侧内置浏览器面板打开' },
-  { id: 'external', testId: 'chat-link-mode-external', label: '默认外部浏览器', desc: '点击网页链接直接调用系统默认浏览器打开' },
-];
-
-function ChatWebLinkModePicker() {
-  const mode = useSyncExternalStore(
-    subscribeChatWebLinkMode,
-    getChatWebLinkMode,
-    () => 'ask',
-  );
-  const currentOpt = CHAT_WEB_LINK_MODE_OPTIONS.find((o) => o.id === mode) || CHAT_WEB_LINK_MODE_OPTIONS[0];
-  return (
-    <div className="settings-group-card space-y-2.5">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">消息中网页链接打开方式</span>
-            <EffectBadge level="immediate" />
-          </div>
-          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5 leading-snug">
-            控制点击正文中网页链接的默认打开方式。
-          </div>
-        </div>
-      </div>
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5" role="group" aria-label="消息中网页链接打开方式">
-        {CHAT_WEB_LINK_MODE_OPTIONS.map((opt) => {
-          const active = mode === opt.id;
-          return (
-            <button
-              key={opt.id}
-              type="button"
-              data-testid={opt.testId}
-              aria-pressed={active}
-              onClick={() => setChatWebLinkMode(opt.id)}
-              className={`px-2.5 py-1.5 rounded-control text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border transition-colors text-center ${
-                active
-                  ? 'bg-accent-subtle text-accent border-accent/50 font-medium'
-                  : 'bg-canvas text-ink-muted border-canvas-deep hover:text-ink hover:bg-canvas-warm'
-              }`}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
-      </div>
-      <div className="text-[length:var(--fs-ui)] text-ink-muted font-body leading-snug">
-        {currentOpt.desc}
       </div>
     </div>
   );

@@ -8,6 +8,48 @@ export const OPEN_BROWSER_MODES = Object.freeze(['auto', 'local', 'managed', 'wi
 const OPEN_BROWSER_MODE_SET = new Set(OPEN_BROWSER_MODES);
 const STRICT_LOCAL_DIRECT_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
+export const BIDI_ZERO_WIDTH_RE = /[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/;
+export const CTRL_OR_BIDI_RE = /[\x00-\x1f\x7f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+export const METADATA_RESERVED_DOMAINS = Object.freeze([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+]);
+
+export function isMetadataReservedDomainClient(rawHostname) {
+  if (typeof rawHostname !== 'string' || !rawHostname) return false;
+  const host = rawHostname.trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
+  for (const domain of METADATA_RESERVED_DOMAINS) {
+    if (host === domain || host.endsWith(`.${domain}`)) return true;
+  }
+  return false;
+}
+
+export const SEARCH_ENGINE_TEMPLATES = Object.freeze({
+  bing: 'https://www.bing.com/search?q=',
+  google: 'https://www.google.com/search?q=',
+  duckduckgo: 'https://duckduckgo.com/?q=',
+  baidu: 'https://www.baidu.com/s?wd=',
+});
+
+export function buildSearchUrl(query, engine = 'bing') {
+  const tpl = Object.prototype.hasOwnProperty.call(SEARCH_ENGINE_TEMPLATES, engine)
+    ? SEARCH_ENGINE_TEMPLATES[engine]
+    : SEARCH_ENGINE_TEMPLATES.bing;
+  return `${tpl}${encodeURIComponent(String(query || ''))}`;
+}
+
+// 静态文件名后缀排除表（仅无路径且无端口时生效；不含 .io/.ai/.dev/.app/.sh/.co 等合法常见网站 TLD）
+const STATIC_FILENAME_EXTS = new Set([
+  'md', 'txt', 'json', 'jsx', 'tsx', 'mjs', 'cjs', 'yml', 'yaml', 'toml',
+  'env', 'lock', 'log', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg',
+  'zip', 'tar', 'gz', 'py', 'rs', 'go', 'java', 'cpp', 'hpp', 'css', 'scss',
+  'html', 'htm', 'xml', 'csv', 'sql', 'ini', 'cfg',
+]);
+
+const FORBIDDEN_PSEUDO_SCHEME_RE = /^(?:javascript|vbscript|data|blob|file|about|chrome|edge|view-source|mailto|tel|ftp|ftps|ws|wss|chrome-extension):/i;
 
 export function isValidOpenBrowserMode(mode) {
   return typeof mode === 'string' && OPEN_BROWSER_MODE_SET.has(mode);
@@ -181,6 +223,12 @@ export function normalizeUnifiedBrowserInput(rawInput) {
 
 export function buildClientProtectedPortSet(extraPorts = []) {
   const set = new Set(STATIC_PROTECTED_PORTS);
+  try {
+    if (typeof window !== 'undefined' && window.location?.port) {
+      const wp = Number(window.location.port);
+      if (Number.isInteger(wp) && wp >= 1 && wp <= 65535) set.add(wp);
+    }
+  } catch {}
   for (const p of [...getBrowserDynamicProtectedPorts(), ...(Array.isArray(extraPorts) ? extraPorts : [])]) {
     const n = Number(p);
     if (Number.isInteger(n) && n >= 1 && n <= 65535) set.add(n);
@@ -204,8 +252,9 @@ export function classifyBrowserUrl(rawUrl, {
   if (typeof rawUrl !== 'string') {
     return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标 URL 必须为字符串' };
   }
-  const s = rawUrl.trim();
-  if (!s || utf8ByteLength(s) > MAX_BROWSER_URL_BYTES || CTRL_CHAR_RE.test(s)) {
+  // 仅剥首尾普通空格 0x20，防止 .trim() 吞掉 \t/\n/\r/\uFEFF 逃逸控制字符校验
+  const s = rawUrl.replace(/^ +| +$/g, '');
+  if (!s || utf8ByteLength(s) > MAX_BROWSER_URL_BYTES || CTRL_CHAR_RE.test(s) || BIDI_ZERO_WIDTH_RE.test(s)) {
     return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标地址为空、超过 2048 字节上限或包含控制字符' };
   }
 
@@ -308,6 +357,10 @@ export function classifyBrowserUrl(rawUrl, {
 
   const protectedPorts = buildClientProtectedPortSet(dynamicProtectedPorts);
 
+  if (isMetadataReservedDomainClient(cleanRawHost) || isMetadataReservedDomainClient(cleanNormHost)) {
+    return { ok: false, code: 'MB_TARGET_FORBIDDEN', error: '禁止访问云元数据保留域名' };
+  }
+
   const isLocalhostDomain = cleanNormHost === 'localhost' || cleanNormHost.endsWith('.localhost');
   const ipKind = isLocalhostDomain
     ? 'loopback'
@@ -368,4 +421,169 @@ export function classifyBrowserUrl(rawUrl, {
     port,
     hostname: cleanNormHost,
   };
+}
+
+/**
+ * r362: Omnibox 9 级确定性输入解析器（前后端安全收口同构）：
+ * - 返回 `{ kind: 'empty' }`
+ * - 或 `{ kind: 'blocked', code, error }`（恶意/受禁向量绝不降级给搜索引擎）
+ * - 或 `{ kind: 'url', url, engine, isLocalDirect, port, hostname }`
+ * - 或 `{ kind: 'search', query, url }`
+ */
+export function resolveOmniboxInput(rawInput, {
+  searchEngine = 'bing',
+  mode = 'auto',
+  dynamicProtectedPorts = [],
+} = {}) {
+  if (typeof rawInput !== 'string') return { kind: 'empty' };
+
+  // 1) 仅剥首尾普通空格 0x20，为空忽略
+  const s = rawInput.replace(/^ +| +$/g, '');
+  if (!s) return { kind: 'empty' };
+
+  // 2) 剥 0x20 后的原串含任意 ASCII 控制符或 BiDi/零宽字符 → 立即拦截
+  if (CTRL_CHAR_RE.test(s) || BIDI_ZERO_WIDTH_RE.test(s)) {
+    return { kind: 'blocked', code: 'MB_URL_FORBIDDEN', error: '地址包含非法控制字符或隐藏方向字符，已拦截' };
+  }
+
+  // 3) Windows 盘符（C:\ 或 C:/）或 UNC 路径（\\server\share）→ 立即拦截
+  if (/^[a-zA-Z]:[\\/]/.test(s) || /^\\\\/.test(s)) {
+    return { kind: 'blocked', code: 'MB_URL_FORBIDDEN', error: '禁止直接访问本机文件路径或网络共享路径' };
+  }
+
+  const finalizeCandidate = (candidateUrl) => {
+    const verdict = classifyBrowserUrl(candidateUrl, {
+      mode,
+      allowAboutBlank: false,
+      dynamicProtectedPorts,
+    });
+    if (!verdict.ok) {
+      return { kind: 'blocked', code: verdict.code, error: verdict.error };
+    }
+    return {
+      kind: 'url',
+      url: verdict.normalizedUrl,
+      engine: verdict.engine,
+      isLocalDirect: verdict.isLocalDirect,
+      port: verdict.port,
+      hostname: verdict.hostname,
+    };
+  };
+
+  // 4) 显式协议与伪协议
+  if (/^https?:\/\//i.test(s)) {
+    return finalizeCandidate(s);
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) || FORBIDDEN_PSEUDO_SCHEME_RE.test(s)) {
+    return { kind: 'blocked', code: 'MB_URL_FORBIDDEN', error: '仅允许访问 http:// 或 https:// 网址，已拦截非白名单协议' };
+  }
+
+  // 5) 纯端口简写（:5173、:0、:99999、:6677）
+  const purePortMatch = s.match(/^:(\d+)$/);
+  if (purePortMatch) {
+    const portNum = Number(purePortMatch[1]);
+    if (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
+      return { kind: 'blocked', code: 'MB_URL_FORBIDDEN', error: '端口号必须在 1..65535 之间（禁止端口 0）' };
+    }
+    return finalizeCandidate(`http://localhost:${portNum}`);
+  }
+
+  // 6) 含任意空白字符的自然语言 → 搜索引擎
+  if (/\s/.test(s)) {
+    return { kind: 'search', query: s, url: buildSearchUrl(s, searchEngine) };
+  }
+
+  // 7) 无空白的回环 / IP / 带端口内网主机（先按首个 [/?#] 拆分 authorityPart 与 suffixPart）
+  const splitIdx = s.search(/[/?#]/);
+  const authorityPart = splitIdx >= 0 ? s.slice(0, splitIdx) : s;
+  const suffixPart = splitIdx >= 0 ? s.slice(splitIdx) : '';
+  const hasSuffix = Boolean(suffixPart);
+
+  // 7(ii) 方括号 IPv6（[::1]、[::1]:5173/a、[::ffff:a9fe:a9fe]）
+  if (authorityPart.startsWith('[')) {
+    const bracketPortMatch = authorityPart.match(/^\[[^\]]*\]:(\d+)$/);
+    if (bracketPortMatch) {
+      const p = Number(bracketPortMatch[1]);
+      if (!Number.isInteger(p) || p <= 0 || p > 65535) {
+        return { kind: 'blocked', code: 'MB_URL_FORBIDDEN', error: '目标端口号不合法（禁止端口 0 或越界端口）' };
+      }
+    }
+    return finalizeCandidate(`http://${s}`);
+  }
+
+  const hostPortMatch = authorityPart.match(/^([^:]+):(\d+)$/);
+  const hostPart = hostPortMatch ? hostPortMatch[1] : authorityPart;
+  const portStr = hostPortMatch ? hostPortMatch[2] : '';
+  const hasPort = Boolean(portStr);
+  const lowerHost = hostPart.toLowerCase();
+
+  const assertPortInRange = () => {
+    if (!hasPort) return null;
+    const p = Number(portStr);
+    if (!Number.isInteger(p) || p <= 0 || p > 65535) {
+      return { kind: 'blocked', code: 'MB_URL_FORBIDDEN', error: '目标端口号不合法（禁止端口 0 或越界端口）' };
+    }
+    return null;
+  };
+
+  // 7(i) 裸回环（localhost / localhost. / *.localhost / 127.0.0.1）
+  if (
+    lowerHost === 'localhost'
+    || lowerHost === 'localhost.'
+    || /^(?:[a-z0-9-]+\.)+localhost\.?$/.test(lowerHost)
+    || lowerHost === '127.0.0.1'
+  ) {
+    const portErr = assertPortInRange();
+    if (portErr) return portErr;
+    return finalizeCandidate(`http://${s}`);
+  }
+
+  // 7(iii) 收紧后的 IPv4 判定（防止 0.5 / 0.2.511 / 1.5 / 3.14.15 / 2026 被误判为 IP，同时封堵 169.254.169.254?a=1 / 0.5:8080 / 0.0 / 127.1）
+  const v4Bytes = parseIpv4FlexibleClient(hostPart);
+  if (v4Bytes !== null) {
+    const segs = hostPart.replace(/\.$/, '').split('.');
+    const isFourPart = segs.length === 4;
+    const hasHexOrOctal = segs.some((seg) => /^0x/i.test(seg) || /^0[0-7]+$/.test(seg));
+    const isTwoOrThreePart = segs.length === 2 || segs.length === 3;
+    const v4Kind = classifyIpv4BytesClient(v4Bytes);
+    const isBlockedShortDecimal = isTwoOrThreePart && (
+      v4Kind === 'loopback'
+      || v4Kind === 'metadata'
+      || (v4Kind === 'unspecified' && v4Bytes[0] === 0 && v4Bytes[1] === 0 && v4Bytes[2] === 0 && v4Bytes[3] === 0)
+    );
+    if (isFourPart || hasHexOrOctal || hasPort || hasSuffix || isBlockedShortDecimal) {
+      const portErr = assertPortInRange();
+      if (portErr) return portErr;
+      return finalizeCandidate(`http://${s}`);
+    }
+  }
+
+  // 7(iv) 带显式数字端口的主机（如 dev-box:8080、example.com:8080/api）
+  if (hasPort && /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.?$/.test(hostPart)) {
+    const portErr = assertPortInRange();
+    if (portErr) return portErr;
+    return finalizeCandidate(`http://${s}`);
+  }
+
+  // 8) 无空白、含点号的合法域名（排除含冒号的搜索语法如 site:github.com）
+  if (!authorityPart.includes(':') && hostPart.includes('.') && /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\.?$/.test(hostPart)) {
+    const strippedHost = lowerHost.replace(/\.+$/, '');
+    if (isMetadataReservedDomainClient(strippedHost)) {
+      return { kind: 'blocked', code: 'MB_TARGET_FORBIDDEN', error: '禁止访问云元数据保留域名' };
+    }
+    if (/(?:\.local|\.localhost|\.internal|\.lan)$/.test(strippedHost)) {
+      return finalizeCandidate(`http://${s}`);
+    }
+    const labels = strippedHost.split('.');
+    const tld = labels[labels.length - 1];
+    if (!hasSuffix && !hasPort && STATIC_FILENAME_EXTS.has(tld)) {
+      return { kind: 'search', query: s, url: buildSearchUrl(s, searchEngine) };
+    }
+    if (/^(?:[a-z]{2,24}|xn--[a-z0-9-]{2,59})$/.test(tld)) {
+      return finalizeCandidate(`https://${s}`);
+    }
+  }
+
+  // 9) 其余全部兜底走搜索引擎
+  return { kind: 'search', query: s, url: buildSearchUrl(s, searchEngine) };
 }

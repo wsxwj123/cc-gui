@@ -48,6 +48,14 @@ export const mbGetStatus = (profileId = 'default') => requestJson(`/api/managed-
 export const mbGetBrowsers = () => requestJson('/api/managed-browser/browsers');
 export const mbGetSettings = () => requestJson('/api/managed-browser/settings');
 export const mbPostSettings = (patch) => requestJson('/api/managed-browser/settings', { method: 'POST', body: patch });
+export const mbGetBrowserPrefs = () => requestJson('/api/prefs/browser');
+export const mbPutBrowserPrefs = (patch) => requestJson('/api/prefs/browser', { method: 'PUT', body: patch });
+export const mbGetDevServers = () => requestJson('/api/web-preview/dev-servers');
+export const mbClearBrowsingData = ({ profileId = 'default', scopes } = {}) => requestJson('/api/managed-browser/data/clear', {
+  method: 'POST',
+  body: { profileId, ...(scopes !== undefined ? { scopes } : {}) },
+});
+export const mbOpenExternalUrl = (url) => requestJson('/api/open-url', { method: 'POST', body: { url } });
 
 export const mbStartDownload = (source = 'auto') => requestJson('/api/managed-browser/runtime/download', { method: 'POST', body: { source } });
 export const mbGetProgress = () => requestJson('/api/managed-browser/runtime/progress');

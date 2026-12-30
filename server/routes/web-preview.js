@@ -8,6 +8,7 @@
 // 8. localhost 实时 DNS 全回环核验（403 PREVIEW_DNS_NOT_LOOPBACK）
 // 9. 跨主机回环物理隔离 + 先绑新后关旧（503 PREVIEW_ISOLATION_UNAVAILABLE）
 
+import net from 'node:net';
 import { Router } from 'express';
 import { isLocalReq } from '../services/auth.js';
 import { getProxyPort as getOpenAIProxyPort } from '../services/openai-proxy.js';
@@ -15,7 +16,16 @@ import { getAnthropicProxyPort } from '../services/anthropic-proxy.js';
 import { getGeminiProxyPort } from '../services/gemini-proxy.js';
 import { getActiveManagedBrowserDebugPorts } from '../services/managed-browser-controller.js';
 import {
+  BUILTIN_DEV_PORT_CATALOG,
+  readBrowserPrefs,
+  registerBrowserPrefsChangedHook,
+  registerDynamicProtectedPortsProvider,
+  registerPreviewProxyOriginChecker,
+} from '../utils/browser-prefs.js';
+import { createMemorySwr } from '../utils/memory-swr.js';
+import {
   MAX_JSON_BODY_BYTES,
+  STATIC_PROTECTED_PORTS,
   deriveFrozenParentOrigin,
   validatePreviewUrl,
 } from '../utils/web-preview-guard.js';
@@ -334,5 +344,188 @@ router.delete(
     return res.status(200).json(result);
   },
 );
+
+// r362: 本机活跃开发服务双栈（127.0.0.1 + ::1）探活 + 2s SWR single-flight 缓存
+const DEV_SERVER_PROBE_TIMEOUT_MS = 200;
+const DEV_SERVER_MAX_CANDIDATES = 16;
+const devServersSwr = createMemorySwr({ ttlMs: 2000, maxEntries: 4 });
+
+registerBrowserPrefsChangedHook(() => {
+  devServersSwr.invalidate();
+});
+
+registerPreviewProxyOriginChecker((origin) => (
+  isActivePreviewProxyOrigin(origin) || isActiveLocalFilePreviewOrigin(origin)
+));
+
+registerDynamicProtectedPortsProvider(() => {
+  const ports = [];
+  const push = (v) => {
+    const n = Number(v);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) ports.push(n);
+  };
+  try { push(getOpenAIProxyPort()); } catch {}
+  try { push(getAnthropicProxyPort()); } catch {}
+  try { push(getGeminiProxyPort()); } catch {}
+  try { push(getPreviewProxyPort()); } catch {}
+  try {
+    for (const p of getActiveLocalFilePreviewPorts()) push(p);
+  } catch {}
+  try {
+    for (const p of getActiveManagedBrowserDebugPorts()) push(p);
+  } catch {}
+  return ports;
+});
+
+/**
+ * 双栈并发探活单个回环端口：
+ * - 若 127.0.0.1 连通 → 返回 `http://localhost:<port>`；
+ * - 若仅 ::1 连通 → 返回 `http://[::1]:<port>`（直走 local-direct，不依赖系统 IPv6 localhost 解析）。
+ */
+export async function probeLoopbackDevServerPort(port, label, timeoutMs = DEV_SERVER_PROBE_TIMEOUT_MS) {
+  let v4Socket = null;
+  let v6Socket = null;
+  let v4Done = false;
+  let v6Done = false;
+  let v4Alive = false;
+  let v6Alive = false;
+
+  const cleanupSocket = (s) => {
+    if (!s) return;
+    try { s.removeAllListeners(); } catch {}
+    try { s.destroy(); } catch {}
+  };
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupSocket(v4Socket);
+      cleanupSocket(v6Socket);
+      v4Socket = null;
+      v6Socket = null;
+      resolve(result);
+    };
+
+    const evaluate = () => {
+      if (v4Alive) {
+        done({ port, url: `http://localhost:${port}`, label, alive: true });
+        return;
+      }
+      if (v4Done && v6Done) {
+        if (v6Alive) {
+          done({ port, url: `http://[::1]:${port}`, label, alive: true });
+        } else {
+          done(null);
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      v4Done = true;
+      v6Done = true;
+      evaluate();
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      v4Socket = net.createConnection({ host: '127.0.0.1', port });
+      v4Socket.once('connect', () => {
+        v4Alive = true;
+        v4Done = true;
+        cleanupSocket(v4Socket);
+        v4Socket = null;
+        evaluate();
+      });
+      v4Socket.once('error', () => {
+        v4Done = true;
+        cleanupSocket(v4Socket);
+        v4Socket = null;
+        evaluate();
+      });
+      v4Socket.once('close', () => {
+        v4Done = true;
+        v4Socket = null;
+        evaluate();
+      });
+    } catch {
+      v4Done = true;
+    }
+
+    try {
+      v6Socket = net.createConnection({ host: '::1', port });
+      v6Socket.once('connect', () => {
+        v6Alive = true;
+        v6Done = true;
+        cleanupSocket(v6Socket);
+        v6Socket = null;
+        evaluate();
+      });
+      v6Socket.once('error', () => {
+        v6Done = true;
+        cleanupSocket(v6Socket);
+        v6Socket = null;
+        evaluate();
+      });
+      v6Socket.once('close', () => {
+        v6Done = true;
+        v6Socket = null;
+        evaluate();
+      });
+    } catch {
+      v6Done = true;
+    }
+
+    evaluate();
+  });
+}
+
+export function buildDevServerCandidates(userQuickPorts = [], protectedPortsSet = new Set()) {
+  const candidates = [];
+  const seen = new Set();
+  const push = (item) => {
+    if (candidates.length >= DEV_SERVER_MAX_CANDIDATES) return;
+    const port = Number(item?.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
+    if (protectedPortsSet.has(port) || seen.has(port)) return;
+    seen.add(port);
+    const label = typeof item?.label === 'string' && item.label.trim() ? item.label.trim() : `Port ${port}`;
+    candidates.push({ port, label });
+  };
+  if (Array.isArray(userQuickPorts)) {
+    for (const item of userQuickPorts) push(item);
+  }
+  for (const item of BUILTIN_DEV_PORT_CATALOG) push(item);
+  return candidates;
+}
+
+export function invalidateDevServersCache() {
+  devServersSwr.invalidate();
+}
+
+// GET /api/web-preview/dev-servers
+router.get('/web-preview/dev-servers', requireLocalAndParentOrigin, async (req, res) => {
+  const parent = req.previewParent;
+  const dynamicProtectedPorts = collectDynamicProtectedPorts(req, parent.parentPort);
+  const protectedSet = new Set([...STATIC_PROTECTED_PORTS, ...dynamicProtectedPorts]);
+
+  const { value: servers } = await devServersSwr.get('dev-servers', async () => {
+    const prefs = await readBrowserPrefs({
+      appPort: parent.parentPort,
+      extraProtectedPorts: dynamicProtectedPorts,
+    });
+    const candidates = buildDevServerCandidates(prefs.quickPorts, protectedSet);
+    const probed = await Promise.all(
+      candidates.map((c) => probeLoopbackDevServerPort(c.port, c.label, DEV_SERVER_PROBE_TIMEOUT_MS)),
+    );
+    return probed.filter(Boolean);
+  });
+
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  return res.status(200).json({ ok: true, servers: Array.isArray(servers) ? servers : [] });
+});
 
 export default router;

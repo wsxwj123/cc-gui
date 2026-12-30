@@ -339,6 +339,24 @@ export function isManagedBrowserProtectedPath(targetPath, { includeAncestors = f
 // ── URL 语法校验与全形态 IP / DNS SSRF 拦截 ─────────────────────────────────
 
 const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
+export const BIDI_ZERO_WIDTH_RE = /[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/;
+export const CTRL_OR_BIDI_RE = /[\x00-\x1f\x7f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+export const METADATA_RESERVED_DOMAINS = Object.freeze([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+]);
+
+export function isMetadataReservedDomain(rawHostname) {
+  if (typeof rawHostname !== 'string' || !rawHostname) return false;
+  const host = rawHostname.trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
+  for (const domain of METADATA_RESERVED_DOMAINS) {
+    if (host === domain || host.endsWith(`.${domain}`)) return true;
+  }
+  return false;
+}
 
 /** 解析各种非标准 IPv4 表示（十进制整数 / 八进制 / 十六进制 / 短写 127.1）为标准 4 字节数组。 */
 export function parseIpv4Flexible(rawHost) {
@@ -509,8 +527,9 @@ export function validateUrlSyntax(rawUrl, { allowAboutBlank = true, allowWs = fa
   if (typeof rawUrl !== 'string') {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标 URL 必须为字符串' };
   }
-  const s = rawUrl.trim();
-  if (!s || Buffer.byteLength(s, 'utf8') > MAX_URL_BYTES || CTRL_CHAR_RE.test(s)) {
+  // 仅剥首尾普通空格 0x20，防止 .trim() 静默吞掉 \t/\n/\r/\uFEFF 逃逸控制字符检测
+  const s = rawUrl.replace(/^ +| +$/g, '');
+  if (!s || Buffer.byteLength(s, 'utf8') > MAX_URL_BYTES || CTRL_CHAR_RE.test(s) || BIDI_ZERO_WIDTH_RE.test(s)) {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标 URL 为空、超长或含非法控制字符' };
   }
   if (s === 'about:blank') {
@@ -696,6 +715,11 @@ export async function checkTargetUrl(rawUrl, {
       return { ok: false, status: 403, code: 'MB_TARGET_FORBIDDEN', error: `禁止访问受保护或受限本地端口 (${port})` };
     }
     return syntax;
+  }
+
+  // 1.5) 元数据保留域名及其子域（匹配前已剥尾随点，三端同构封堵）
+  if (isMetadataReservedDomain(rawHost) || isMetadataReservedDomain(hostname)) {
+    return { ok: false, status: 403, code: 'MB_TARGET_FORBIDDEN', error: '目标地址命中元数据保留域名，受安全策略禁止访问' };
   }
 
   // 2) 检查原始主机与规范化主机是否为 IP 字面量（涵盖十进制/八进制/十六进制/短写/IPv6/NAT64/6to4）

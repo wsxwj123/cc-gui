@@ -32,9 +32,11 @@ const CORE_44 = [
   'components/tools/ToolCardShell.jsx',
   'components/tools/TaskCard.jsx',
   'components/tools/WorkflowCard.jsx',
-  // 右侧面板与浮层（9）
+  // 右侧面板与浮层（11）
   'components/FileExplorerPanel.jsx',
   'components/WorkBrowserPanel.jsx',
+  'components/BrowserToolbar.jsx',
+  'components/BrowserStartPage.jsx',
   'components/FileChangesPanel.jsx',
   'components/AutomationsPanel.jsx',
   'components/ArtifactsPanel.jsx',
@@ -42,8 +44,10 @@ const CORE_44 = [
   'components/AgentMonitorPanel.jsx',
   'components/SessionMonitorDrawer.jsx',
   'components/ChatLinkPopover.jsx',
-  // 设置中心 17 页签与弹窗（21）
+  // 设置中心 18 页签与弹窗（23）
   'components/SettingsPanel.jsx',
+  'components/BrowserSettingsTab.jsx',
+  'components/ChatWebLinkModePicker.jsx',
   'components/MCPPanel.jsx',
   'components/SkillsPanel.jsx',
   'components/MarketPanel.jsx',

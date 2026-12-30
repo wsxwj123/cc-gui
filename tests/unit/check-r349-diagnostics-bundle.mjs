@@ -405,7 +405,7 @@ await check('9. SettingsPanel 6 大分组 18 项分类与表 2 旧 7 键映射�
   for (const id of [
     'general', 'appearance', 'notifications', 'shortcuts',
     'provider', 'usage', 'memory', 'agents',
-    'mcp', 'plugins', 'computer', 'automations',
+    'extensions', 'browser', 'computer', 'automations',
     'permissions', 'hooks_git', 'runtime',
     'data', 'projects', 'about',
   ]) {

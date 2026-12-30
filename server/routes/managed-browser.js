@@ -35,6 +35,7 @@ import {
 } from '../services/managed-browser-downloader.js';
 import {
   assertProfileNotInTransition,
+  clearManagedBrowserData,
   closeManagedBrowser,
   focusManagedBrowser,
   generateHandoff,
@@ -303,7 +304,12 @@ router.get('/managed-browser/settings', wrap(async (_req, res) => {
 }));
 
 router.post('/managed-browser/settings', json8k, wrap(async (req, res) => {
-  res.json(updateManagedBrowserSettings(req.body));
+  res.json(await updateManagedBrowserSettings(req.body));
+}));
+
+// r362: 清理受管浏览器会话数据（运行态在线清 cookies/cache、拒清 history 409；空闲态两阶段白名单磁盘清理）
+router.post('/managed-browser/data/clear', json8k, wrap(async (req, res) => {
+  res.json(await clearManagedBrowserData(req.body));
 }));
 
 // §3 受管浏览器按锁下载

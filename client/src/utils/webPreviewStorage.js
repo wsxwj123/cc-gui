@@ -3,6 +3,15 @@ import { validatePreviewUrl } from '../../../server/utils/web-preview-guard.js';
 
 export const STORAGE_KEY_RECENT_PREVIEW_URLS = 'cgui-web-preview-recent';
 export const MAX_RECENT_PREVIEW_URLS = 8;
+export const BROWSER_RECENT_URLS_CHANGED_EVENT = 'cgui:browser-recent-urls-changed';
+
+function emitRecentUrlsChanged(list) {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(BROWSER_RECENT_URLS_CHANGED_EVENT, { detail: { urls: list } }));
+    }
+  } catch {}
+}
 
 export const COMMON_DEV_PORTS = Object.freeze([
   Object.freeze({ label: 'Vite (5173)', url: 'http://localhost:5173' }),
@@ -68,6 +77,7 @@ export function recordRecentPreviewUrl(url, storage = defaultStorage(), dynamicP
       storage.setItem(STORAGE_KEY_RECENT_PREVIEW_URLS, JSON.stringify(next));
     } catch {}
   }
+  emitRecentUrlsChanged(next);
   return next;
 }
 
@@ -79,5 +89,16 @@ export function removeRecentPreviewUrl(url, storage = defaultStorage(), dynamicP
       else storage.setItem(STORAGE_KEY_RECENT_PREVIEW_URLS, JSON.stringify(next));
     } catch {}
   }
+  emitRecentUrlsChanged(next);
   return next;
+}
+
+export function clearRecentPreviewUrls(storage = defaultStorage()) {
+  if (storage) {
+    try {
+      storage.removeItem(STORAGE_KEY_RECENT_PREVIEW_URLS);
+    } catch {}
+  }
+  emitRecentUrlsChanged([]);
+  return [];
 }

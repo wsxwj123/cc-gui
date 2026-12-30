@@ -19,7 +19,7 @@ import {
   Edit3 as L_Edit3, ExternalLink as L_ExternalLink, Eye as L_Eye, EyeOff as L_EyeOff, File as L_File, FileDiff as L_FileDiff,
   FilePlus2 as L_FilePlus2, FileSpreadsheet as L_FileSpreadsheet, FileText as L_FileText, Film as L_Film, Folder as L_Folder, FolderOpen as L_FolderOpen, FolderTree as L_FolderTree,
   FormInput as L_FormInput, Gauge as L_Gauge, GitBranch as L_GitBranch, GitMerge as L_GitMerge, Globe as L_Globe, Hash as L_Hash,
-  HelpCircle as L_HelpCircle, History as L_History, Image as L_Image, Info as L_Info, KeyRound as L_KeyRound, Layers as L_Layers, LayoutGrid as L_LayoutGrid, ListChecks as L_ListChecks,
+  HelpCircle as L_HelpCircle, History as L_History, Home as L_Home, Image as L_Image, Info as L_Info, KeyRound as L_KeyRound, Layers as L_Layers, LayoutGrid as L_LayoutGrid, ListChecks as L_ListChecks,
   Loader2 as L_Loader2, Lock as L_Lock, LogIn as L_LogIn, LogOut as L_LogOut, MapPin as L_MapPin, Maximize2 as L_Maximize2,
   Menu as L_Menu, MessageSquare as L_MessageSquare, MessageSquareWarning as L_MessageSquareWarning, MessagesSquare as L_MessagesSquare, Minimize2 as L_Minimize2, Minus as L_Minus, Monitor as L_Monitor,
   Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, MousePointerClick as L_MousePointerClick, Music as L_Music, Package as L_Package, Palette as L_Palette, PanelLeft as L_PanelLeft, PanelRight as L_PanelRight,
@@ -152,6 +152,7 @@ export const Globe = wrap("globe", L_Globe);
 export const Hash = wrap(null, L_Hash);
 export const HelpCircle = wrap(null, L_HelpCircle);
 export const History = wrap(null, L_History);
+export const Home = wrap(null, L_Home);
 export const Image = wrap("image", L_Image);
 export const Info = wrap(null, L_Info);
 export const KeyRound = wrap(null, L_KeyRound);
