@@ -1782,16 +1782,18 @@ export function sanitizeToolSummaryText(raw, maxLen = 120) {
   return chars.length > limit ? `${chars.slice(0, limit).join('').trimEnd()}…` : cleaned;
 }
 
+const FORBIDDEN_TOOL_SUMMARY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function attachToolSummaryToTurn(turn, toolUseIds, summary) {
   if (!turn || !summary || !Array.isArray(toolUseIds) || toolUseIds.length === 0) return;
   if (!turn.toolSummaries || typeof turn.toolSummaries !== 'object') {
-    turn.toolSummaries = {};
+    turn.toolSummaries = Object.create(null);
   }
   const map = turn.toolSummaries;
   for (const rawId of toolUseIds) {
     if (typeof rawId !== 'string') continue;
     const id = rawId.trim();
-    if (!id) continue;
+    if (!id || FORBIDDEN_TOOL_SUMMARY_KEYS.has(id)) continue;
     if (Object.prototype.hasOwnProperty.call(map, id)) {
       delete map[id];
     }

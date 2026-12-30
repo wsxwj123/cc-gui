@@ -9028,6 +9028,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let streamProcExited = false;
     let streamLastTurnEpoch = Number.isFinite(expectedTurnEpoch) && expectedTurnEpoch > 0 ? expectedTurnEpoch : null;
     let streamSawFatalErr = false;
+    let sawError = false;
     try {
       let pid;
       if (reattachPid) {
@@ -9453,7 +9454,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       streamAttached = true; // r146 R2 / r361b: 待 seed 缓冲恢复完毕后再置位，防止半初始化窗口写入空快照
       // Did we already render a visible error turn? Guards the empty-output
       // fallback below so we don't double-report.
-      let sawError = false;
+      sawError = false;
       // Per-content-block scratch indexed by Anthropic SDK's block `index` field.
       // Each entry: { type: 'text'|'thinking'|'tool_use', toolId?, name?, jsonBuf?, orderIdx? }
       // r68:块索引表【必须】随快照一起种回 —— 重放的首批 content_block_delta 属于 detach
@@ -11503,6 +11504,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         markTurnStreamDetached(streamActivePid, { procExited, settledTurnEpoch: _ep, token: streamAttachToken });
         if (streamSawDone || procExited || turnAborted || streamSawFatalErr) {
           _stFin.settleTurnEpoch(streamActivePid, _ep, { streamClosed: true, procExited });
+        }
+      }
+      // r363 M1: 回合确定终结（含 error/异常/强停）时归零流式思考估算并清理节流定时器；
+      // 纯切会话 AbortError（非 killedRef）不触发 resetThinkingTokens，保留原会话思考提示（B03）。
+      if (streamSawDone || streamProcExited === true || turnAborted || sawError || streamSawFatalErr) {
+        const _thinkResetKey = streamSid || initialWorkBucketKey;
+        if (_thinkResetKey) {
+          try { useStreamProgressStore.getState().resetThinkingTokens(_thinkResetKey); } catch {}
         }
       }
       window.removeEventListener('cgui:queue-lifecycle', onStreamSteerAbsorbed);

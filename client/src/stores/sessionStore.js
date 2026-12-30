@@ -2394,7 +2394,8 @@ export const useStore = create((set, get) => ({
     const seqThreshold = Number.isFinite(reqSeq) ? reqSeq : 0;
     const liveFromServer = new Map();
     for (const a of Array.isArray(activeList) ? activeList : []) {
-      if (!a || a.kind !== 'chat-process' || a.stoppable !== true || !a.sessionId) continue;
+      if (!a || a.kind !== 'chat-process' || a.stoppable !== true || a.status === 'idle' || !a.sessionId) continue;
+      if (s.pendingDeleteSessions?.has(a.sessionId) || isRecentlyDeleted(a.sessionId)) continue;
       if (a.sdkSessionState === 'running' || a.sdkSessionState === 'requires_action') {
         liveFromServer.set(a.sessionId, {
           state: a.sdkSessionState,
@@ -2419,10 +2420,12 @@ export const useStore = create((set, get) => ({
         statesChanged = true;
       }
     }
-    // 清理已退出进程的 sdkIdleExplicitBySid，保持内存精简
+    // 清理已退出或已转空闲进程的 sdkIdleExplicitBySid，保持内存精简
     const liveAllSids = new Set();
     for (const a of Array.isArray(activeList) ? activeList : []) {
-      if (a && a.kind === 'chat-process' && a.stoppable === true && a.sessionId) liveAllSids.add(a.sessionId);
+      if (a && a.kind === 'chat-process' && a.stoppable === true && a.status !== 'idle' && a.sessionId) {
+        liveAllSids.add(a.sessionId);
+      }
     }
     let idleChanged = false;
     const nextIdle = { ...s.sdkIdleExplicitBySid };
@@ -2441,16 +2444,18 @@ export const useStore = create((set, get) => ({
   clearSdkSessionStateForIds: (sessionIds) => set((s) => {
     const ids = (Array.isArray(sessionIds) ? sessionIds : [sessionIds]).filter((x) => typeof x === 'string' && x);
     if (ids.length === 0) return s;
+    const nextSeq = (s.wsSeq || 0) + 1;
     let statesChanged = false;
     let idleChanged = false;
     const nextStates = { ...s.sdkSessionStateBySid };
     const nextIdle = { ...s.sdkIdleExplicitBySid };
     for (const sid of ids) {
+      rememberWsSeq(sid, nextSeq);
       if (Object.prototype.hasOwnProperty.call(nextStates, sid)) { delete nextStates[sid]; statesChanged = true; }
-      if (Object.prototype.hasOwnProperty.call(nextIdle, sid)) { delete nextIdle[sid]; idleChanged = true; }
+      if (nextIdle[sid] !== true) { nextIdle[sid] = true; idleChanged = true; }
     }
-    if (!statesChanged && !idleChanged) return s;
     return {
+      wsSeq: nextSeq,
       ...(statesChanged ? { sdkSessionStateBySid: nextStates } : {}),
       ...(idleChanged ? { sdkIdleExplicitBySid: nextIdle } : {}),
     };

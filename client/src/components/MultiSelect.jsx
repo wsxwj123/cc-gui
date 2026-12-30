@@ -89,6 +89,7 @@ export function BatchBar({
   archiveDisabled = false,
   deleteDisabled = false,
   busyLabel = '删除中…',
+  busyTarget = 'delete',
 }) {
   const hasVisibleList = Array.isArray(allIds);
   const visibleIds = hasVisibleList ? allIds : [];
@@ -119,7 +120,7 @@ export function BatchBar({
           disabled={!count || busy || archiveDisabled}
           className="text-[length:var(--fs-meta)] leading-[1.2] px-2 py-0.5 rounded border border-accent/40 bg-accent/10 text-accent hover:bg-accent/20 disabled:opacity-40 disabled:cursor-not-allowed shrink-0 whitespace-nowrap"
         >
-          {archiveLabel}
+          {busy && busyTarget === 'archive' ? busyLabel : archiveLabel}
         </button>
       )}
       <button
@@ -129,7 +130,7 @@ export function BatchBar({
         disabled={!count || busy || deleteDisabled}
         className="text-[length:var(--fs-meta)] leading-[1.2] px-2 py-0.5 rounded bg-red-600 text-white disabled:opacity-40 disabled:cursor-not-allowed hover:bg-red-700 shrink-0 whitespace-nowrap"
       >
-        {busy ? busyLabel : '删除所选'}
+        {busy && busyTarget !== 'archive' ? busyLabel : '删除所选'}
       </button>
       <button type="button" onClick={onExit} disabled={busy}
         className="text-[length:var(--fs-meta)] leading-[1.2] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40 shrink-0 whitespace-nowrap">取消</button>

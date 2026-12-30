@@ -29,7 +29,7 @@ import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
 // anything else.
 export function safeId(s) {
   if (typeof s !== 'string' || !s) return false;
-  if (s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0')) return false;
+  if (s === '.' || s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0') || s.includes(':')) return false;
   return true;
 }
 import {
@@ -961,11 +961,12 @@ export async function archiveSingleSession(projectHash, sessionId, archived, {
     if (e?.code === 'ENOENT') {
       return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: 'session not found' };
     }
+    console.warn(`[session-archive] 访问会话文件失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     return {
       ok: false,
       status: 500,
       code: 'ARCHIVE_FAILED',
-      error: e?.message || '无法访问会话文件',
+      error: '无法访问会话文件',
     };
   }
   try {
@@ -978,13 +979,20 @@ export async function archiveSingleSession(projectHash, sessionId, archived, {
     if (!skipBroadcast) broadcastSessionFileChange(jsonl);
     return { ok: true, status: 200, archived: !!archived };
   } catch (e) {
+    console.warn(`[session-archive] 更新归档状态失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     return {
       ok: false,
       status: 500,
       code: 'ARCHIVE_FAILED',
-      error: e?.message || '无法更新归档状态',
+      error: '无法更新归档状态',
     };
   }
+}
+
+function hasActiveSessionProcess(sid) {
+  return hasLiveSessionSlot(sid)
+    || sessionCliPids(sid).some((pid) => processAlive(pid))
+    || hasActiveSideRewindsForSession(sid);
 }
 
 export async function deleteSingleSession(projectHash, rawSessionId, {
@@ -992,6 +1000,7 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
   skipCacheInvalidate = false,
   skipPrefsWrite = false,
   skipProcessStop = false,
+  isSessionActive = null,
 } = {}) {
   const sid = String(rawSessionId || '').toLowerCase();
   const file = join(projectsRoot(), projectHash, `${sid}.jsonl`);
@@ -1014,6 +1023,20 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
       await abortSideRewindsForSession(sid);
       await waitCliExit(ownCliPids);
     } else {
+      // r363: skipProcessStop 路径进锁删盘前必须二次复检活跃状态，堵住批前探测到删盘间的 TOCTOU 竞态
+      // 注意：sessionCliPids 包含 60s 宽限留存的已退 slot，必须配合 processAlive(pid) 仅拦截真存活 PID
+      const stillActive = typeof isSessionActive === 'function'
+        ? Boolean(isSessionActive(sid))
+        : hasActiveSessionProcess(sid);
+      if (stillActive) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'SESSION_BUSY',
+          body: { ok: false, code: 'SESSION_BUSY', error: '会话仍有活跃进程运行中，无法删除' },
+          error: '会话仍有活跃进程运行中，无法删除',
+        };
+      }
       try { cleanupSessionAutoDenialState(sid, { resetChain: true, reason: '会话已删除' }); } catch {}
       try { dropPendingForSession(sid, { reason: '会话已删除' }); } catch {}
       try { cleanupCuAccessForSession(sid); } catch {}
@@ -1087,39 +1110,69 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
   return out;
 }
 
-async function stopActiveSessionWithin(sid, deadlineMs) {
-  const trackedPids = new Set(sessionCliPids(sid));
+function sleepWithClear(ms) {
+  let timer = null;
+  const promise = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return {
+    promise,
+    clear: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
+export async function stopActiveSessionWithin(sid, deadlineMs, deps = {}) {
+  const getCliPids = typeof deps.getCliPids === 'function' ? deps.getCliPids : sessionCliPids;
+  const closePersistent = typeof deps.closePersistent === 'function' ? deps.closePersistent : closePersistentForSession;
+  const abortRewinds = typeof deps.abortRewinds === 'function' ? deps.abortRewinds : abortSideRewindsForSession;
+  const isPidAlive = typeof deps.isPidAlive === 'function' ? deps.isPidAlive : processAlive;
+  const isSlotAlive = typeof deps.isSlotAlive === 'function' ? deps.isSlotAlive : hasLiveSessionSlot;
+  const isRewindAlive = typeof deps.isRewindAlive === 'function' ? deps.isRewindAlive : hasActiveSideRewindsForSession;
+
+  const trackedPids = new Set(getCliPids(sid));
   const rem0 = Math.max(0, deadlineMs - Date.now());
   if (rem0 === 0) return { ok: false };
 
   let stopSettled = false;
   let closeTimedOut = false;
   const stopPromise = Promise.allSettled([
-    closePersistentForSession(sid, { timeoutMs: Math.max(50, rem0), forceFinishOnTimeout: false })
+    Promise.resolve(closePersistent(sid, { timeoutMs: Math.max(50, rem0), forceFinishOnTimeout: false }))
       .then((r) => { if (r?.timedOut) closeTimedOut = true; }),
-    abortSideRewindsForSession(sid),
+    Promise.resolve(abortRewinds(sid)),
   ]).finally(() => {
     stopSettled = true;
   });
 
   while (Date.now() < deadlineMs) {
-    for (const pid of sessionCliPids(sid)) trackedPids.add(pid);
-    const anyPidAlive = [...trackedPids].some((pid) => processAlive(pid));
-    const slotAlive = hasLiveSessionSlot(sid);
-    const rewindAlive = hasActiveSideRewindsForSession(sid);
-    if (stopSettled && !closeTimedOut && !anyPidAlive && !slotAlive && !rewindAlive) {
-      return { ok: true };
+    for (const pid of getCliPids(sid)) trackedPids.add(pid);
+    const anyPidAlive = [...trackedPids].some((pid) => isPidAlive(pid));
+    const slotAlive = isSlotAlive(sid);
+    const rewindAlive = isRewindAlive(sid);
+    if (stopSettled) {
+      if (closeTimedOut) return { ok: false };
+      if (!anyPidAlive && !slotAlive && !rewindAlive) return { ok: true };
     }
     const waitSlice = Math.min(40, Math.max(1, deadlineMs - Date.now()));
-    await Promise.race([
-      stopPromise,
-      new Promise((resolve) => setTimeout(resolve, waitSlice)),
-    ]);
+    const sleeper = sleepWithClear(waitSlice);
+    try {
+      if (!stopSettled) {
+        await Promise.race([stopPromise, sleeper.promise]);
+      } else {
+        await sleeper.promise;
+      }
+    } finally {
+      sleeper.clear();
+    }
   }
-  for (const pid of sessionCliPids(sid)) trackedPids.add(pid);
-  const anyPidAlive = [...trackedPids].some((pid) => processAlive(pid));
-  const slotAlive = hasLiveSessionSlot(sid);
-  const rewindAlive = hasActiveSideRewindsForSession(sid);
+  for (const pid of getCliPids(sid)) trackedPids.add(pid);
+  const anyPidAlive = [...trackedPids].some((pid) => isPidAlive(pid));
+  const slotAlive = isSlotAlive(sid);
+  const rewindAlive = isRewindAlive(sid);
   if (stopSettled && !closeTimedOut && !anyPidAlive && !slotAlive && !rewindAlive) {
     return { ok: true };
   }
@@ -1249,24 +1302,22 @@ router.post('/sessions/batch-delete', async (req, res) => {
     const activeItems = [];
     const idleItems = [];
     for (const item of existingItems) {
-      const isActive = hasLiveSessionSlot(item.sessionId)
-        || sessionCliPids(item.sessionId).length > 0
-        || hasActiveSideRewindsForSession(item.sessionId);
-      if (isActive) activeItems.push(item);
+      if (hasActiveSessionProcess(item.sessionId)) activeItems.push(item);
       else idleItems.push(item);
     }
 
     const stoppedOkSet = new Set(idleItems);
     if (activeItems.length > 0) {
-      const stopPoolDeadline = Math.min(Date.now() + stopTimeoutMs, batchDeadline);
-      const budgetCappedStop = batchDeadline < (Date.now() + stopTimeoutMs);
       const stopResults = await runWithConcurrency(activeItems, 8, async (item) => {
-        if (Date.now() >= batchDeadline) {
+        const now = Date.now();
+        if (now >= batchDeadline) {
           return { item, ok: false, timedOutByBudget: true };
         }
-        const resStop = await stopActiveSessionWithin(item.sessionId, stopPoolDeadline);
+        const itemStopDeadline = Math.min(now + stopTimeoutMs, batchDeadline);
+        const budgetCappedItem = batchDeadline < (now + stopTimeoutMs);
+        const resStop = await stopActiveSessionWithin(item.sessionId, itemStopDeadline);
         if (resStop.ok) return { item, ok: true };
-        const timedOutByBudget = budgetCappedStop && Date.now() >= batchDeadline;
+        const timedOutByBudget = budgetCappedItem && Date.now() >= batchDeadline;
         return { item, ok: false, timedOutByBudget };
       });
       for (const r of stopResults) {
@@ -1378,18 +1429,20 @@ router.delete('/sessions/:sessionId', async (req, res) => {
  */
 router.post('/sessions/:sessionId/archive', async (req, res) => {
   try {
+    const sid = String(req.params.sessionId || '').toLowerCase();
     const { projectHash, archived } = req.body || {};
     if (!projectHash) return res.status(400).json({ error: 'projectHash required' });
-    if (!safeId(projectHash) || !safeId(req.params.sessionId)) {
+    if (!safeId(projectHash) || !safeId(sid)) {
       return res.status(400).json({ error: 'invalid projectHash or sessionId' });
     }
-    const out = await archiveSingleSession(projectHash, req.params.sessionId, archived);
+    const out = await archiveSingleSession(projectHash, sid, archived);
     if (!out.ok) {
       return res.status(out.status).json({ error: out.error });
     }
     res.json({ archived: out.archived });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.warn(`[session-archive] 归档会话失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    res.status(500).json({ error: '无法更新归档状态' });
   }
 });
 

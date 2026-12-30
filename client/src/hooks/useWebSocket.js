@@ -678,6 +678,7 @@ export function useWebSocket() {
               const projectHash = typeof data.projectHash === 'string' && data.projectHash ? data.projectHash : null;
               if (!sid || !['idle', 'running', 'requires_action'].includes(state)) break;
               const st = useStore.getState();
+              if (state !== 'idle' && (st.pendingDeleteSessions?.has(sid) || isRecentlyDeleted(sid))) break;
               st.applyWsSessionState?.({ sessionId: sid, state, projectHash });
               if (state !== 'idle') {
                 const loaded = findLoadedSession(useStore.getState(), sid, projectHash);

@@ -1516,10 +1516,11 @@ export function UnifiedSidebar() {
         for (const item of succeeded) {
           const sid = item.sessionId;
           if (!sid) continue;
-          const pending = pendingDeletesRef.current.find((p) => p.session.sessionId === sid);
+          const sidLow = sid.toLowerCase();
+          const pending = pendingDeletesRef.current.find((p) => p.session?.sessionId?.toLowerCase() === sidLow);
           if (pending) {
             clearInterval(pending.timer);
-            setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
+            setPendingDeletes((arr) => arr.filter((p) => p.session?.sessionId?.toLowerCase() !== sidLow));
           }
           cancelPendingUndo(sid);
           completionTracker.forget(sid);
@@ -1534,6 +1535,42 @@ export function UnifiedSidebar() {
 
         st.clearSdkSessionStateForIds?.(delIds);
         st.removePinnedSessionMeta?.(delIds);
+
+        // 同步清理 sideBranchesById 与正在查看被删会话子代理的 viewingAgentByTab / viewingAgent
+        useStore.setState((prev) => {
+          const patch = {};
+          if (prev.sideBranchesById && typeof prev.sideBranchesById === 'object') {
+            let branchChanged = false;
+            const nextBranches = { ...prev.sideBranchesById };
+            for (const k of Object.keys(nextBranches)) {
+              if (delLowSet.has(k.toLowerCase())) {
+                delete nextBranches[k];
+                branchChanged = true;
+              }
+            }
+            if (branchChanged) patch.sideBranchesById = nextBranches;
+          }
+          if (prev.viewingAgentByTab && typeof prev.viewingAgentByTab === 'object') {
+            let viewingChanged = false;
+            const nextViewing = { ...prev.viewingAgentByTab };
+            for (const [tabKey, aid] of Object.entries(nextViewing)) {
+              if (!aid) continue;
+              const ag = prev.activeAgents?.[aid];
+              const paneSess = prev.paneSessions?.[Number(tabKey)];
+              const agHit = typeof ag?.sessionId === 'string' && delLowSet.has(ag.sessionId.toLowerCase());
+              const paneHit = typeof paneSess?.sessionId === 'string' && delLowSet.has(paneSess.sessionId.toLowerCase());
+              if (agHit || paneHit) {
+                nextViewing[tabKey] = null;
+                viewingChanged = true;
+              }
+            }
+            if (viewingChanged) patch.viewingAgentByTab = nextViewing;
+          }
+          if (typeof prev.viewingAgent?.sessionId === 'string' && delLowSet.has(prev.viewingAgent.sessionId.toLowerCase())) {
+            patch.viewingAgent = null;
+          }
+          return Object.keys(patch).length > 0 ? patch : prev;
+        });
 
         // 重置任何打开了被删除会话的窗格
         const stPane = useStore.getState();
@@ -2792,8 +2829,12 @@ export function UnifiedSidebar() {
             <button
               type="button"
               data-testid="sidebar-batch-delete-toggle"
-              disabled={ms.busy}
-              onClick={() => (ms.selMode ? exitBatchSelect() : ms.enter())}
+              disabled={ms.busy || batchOp !== null || (remoteAuth?.resolved === true && remoteAuth?.isLocal !== true)}
+              onClick={() => {
+                if (isSidebarRestricted) return;
+                if (ms.selMode) exitBatchSelect();
+                else ms.enter();
+              }}
               aria-pressed={ms.selMode}
               aria-label={ms.selMode ? '退出批量删除' : '批量删除会话'}
               title={ms.selMode ? '退出批量删除' : '批量删除会话'}
@@ -2879,6 +2920,7 @@ export function UnifiedSidebar() {
           archiveDisabled={isSidebarRestricted}
           deleteDisabled={isSidebarRestricted}
           busyLabel={batchOp === 'archive' ? (batchArchiveIsRestore ? '恢复中…' : '归档中…') : '删除中…'}
+          busyTarget={batchOp === 'archive' ? 'archive' : 'delete'}
           onDelete={handleBatchDelete}
           onExit={exitBatchSelect}
           noun="个会话"

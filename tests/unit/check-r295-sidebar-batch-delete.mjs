@@ -37,8 +37,8 @@ const requireCjs = createRequire(import.meta.url);
 // ── 2. 源码守卫：UnifiedSidebar / App / MultiSelect 关键安全边界 ────────────
 {
   const sb = readFileSync(join(ROOT, 'client/src/components/UnifiedSidebar.jsx'), 'utf8');
-  assert.match(sb, /data-testid="sidebar-batch-delete-toggle"\s+disabled=\{ms\.busy\}/,
-    '顶部多选切换按钮在删除进行中必须 disabled={ms.busy}');
+  assert.match(sb, /data-testid="sidebar-batch-delete-toggle"\s+disabled=\{ms\.busy(?:\s*\|\|[^}]+)?\}/,
+    '顶部多选切换按钮在删除进行中必须含 ms.busy 禁用守卫');
   assert.match(sb, /disabled:opacity-40 disabled:cursor-not-allowed/,
     '顶部多选切换按钮带禁用态视觉反馈');
   assert.match(sb, /const exitBatchSelect = useCallback\(\(\) => \{\s*if \(ms\.busy\) return;/,

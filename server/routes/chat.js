@@ -2014,9 +2014,12 @@ const VALID_SDK_SESSION_STATES = new Set(['idle', 'running', 'requires_action'])
 
 export function emitSessionIdleIfNeeded(slot, { procs = activeProcesses, emit = broadcast } = {}) {
   if (!slot || typeof slot !== 'object') return false;
-  const sid = typeof slot.lastBroadcastStateSid === 'string' && slot.lastBroadcastStateSid
+  const prevState = slot.sdkSessionState;
+  const sid = (typeof slot.lastBroadcastStateSid === 'string' && slot.lastBroadcastStateSid)
     ? slot.lastBroadcastStateSid
-    : null;
+    : ((prevState && prevState !== 'idle' && typeof slot.sessionId === 'string' && slot.sessionId)
+      ? slot.sessionId
+      : null);
   slot.sdkSessionState = 'idle';
   slot.lastBroadcastStateSid = null;
   if (!sid) return false;
@@ -6105,6 +6108,9 @@ async function handleChatPostInner(req, res, contCtx) {
     if ((slot.keepAlive || holdForBgTasks || holdForQueued) && slot.sessionId && !slot.closing && !slot.pumpEnded && !slot.retireAfterTurn) {
       slot.idle = true;
       slot.finishedAt = Date.now();
+      if (slot.sdkSessionState && slot.sdkSessionState !== 'idle') {
+        emitSessionIdleIfNeeded(slot);
+      }
       deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: (slot.turnEpoch | 0) + 1 }));
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
       // r214:常驻关时不按空闲回收时长回收,只等手上的后台任务结束(或过新鲜窗)

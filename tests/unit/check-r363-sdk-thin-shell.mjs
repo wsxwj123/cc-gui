@@ -3,7 +3,7 @@
 // 与 M2（批量去重与空标识、超时环境变量、403 LOCAL_ONLY 门禁、emitSessionIdleIfNeeded 排他复位、单调 wsSeq/reqSeq 防倒灌/防 idle 复活与待处理收拢）。
 // Run: node tests/unit/check-r363-sdk-thin-shell.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -58,6 +58,7 @@ const {
   useStreamProgressStore,
   EMPTY_TOOL_SUMMARIES,
   TOOL_SUMMARIES_PER_SESSION_MAX,
+  TOOL_SUMMARIES_SESSIONS_MAX,
   _getPendingThinkingTimerCountForTest,
 } = await import('../../client/src/stores/streamProgressStore.js');
 const { computePendingSessions } = await import('../../client/src/utils/projectPanel.js');
@@ -66,6 +67,10 @@ const { sanitizeToolSummaryText, TURN_TOOL_SUMMARIES_MAX, getSessionMessages } =
 const { isTunnelRestrictedLocalOnly } = await import('../../server/services/local-only-gate.js');
 const { emitSessionIdleIfNeeded } = await import('../../server/routes/chat.js');
 const {
+  safeId,
+  archiveSingleSession,
+  deleteSingleSession,
+  stopActiveSessionWithin,
   normalizeBatchSessionItems,
   resolveBatchDeleteBudgetMs,
   resolveBatchDeleteStopTimeoutMs,
@@ -474,6 +479,182 @@ await check('M2-6: markSessionsRecentlyDeleted 与 isRecentlyDeleted 10s 窗口�
     globalThis.fetch = origFetch;
     useStore.getState().setPaneSession(0, prevPane);
   }
+});
+
+await check('SEC-1: stopActiveSessionWithin 在 stopPromise 先 settle 且 PID 延迟 150ms 退出时无微任务死循环且正常退出', async () => {
+  let pidAlive = true;
+  let timerTicks = 0;
+  const exitTimer = setTimeout(() => { pidAlive = false; }, 150);
+  const heartbeat = setInterval(() => { timerTicks += 1; }, 25);
+  try {
+    const start = Date.now();
+    const res = await stopActiveSessionWithin('sec1-sid', Date.now() + 1500, {
+      getCliPids: () => [999999],
+      closePersistent: async () => ({ timedOut: false }),
+      abortRewinds: async () => {},
+      isPidAlive: () => pidAlive,
+      isSlotAlive: () => false,
+      isRewindAlive: () => false,
+    });
+    const elapsed = Date.now() - start;
+    assert.equal(res.ok, true, 'PID 退出后须返回 ok: true');
+    assert.ok(elapsed >= 130 && elapsed < 1000, `应在 PID 退出后及时返回，实际耗时 ${elapsed}ms`);
+    assert.ok(timerTicks >= 2, `事件循环不得被微任务饿死，heartbeat 须正常触发，实际=${timerTicks}`);
+  } finally {
+    clearTimeout(exitTimer);
+    clearInterval(heartbeat);
+  }
+
+  // closePersistent 显式 timedOut 时须立即返回 ok: false 而不空转
+  const tStart = Date.now();
+  const resTo = await stopActiveSessionWithin('sec1-timeout-sid', Date.now() + 1500, {
+    getCliPids: () => [999998],
+    closePersistent: async () => ({ timedOut: true }),
+    abortRewinds: async () => {},
+    isPidAlive: () => true,
+    isSlotAlive: () => true,
+    isRewindAlive: () => false,
+  });
+  assert.equal(resTo.ok, false);
+  assert.ok(Date.now() - tStart < 300, 'closePersistent timedOut 须立即早退而非等到 deadlineMs');
+});
+
+await check('SEC-2: deleteSingleSession(skipProcessStop:true) 进锁删盘前二次复检活进程返 SESSION_BUSY 且不删盘', async () => {
+  const hash = 'sec2-proj';
+  const sid = '11111111-2222-3333-4444-555555555555';
+  const pdir = join(fakeHome, '.claude', 'projects', hash);
+  mkdirSync(pdir, { recursive: true });
+  const jsonl = join(pdir, `${sid}.jsonl`);
+  writeFileSync(jsonl, '{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n', 'utf-8');
+
+  const out = await deleteSingleSession(hash, sid, {
+    skipProcessStop: true,
+    skipBroadcast: true,
+    skipCacheInvalidate: true,
+    skipPrefsWrite: true,
+    isSessionActive: () => true,
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.code, 'SESSION_BUSY');
+  assert.equal(existsSync(jsonl), true, '命中活进程二次复检时绝不得删盘');
+});
+
+await check('SEC-3: archiveSingleSession 非 ENOENT 错误严格脱敏不泄露绝对路径，safeId 拒绝 . 与 :', async () => {
+  assert.equal(safeId('.'), false, 'safeId 必须拒绝单点 .');
+  assert.equal(safeId('..'), false);
+  assert.equal(safeId('C:foo'), false, 'safeId 必须拒绝含冒号（Windows 盘符/ADS）');
+  assert.equal(safeId('abc:stream'), false);
+  assert.equal(safeId('valid-session-id_01'), true);
+
+  const hash = 'sec3-proj';
+  const sid = '22222222-3333-4444-5555-666666666666';
+  const pdir = join(fakeHome, '.claude', 'projects', hash);
+  mkdirSync(pdir, { recursive: true });
+  const jsonl = join(pdir, `${sid}.jsonl`);
+  writeFileSync(jsonl, '{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}\n', 'utf-8');
+  // 预建同名目录制造 EISDIR，触发 writeFile 失败
+  mkdirSync(`${jsonl}.archived`, { recursive: true });
+
+  const out = await archiveSingleSession(hash, sid, true, { skipBroadcast: true, skipCacheInvalidate: true });
+  assert.equal(out.ok, false);
+  assert.equal(out.status, 500);
+  assert.equal(out.code, 'ARCHIVE_FAILED');
+  assert.equal(out.error, '无法更新归档状态');
+  assert.equal(out.error.includes(fakeHome), false, '错误响应绝不可泄露本机绝对路径');
+  assert.equal(out.error.includes('.archived'), false, '错误响应绝不可泄露磁盘文件名');
+});
+
+await check('SEC-4: clearSdkSessionStateForIds 推进 wsSeq，reconcileSdkSessionStates 对 isRecentlyDeleted 零复活且排除 status:idle', async () => {
+  const { markSessionsRecentlyDeleted } = await import('../../client/src/utils/recentlyDeletedSessions.js');
+  _resetSdkStateSeqForTest();
+  useStore.setState({ wsSeq: 0, sdkSessionStateBySid: {}, sdkIdleExplicitBySid: {} });
+
+  // 先标记 sDel 为运行中，记下旧 reqSeq，随后删除清理
+  useStore.getState().applyWsSessionState({ sessionId: 'sDel', state: 'running', projectHash: 'p1' });
+  const seqBeforeClear = useStore.getState().wsSeq;
+  markSessionsRecentlyDeleted(['sDel'], Date.now());
+  useStore.getState().clearSdkSessionStateForIds(['sDel']);
+  assert.ok(useStore.getState().wsSeq > seqBeforeClear, 'clearSdkSessionStateForIds 须推进 wsSeq');
+  assert.equal(useStore.getState().sdkSessionStateBySid.sDel, undefined);
+  assert.equal(useStore.getState().sdkIdleExplicitBySid.sDel, true);
+
+  // 晚到的旧 HTTP 对账（seqBeforeClear）和新 HTTP 对账均不得复活 sDel，且 status:idle 不入活跃表
+  useStore.getState().reconcileSdkSessionStates([
+    { kind: 'chat-process', stoppable: true, status: 'running', sessionId: 'sDel', sdkSessionState: 'running', projectHash: 'p1' },
+    { kind: 'chat-process', stoppable: true, status: 'idle', sessionId: 'sKeepAliveIdle', sdkSessionState: 'running', projectHash: 'p1' },
+    { kind: 'chat-process', stoppable: true, status: 'running', sessionId: 'sRealRun', sdkSessionState: 'running', projectHash: 'p1' },
+  ], seqBeforeClear);
+  assert.equal(useStore.getState().sdkSessionStateBySid.sDel, undefined, '已删会话绝不可被旧/新 HTTP 对账复活');
+  assert.equal(useStore.getState().sdkSessionStateBySid.sKeepAliveIdle, undefined, 'status:idle 的常驻空闲进程不得残留待处理');
+  assert.equal(useStore.getState().sdkSessionStateBySid.sRealRun?.state, 'running');
+
+  // 新 seq 对账下 sDel 因 isRecentlyDeleted 依然零复活
+  const seqNow = useStore.getState().wsSeq;
+  useStore.getState().reconcileSdkSessionStates([
+    { kind: 'chat-process', stoppable: true, status: 'running', sessionId: 'sDel', sdkSessionState: 'requires_action', projectHash: 'p1' },
+  ], seqNow);
+  assert.equal(useStore.getState().sdkSessionStateBySid.sDel, undefined, '10s 保护窗口内新对账同样不得复活已删会话');
+});
+
+await check('SEC-5: emitSessionIdleIfNeeded 在 lastBroadcastStateSid 为空时回退 slot.sessionId', () => {
+  const emitted = [];
+  const slot = {
+    sessionId: 'fallback-sid-1',
+    cwd: '/tmp/fb',
+    sdkSessionState: 'requires_action',
+    lastBroadcastStateSid: null,
+    pumpEnded: true,
+    exitCode: 0,
+  };
+  const ok = emitSessionIdleIfNeeded(slot, { procs: new Map([[9, slot]]), emit: (p) => emitted.push(p) });
+  assert.equal(ok, true, '非 idle 且 lastBroadcastStateSid 为空时须回退 slot.sessionId 补发 idle');
+  assert.equal(slot.sdkSessionState, 'idle');
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].sessionId, 'fallback-sid-1');
+  assert.equal(emitted[0].state, 'idle');
+});
+
+await check('SEC-6: toolSummaries 拒绝 __proto__/constructor/prototype 污染且顶层会话受 128 LRU 驱逐', async () => {
+  // 1) 后端 session-reader 历史 JSONL 原型污染防护
+  const hash = 'sec6-proto';
+  const sid = '33333333-4444-5555-6666-777777777777';
+  const pdir = join(fakeHome, '.claude', 'projects', hash);
+  mkdirSync(pdir, { recursive: true });
+  const lines = [
+    JSON.stringify({ type: 'user', uuid: 'u1', timestamp: '2026-12-30T10:00:00.000Z', message: { role: 'user', content: 'test' } }),
+    JSON.stringify({
+      type: 'assistant', uuid: 'a1', timestamp: '2026-12-30T10:00:01.000Z',
+      message: { id: 'msg_p1', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_safe', name: 'Read', input: { file_path: 'a.js' } }] },
+    }),
+    JSON.stringify({ type: 'tool_use_summary', summary: '安全摘要', preceding_tool_use_ids: ['__proto__', 'constructor', 'prototype', 'toolu_safe'] }),
+  ];
+  writeFileSync(join(pdir, `${sid}.jsonl`), `${lines.join('\n')}\n`, 'utf-8');
+  const parsed = await getSessionMessages(sid, hash);
+  const msgList = Array.isArray(parsed) ? parsed : (parsed?.messages || []);
+  const turn = msgList.find((m) => m.type === 'turn');
+  assert.ok(turn?.toolSummaries);
+  assert.equal(Object.getPrototypeOf(turn.toolSummaries), null, '后端 turn.toolSummaries 应为无原型字典');
+  assert.deepEqual(Object.keys(turn.toolSummaries), ['toolu_safe']);
+  assert.equal(({}).polluted, undefined);
+
+  // 2) 前端 streamProgressStore 原型键拒绝 + 顶层 128 LRU 上限
+  const store = useStreamProgressStore.getState();
+  useStreamProgressStore.setState({ thinkingHintBySid: {}, toolSummariesBySid: {} });
+  store.noteToolUseSummary('__proto__', { summary: 'bad', preceding_tool_use_ids: ['t1'] });
+  store.noteToolUseSummary('sid-safe', { summary: '有效摘要', preceding_tool_use_ids: ['__proto__', 'constructor', 'prototype', 't-ok'] });
+  assert.equal(Object.prototype.hasOwnProperty.call(useStreamProgressStore.getState().toolSummariesBySid, '__proto__'), false);
+  assert.deepEqual(Object.keys(useStreamProgressStore.getState().toolSummariesBySid['sid-safe']), ['t-ok']);
+
+  // 压入 135 个会话，验证顶层严格封顶 128 且最旧被驱逐、最新保留
+  for (let i = 0; i < TOOL_SUMMARIES_SESSIONS_MAX + 7; i += 1) {
+    store.noteToolUseSummary(`lru-sid-${i}`, { summary: `摘要 ${i}`, preceding_tool_use_ids: [`t-${i}`] });
+  }
+  const bySid = useStreamProgressStore.getState().toolSummariesBySid;
+  const sidKeys = Object.keys(bySid);
+  assert.equal(sidKeys.length, TOOL_SUMMARIES_SESSIONS_MAX, `顶层会话数须封顶 ${TOOL_SUMMARIES_SESSIONS_MAX}`);
+  assert.equal(Object.prototype.hasOwnProperty.call(bySid, 'sid-safe'), false, '最旧会话应被 LRU 驱逐');
+  assert.equal(Object.prototype.hasOwnProperty.call(bySid, 'lru-sid-0'), false, '早入队会话应被 LRU 驱逐');
+  assert.equal(bySid[`lru-sid-${TOOL_SUMMARIES_SESSIONS_MAX + 6}`]?.[`t-${TOOL_SUMMARIES_SESSIONS_MAX + 6}`], `摘要 ${TOOL_SUMMARIES_SESSIONS_MAX + 6}`);
 });
 
 rmSync(fakeHome, { recursive: true, force: true });
