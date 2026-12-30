@@ -114,17 +114,37 @@ await check('perm-shared: sanitizeSubagentDisplayText 剥除 ANSI/BiDi/控制符
 });
 
 // ── 2. 偏好持久化 Fail-Closed / 损坏备份 / ENOENT 清缓存（独立 HOME 子进程真测） ──
-await check('prefs: 默认开启 true、损坏 Fail-Closed、PUT 备份重建、不可读 500、ENOENT 清缓存与变更钩子', () => {
+await check('prefs: 默认关闭 false、起步损坏 Fail-Closed、全新后损坏保持 false、PUT 备份重建、不可读 500、ENOENT 清缓存与变更钩子', () => {
   const home = makeTempDir('cgui-r344-unit-prefs-');
+  const homeCorruptBoot = makeTempDir('cgui-r344-unit-prefs-corrupt-boot-');
   try {
+    // 独立子进程 A：起步即面对损坏 prefs.json（从未成功读取过）→ Fail-Closed 返回 true
+    const bootScript = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { readSubagentSpawnApprovalSync, SUBAGENT_SPAWN_APPROVAL_DEFAULT } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'server/routes/prefs.js')).href)};
+
+      assert.equal(SUBAGENT_SPAWN_APPROVAL_DEFAULT, false);
+      const guiDir = path.join(process.env.HOME, '.claude-gui');
+      fs.mkdirSync(guiDir, { recursive: true });
+      fs.writeFileSync(path.join(guiDir, 'prefs.json'), '{"subagentSpawnApproval": false, broken', 'utf8');
+      assert.equal(readSubagentSpawnApprovalSync(), true, '起步即损坏必须 Fail-Closed 返回 true');
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', bootScript], {
+      env: { ...process.env, HOME: homeCorruptBoot, USERPROFILE: homeCorruptBoot },
+      stdio: 'pipe',
+    });
+
     const script = `
       import assert from 'node:assert/strict';
       import fs from 'node:fs';
       import path from 'node:path';
       import http from 'node:http';
       import express from 'express';
-      import prefsRouter, { readSubagentSpawnApprovalSync, registerSubagentApprovalChangedHook } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'server/routes/prefs.js')).href)};
+      import prefsRouter, { readSubagentSpawnApprovalSync, registerSubagentApprovalChangedHook, SUBAGENT_SPAWN_APPROVAL_DEFAULT } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'server/routes/prefs.js')).href)};
 
+      assert.equal(SUBAGENT_SPAWN_APPROVAL_DEFAULT, false);
       const guiDir = path.join(process.env.HOME, '.claude-gui');
       const prefsPath = path.join(guiDir, 'prefs.json');
       fs.mkdirSync(guiDir, { recursive: true });
@@ -132,13 +152,13 @@ await check('prefs: 默认开启 true、损坏 Fail-Closed、PUT 备份重建、
       const hookCalls = [];
       const unsub = registerSubagentApprovalChangedHook((v) => hookCalls.push(v));
 
-      // 1) 文件不存在 → 默认 true
-      assert.equal(readSubagentSpawnApprovalSync(), true);
+      // 1) 文件不存在 → 默认 false 且确立 lastGood = false
+      assert.equal(readSubagentSpawnApprovalSync(), false);
 
-      // 2) 文件损坏起步 → Fail-Closed 返回 true
-      const badRaw = '{"subagentSpawnApproval": false, broken';
+      // 2) 已有 lastGood = false 后写入损坏 JSON → 保持 lastGood = false
+      const badRaw = '{"subagentSpawnApproval": true, broken';
       fs.writeFileSync(prefsPath, badRaw, 'utf8');
-      assert.equal(readSubagentSpawnApprovalSync(), true);
+      assert.equal(readSubagentSpawnApprovalSync(), false, '全新建立 lastGood=false 后遇损坏应保持 false');
 
       const app = express();
       app.use(express.json());
@@ -166,20 +186,26 @@ await check('prefs: 默认开启 true、损坏 Fail-Closed、PUT 备份重建、
         assert.equal(fs.readFileSync(path.join(guiDir, backups[0]), 'utf8'), badRaw);
         assert.equal(readSubagentSpawnApprovalSync(), false);
 
-        // 4) BOM + 缺键 → 默认 true
+        // 4) BOM + 缺键 / 非布尔 → 默认 false；严格布尔 true → true
         fs.writeFileSync(prefsPath, '\\uFEFF{"other":1}', 'utf8');
+        assert.equal(readSubagentSpawnApprovalSync(), false);
+        fs.writeFileSync(prefsPath, '{"subagentSpawnApproval":"true"}', 'utf8');
+        assert.equal(readSubagentSpawnApprovalSync(), false);
+        fs.writeFileSync(prefsPath, '{"subagentSpawnApproval":1}', 'utf8');
+        assert.equal(readSubagentSpawnApprovalSync(), false);
+        fs.writeFileSync(prefsPath, '{"subagentSpawnApproval":true}', 'utf8');
         assert.equal(readSubagentSpawnApprovalSync(), true);
 
-        // 5) PUT false 后立即模拟不可读 → 读保持 lastGood(false)，PUT 返 500 不覆盖
-        const pOff = await req('PUT', '/api/prefs/subagent-spawn-approval', { enabled: false });
-        assert.equal(pOff.status, 200);
-        assert.equal(readSubagentSpawnApprovalSync(), false);
-        if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        // 5) PUT true 后立即模拟不可读 → 读保持 lastGood(true)，PUT false 返 500 不覆盖盘面
+        const pOn = await req('PUT', '/api/prefs/subagent-spawn-approval', { enabled: true });
+        assert.equal(pOn.status, 200);
+        assert.equal(readSubagentSpawnApprovalSync(), true);
+        if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
           const snap = fs.readFileSync(prefsPath, 'utf8');
           fs.chmodSync(prefsPath, 0o000);
           try {
-            assert.equal(readSubagentSpawnApprovalSync(), false, 'PUT false 后瞬时不可读须保持 lastGood=false');
-            const pFail = await req('PUT', '/api/prefs/subagent-spawn-approval', { enabled: true });
+            assert.equal(readSubagentSpawnApprovalSync(), true, 'PUT true 后瞬时不可读须保持 lastGood=true');
+            const pFail = await req('PUT', '/api/prefs/subagent-spawn-approval', { enabled: false });
             assert.equal(pFail.status, 500);
             assert.equal(pFail.body.code, 'STORAGE_WRITE_FAILED');
           } finally {
@@ -188,11 +214,11 @@ await check('prefs: 默认开启 true、损坏 Fail-Closed、PUT 备份重建、
           assert.equal(fs.readFileSync(prefsPath, 'utf8'), snap, '500 后盘面必须逐字节不变');
         }
 
-        // 6) 删除 prefs.json 恢复不存在态 → 清缓存重置 lastGood=true 回默认 true
+        // 6) 删除 prefs.json 恢复不存在态 → 立即清缓存重置 lastGood=false 回默认 false
         fs.unlinkSync(prefsPath);
-        assert.equal(readSubagentSpawnApprovalSync(), true);
+        assert.equal(readSubagentSpawnApprovalSync(), false);
         const gAfterDel = await req('GET', '/api/prefs/subagent-spawn-approval');
-        assert.deepEqual(gAfterDel.body, { enabled: true });
+        assert.deepEqual(gAfterDel.body, { enabled: false });
         assert.match(String(gAfterDel.headers.get('cache-control') || ''), /no-store/i);
       } finally {
         unsub();
@@ -205,6 +231,7 @@ await check('prefs: 默认开启 true、损坏 Fail-Closed、PUT 备份重建、
     });
   } finally {
     rmSafe(home);
+    rmSafe(homeCorruptBoot);
   }
 });
 
@@ -310,8 +337,63 @@ await check('chat: subagentBypassEpoch 代数逻辑、PreToolUse 交叉 ask 规�
 
       const home = process.env.HOME;
       const ws = path.join(home, 'ws');
+      const guiDir = path.join(home, '.claude-gui');
       fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+      fs.mkdirSync(guiDir, { recursive: true });
       fs.mkdirSync(ws, { recursive: true });
+
+      const mkSlot = (extra = {}) => ({
+        sessionId: 'sid-hook-1',
+        cwd: ws,
+        guiMode: 'default',
+        effectiveMode: 'default',
+        currentModel: 'claude-sonnet-4-6',
+        headless: false,
+        internalGuard: null,
+        thirdPartyProvider: false,
+        sessionAutoAllow: null,
+        listeners: new Set(),
+        earlyLines: [],
+        history: [],
+        ...extra,
+      });
+
+      // 0) r358 默认关闭态（无 prefs.json）：普通 Agent 直放，但命中 permissions.ask(isRuleAsk) 仍弹审批卡且 allowSessionBypass=false
+      for (const m of ['default', 'acceptEdits', 'bypassPermissions']) {
+        const sDef = mkSlot({ guiMode: m, effectiveMode: m, sessionId: 'sid-default-off-' + m });
+        const oDef = await makePreToolUseHook(sDef)({ tool_name: 'Agent', tool_input: { subagent_type: 'general-purpose' } }, 'tu-def-' + m, {});
+        assert.equal(oDef?.continue, true, '默认关闭态下 ' + m + ' 应直接放行普通子代理');
+      }
+      {
+        const { default: permRouterDef } = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'server/routes/permissions.js')).href)});
+        const { default: expressDef } = await import('express');
+        const { default: httpDef } = await import('node:http');
+        const appDef = expressDef();
+        appDef.use(expressDef.json());
+        appDef.use('/api', permRouterDef);
+        const srvDef = httpDef.createServer(appDef);
+        await new Promise((r) => srvDef.listen(0, '127.0.0.1', r));
+        const portDef = srvDef.address().port;
+        try {
+          const cutDef = makeCanUseTool(mkSlot({ sessionId: 'sid-def-rule-ask', guiMode: 'default', effectiveMode: 'default' }));
+          const pDefRule = cutDef('Agent', { subagent_type: 'Explore', prompt: 'scan' }, { decisionReasonType: 'rule', toolUseID: 'tu-def-rule' });
+          const itemsDef = (await (await fetch('http://127.0.0.1:' + portDef + '/api/permissions/pending')).json()).items;
+          const ruleCard = itemsDef.find((x) => x.sessionId === 'sid-def-rule-ask');
+          assert.ok(ruleCard && ruleCard.kind === 'subagent_spawn', '默认关闭态命中 permissions.ask 仍须弹 subagent_spawn 审批卡');
+          assert.equal(ruleCard.allowSessionBypass, false, '命中 permissions.ask 须禁止本会话免询问');
+          await fetch('http://127.0.0.1:' + portDef + '/api/permissions/respond/' + ruleCard.id, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CGUI-Nonce': ruleCard.nonce },
+            body: JSON.stringify({ decision: 'allow', userConfirmed: true }),
+          });
+          assert.equal((await pDefRule).behavior, 'allow');
+        } finally {
+          srvDef.close();
+        }
+      }
+
+      // 显式开启全局总开关以验证完整 r344 审批流
+      fs.writeFileSync(path.join(guiDir, 'prefs.json'), JSON.stringify({ subagentSpawnApproval: true }), 'utf8');
 
       // 1) 代数隔离与 draft 迁移
       clearAllSubagentSessionBypass();
@@ -340,21 +422,6 @@ await check('chat: subagentBypassEpoch 代数逻辑、PreToolUse 交叉 ask 规�
         permissions: { ask: ['Agent(Explore)'] },
       }));
       const delivered = [];
-      const mkSlot = (extra = {}) => ({
-        sessionId: 'sid-hook-1',
-        cwd: ws,
-        guiMode: 'default',
-        effectiveMode: 'default',
-        currentModel: 'claude-sonnet-4-6',
-        headless: false,
-        internalGuard: null,
-        thirdPartyProvider: false,
-        sessionAutoAllow: null,
-        listeners: new Set(),
-        earlyLines: [],
-        history: [],
-        ...extra,
-      });
 
       // dontAsk → deny
       const dontSlot = mkSlot({ guiMode: 'dontAsk', effectiveMode: 'dontAsk' });
@@ -439,7 +506,7 @@ await check('chat: subagentBypassEpoch 代数逻辑、PreToolUse 交叉 ask 规�
       });
       liveCtrl.abort();
       const liveRes = await liveP;
-      assert.equal(liveRes.decision, 'timeout');
+      assert.equal(liveRes.decision, 'deny');
 
       // 5) makeCanUseTool：dontAsk 与 headless 兜底拒绝；常规卡改模/去重 prompt 与 fork 锁定
       const cutDont = makeCanUseTool(mkSlot({ guiMode: 'dontAsk', effectiveMode: 'dontAsk' }));

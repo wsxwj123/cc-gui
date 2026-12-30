@@ -72,34 +72,29 @@ export async function dismissKnownOverlays(page) {
   }
 }
 
-/** 打开「设置 → 会话」并定位到子代理审批开关区块。 */
+/** 打开居中悬浮设置中心「设置 → 会话与记忆」并定位到子代理审批开关区块。 */
 export async function openSettingsSessionTab(page) {
-  const section = page.getByTestId('subagent-spawn-approval-section');
-  if (await section.isVisible().catch(() => false)) return section;
+  const existing = page.getByTestId('subagent-spawn-approval-section').first();
+  if (await existing.isVisible().catch(() => false)) return existing;
 
-  const searchBox = page.getByPlaceholder(/搜索设置/).first();
-  if (!(await searchBox.isVisible().catch(() => false))) {
-    const settingsBtn = page.locator('[data-cgui="settings-btn"]').first();
-    if (await settingsBtn.isVisible().catch(() => false)) {
-      await settingsBtn.click();
-    } else {
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+0' : 'Control+0');
-    }
-    await expect(searchBox, '应打开设置面板并显示设置搜索框').toBeVisible({ timeout: 12_000 });
+  const panel = page.getByTestId('settings-modal-panel').first();
+  if (!(await panel.isVisible().catch(() => false))) {
+    const footer = page.getByTestId('sidebar-footer').first();
+    await expect(footer, '左下角侧栏底栏 [data-testid="sidebar-footer"] 须可见').toBeVisible({ timeout: 15_000 });
+    const settingsBtn = footer.getByRole('button', { name: /设置/ }).first();
+    await expect(settingsBtn, '左下角「设置」按钮须可见').toBeVisible({ timeout: 8_000 });
+    await settingsBtn.click();
+    await expect(panel, '居中悬浮设置中心 [data-testid="settings-modal-panel"] 须可见').toBeVisible({ timeout: 12_000 });
   }
 
-  const sessTab = page.getByRole('tab', { name: /^会话$/ })
-    .or(page.getByRole('button', { name: '会话', exact: true }))
+  const sessTab = panel.locator('[data-testid^="settings-tab-"], nav button, aside button')
+    .filter({ hasText: /^\s*会话与记忆\s*$/ })
     .first();
-  if (await sessTab.isVisible().catch(() => false)) {
-    await sessTab.click();
-  }
-  if (!(await section.isVisible().catch(() => false))) {
-    await searchBox.fill('派子代理前先询问我');
-    const hit = page.getByRole('button', { name: /派子代理|子代理/ }).first();
-    if (await hit.isVisible().catch(() => false)) await hit.click();
-  }
-  await expect(section, '设置 → 会话应展示 subagent-spawn-approval-section 区块').toBeVisible({ timeout: 12_000 });
+  await expect(sessTab, '设置左侧导航须包含分类「会话与记忆」').toBeVisible({ timeout: 8_000 });
+  await sessTab.click();
+
+  const section = panel.getByTestId('subagent-spawn-approval-section').first();
+  await expect(section, '「设置 → 会话与记忆」须展示 subagent-spawn-approval-section 区块').toBeVisible({ timeout: 12_000 });
   return section;
 }
 

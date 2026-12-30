@@ -16,7 +16,7 @@ import {
 import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant, sameAppId, sanitizeDisplayText } from './cu-common.js';
 import { forbiddenAppReason, forbiddenGrantMessage } from './forbidden-apps.js';
 import { grantTokenMatches } from './grant-token.js';
-import { getCuAccessService } from './cu-access.js';
+import { getCuAccessService, shutdownCuAccessSync } from './cu-access.js';
 import {
   appFromBundleDir, clearWindowsAppsCache, listInstalledApps, listInstalledAppsAsync, resolveWindowsApp,
 } from './cu-apps.js';
@@ -1167,7 +1167,14 @@ export function createComputerUseControl(options = {}) {
     if (shutdownRegister && !shutdownRegistered) {
       shutdownRegistered = true;
       try {
+        const shutdownAccess = () => {
+          try {
+            if (typeof opts.access?.shutdownCuAccessSync === 'function') opts.access.shutdownCuAccessSync();
+            else shutdownCuAccessSync();
+          } catch { /* ignore */ }
+        };
         shutdownRegister('computer-use', async () => {
+          shutdownAccess();
           clearForegroundTimer();
           try {
             const cur = await getManager().catch(() => null);
@@ -1179,6 +1186,7 @@ export function createComputerUseControl(options = {}) {
           } catch { /* ignore */ }
         }, { phase: 'release' });
         shutdownRegister('computer-use-lock', () => {
+          shutdownAccess();
           try { if (managerInstance && typeof managerInstance.releaseLock === 'function') managerInstance.releaseLock(); } catch { /* ignore */ }
         }, { phase: 'kill' });
       } catch (e) { logErr(`[cu-control] 注册退出任务失败: ${errText(e)}`); }

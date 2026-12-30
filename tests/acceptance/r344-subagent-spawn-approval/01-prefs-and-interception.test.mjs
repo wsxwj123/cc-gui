@@ -19,7 +19,7 @@ test('T02 [B2·开关非法入参] PUT /api/prefs/subagent-spawn-approval 拒绝
   try {
     const g0 = await inst.api('GET', '/api/prefs/subagent-spawn-approval');
     assert.equal(g0.status, 200, g0.text);
-    assert.deepEqual(g0.body, { enabled: true });
+    assert.deepEqual(g0.body, { enabled: false }, 'r358: 全新环境默认应关闭');
     assert.match(String(g0.headers['cache-control'] || ''), /no-store/i, 'GET 必须返回 Cache-Control: no-store');
     assert.match(String(g0.headers.pragma || ''), /no-cache/i, 'GET 必须返回 Pragma: no-cache');
 
@@ -48,18 +48,18 @@ test('T02 [B2·开关非法入参] PUT /api/prefs/subagent-spawn-approval 拒绝
       '非法写入绝不得推送 subagent-spawn-approval 广播',
     );
     const g1 = await inst.api('GET', '/api/prefs/subagent-spawn-approval');
-    assert.deepEqual(g1.body, { enabled: true }, '非法写入后原开关状态必须保持 true');
+    assert.deepEqual(g1.body, { enabled: false }, '非法写入后原开关状态必须保持 false');
 
-    // 先合法关闭，再发非法体，验证仍保持 false
-    const off = await inst.api('PUT', '/api/prefs/subagent-spawn-approval', { enabled: false });
-    assert.equal(off.status, 200, off.text);
-    assert.deepEqual(off.body, { ok: true, enabled: false });
+    // 先合法开启，再发非法体，验证仍保持 true
+    const on = await inst.api('PUT', '/api/prefs/subagent-spawn-approval', { enabled: true });
+    assert.equal(on.status, 200, on.text);
+    assert.deepEqual(on.body, { ok: true, enabled: true });
 
-    const badAfterOff = await inst.api('PUT', '/api/prefs/subagent-spawn-approval', { enabled: 'yes' });
-    assert.equal(badAfterOff.status, 400);
-    assert.equal(badAfterOff.body?.code, 'INVALID_INPUT');
+    const badAfterOn = await inst.api('PUT', '/api/prefs/subagent-spawn-approval', { enabled: 'yes' });
+    assert.equal(badAfterOn.status, 400);
+    assert.equal(badAfterOn.body?.code, 'INVALID_INPUT');
     const g2 = await inst.api('GET', '/api/prefs/subagent-spawn-approval');
-    assert.deepEqual(g2.body, { enabled: false }, '非法写入后原 false 状态必须保持不变');
+    assert.deepEqual(g2.body, { enabled: true }, '非法写入后原 true 状态必须保持不变');
   } finally {
     ws.close();
     await inst.stop();
@@ -132,8 +132,10 @@ test('T04 [B4·跨模式统一拦截] 默认开启态下 5 种模式调用 Agent
   });
   const ws = await inst.openWs();
   try {
+    const putOn = await inst.api('PUT', '/api/prefs/subagent-spawn-approval', { enabled: true });
+    assert.equal(putOn.status, 200, putOn.text);
     const g = await inst.api('GET', '/api/prefs/subagent-spawn-approval');
-    assert.deepEqual(g.body, { enabled: true }, '默认态开关应开启');
+    assert.deepEqual(g.body, { enabled: true }, '显式开启后开关应为 true');
 
     const cases = [
       { mode: 'default', toolName: 'Agent' },
@@ -230,7 +232,9 @@ test('T04 [B4·跨模式统一拦截] 默认开启态下 5 种模式调用 Agent
 });
 
 test('T11 [B11·dontAsk 只收紧不放宽] dontAsk 初始调用直接拒绝零弹卡，挂起中途切 dontAsk 立即自动拒绝撤卡', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
-  const inst = await createIsolatedServer('t11');
+  const inst = await createIsolatedServer('t11', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
+  });
   const ws = await inst.openWs();
   try {
     // 场景 A：初始 dontAsk 模式派子代理 → 零弹卡直接拒绝
@@ -332,6 +336,7 @@ test('T11 [B11·dontAsk 只收紧不放宽] dontAsk 初始调用直接拒绝零�
 test('T12 [B12·显式 deny 规则不可绕过] permissions.deny:["Agent"] 不弹卡直拒，细粒度 ["Agent(Explore)"] 即使批准仍被底层硬拒', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   // 场景 A：粗粒度 permissions.deny: ["Agent"] → 根本不弹卡且直接报错
   const instA = await createIsolatedServer('t12-global-deny', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
     initialSettings: {
       model: 'claude-sonnet-4-6',
       permissions: { deny: ['Agent'] },
@@ -384,6 +389,7 @@ test('T12 [B12·显式 deny 规则不可绕过] permissions.deny:["Agent"] 不�
 
   // 场景 B：细粒度 permissions.deny: ["Agent(Explore)"] → 即使人工批准放行仍被底层硬拒绝，子代理绝不启动
   const instB = await createIsolatedServer('t12-fine-deny', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
     initialSettings: {
       model: 'claude-sonnet-4-6',
       permissions: { deny: ['Agent(Explore)'] },

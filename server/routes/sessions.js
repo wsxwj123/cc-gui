@@ -6,7 +6,9 @@ import { join, dirname, isAbsolute, resolve } from 'path';
 import { isLocalReq } from '../services/auth.js';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
-import { clearSubagentSessionBypass, closePersistentForSession, sessionCliPids } from './chat.js';
+import { cleanupSessionAutoDenialState, clearSubagentSessionBypass, closePersistentForSession, sessionCliPids } from './chat.js';
+import { dropPendingForSession } from './permissions.js';
+import { cleanupCuAccessForSession } from '../computer-use/cu-access.js';
 import { processAlive } from '../services/cli-session-registry.js';
 import { removeNativeBackupDir } from '../services/file-history-restore.js';
 import { abortSideRewindsForSession } from '../services/native-file-rewind.js';
@@ -885,6 +887,9 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       // r268(R228-3):同步中止本会话在跑的续接进程，避免退出前续写或占着原生备份目录
       const ownCliPids = sessionCliPids(sid);
       await closePersistentForSession(sid);
+      try { cleanupSessionAutoDenialState(sid, { resetChain: true, reason: '会话已删除' }); } catch {}
+      try { dropPendingForSession(sid, { reason: '会话已删除' }); } catch {}
+      try { cleanupCuAccessForSession(sid); } catch {}
       await abortSideRewindsForSession(sid);
       await waitCliExit(ownCliPids);
       let deletedJsonl = false;

@@ -66,8 +66,7 @@ test('A02 申请→WS 载荷与 pending→拒绝返回文本与事件;找不到/
     expect(pl.sessionId).toBe(sid);
     expect(typeof pl.sessionTitle).toBe('string');
     expect(pl.items).toEqual([{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', forbidden: null }]);
-    const expMs = Date.parse(pl.expiresAt);
-    expect(expMs - Date.now() > 540_000 && expMs - Date.now() < 620_000, 'expiresAt 应约 10 分钟后').toBe(true);
+    expect(pl.expiresAt, 'r358: 授权卡永不超时，expiresAt 固定为 null').toBeNull();
     const pending = await api('GET', '/computer-use/access/pending');
     expect(pending.status).toBe(200);
     expect(pending.body.requests.find((r) => r.id === pl.id)).toBeTruthy();
@@ -175,7 +174,8 @@ test('A04 只这个会话范围、同会话排队串行、拒绝后 30 秒冷却
     await api('POST', `/computer-use/access/respond/${plOf(e1).id}`, { decision: 'deny' });
     const e2 = await ws.waitFor((e) => e.type === 'cu:access-request' && plOf(e)?.reason === '队列二', 10_000);
     expect(e2, '第一个结束后第二个应弹卡').toBeTruthy();
-    expect(Date.parse(plOf(e2).expiresAt) <= Date.parse(plOf(e1).expiresAt), '排队的申请计时从入队时刻起算').toBe(true);
+    expect(plOf(e1).expiresAt, 'r358: 队列一永不超时，expiresAt 固定为 null').toBeNull();
+    expect(plOf(e2).expiresAt, 'r358: 队列二永不超时，expiresAt 固定为 null').toBeNull();
     await api('POST', `/computer-use/access/respond/${plOf(e2).id}`, { decision: 'deny' });
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.content?.[0]?.text).toContain('用户拒绝了：读写剪贴板。');

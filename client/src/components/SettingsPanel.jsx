@@ -3676,10 +3676,12 @@ function DisableResponseCompressionToggle() {
   );
 }
 
-// r344:「派子代理前先询问我」全局总开关（默认开启 true）。
+// r344 / r358:「派子代理前先询问我」全局总开关（默认关闭 false）。
 // 实时生效，无需重启常驻会话；改动后跨标签页经 WS cgui:subagent-spawn-approval 实时同步。
 function SubagentSpawnApprovalSection() {
-  const [enabled, setEnabled] = useState(true);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestricted = remoteAuth?.resolved !== true || remoteAuth?.isLocal !== true;
+  const [enabled, setEnabled] = useState(false);
   const [pending, setPending] = useState(false);
   const [err, setErr] = useState('');
   const touchedRef = useRef(false);
@@ -3704,7 +3706,7 @@ function SubagentSpawnApprovalSection() {
     return () => { alive = false; window.removeEventListener('cgui:subagent-spawn-approval', onChange); };
   }, []);
   const toggle = async () => {
-    if (pending) return;
+    if (isRestricted || pending) return;
     const prev = enabled;
     const next = !prev;
     touchedRef.current = true;
@@ -3736,7 +3738,7 @@ function SubagentSpawnApprovalSection() {
             <EffectBadge level="immediate" />
           </div>
           <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">
-            派出子代理前弹出审批卡确认任务与模型。
+            默认关闭（直接派出子代理）；开启后，派出子代理前将弹出审批卡确认任务与模型。
           </div>
         </div>
         <button
@@ -3744,9 +3746,11 @@ function SubagentSpawnApprovalSection() {
           data-testid="subagent-spawn-approval-toggle"
           role="switch"
           aria-checked={enabled}
+          disabled={isRestricted || pending}
+          aria-disabled={isRestricted ? 'true' : undefined}
           onClick={toggle}
           aria-label="派子代理前先询问我"
-          className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
+          className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'} ${isRestricted ? 'opacity-60 cursor-not-allowed' : ''}`}
           title={enabled ? '已开启' : '已关闭'}
         >
           <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-[18px]' : 'left-0.5'}`} />

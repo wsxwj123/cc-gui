@@ -42,7 +42,7 @@ import worktreeRoutes from './routes/worktree.js';
 import gitRoutes from './routes/git.js';
 import uploadRoutes from './routes/upload.js';
 import pickerRoutes from './routes/picker.js';
-import permissionsRoutes from './routes/permissions.js';
+import permissionsRoutes, { dropAllPending } from './routes/permissions.js';
 import filesRoutes from './routes/files.js';
 import remoteControlRoutes from './routes/remote-control.js';
 import workspaceTrustRoutes from './routes/workspace-trust.js';
@@ -112,11 +112,13 @@ import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
 import { installComputerUseSession } from './computer-use/cu-session.js';
 import { startComputerUseControl } from './computer-use/cu-control.js';
+import { shutdownCuAccessSync } from './computer-use/cu-access.js';
 import {
   authMiddleware, isLocalReq, isAuthorized, parseCookies, verifyToken,
   hasPassword, setPassword, setDefaultRandomPassword, clearPassword, verifyPassword, issueToken, updateConfig, loadConfig,
   requestHostname, getTunnelHostname, checkBrowserOrigin, checkNoOriginFetchSite,
   withNetworkConfigLock, getManagedTunnelHostname, isLoopbackSocket, hasCfMarkerHeaders,
+  hasProxyForwardHeaders, isDirectLocalReq,
   isManagedTunnelReq, isStaticTunnelReq, isAnyTunnelReq,
   issueManagedTunnelSession, revokeAllTunnelSessions, revokeCurrentRequestSession,
   getRequestAuthDetails, checkManagedTunnelWsOrigin, registerSessionWs, unregisterSessionWs,
@@ -425,6 +427,16 @@ function checkOriginSafe(origin, req) {
     return { ok: false, rule: 'internal-error' };
   }
 }
+function isHeldLocalOnlyRequestEndpoint(req) {
+  const np = typeof req.normalizedPath === 'string' ? req.normalizedPath.toLowerCase().replace(/\/+$/, '') : '';
+  const lp = typeof req.literalPath === 'string' ? req.literalPath.toLowerCase().replace(/\/+$/, '') : '';
+  return (
+    np === '/api/permissions/request'
+    || lp === '/api/permissions/request'
+    || np === '/api/computer-use/access/request'
+    || lp === '/api/computer-use/access/request'
+  );
+}
 app.use((req, res, next) => {
   if (isAllowedHost(req)) return next();
   if (isCliInstallerOrOnboardingReq(req)) {
@@ -432,6 +444,16 @@ app.use((req, res, next) => {
       return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
     }
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
+  }
+  if (isHeldLocalOnlyRequestEndpoint(req)) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'local_only_blocked',
+      source: 'lan',
+      req,
+      detail: `${req.method} ${req.normalizedPath || req.originalUrl || req.url}`,
+    });
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，远程访问已拦截' });
   }
   res.status(403).json({ error: 'Host not allowed (DNS-rebinding protection)' });
 });
@@ -529,6 +551,31 @@ app.use((req, res, next) => {
   const method = String(req.method || 'GET').toUpperCase();
   if ((method === 'POST' || method === 'DELETE') && !isStrictJsonContentType(req.headers?.['content-type'])) {
     return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: '请求头 Content-Type 必须为 application/json' });
+  }
+  return next();
+});
+// r358: 将两条长挂起本机专属端点对本地回环携带反向代理转发头或 CF 边缘标记头的拦截前置至 jsonParser 之前并记审计日志，
+// 防止畸形 JSON 抢先返 400 或缓冲 25 MiB 请求体；非回环与公网隧道流量继续走既有 authMiddleware 与 localOnlyAndScopeGateMiddleware。
+app.use((req, res, next) => {
+  if (!isHeldLocalOnlyRequestEndpoint(req)) return next();
+  if (
+    isLoopbackSocket(req)
+    && !isAnyTunnelReq(req)
+    && (hasProxyForwardHeaders(req) || hasCfMarkerHeaders(req))
+    && !isDirectLocalReq(req)
+  ) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'local_only_blocked',
+      source: 'lan',
+      req,
+      detail: `${req.method} ${req.normalizedPath || req.originalUrl || req.url}`,
+    });
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，远程访问已拦截',
+    });
   }
   return next();
 });
@@ -1651,6 +1698,7 @@ process.on('unhandledRejection', (reason) => {
 // (各自模块登记),然后以退出码 0 退出。只有 SIGTERM(退出应用、自动更新后重启)在退出前由 utils/shutdown.js(detachSdkExitKillAll)
 // 摘掉开发包结束命令行子进程的那个 exit 监听,命令行成为孤儿、把手上这一轮跑完;SIGINT(开发时 Ctrl+C、外壳替换旧版后端)不摘,
 // 命令行随后端一起结束(第二批第 23 条)。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
+registerShutdownTask('permissions-pending', () => { dropAllPending('服务正在关闭'); }, { phase: 'release' });
 registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
 registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
 registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release' });
@@ -1660,6 +1708,8 @@ registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });
 registerShutdownTask('skills-stage-cleanup', cleanupAllSkillStagesSync, { phase: 'kill' });
 registerShutdownTask('managed-browser-canvas-ws', shutdownManagedBrowserCanvasWs, { phase: 'release' });
 registerShutdownTask('managed-browser', shutdownManagedBrowser, { phase: 'kill' });
+registerShutdownTask('permissions-pending-kill', () => { dropAllPending('服务正在关闭'); }, { phase: 'kill' });
+registerShutdownTask('cu-access-pending', () => { shutdownCuAccessSync(); }, { phase: 'kill' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
