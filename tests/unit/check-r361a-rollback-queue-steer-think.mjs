@@ -1236,6 +1236,60 @@ await check('R4 终审收口回归：补停后 stillHere 守卫、cleanup 后条
   assert.equal(r.forkAtUuid, a1);
 });
 
+await check('R5 终审收口回归：sessionReset 迁至 rbKey 后按 rbKey 清队列/并入项、wiped 合并 sessionWasReset、resolveSteerAnchor 空白早退', async () => {
+  const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  const storeSrc = fs.readFileSync(new URL('../../client/src/stores/sessionStore.js', import.meta.url), 'utf8');
+
+  assert.match(appSrc, /await useStore\.getState\(\)\.cleanupRolledBackTailQueue\(rbKey, \{\s*anchorUuid: trimAnchor\?\.uuid \|\| effectiveMsg\.steerUuid \|\| effectiveMsg\.uuid,\s*tailUuids: rbWithdrawUuids \|\| \[\],\s*absentTarget: submitAbsent,\s*sessionId: sel\.sessionId,\s*anchorTs: Number\.isFinite\(rbCutTs\) \? rbCutTs : 0,\s*\}\);/);
+  assert.match(appSrc, /for \(const did of dropIds\) useStore\.getState\(\)\.dropRolledBackSteer\(rbKey, did\);/);
+  assert.match(appSrc, /leaveForOwner\(\{ notes: trimFailed && rbFileRestored \? \[\.\.\.diskNotes, FILE_NOTE_RESTORED\] : diskNotes, trimOk: !trimFailed, trimReason: trimFailed \? trimFailureReason\(trimFailure\) : '', wiped: wipedAway \|\| sessionWasReset \}\);/);
+  assert.match(appSrc, /const want = String\(steerId\)\.trim\(\)\.toLowerCase\(\);\s*if \(!want\) return null;/);
+
+  const cleanupSig = storeSrc.slice(storeSrc.indexOf('cleanupRolledBackTailQueue: async ('), storeSrc.indexOf('cleanupRolledBackTailQueue: async (') + 260);
+  assert.ok(!cleanupSig.includes('steerTarget'), 'cleanupRolledBackTailQueue 不应保留未使用的 steerTarget 形参');
+  assert.ok(!storeSrc.includes("} else if (it.steerState !== 'kept') {\n        localRemoveIds.add(it.queueId);"), '前序已跳过 kept，局部移除分支不再冗余判断');
+
+  // 行为验证：sessionReset 后队列迁入 draftKey(rbKey) 而原 sessionKey 已空，按 rbKey + oldSessionId 可完整清尾并移除并入目标
+  const t0 = 1_795_000_000_000;
+  const oldSessionId = `sess-r5-old-${rid().slice(0, 8)}`;
+  const draftKey = `draft-r5-${rid().slice(0, 8)}`;
+  const uAnchor = rid();
+  const uTailDeliv = rid();
+  const withdrawnReqs = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/api/chat/queue/withdraw')) {
+      const parsed = JSON.parse(String(init?.body || '{}'));
+      withdrawnReqs.push(parsed);
+      return { ok: true, status: 200, json: async () => ({ ok: true, beforeHandoff: [], cancelled: parsed.uuids || [], started: [], unknown: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  try {
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [oldSessionId]: [],
+        [draftKey]: [
+          { queueId: 'qTarget', text: 'target-steer', queuedAt: t0, steerId: uAnchor, formerDeliveryUuids: [uAnchor] },
+          { queueId: 'qTailDeliv', text: 'tail-delivered', queuedAt: t0 + 100, delivery: { uuid: uTailDeliv, mode: 'later', state: 'queued', at: t0 + 100 } },
+          { queueId: 'qTailLocal', text: 'tail-local', queuedAt: t0 + 200 },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(draftKey, {
+      anchorUuid: uAnchor, tailUuids: [], absentTarget: true, sessionId: oldSessionId, anchorTs: t0,
+    });
+    assert.equal(withdrawnReqs.length, 1);
+    assert.equal(withdrawnReqs[0].sessionId, oldSessionId);
+    assert.deepEqual(withdrawnReqs[0].uuids, [uTailDeliv]);
+    assert.equal(useStore.getState().dropRolledBackSteer(draftKey, uAnchor), true);
+    assert.deepEqual(useStore.getState().messageQueue[draftKey], []);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
 if (failed.length) process.exit(1);

@@ -4927,7 +4927,6 @@ export const useStore = create((set, get) => ({
     tailUuids = [],
     absentTarget = false,
     sessionId = null,
-    steerTarget = false,
     anchorTs = 0,
   } = {}) => {
     if (!sessionKey) return;
@@ -4985,7 +4984,7 @@ export const useStore = create((set, get) => ({
       if (!inTail) continue;
       if (isDelivered(it)) {
         deliveredTargets.push(it);
-      } else if (it.steerState !== 'kept') {
+      } else {
         localRemoveIds.add(it.queueId);
       }
     }

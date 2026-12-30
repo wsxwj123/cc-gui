@@ -172,6 +172,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/App.jsx', what: '新建会话首页起点分支输入框(r352 M10)', anchor: 'data-testid="home-worktree-base-input"', action: 'submit()' },
   { file: 'client/src/components/SettingsPanel.jsx', what: '设置页独立分支自动前缀输入框(r352 M10)', anchor: 'data-testid="settings-wt-prefix-input"', action: 'commitPrefix()' },
   { file: 'client/src/components/McpForm.jsx', what: 'MCP Filesystem 目录绝对路径手动输入框(r360)', anchor: 'data-testid="mcp-fs-dir-input"', action: 'addManualFsDir()' },
+  { file: 'client/src/components/ChatInput.jsx', what: '对话主输入框(composer-input, r361a)', within: 'function ChatInput(', anchor: 'const handleKeyDown = (e) =>', mode: 'fn', action: 'handleSend({' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

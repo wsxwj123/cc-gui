@@ -12664,6 +12664,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     try { await fetchMessagesForTab(sel.sessionId, sel.projectHash, { silent: true }); } catch { return null; }
     if (ownerKey && !paneStillOn(ownerKey)) return null;
     const want = String(steerId).trim().toLowerCase();
+    if (!want) return null;
     return getLocalMessages().find((m) => m?.type === 'user'
       && (String(m.uuid || '').trim().toLowerCase() === want || String(m.steerUuid || '').trim().toLowerCase() === want)) || null;
   }, [fetchMessagesForTab, getLocalMessages, getLocalSession, paneStillOn]);
@@ -13399,19 +13400,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r361a: 提交成功后、释放 rollbackBusyRef 之前执行受截断后续排队的两路径两态清理（absent 经 /api/chat/queue/withdraw 补撤已交付项并移除本地待发项）。
     if (!trimFailed && sel?.sessionId) {
       const submitAbsent = tr?.data?.report?.target === 'absent';
-      await useStore.getState().cleanupRolledBackTailQueue(queueKeyFor(sel), {
+      await useStore.getState().cleanupRolledBackTailQueue(rbKey, {
         anchorUuid: trimAnchor?.uuid || effectiveMsg.steerUuid || effectiveMsg.uuid,
         tailUuids: rbWithdrawUuids || [],
         absentTarget: submitAbsent,
         sessionId: sel.sessionId,
-        steerTarget,
         anchorTs: Number.isFinite(rbCutTs) ? rbCutTs : 0,
       });
     }
     // r217(接口 3.2) / r361a:回退的是并入气泡 → 成功后(含「本来就不在」)按 steerUuid 与 uuid 双键去重清理排队与内存已吸收列表。
     if (!trimFailed && steerTarget) {
       const dropIds = [...new Set([effectiveMsg.steerUuid, effectiveMsg.uuid, msg.steerUuid, msg.uuid].filter((v) => typeof v === 'string' && v.trim()))];
-      for (const did of dropIds) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), did);
+      for (const did of dropIds) useStore.getState().dropRolledBackSteer(rbKey, did);
       const dropLowSet = new Set(dropIds.map((v) => v.trim().toLowerCase()));
       if (stillHere()) {
         setAbsorbedSteers((prev) => {
@@ -13450,7 +13450,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 窗格已不在本会话,不替它拉历史(拉取写的是当前窗格,回到本会话时会重新读)。
       if (trimFollowupFailed) { leaveForOwner({ notes: [...diskNotes, ROLLBACK_REFRESH_HINT], wiped: true }); return; }
       // r228:文件已还原而对话提交失败 → 留言里写明文件已还原(接口 3.1.4)。
-      leaveForOwner({ notes: trimFailed && rbFileRestored ? [...diskNotes, FILE_NOTE_RESTORED] : diskNotes, trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });
+      leaveForOwner({ notes: trimFailed && rbFileRestored ? [...diskNotes, FILE_NOTE_RESTORED] : diskNotes, trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway || sessionWasReset });
       return;
     }
     // trim 失败(磁盘 jsonl 没裁)但 UI 已裁+即将重发 → 重发会落在未裁历史上、且
