@@ -337,6 +337,8 @@ export async function resolveWorktreeTrustPrecheck(
   let kind = 'not_git';
   let candidateRoot = null;
   let worktreeRoot = null;
+  let nonWorktreeGitDir = null;
+  let nonWorktreeTargetRoot = null;
   let bidirectionalVerified = false;
   let inManagedContainer = false;
 
@@ -436,10 +438,26 @@ export async function resolveWorktreeTrustPrecheck(
           break;
         }
 
-        // Submodule 或 --separate-git-dir：非 Worktree 仓库
+        // Submodule 或 --separate-git-dir：非 Worktree 仓库；记录指向的 realGitDir 并提取目标仓库根
         kind = 'non_worktree_git';
         candidateRoot = dir;
         worktreeRoot = dir;
+        nonWorktreeGitDir = realGitDir;
+        {
+          let curGit = realGitDir;
+          let resolvedTarget = realGitDir;
+          for (let depth = 0; depth < 32 && curGit; depth += 1) {
+            if (pathMod.basename(curGit).toLowerCase() === '.git') {
+              const parentGit = pathMod.dirname(curGit);
+              resolvedTarget = parentGit && parentGit !== curGit ? parentGit : realGitDir;
+              break;
+            }
+            const parentGit = pathMod.dirname(curGit);
+            if (parentGit === curGit) break;
+            curGit = parentGit;
+          }
+          nonWorktreeTargetRoot = resolvedTarget;
+        }
         break;
       }
 
@@ -511,34 +529,45 @@ export async function resolveWorktreeTrustPrecheck(
     };
   }
 
-  // Step A.5（R1 安全-重要 1）：在调用任何信任判定或探针之前，强制校验 candidateRoot 不越出允许工作区边界。
-  // 生产调用（未替换 isWorkspaceTrustedFn）默认严格走真实 checkWorkspacePath；单测可显式注入 checkWorkspacePathFn。
-  const effectiveCheckPathFn = checkWorkspacePathFn !== undefined
-    ? checkWorkspacePathFn
-    : (isWorkspaceTrustedFn === isWorkspaceTrusted ? checkWorkspacePath : null);
-  if (candidateRoot && typeof effectiveCheckPathFn === 'function') {
-    const rootGate = await effectiveCheckPathFn(candidateRoot, {
-      requireCanonical: true,
-      legacy: false,
-      mustExist: true,
-      platform,
-    });
-    if (!rootGate?.ok) {
-      return {
-        kind: 'forbidden_workspace',
-        isGitRepo: true,
-        isWorktree: kind === 'linked_worktree' || kind === 'prunable_candidate',
-        trusted: false,
-        rootTrusted: false,
-        forbiddenRoot: true,
-        forbiddenCode: rootGate?.code === 'TIMEOUT' ? 'WORKSPACE_TIMEOUT' : 'FORBIDDEN_WORKSPACE',
-        candidateRoot: null,
-        worktreeRoot: null,
-        bidirectionalVerified: false,
-        inManagedContainer: false,
-        untrustedTarget: null,
-        canTrustInPlace: false,
-      };
+  // Step A.5（R1 安全-重要 1 + R2-重要 1 + R2-建议 3）：在调用任何信任判定或探针之前，强制校验工作区边界。
+  // 默认始终使用真实 checkWorkspacePath，仅当调用方显式传入 checkWorkspacePathFn: null 时跳过。
+  // 对 non_worktree_git 除校验 candidateRoot 外，同步校验 realGitDir 与提取出的目标仓库根，彻底封死单向 .git 越界旁路。
+  const effectiveCheckPathFn = checkWorkspacePathFn === undefined ? checkWorkspacePath : checkWorkspacePathFn;
+  if (typeof effectiveCheckPathFn === 'function') {
+    const rawTargets = [candidateRoot];
+    if (kind === 'non_worktree_git') {
+      if (nonWorktreeGitDir) rawTargets.push(nonWorktreeGitDir);
+      if (nonWorktreeTargetRoot) rawTargets.push(nonWorktreeTargetRoot);
+    }
+    const seenGateKeys = new Set();
+    for (const target of rawTargets) {
+      if (!target) continue;
+      const k = normPath(target, platform);
+      if (k && seenGateKeys.has(k)) continue;
+      if (k) seenGateKeys.add(k);
+      const rootGate = await effectiveCheckPathFn(target, {
+        requireCanonical: true,
+        legacy: false,
+        mustExist: true,
+        platform,
+      });
+      if (!rootGate?.ok) {
+        return {
+          kind: 'forbidden_workspace',
+          isGitRepo: true,
+          isWorktree: kind === 'linked_worktree' || kind === 'prunable_candidate',
+          trusted: false,
+          rootTrusted: false,
+          forbiddenRoot: true,
+          forbiddenCode: rootGate?.code === 'TIMEOUT' ? 'WORKSPACE_TIMEOUT' : 'FORBIDDEN_WORKSPACE',
+          candidateRoot: null,
+          worktreeRoot: null,
+          bidirectionalVerified: false,
+          inManagedContainer: false,
+          untrustedTarget: null,
+          canTrustInPlace: false,
+        };
+      }
     }
   }
 
@@ -551,12 +580,29 @@ export async function resolveWorktreeTrustPrecheck(
   let canTrustInPlace = false;
   if (kind === 'non_worktree_git') {
     // 文件型 .git 且不属于合法双向互指受管 Worktree（Submodule / --separate-git-dir / 伪造 .git 指针）：
-    // 严禁调用会跟随 .git 指针跳转的 isWorkspaceTrusted，强制改用纯只读目录祖先直信校验
-    trusted = candidateRoot ? Boolean(await directFn(candidateRoot)) : false;
-    rootTrusted = trusted;
-    if (!trusted) {
+    // 1. 严禁调用会跟随 .git 指针跳转的 isWorkspaceTrusted，强制改用纯只读目录祖先直信校验；
+    // 2. dir 自身直信通过后，若 .git 指向其他仓库根（nonWorktreeTargetRoot !== dir），须同步校验目标仓库根也已直信，
+    //    杜绝 $HOME 内已信任目录借单向 .git 指向同 $HOME 下未信任仓库；失败时 untrustedTarget 置 null 防泄露跨仓路径。
+    const dirTrusted = candidateRoot ? Boolean(await directFn(candidateRoot)) : false;
+    if (!dirTrusted) {
+      trusted = false;
+      rootTrusted = false;
       untrustedTarget = candidateRoot || worktreeRoot || null;
       canTrustInPlace = false;
+    } else if (
+      nonWorktreeTargetRoot
+      && normPath(nonWorktreeTargetRoot, platform) !== normPath(candidateRoot, platform)
+    ) {
+      const targetTrusted = Boolean(await directFn(nonWorktreeTargetRoot));
+      trusted = targetTrusted;
+      rootTrusted = targetTrusted;
+      if (!trusted) {
+        untrustedTarget = null;
+        canTrustInPlace = false;
+      }
+    } else {
+      trusted = true;
+      rootTrusted = true;
     }
   } else {
     rootTrusted = candidateRoot ? Boolean(await isWorkspaceTrustedFn(candidateRoot)) : false;

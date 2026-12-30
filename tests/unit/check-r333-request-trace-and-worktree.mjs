@@ -426,6 +426,7 @@ test('r333-R2-4 伪造 .git 文件（non_worktree_git）强制直信校验、绝
     let workspaceTrustedCalls = 0;
     let directTrustedCalls = 0;
     const preFake = await resolveWorktreeTrustPrecheck(untrustedDir, {
+      checkWorkspacePathFn: null,
       isWorkspaceTrustedFn: async () => { workspaceTrustedCalls += 1; return true; },
       isDirectoryDirectlyTrustedFn: async (d) => {
         directTrustedCalls += 1;

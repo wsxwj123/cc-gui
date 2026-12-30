@@ -653,13 +653,12 @@ export function ForkChoiceModalHost() {
     };
   }, []);
 
-  // R1 安全-重要 4：响应式监听 remoteAuth，进入未解析或公网受限态时立即中止在途探测并关闭弹窗
+  // R1 安全-重要 4 + R2-建议 2：响应式监听 remoteAuth，进入未解析或公网受限态时无条件中止在途探测并递增代际号；弹窗开着时同步关闭
   useEffect(() => {
-    if (isOpen && resolveForkAuthMode(remoteAuth) === 'disabled') {
+    if (resolveForkAuthMode(remoteAuth) === 'disabled') {
       abortActiveProbe();
       probeSeq += 1;
-      stateRef.current = null;
-      setState(null);
+      if (isOpen) applyState(null);
     }
   }, [isOpen, remoteAuth]);
 

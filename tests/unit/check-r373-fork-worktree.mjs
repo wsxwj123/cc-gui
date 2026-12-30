@@ -340,6 +340,7 @@ await check('6. resolveWorktreeTrustPrecheck：外部 Worktree canTrustInPlace�
 
     // 情况 A：主仓未信任 → canTrustInPlace: true，目标为主仓
     const preA = await resolveWorktreeTrustPrecheck(extWt, {
+      checkWorkspacePathFn: null,
       isWorkspaceTrustedFn: async () => false,
       isDirectoryDirectlyTrustedFn: async () => false,
     });
@@ -351,6 +352,7 @@ await check('6. resolveWorktreeTrustPrecheck：外部 Worktree canTrustInPlace�
 
     // 情况 B：主仓已信任，但外部非受管 Worktree 自身未直信 → canTrustInPlace: false，目标为外部树
     const preB = await resolveWorktreeTrustPrecheck(extWt, {
+      checkWorkspacePathFn: null,
       isWorkspaceTrustedFn: async (d) => path.resolve(d) === path.resolve(mainRepo),
       isDirectoryDirectlyTrustedFn: async () => false,
     });
@@ -367,6 +369,7 @@ await check('6. resolveWorktreeTrustPrecheck：外部 Worktree canTrustInPlace�
     fs.rmSync(managedWt, { recursive: true, force: true });
     const prePrunableSub = await resolveWorktreeTrustPrecheck(path.join(managedWt, 'packages', 'web'), {
       allowMissingLeaf: true,
+      checkWorkspacePathFn: null,
       isWorkspaceTrustedFn: async () => true,
     });
     assert.equal(prePrunableSub.kind, 'prunable_candidate');
@@ -916,11 +919,9 @@ await check('12. R1 重要1：指向未登记越界主仓时零调 isWorkspaceTr
     const inHomeWt = path.join(fakeHome, 'in-home-linked-wt');
     runGit(oobMain, ['worktree', 'add', '-q', '-b', 'ext/oob-wt', inHomeWt]);
 
-    // 1) resolveWorktreeTrustPrecheck（注入 checkWorkspacePath 验证）绝不调用 isWorkspaceTrustedFn
+    // 1) resolveWorktreeTrustPrecheck 默认自动走真实 checkWorkspacePath（即使替换了 isWorkspaceTrustedFn），绝不调用 isWorkspaceTrustedFn
     let trustProbeCalls = 0;
-    const { checkWorkspacePath: realCheckPath } = await import('../../server/utils/safe-path.js');
     const preOob = await resolveWorktreeTrustPrecheck(inHomeWt, {
-      checkWorkspacePathFn: realCheckPath,
       isWorkspaceTrustedFn: async () => {
         trustProbeCalls += 1;
         return true;
@@ -1102,6 +1103,143 @@ await check('14. R1 并行探测（symbolic-ref 与 status 同时慢 6s 总耗�
     }
   } finally {
     process.env.PATH = origPath;
+    process.env.HOME = origHome;
+    if (origProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origProfile;
+    _resetTrustStateForTest();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── 15. R2-重要1：封死 non_worktree_git 跨仓越界与未信任目标仓借信任 + 合法 submodule 放行 ──
+await check('15. R2-重要1：non_worktree_git 越界 .git/.git/modules 零探针脱敏 403、同 $HOME 未信任目标仓双直信拒借、合法 submodule 放行', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r373-r2-nonwt-')));
+  const origHome = process.env.HOME;
+  const origProfile = process.env.USERPROFILE;
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    const projectsDir = path.join(fakeHome, '.claude', 'projects');
+    fs.mkdirSync(projectsDir, { recursive: true });
+
+    // (a) $HOME 外未登记受害主仓（含 .git 与 .git/modules/sub）
+    const outsideVictim = path.join(tmp, 'outside-victim-repo');
+    initRepo(outsideVictim);
+    const outsideModDir = path.join(outsideVictim, '.git', 'modules', 'sub');
+    fs.mkdirSync(outsideModDir, { recursive: true });
+
+    const dirPtrGit = path.join(fakeHome, 'trusted-dir-ptr-git');
+    const dirPtrMod = path.join(fakeHome, 'trusted-dir-ptr-mod');
+    fs.mkdirSync(dirPtrGit, { recursive: true });
+    fs.mkdirSync(dirPtrMod, { recursive: true });
+    fs.writeFileSync(path.join(dirPtrGit, '.git'), `gitdir: ${path.join(outsideVictim, '.git')}\n`);
+    fs.writeFileSync(path.join(dirPtrMod, '.git'), `gitdir: ${outsideModDir}\n`);
+
+    await pretrustInProcess(dirPtrGit);
+    await pretrustInProcess(dirPtrMod);
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api', forkRouter);
+    app.use('/api', worktreeRouter);
+    const { srv, port } = await listenOnLoopback(app);
+    try {
+      for (const [label, atkDir] of [['.git', dirPtrGit], ['.git/modules/sub', dirPtrMod]]) {
+        let trustCalls = 0;
+        const pre = await resolveWorktreeTrustPrecheck(atkDir, {
+          isWorkspaceTrustedFn: async () => { trustCalls += 1; return true; },
+          isDirectoryDirectlyTrustedFn: async () => { trustCalls += 1; return true; },
+        });
+        assert.equal(trustCalls, 0, `越界 ${label} 绝不得调用任何信任探针`);
+        assert.equal(pre.kind, 'forbidden_workspace');
+        assert.equal(pre.forbiddenRoot, true);
+        assert.equal(pre.candidateRoot, null);
+        assert.equal(pre.untrustedTarget, null);
+        assert.equal(pre.canTrustInPlace, false);
+
+        const h = (await resolveProjectDirName(atkDir, { projectsDir })).name;
+        const sid = randomUUID();
+        writeSeedSession(path.join(projectsDir, h), sid, atkDir);
+
+        const rFork = await fetch(`http://127.0.0.1:${port}/api/fork`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: sid, projectHash: h, mode: 'worktree' }),
+        });
+        const forkText = await rFork.text();
+        assert.equal(rFork.status, 403, `越界 ${label} POST /api/fork 须返 403`);
+        assert.equal(JSON.parse(forkText).code, 'FORBIDDEN_WORKSPACE');
+        assert.equal(forkText.includes(outsideVictim), false, `越界 ${label} 响应不得泄露受害主仓路径`);
+
+        const rSum = await fetch(
+          `http://127.0.0.1:${port}/api/worktree/session-summary?cwd=${encodeURIComponent(atkDir)}&forFork=1`,
+        );
+        const sumText = await rSum.text();
+        const sumJson = JSON.parse(sumText);
+        assert.equal(rSum.status, 200);
+        assert.equal(sumJson.canForkWorktree, false);
+        assert.equal(sumJson.untrustedTarget, null);
+        assert.equal(sumJson.canTrustInPlace, false);
+        assert.equal(sumText.includes(outsideVictim), false, `越界 ${label} session-summary 不得泄露受害主仓路径`);
+      }
+
+      // (b) $HOME 内已信任目录下放单向伪造 .git 指向同 $HOME 下未信任仓库的 .git → 必须拒绝（防跨仓借信任）
+      const sameHomeUntrusted = path.join(fakeHome, 'same-home-untrusted-repo');
+      initRepo(sameHomeUntrusted);
+      const trustedHostDir = path.join(fakeHome, 'trusted-host-dir');
+      fs.mkdirSync(trustedHostDir, { recursive: true });
+      fs.writeFileSync(path.join(trustedHostDir, '.git'), `gitdir: ${path.join(sameHomeUntrusted, '.git')}\n`);
+      // 仅将 trustedHostDir 写入直信（sameHomeUntrusted 未直信）
+      const preCross = await resolveWorktreeTrustPrecheck(trustedHostDir, {
+        isDirectoryDirectlyTrustedFn: async (d) => path.resolve(d) === path.resolve(trustedHostDir),
+      });
+      assert.equal(preCross.kind, 'non_worktree_git');
+      assert.equal(preCross.trusted, false, '已信任目录指向同 $HOME 未信任仓库必须判 trusted: false');
+      assert.equal(preCross.untrustedTarget, null, '跨仓未直信不得泄露目标仓路径');
+      assert.equal(preCross.canTrustInPlace, false);
+
+      // 真实路由级验证（仅对 trustedHostDir 写 .claude.json 信任，sameHomeUntrusted 未写信任）
+      const claudeJson = path.join(fakeHome, '.claude.json');
+      fs.writeFileSync(claudeJson, JSON.stringify({
+        projects: { [trustedHostDir]: { hasTrustDialogAccepted: true } },
+      }));
+      const hCross = (await resolveProjectDirName(trustedHostDir, { projectsDir })).name;
+      const sidCross = randomUUID();
+      writeSeedSession(path.join(projectsDir, hCross), sidCross, trustedHostDir);
+      const rCrossFork = await fetch(`http://127.0.0.1:${port}/api/fork`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: sidCross, projectHash: hCross, mode: 'worktree', worktree: { name: 'cross-evil' } }),
+      });
+      const crossText = await rCrossFork.text();
+      assert.equal(rCrossFork.status, 403);
+      assert.equal(JSON.parse(crossText).code, 'WORKSPACE_NOT_TRUSTED');
+      assert.equal(JSON.parse(crossText).trust?.canTrustInPlace, false);
+      assert.equal(crossText.includes(sameHomeUntrusted), false, '跨仓未直信不得在错误体回显未信任目标仓路径');
+      assert.equal(fs.existsSync(`${sameHomeUntrusted}-worktrees`), false, '绝不得在未信任目标仓旁建树');
+
+      // (c) 合法 submodule：父仓与 submodule 均在 $HOME 内且父仓已直信（子目录继承直信）→ 正常放行
+      const parentRepo = path.join(fakeHome, 'trusted-parent-repo');
+      initRepo(parentRepo);
+      const subModGitDir = path.join(parentRepo, '.git', 'modules', 'pkg-sub');
+      initRepo(subModGitDir, { withCommit: false });
+      const subWorkDir = path.join(parentRepo, 'pkg-sub');
+      fs.mkdirSync(subWorkDir, { recursive: true });
+      fs.writeFileSync(path.join(subWorkDir, '.git'), `gitdir: ${subModGitDir}\n`);
+      fs.writeFileSync(claudeJson, JSON.stringify({
+        projects: { [parentRepo]: { hasTrustDialogAccepted: true } },
+      }));
+      const preSub = await resolveWorktreeTrustPrecheck(subWorkDir);
+      assert.equal(preSub.kind, 'non_worktree_git');
+      assert.equal(preSub.trusted, true, '合法已直信主仓下的 submodule 须正常放行');
+      assert.equal(preSub.candidateRoot, subWorkDir);
+    } finally {
+      srv.close();
+    }
+  } finally {
     process.env.HOME = origHome;
     if (origProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = origProfile;

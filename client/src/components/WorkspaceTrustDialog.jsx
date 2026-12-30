@@ -42,10 +42,10 @@ export default function WorkspaceTrustDialog() {
       if (e.key !== 'Escape') return;
       if (isImeKeydown(e)) return;
       const cur = stateRef.current;
-      if (cur && !cur.busy) {
+      if (cur) {
         e.preventDefault();
         e.stopPropagation();
-        close(false);
+        if (!cur.busy) close(false);
       }
     };
     window.addEventListener('keydown', onKey, true);

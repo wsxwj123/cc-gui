@@ -343,13 +343,16 @@ router.get('/worktree/session-summary', async (req, res) => {
       });
     }
     if (!pre.trusted || !pre.candidateRoot) {
+      const resolvedUntrustedTarget = pre.untrustedTarget === null
+        ? null
+        : (pre.untrustedTarget || pre.candidateRoot || pre.worktreeRoot || cwd);
       const forkUntrustedExtra = isForFork
         ? {
           canForkWorktree: false,
           forkWorktreeDisabledReason: 'untrusted',
           hasHead: null,
           dirtyFileCount: null,
-          untrustedTarget: pre.untrustedTarget || pre.candidateRoot || pre.worktreeRoot || cwd,
+          untrustedTarget: resolvedUntrustedTarget,
           canTrustInPlace: Boolean(pre.canTrustInPlace),
         }
         : {};

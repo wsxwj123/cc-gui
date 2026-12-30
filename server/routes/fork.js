@@ -408,8 +408,8 @@ async function buildNotTrustedResponse(pre, fallbackCwd) {
     canTrustInPlace = false;
     error = '此外部工作树目录尚未直接信任，请先将其添加为工作区并完成信任，或切换到所属主仓库后再执行独立分支分叉。';
   } else if (pre.kind === 'non_worktree_git') {
-    dir = pre.candidateRoot;
-    root = pre.candidateRoot;
+    dir = pre.untrustedTarget === null ? null : (pre.untrustedTarget || pre.candidateRoot);
+    root = dir;
     canTrustInPlace = false;
   } else {
     dir = pre.candidateRoot;
