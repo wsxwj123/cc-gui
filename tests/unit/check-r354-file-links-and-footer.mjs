@@ -1112,5 +1112,119 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
   }
 });
 
+console.log('\n8. Windows 跨平台 .\\ 前缀对称与括号切段回归（0.2.511 R1）');
+
+await check('Windows 工作区 .\\ 前缀含空格/中文 P2 命中、命令结构整段拒收、超限首词剥离与 hasValidPathBrackets 跨平台切段', () => {
+  const winWs = 'C:\\Users\\Alice\\proj';
+  const idxWin = chatFileRefs.buildWorkspaceFileIndexEntry(winWs, [
+    'docs/my dir/readme.md',
+    'docs/中文 笔记.md',
+    'scripts/run.bat',
+    'src/App.jsx',
+  ], false);
+
+  // 1) Windows .\ 前缀含空格目录与中文含空格文件均命中 P2（含大小写折叠）
+  for (const [text, expectedRel] of [
+    ['请看 .\\docs\\my dir\\readme.md', 'docs/my dir/readme.md'],
+    ['请看 .\\DOCS\\My Dir\\Readme.md', 'docs/my dir/readme.md'],
+    ['请看 .\\docs\\中文 笔记.md', 'docs/中文 笔记.md'],
+  ]) {
+    const scanned = chatFileRefs.scanBareFileRefs(text, {
+      workspaceRoot: winWs,
+      indexEntry: idxWin,
+      isRestricted: false,
+    });
+    const hits = scanned.segments.filter((s) => s.kind === 'file');
+    assert.equal(hits.length, 1, `"${text}" 应命中 1 条文件链接，实际 ${JSON.stringify(hits)}`);
+    assert.equal(hits[0].rule, 'P2', `"${text}" 应命中 P2`);
+    assert.equal(hits[0].relPath, expectedRel, `"${text}" 应解析为 ${expectedRel}`);
+  }
+
+  // 2) Windows .\ 命令行结构整段拒收返回 []（涵盖已收录脚本走第 7 步与未收录脚本走第 8 步）
+  for (const cmdText of [
+    '请看 .\\scripts\\run.bat src\\App.jsx',
+    '请看 .\\SCRIPTS\\Run.bat src\\App.jsx',
+    '请看 .\\scripts\\unlisted.bat src\\App.jsx',
+    '请看 .\\run.bat src\\App.jsx',
+  ]) {
+    const scannedCmd = chatFileRefs.scanBareFileRefs(cmdText, {
+      workspaceRoot: winWs,
+      indexEntry: idxWin,
+      isRestricted: false,
+    });
+    assert.deepEqual(
+      scannedCmd.segments.filter((s) => s.kind === 'file'),
+      [],
+      `Windows 命令行 "${cmdText}" 必须整段拒收零误点亮`,
+    );
+  }
+
+  // 3) 超限含空格首词配合 .\ 前缀正确剥除 .\ 参与精确查询与防二次点亮
+  const winOverflowFiles = [];
+  for (let n = 1; n <= 500; n += 1) {
+    winOverflowFiles.push(`a${String(n).padStart(4, '0')} notes.md`);
+  }
+  winOverflowFiles.push('overflow/f0501 notes.md', 'overflow/z999.v2 notes.md', 'f0502 notes.md', 'notes.md');
+  const idxWinOverflow = chatFileRefs.buildWorkspaceFileIndexEntry(winWs, winOverflowFiles, false);
+
+  for (const blockedOverflowWin of [
+    '请看 .\\overflow\\f0501 notes.md',
+    '请看 .\\overflow\\z999.v2 notes.md',
+    '请看 .\\f0502 notes.md',
+  ]) {
+    const rWinOver = chatFileRefs.scanBareFileRefs(blockedOverflowWin, {
+      workspaceRoot: winWs,
+      indexEntry: idxWinOverflow,
+      isRestricted: false,
+    });
+    assert.deepEqual(
+      rWinOver.segments.filter((s) => s.kind === 'file'),
+      [],
+      `Windows 超限含空格 .\\ 前缀反例 "${blockedOverflowWin}" 必须 0 命中，绝不二次点亮 notes.md`,
+    );
+  }
+
+  // 若工作区同时存在真实子目录文件 overflow/z999.v2（含大小写折叠），.\ 与 ./ 精确查询结果保持 100% 对称
+  const idxWinOverflowWithReal = chatFileRefs.buildWorkspaceFileIndexEntry(winWs, [
+    ...winOverflowFiles,
+    'overflow/z999.v2',
+  ], false);
+  const rPosixSym = chatFileRefs.scanBareFileRefs('请看 ./overflow/z999.v2 notes.md', {
+    workspaceRoot: winWs,
+    indexEntry: idxWinOverflowWithReal,
+    isRestricted: false,
+  }).segments.filter((s) => s.kind === 'file').map((s) => s.relPath);
+  const rWinSym = chatFileRefs.scanBareFileRefs('请看 .\\overflow\\z999.v2 notes.md', {
+    workspaceRoot: winWs,
+    indexEntry: idxWinOverflowWithReal,
+    isRestricted: false,
+  }).segments.filter((s) => s.kind === 'file').map((s) => s.relPath);
+  const rWinSymFold = chatFileRefs.scanBareFileRefs('请看 .\\OVERFLOW\\Z999.V2 notes.md', {
+    workspaceRoot: winWs,
+    indexEntry: idxWinOverflowWithReal,
+    isRestricted: false,
+  }).segments.filter((s) => s.kind === 'file').map((s) => s.relPath);
+  assert.deepEqual(rWinSym, ['overflow/z999.v2', 'notes.md'], '存在真实文件 overflow/z999.v2 时，.\\ 应正确剥除并精确命中');
+  assert.deepEqual(rWinSym, rPosixSym, '.\\ 与 ./ 精确查询结果必须 100% 对称');
+  assert.deepEqual(rWinSymFold, rPosixSym, 'Windows 大小写折叠下 .\\ 精确查询结果必须与 ./ 对称');
+
+  // 4) hasValidPathBrackets 跨平台分隔符切段（\ 与 / 一致）与 .\ / ..\ P0 对称拦截
+  assert.equal(chatFileRefs.hasValidPathBrackets('app\\(auth\\page).tsx'), false);
+  assert.equal(chatFileRefs.hasValidPathBrackets('app\\(auth)\\page.tsx'), true);
+  assert.equal(chatFileRefs.hasValidPathBrackets('app/(auth/page).tsx'), false);
+  assert.equal(chatFileRefs.hasValidPathBrackets('app/(auth)/page.tsx'), true);
+  for (const dotOnly of ['.\\', '..\\', './', '../']) {
+    const rDot = chatFileRefs.evaluateFileRefCandidate(dotOnly, {
+      workspaceRoot: winWs,
+      indexEntry: idxWin,
+      isRestricted: false,
+      entryKind: 'bare',
+    });
+    assert.equal(rDot.accepted, false);
+    assert.equal(rDot.rule, 'P0');
+    assert.equal(rDot.reason, 'dot-only');
+  }
+});
+
 console.log(`\ncheck-r354-file-links-and-footer: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
