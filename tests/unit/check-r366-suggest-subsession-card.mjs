@@ -67,6 +67,8 @@ const tools = await import(path.join(root, 'server/services/subsession-proposal-
 const trust = await import(path.join(root, 'server/services/workspace-trust.js'));
 const sideBranches = await import(path.join(root, 'server/services/side-branches.js'));
 const grantToken = await import(path.join(root, 'server/computer-use/grant-token.js'));
+const broadcastMod = await import(path.join(root, 'server/broadcast.js'));
+const launchGate = await import(path.join(root, 'server/services/launch-gate.js'));
 
 console.log('r366 AI 建议子会话白盒单测');
 
@@ -627,6 +629,192 @@ try {
     const propSrc = fs.readFileSync(path.join(root, 'server/services/subsession-proposals.js'), 'utf8');
     assert.ok(propSrc.includes('includeNonce: false'), 'WS 广播序列化必须显式 includeNonce: false');
     assert.ok(propSrc.includes("registerShutdownTask('subsession-proposals-sweep'"), '定时清理器必须接入 registerShutdownTask');
+  });
+
+  // ── 10. R1-F1: 未认证 Tauri 跨源 WS 禁入 clients 且三路广播防御性跳过 ─────────
+  await test('10. R1-F1 未认证 Tauri 跨源 WS 禁窃听全站广播与延迟注册', async () => {
+    const receivedPending = [];
+    const receivedLocked = [];
+    const receivedAuthed = [];
+    const makeFakeWs = (ctx, bucket) => ({
+      readyState: 1,
+      __cguiCtx: ctx,
+      send(msg) { bucket.push(msg); },
+    });
+    const wsPending = makeFakeWs({ isLocal: true, pendingTauriAuth: true, tauriAuthLockedOut: false }, receivedPending);
+    const wsLocked = makeFakeWs({ isLocal: true, pendingTauriAuth: false, tauriAuthLockedOut: true }, receivedLocked);
+    const wsAuthed = makeFakeWs({ isLocal: true, pendingTauriAuth: false, tauriAuthLockedOut: false, tauriAuthed: true }, receivedAuthed);
+
+    broadcastMod.clients.add(wsPending);
+    broadcastMod.clients.add(wsLocked);
+    broadcastMod.clients.add(wsAuthed);
+    try {
+      broadcastMod.broadcast({ type: 'ping-test', secret: 'x' });
+      broadcastMod.broadcastLocalOnly({ type: 'local-test', secret: 'y' });
+      broadcastMod.broadcastFiltered(() => ({ type: 'filtered-test', secret: 'z' }));
+
+      assert.equal(receivedPending.length, 0, 'pendingTauriAuth=true 连接绝不可收到任何广播');
+      assert.equal(receivedLocked.length, 0, 'tauriAuthLockedOut=true 连接绝不可收到任何广播');
+      assert.equal(receivedAuthed.length, 3, '已认证连接应正常收到全部 3 条广播');
+    } finally {
+      broadcastMod.clients.delete(wsPending);
+      broadcastMod.clients.delete(wsLocked);
+      broadcastMod.clients.delete(wsAuthed);
+    }
+
+    const indexSrc = fs.readFileSync(path.join(root, 'server/index.js'), 'utf8');
+    assert.ok(indexSrc.includes('if (!wsCtx.pendingTauriAuth) {\n    registerAuthedWs();'), 'pendingTauriAuth 连接建连时禁止立即入 clients/registerSessionWs');
+    assert.ok(indexSrc.includes('if (!wsCtx.pendingTauriAuth) {\n    sendInitialModelFrame();'), 'pendingTauriAuth 连接建连时禁止提前推送 model 帧');
+  });
+
+  // ── 11. R1-F2 & F3: 全局 jsonParser 跳过、Tauri 预检 isLocalReq、子路径兜底、WS 拒 ?wt= ──
+  await test('11. R1-F2/F3 全局 25MiB 跳过、Tauri 预检 isLocalReq、子路径 404/405 收口、Tauri WS 仅认头', async () => {
+    const indexSrc = fs.readFileSync(path.join(root, 'server/index.js'), 'utf8');
+    const routeSrc = fs.readFileSync(path.join(root, 'server/routes/subsession-proposals.js'), 'utf8');
+
+    // F2: 全局 jsonParser 跳过 /api/subsession-proposals
+    assert.ok(
+      indexSrc.includes("|| matchesApiPrefix(req, '/api/subsession-proposals')"),
+      '全局 25 MiB jsonParser 必须跳过 /api/subsession-proposals',
+    );
+    // F3-1: 前置 Tauri CORS 预检校验 isLocalReq(req)
+    const corsIdx = indexSrc.indexOf("if (!matchesApiPrefix(req, '/api/subsession-proposals')) return next();");
+    assert.ok(corsIdx > 0);
+    const corsBlock = indexSrc.slice(corsIdx, corsIdx + 600);
+    assert.ok(corsBlock.includes('if (!isLocalReq(req)) return next();'), 'Tauri 预检必须先判 isLocalReq(req)');
+
+    // F3-2: 路由级子路径兜底防 window-gate 放行后穿透静态 SPA fallback
+    assert.ok(
+      routeSrc.includes("router.use('/subsession-proposals', accessGuard({ isWrite: true })"),
+      'subsession-proposals 路由必须有兜底 accessGuard + 404/405 收口',
+    );
+
+    // F3-3: 跨源 Tauri WS 仅校验 x-cgui-grant-token 请求头，绝不通过 windowCredentialOk 放行 ?wt=
+    const wsTauriIdx = indexSrc.indexOf('if (isTauriHost() && isLocalReq(req) && isTauriOrigin)');
+    assert.ok(wsTauriIdx > 0);
+    const wsTauriEnd = indexSrc.indexOf('} else {', wsTauriIdx);
+    const wsTauriCodeOnly = indexSrc
+      .slice(wsTauriIdx, wsTauriEnd > wsTauriIdx ? wsTauriEnd : wsTauriIdx + 450)
+      .split('\n')
+      .map((l) => l.replace(/\/\/.*$/, ''))
+      .join('\n');
+    assert.equal(wsTauriCodeOnly.includes('windowCredentialOk'), false, '跨源 Tauri WS 代码不得调用 windowCredentialOk（禁 ?wt= / Cookie）');
+    assert.ok(wsTauriCodeOnly.includes("req?.headers?.['x-cgui-grant-token']"), '跨源 Tauri WS 应仅认 x-cgui-grant-token 头');
+  });
+
+  // ── 12. R1-M4, M10 & 建议 11: 前端 Fail-Closed、Number(createdAt) 排序与 Tauri WS 先 auth ──
+  await test('12. R1-M4/M10 前端 isRemoteAuthRestricted Fail-Closed、Number(createdAt) 排序与 Tauri WS 先 auth', async () => {
+    const cardSrc = fs.readFileSync(path.join(root, 'client/src/components/SubsessionProposalCard.jsx'), 'utf8');
+    const fnMatch = /export function isRemoteAuthRestricted\(remoteAuth\)\s*\{[\s\S]*?\n\}/.exec(cardSrc);
+    assert.ok(fnMatch, '应导出 isRemoteAuthRestricted');
+    // 构造同等纯函数检验全部 6 种边界态
+    const fnBody = fnMatch[0].replace(/^export function isRemoteAuthRestricted\(remoteAuth\)\s*\{/, '').replace(/\}$/, '');
+    const isRestricted = new Function('remoteAuth', fnBody);
+    assert.equal(isRestricted(null), true, 'null 必须 Fail-Closed 返 true');
+    assert.equal(isRestricted({}), true, '未解析对象必须 Fail-Closed 返 true');
+    assert.equal(isRestricted({ resolved: false, isLocal: true }), true, 'resolved=false 必须 Fail-Closed 返 true');
+    assert.equal(isRestricted({ resolved: true, isLocal: true }), false, '本机已解析返 false');
+    assert.equal(isRestricted({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' }), true, 'standard 隧道返 true');
+    assert.equal(isRestricted({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'lan-parity' }), false, 'lan-parity 隧道返 false');
+    assert.equal(isRestricted({ resolved: true, isLocal: false, viaTunnel: false }), false, '非隧道 LAN 返 false');
+
+    // 建议 11: Number(createdAt) 数值排序 + M5 desktopHostRequired 精准判定
+    const storeSrc = fs.readFileSync(path.join(root, 'client/src/stores/sessionStore.js'), 'utf8');
+    assert.ok(
+      storeSrc.includes('(Number(a?.createdAt) || 0) - (Number(b?.createdAt) || 0)'),
+      'sessionStore.js 应对 Unix 毫秒整数 createdAt 使用数值排序',
+    );
+    assert.ok(
+      storeSrc.includes("data?.desktopHostRequired === true"),
+      '仅在服务端明确标示 desktopHostRequired 时才展示桌面宿主占位，不误伤 LAN',
+    );
+
+    // M10: Tauri 跨源 WS 先等原生令牌并发首帧 auth，再发 session-focus
+    const wsHookSrc = fs.readFileSync(path.join(root, 'client/src/hooks/useWebSocket.js'), 'utf8');
+    assert.ok(wsHookSrc.includes('!activeWsForFocus._cguiTauriAuthPending'), 'sendSessionFocus 须等待 Tauri auth 首帧发出后再发');
+    assert.ok(wsHookSrc.includes("case 'subsession-proposals:token':"), 'useWebSocket 须接收独立 LAN 提案令牌帧');
+  });
+
+  // ── 13. R1-M5: 独立 proposalToken 与电脑操控 grantToken 严格隔离 ──────────────
+  await test('13. R1-M5 独立 proposalToken 隔离、LAN WS 不泄 cu:grant-token 且 Tauri 域拒 proposalToken', async () => {
+    const gTok = grantToken.getGrantToken();
+    const pTok = grantToken.getProposalToken();
+    assert.ok(typeof pTok === 'string' && /^[0-9a-f]{64}$/.test(pTok));
+    assert.notEqual(gTok, pTok, 'PROPOSAL_TOKEN 必须与电脑操控 GRANT_TOKEN 独立随机生成');
+    assert.equal(grantToken.grantTokenMatches(pTok), false, 'proposalToken 绝不能通过 grantTokenMatches');
+    assert.equal(grantToken.proposalTokenMatches(gTok), false, 'grantToken 绝不能通过 proposalTokenMatches');
+    assert.equal(grantToken.proposalTokenMatches(pTok), true);
+
+    const indexSrc = fs.readFileSync(path.join(root, 'server/index.js'), 'utf8');
+    assert.ok(indexSrc.includes("type: 'subsession-proposals:token'"), '非 Tauri 非本机非受限 WS 应下发独立 subsession-proposals:token');
+    // Tauri 域绝不接受 proposalToken
+    const rTauriWithPropTok = auth.evaluateSubsessionProposalAccess({
+      method: 'GET',
+      headers: { host: '127.0.0.1:6770', origin: 'tauri://localhost', 'x-cgui-grant-token': pTok },
+      socket: { remoteAddress: '127.0.0.1' },
+    }, {
+      isWrite: false,
+      isTauri: true,
+      isAllowedHost: () => true,
+      checkOrigin: () => ({ ok: true }),
+      isTunnelRestricted: () => false,
+      grantTokenOk: (tok) => grantToken.grantTokenMatches(tok),
+    });
+    assert.equal(rTauriWithPropTok.ok, false);
+    assert.equal(rTauriWithPropTok.code, 'PROPOSAL_ORIGIN_DENIED');
+  });
+
+  // ── 14. R1-M6/M7/M8/M9 & 建议 12/13: 软链敏感目录、sub- 前缀、Git 树杀、.mcp.json 畸形拦截 ──
+  await test('14. R1-M6/M7/M8/M9 与建议 12/13：软链敏感目录隔离、sub- 前缀信任、10s Git 树杀、畸形 .mcp.json 拦截', async () => {
+    // M9: 软链指向 ~/.ssh 作为母会话 cwd -> 公网受限读取必须 Fail-Closed 返回空列表
+    const sshDir = path.join(tmpHome, '.ssh');
+    fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+    const symlinkWs = path.join(tmpHome, 'innocent-link');
+    fs.symlinkSync(sshDir, symlinkWs);
+    const symParentSid = crypto.randomUUID();
+    const symEncoded = encodeProjectDir(symlinkWs);
+    const symProjDir = path.join(tmpHome, '.claude', 'projects', symEncoded);
+    fs.mkdirSync(symProjDir, { recursive: true });
+    fs.writeFileSync(path.join(symProjDir, `${symParentSid}.jsonl`), `${JSON.stringify({
+      type: 'user',
+      uuid: crypto.randomUUID(),
+      sessionId: symParentSid,
+      cwd: symlinkWs,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'symlink parent' },
+    })}\n`, { mode: 0o600 });
+
+    const createdSym = await proposals.createProposalFromMcp(
+      { title: '软链敏感测试', prompt: 'secret' },
+      { parentSessionId: symParentSid, runId: 'sym-1', turnEpoch: 1, cwd: symlinkWs, guiMode: 'default' },
+    );
+    assert.ok(createdSym.proposal_id);
+    const tunnelSymList = await proposals.listProposalsForParent(symParentSid, { restricted: true });
+    assert.deepEqual(tunnelSymList, [], '指向 ~/.ssh 软链目录的提案对公网受限必须返回空列表');
+
+    // M8: workspace-trust.js 支持受管 sub- 前缀且不误删
+    const wtTrustSrc = fs.readFileSync(path.join(root, 'server/services/workspace-trust.js'), 'utf8');
+    assert.ok(wtTrustSrc.includes("['auto-', 'sub-']"), 'isManagedWorktreeTrustedForInternal 必须合法接受 sub- 前缀');
+
+    // M7: launch-gate.js 支持 killTreeOnTimeout 且 subsession-proposals 显式传入 10s
+    const lgSrc = fs.readFileSync(path.join(root, 'server/services/launch-gate.js'), 'utf8');
+    assert.ok(lgSrc.includes('runGitSpawnWithTreeKill') && lgSrc.includes('killTreeByPidAsync'), 'launch-gate 须支持 spawn + killTreeByPidAsync');
+    assert.equal(typeof launchGate.gitIn, 'function');
+    const propSrc = fs.readFileSync(path.join(root, 'server/services/subsession-proposals.js'), 'utf8');
+    assert.ok(propSrc.includes('timeoutMs: GIT_ROLLBACK_TIMEOUT_MS,\n          killTreeOnTimeout: true'), 'createManagedWorktree 须传 10s 硬超时与树杀');
+    assert.ok(propSrc.includes('resolveClamp(latestCatalog)'), '阶段 3 必须传入 latestCatalog 重算钳制');
+    assert.ok(propSrc.includes('rec.worktreeBranch || rec.pendingWorktreeBranch || null'), '极速首轮摘要须回退 pendingWorktreeBranch');
+    assert.ok(propSrc.includes('worktreeBranch: finalBranch'), '步 4 合并 earlyTurnEnd 须按 finalBranch 兜底重构 handoffText');
+    assert.ok(propSrc.includes('lazyPurgeExpiredRecordInLock'), '惰性过期清理须统一仅写盘成功后同步内存与删 nonce');
+
+    // 建议 13: 项目级 .mcp.json 畸形 JSON 必须保守拦截（不得静默放行）
+    const badMcpDir = path.join(tmpHome, 'bad-mcp-proj');
+    fs.mkdirSync(badMcpDir, { recursive: true });
+    fs.writeFileSync(path.join(badMcpDir, '.mcp.json'), '{not-valid-json', { mode: 0o600 });
+    const scopes = tools.shadowingSubsessionServerScopes(badMcpDir, {
+      managedPath: path.join(tmpHome, 'non-existent-managed-mcp.json'),
+    });
+    assert.ok(scopes.some((s) => s.includes('.mcp.json')), `畸形 .mcp.json 应保守判定遮蔽，实际: ${JSON.stringify(scopes)}`);
   });
 } finally {
   proposals._resetSubsessionProposalsForTest();

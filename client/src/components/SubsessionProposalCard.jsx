@@ -32,12 +32,9 @@ export function isPromptOverPreview(prompt) {
 }
 
 export function isRemoteAuthRestricted(remoteAuth) {
-  if (!remoteAuth || typeof remoteAuth !== 'object') return false;
+  if (!remoteAuth || remoteAuth.resolved !== true) return true;
   if (remoteAuth.isLocal === true) return false;
-  if (remoteAuth.isManagedTunnel === true) {
-    return remoteAuth.accessProfile !== 'lan-parity';
-  }
-  if (remoteAuth.viaTunnel === true) return true;
+  if (remoteAuth.viaTunnel === true) return remoteAuth.accessProfile !== 'lan-parity';
   return false;
 }
 

@@ -33,9 +33,16 @@ import { RUNTIME_DIR, ensureSafeDir } from './cu-common.js';
 
 const GRANT_TOKEN = randomBytes(32).toString('hex');
 const GRANT_TOKEN_DIGEST = createHash('sha256').update(GRANT_TOKEN).digest();
+// r366 M5: 独立内存级提案访问令牌（与电脑操控 GRANT_TOKEN 完全隔离，仅面向非 Tauri 非受限浏览器含 LAN 下发，绝不泄露 GRANT_TOKEN）。
+const PROPOSAL_TOKEN = randomBytes(32).toString('hex');
+const PROPOSAL_TOKEN_DIGEST = createHash('sha256').update(PROPOSAL_TOKEN).digest();
 
 export function getGrantToken() {
   return GRANT_TOKEN;
+}
+
+export function getProposalToken() {
+  return PROPOSAL_TOKEN;
 }
 
 /** 定长比较:两边各取 SHA-256 再 timingSafeEqual,长度不同也不会提前返回。 */
@@ -43,6 +50,13 @@ export function grantTokenMatches(presented) {
   if (typeof presented !== 'string' || presented.length === 0) return false;
   const digest = createHash('sha256').update(presented).digest();
   return timingSafeEqual(digest, GRANT_TOKEN_DIGEST);
+}
+
+/** 定长比较独立提案令牌（用于非 Tauri 含 LAN 非受限浏览器，绝不能替代桌面操控 GRANT_TOKEN）。 */
+export function proposalTokenMatches(presented) {
+  if (typeof presented !== 'string' || presented.length === 0) return false;
+  const digest = createHash('sha256').update(presented).digest();
+  return timingSafeEqual(digest, PROPOSAL_TOKEN_DIGEST);
 }
 
 /** 当前后端是否由原生 Tauri 外壳启动(lib.rs spawn_backend 设置 CGUI_TAURI=1)。 */

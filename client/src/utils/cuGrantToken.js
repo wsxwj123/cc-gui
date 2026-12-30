@@ -8,6 +8,7 @@
 // 任何能读浏览器存储的东西都能拿去盲打授权接口。服务重启后 WS 重连或外壳重新读取会覆盖。
 
 let grantToken = '';
+let proposalToken = '';
 let tokenLoadPromise = null;
 let fetchGateInstalled = false;
 
@@ -18,6 +19,16 @@ export function setCuGrantToken(token) {
 
 export function getCuGrantToken() {
   return grantToken;
+}
+
+/** r366 M5: 非 Tauri 非本机非受限浏览器（如 LAN）专用的内存级提案访问令牌，与电脑操控 grantToken 完全隔离。 */
+export function setProposalToken(token) {
+  if (typeof token !== 'string' || !token) return;
+  proposalToken = token;
+}
+
+export function getProposalToken() {
+  return proposalToken;
 }
 
 export function isTauriWindow() {
@@ -45,7 +56,7 @@ export function buildProposalFetchOptions(methodOrInit = {}, extraInit = {}) {
     ? { ...(extraInit || {}), method: methodOrInit }
     : (methodOrInit && typeof methodOrInit === 'object' ? { ...methodOrInit } : {});
   const headers = new Headers(init.headers || undefined);
-  const tok = getCuGrantToken();
+  const tok = getCuGrantToken() || getProposalToken();
   if (tok && !headers.has('X-CGUI-Grant-Token')) {
     headers.set('X-CGUI-Grant-Token', tok);
   }

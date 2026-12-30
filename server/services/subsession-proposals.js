@@ -17,6 +17,7 @@ import { killTreeByPidAsync } from '../utils/process-tree.js';
 import {
   SESSION_UUID_RE,
   checkWorkspacePath,
+  realpathNative,
   resolveProjectDirName,
   statWithin,
   stripWin32LongPrefix,
@@ -24,7 +25,7 @@ import {
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { gateAutoPermissionMode } from './auto-audit.js';
 import { runFork } from './fork-native.js';
-import { isRemoteSensitiveHomePathLexical } from './local-only-gate.js';
+import { isRemoteSensitiveHomePath, isRemoteSensitiveHomePathLexical } from './local-only-gate.js';
 import {
   getAvailableModels,
   getDefaultModel,
@@ -60,6 +61,7 @@ import {
   hasGitHead,
   normPath,
   removeManagedWorktree,
+  resolveWorktreeTrustPrecheck,
   worktreeContainerFor,
 } from './worktree-ops.js';
 import { permissionClass } from './xsession-policy.js';
@@ -100,6 +102,49 @@ export const MAX_CONCURRENT_STARTING_PER_PARENT = 2;
 export const INIT_WAIT_TIMEOUT_MS = 20_000;
 export const GIT_ROLLBACK_TIMEOUT_MS = 10_000;
 export const SWEEP_INTERVAL_MS = 15 * 60 * 1000;
+export const TURN_CREATE_COUNTS_MAX = 512;
+
+async function safeRealpath(p, platform = process.platform) {
+  const res = platform === 'win32' ? await realpathNative(p) : await realpath(p);
+  return platform === 'win32' ? stripWin32LongPrefix(res) : res;
+}
+
+function incrementTurnCreateCount(st, turnKey) {
+  const prev = st.turnCreateCounts.get(turnKey) || 0;
+  // LRU 滚动刷新键位置，防止长时间运行内存无界增长
+  if (st.turnCreateCounts.has(turnKey)) st.turnCreateCounts.delete(turnKey);
+  st.turnCreateCounts.set(turnKey, prev + 1);
+  while (st.turnCreateCounts.size > TURN_CREATE_COUNTS_MAX) {
+    const oldest = st.turnCreateCounts.keys().next().value;
+    if (oldest === undefined) break;
+    st.turnCreateCounts.delete(oldest);
+  }
+}
+
+async function resolveSensitiveHomeAsync(parentCwd, homeKey = currentHomeKey()) {
+  if (typeof parentCwd !== 'string' || !parentCwd.trim()) return false;
+  if (isRemoteSensitiveHomePathLexical(parentCwd, { home: homeKey })) return true;
+  try {
+    return await isRemoteSensitiveHomePath(parentCwd, null, { home: homeKey });
+  } catch {
+    return true;
+  }
+}
+
+async function lazyPurgeExpiredRecordInLock(st, pid, shard, idx, homeKey) {
+  const rec = shard.proposals[idx];
+  if (!rec) return;
+  shard.proposals.splice(idx, 1);
+  try {
+    await writeShardStrict(pid, shard, homeKey);
+  } catch {
+    // 写盘失败时不脏同步内存索引与 nonce，避免内存与磁盘分裂
+    shard.proposals.splice(idx, 0, rec);
+    return;
+  }
+  syncShardIndexAfterWrite(st, pid, shard);
+  deleteProposalNonce(st, rec.id);
+}
 
 export const MODE_STRICTNESS = Object.freeze([
   'plan',
@@ -595,7 +640,7 @@ async function writeShardStrict(parentSessionId, shard, homeKey = currentHomeKey
   }
 }
 
-function syncShardIndexAfterWrite(st, parentSessionId, shard) {
+function syncShardIndexAfterWrite(st, parentSessionId, shard, { sensitiveHome = null } = {}) {
   const pid = String(parentSessionId).toLowerCase();
   // 先清除旧的 proposalToParent / childToProposal 映射
   const prevMeta = st.shardMap.get(pid);
@@ -625,14 +670,17 @@ function syncShardIndexAfterWrite(st, parentSessionId, shard) {
       // 保留内存快照以便公网受限态零磁盘探测快速读取
     });
   }
-  const sensitiveHome = shard.parentCwd
+  const lexicalSensitive = shard.parentCwd
     ? isRemoteSensitiveHomePathLexical(shard.parentCwd, { home: currentHomeKey() })
     : false;
+  const resolvedSensitive = typeof sensitiveHome === 'boolean'
+    ? (lexicalSensitive || sensitiveHome)
+    : (lexicalSensitive || (prevMeta && prevMeta.parentCwd === (shard.parentCwd || null) ? prevMeta.sensitiveHome === true : false));
   st.shardMap.set(pid, {
     parentSessionId: pid,
     parentProjectHash: shard.parentProjectHash || null,
     parentCwd: shard.parentCwd || null,
-    sensitiveHome,
+    sensitiveHome: resolvedSensitive,
     count: shard.proposals.length,
     maxUpdatedAt,
     proposalsPreview: previewMap,
@@ -888,6 +936,13 @@ export async function evaluateCanUseWorktree(parentCwd) {
   if (!wsCheck?.ok) return false;
   const dirTrusted = await isWorkspaceTrusted(parentCwd).catch(() => false);
   if (!dirTrusted) return false;
+  const pre = await resolveWorktreeTrustPrecheck(parentCwd).catch(() => null);
+  if (pre?.kind === 'untrusted_abnormal') return false;
+  if (pre?.kind === 'linked_worktree') {
+    if (pre.trusted !== true || !pre.mainRoot) return false;
+    const mainTrusted = await isWorkspaceTrusted(pre.mainRoot).catch(() => false);
+    if (!mainTrusted) return false;
+  }
   const gitRoot = await findGitRoot(parentCwd).catch(() => null);
   if (!gitRoot) return false;
   const rootTrusted = await isWorkspaceTrusted(gitRoot).catch(() => false);
@@ -1193,7 +1248,7 @@ async function rollbackStartingExternalResources({
   try {
     if (pendingTrusted && pendingWorktreePath) {
       let wtReal = pendingWorktreePath;
-      try { wtReal = await realpath(pendingWorktreePath); } catch {}
+      try { wtReal = await safeRealpath(pendingWorktreePath); } catch {}
       revokeTrustedManagedWorktree(wtReal, { mainRootReal: pendingMainRoot });
     }
   } catch {}
@@ -1213,6 +1268,7 @@ async function rollbackStartingExternalResources({
             deleteBranch: true,
             allowedBranchPrefix: 'gui/',
             timeoutMs: GIT_ROLLBACK_TIMEOUT_MS,
+            killTreeOnTimeout: true,
           });
           lastErr = null;
           break;
@@ -1311,7 +1367,8 @@ export async function loadSubsessionProposals({ homeKey = currentHomeKey() } = {
       }
     }
 
-    syncShardIndexAfterWrite(st, pid, shard);
+    const sensitiveHome = await resolveSensitiveHomeAsync(shard.parentCwd, homeKey);
+    syncShardIndexAfterWrite(st, pid, shard, { sensitiveHome });
     for (const rec of shard.proposals) {
       if (isNonceEligibleStatus(rec.status)) {
         commitProposalNonce(st, rec.id);
@@ -1605,14 +1662,14 @@ export async function createProposalFromMcp(rawArgs, {
     throw new ProposalError(409, 'PROPOSAL_UNAVAILABLE', parentMeta.archived ? '母会话已归档，不可创建提案' : '母会话不存在，不可创建提案');
   }
 
-  // 解析实时权限与钳制结果
-  const resolveClamp = async () => {
+  // 解析实时权限与钳制结果（支持显式传入最新 catalog，避免阶段 3 读到过期目录）
+  const resolveClamp = async (activeCatalog = catalog) => {
     const parentMode = (guiMode && MODE_RANK.has(guiMode))
       ? guiMode
       : await resolveParentPermissionMode(pid, { homeKey });
     const parentInfo = await resolveParentModelAndEffort(pid, { homeKey });
     const effectiveModel = normModel || sessionModel || parentInfo.model || 'claude-sonnet-4-6';
-    const autoSupported = isAutoSupportedForModel(catalog, effectiveModel);
+    const autoSupported = isAutoSupportedForModel(activeCatalog, effectiveModel);
     const allowedModes = computeAllowedPermissionModes({ parentMode, autoSupported });
     const requestedForClamp = permissionMode ?? parentMode;
     const { mode: clampedMode, wasClamped } = clampPermissionModeForProposal(requestedForClamp, allowedModes);
@@ -1714,45 +1771,66 @@ export async function createProposalFromMcp(rawArgs, {
 
       const candidate = buildCandidateRecord(clampInfo);
       const now = Date.now();
-      // 先在单会话内清过期 + 24h 裁剪 + 按需淘汰留出 1 条及新提案字节空间
-      shard.proposals.push(candidate);
-      const clean = compactAndCleanShardInPlace(st, shard, now, {
+      const sensitiveHome = await resolveSensitiveHomeAsync(shard.parentCwd, homeKey);
+
+      // 优先对不含 candidate 的现有分片执行自身过期/24h 裁剪/终态收口，若已满全机容量则先落盘自身收口并重算全机计数
+      const workingShard = { ...shard, proposals: shard.proposals.map((r) => ({ ...r })) };
+      workingShard.proposals.push(candidate);
+      const clean = compactAndCleanShardInPlace(st, workingShard, now, {
         targetCount: PER_SESSION_PROPOSAL_LIMIT,
         targetMaxBytes: PER_SESSION_MAX_BYTES,
       });
-      if (!clean.satisfied || !shard.proposals.some((r) => r.id === candidate.id)) {
+      if (!clean.satisfied || !workingShard.proposals.some((r) => r.id === candidate.id)) {
         throw new ProposalError(429, 'PROPOSAL_LIMIT_REACHED', '当前会话未决或进行中提案已达容量上限');
       }
 
-      const needNewFile = !st.shardMap.has(pid) && (st.reservedFileParents.get(pid) || 0) === 0;
-      const globalFull = effectiveGlobalProposalCount(st) >= GLOBAL_PROPOSAL_LIMIT
-        || (needNewFile && effectiveGlobalShardCount(st) >= GLOBAL_SHARD_LIMIT);
+      const checkGlobalFull = () => {
+        const needNewFile = !st.shardMap.has(pid) && (st.reservedFileParents.get(pid) || 0) === 0;
+        const full = effectiveGlobalProposalCount(st) >= GLOBAL_PROPOSAL_LIMIT
+          || (needNewFile && effectiveGlobalShardCount(st) >= GLOBAL_SHARD_LIMIT);
+        return { full, needNewFile };
+      };
+
+      let preRemovedIds = [];
+      let { full: globalFull } = checkGlobalFull();
+      if (globalFull && clean.dirty) {
+        // M6: 先落盘不含 candidate 的本会话收口，释放全机配额后再重算 globalFull，避免误淘汰他会话冷记录
+        const prunedWithoutCandidate = {
+          ...workingShard,
+          proposals: workingShard.proposals.filter((r) => r.id !== candidate.id),
+        };
+        await writeShardStrict(pid, prunedWithoutCandidate, homeKey);
+        syncShardIndexAfterWrite(st, pid, prunedWithoutCandidate, { sensitiveHome });
+        for (const rid of clean.removedIds) deleteProposalNonce(st, rid);
+        preRemovedIds = clean.removedIds;
+        globalFull = checkGlobalFull().full;
+      }
+
       if (globalFull) {
-        // 先保留对本会话的过期/淘汰收口（不加 candidate），再释锁进全机单飞队列
-        return { needGlobalEvict: true, needNewFile };
+        return { needGlobalEvict: true, removedIds: preRemovedIds };
       }
 
       // 同步预占并在同一锁内直接写盘提交
       st.reservedProposals += 1;
       didReserveProposal = true;
-      if (needNewFile) {
+      if (!st.shardMap.has(pid)) {
         st.reservedFileParents.set(pid, (st.reservedFileParents.get(pid) || 0) + 1);
         didReserveFile = true;
       }
 
-      await writeShardStrict(pid, shard, homeKey);
+      await writeShardStrict(pid, workingShard, homeKey);
       // 写盘成功同一同步代码块更新索引、归还预占、递增回合计数、提交 nonce
-      syncShardIndexAfterWrite(st, pid, shard);
+      syncShardIndexAfterWrite(st, pid, workingShard, { sensitiveHome });
       for (const rid of clean.removedIds) deleteProposalNonce(st, rid);
       commitProposalNonce(st, candidate.id);
       releaseReservations();
-      st.turnCreateCounts.set(turnKey, (st.turnCreateCounts.get(turnKey) || 0) + 1);
+      incrementTurnCreateCount(st, turnKey);
       return {
         needGlobalEvict: false,
         rec: candidate,
         clampInfo,
         removedIds: clean.removedIds,
-        parentCwd: shard.parentCwd,
+        parentCwd: workingShard.parentCwd,
       };
     });
 
@@ -1771,8 +1849,10 @@ export async function createProposalFromMcp(rawArgs, {
       return createdResult;
     }
 
+    for (const rid of phase1.removedIds || []) broadcastProposalRemove(pid, rid, { homeKey });
+
     needGlobalEvict = true;
-    // 第二阶段：全机单飞队列清理并预占（按会话去重 reservedFileParents）
+    // 第二阶段：全机单飞队列清理并预占（按会话计数去重 reservedFileParents，同会话并发不退化为 0/1）
     let capEvents = [];
     const reservedOk = await withGlobalCapQueue(homeKey, async () => {
       const alreadyHasShardOrReserve = st.shardMap.has(pid) || (st.reservedFileParents.get(pid) || 0) > 0;
@@ -1781,8 +1861,8 @@ export async function createProposalFromMcp(rawArgs, {
       if (!ev.ok) return false;
       st.reservedProposals += 1;
       didReserveProposal = true;
-      if (!st.shardMap.has(pid) && (st.reservedFileParents.get(pid) || 0) === 0) {
-        st.reservedFileParents.set(pid, 1);
+      if (!st.shardMap.has(pid)) {
+        st.reservedFileParents.set(pid, (st.reservedFileParents.get(pid) || 0) + 1);
         didReserveFile = true;
       }
       return true;
@@ -1792,7 +1872,7 @@ export async function createProposalFromMcp(rawArgs, {
       throw new ProposalError(429, 'PROPOSAL_LIMIT_REACHED', '全机提案存储已满且无可回收终态条目');
     }
 
-    // 第三阶段：重获本会话锁完整复核并落盘
+    // 第三阶段：重获本会话锁完整复核并落盘（传入 latestCatalog）
     const phase3 = await withParentLock(homeKey, pid, async () => {
       if ((st.turnCreateCounts.get(turnKey) || 0) >= PER_TURN_PROPOSAL_LIMIT) {
         throw new ProposalError(429, 'PROPOSAL_TURN_LIMIT_REACHED', `单个回合最多创建 ${PER_TURN_PROPOSAL_LIMIT} 条子会话提案`);
@@ -1805,7 +1885,7 @@ export async function createProposalFromMcp(rawArgs, {
       if (normModel !== null && !isModelWhitelisted(latestCatalog, normModel)) {
         throw new ProposalError(400, 'PROPOSAL_INVALID_INPUT', '指定的 model 已不可用');
       }
-      const clampInfo = await resolveClamp();
+      const clampInfo = await resolveClamp(latestCatalog);
       const readRes = await readShardStrict(pid, homeKey);
       const shard = readRes.exists && readRes.shard
         ? readRes.shard
@@ -1816,6 +1896,7 @@ export async function createProposalFromMcp(rawArgs, {
           parentCwd: pmNow.cwd || cwd || null,
           proposals: [],
         };
+      const sensitiveHome = await resolveSensitiveHomeAsync(shard.parentCwd, homeKey);
       const candidate = buildCandidateRecord(clampInfo);
       shard.proposals.push(candidate);
       const clean = compactAndCleanShardInPlace(st, shard, Date.now(), {
@@ -1826,11 +1907,11 @@ export async function createProposalFromMcp(rawArgs, {
         throw new ProposalError(429, 'PROPOSAL_LIMIT_REACHED', '当前会话未决或进行中提案已达容量上限');
       }
       await writeShardStrict(pid, shard, homeKey);
-      syncShardIndexAfterWrite(st, pid, shard);
+      syncShardIndexAfterWrite(st, pid, shard, { sensitiveHome });
       for (const rid of clean.removedIds) deleteProposalNonce(st, rid);
       commitProposalNonce(st, candidate.id);
       releaseReservations();
-      st.turnCreateCounts.set(turnKey, (st.turnCreateCounts.get(turnKey) || 0) + 1);
+      incrementTurnCreateCount(st, turnKey);
       return {
         rec: candidate,
         clampInfo,
@@ -1890,10 +1971,7 @@ export async function dismissProposalFromMcp(rawArgs, { parentSessionId, homeKey
     const rec = shard.proposals[idx];
     if (rec.parentDeleted || isRecordExpired(rec)) {
       if (isRecordExpired(rec)) {
-        shard.proposals.splice(idx, 1);
-        await writeShardStrict(pid, shard, homeKey).catch(() => {});
-        syncShardIndexAfterWrite(st, pid, shard);
-        deleteProposalNonce(st, rec.id);
+        await lazyPurgeExpiredRecordInLock(st, pid, shard, idx, homeKey);
       }
       throw new ProposalError(404, 'PROPOSAL_NOT_FOUND', '提案已过期或不存在');
     }
@@ -2050,10 +2128,7 @@ export async function patchProposalById(proposalId, rawBody, { homeKey = current
     // 过期与墓碑校验
     if (rec.parentDeleted || isRecordExpired(rec)) {
       if (isRecordExpired(rec)) {
-        shard.proposals.splice(idx, 1);
-        await writeShardStrict(pid, shard, homeKey).catch(() => {});
-        syncShardIndexAfterWrite(st, pid, shard);
-        deleteProposalNonce(st, rec.id);
+        await lazyPurgeExpiredRecordInLock(st, pid, shard, idx, homeKey);
       }
       throw new ProposalError(404, 'PROPOSAL_NOT_FOUND', '提案已过期或不存在');
     }
@@ -2159,10 +2234,7 @@ export async function handleProposalHereById(proposalId, rawBody, { homeKey = cu
 
     if (rec.parentDeleted || isRecordExpired(rec)) {
       if (isRecordExpired(rec)) {
-        shard.proposals.splice(idx, 1);
-        await writeShardStrict(pid, shard, homeKey).catch(() => {});
-        syncShardIndexAfterWrite(st, pid, shard);
-        deleteProposalNonce(st, rec.id);
+        await lazyPurgeExpiredRecordInLock(st, pid, shard, idx, homeKey);
       }
       throw new ProposalError(404, 'PROPOSAL_NOT_FOUND', '提案已过期或不存在');
     }
@@ -2225,10 +2297,7 @@ export async function dismissProposalById(proposalId, rawBody, { homeKey = curre
 
     if (rec.parentDeleted || isRecordExpired(rec)) {
       if (isRecordExpired(rec)) {
-        shard.proposals.splice(idx, 1);
-        await writeShardStrict(pid, shard, homeKey).catch(() => {});
-        syncShardIndexAfterWrite(st, pid, shard);
-        deleteProposalNonce(st, rec.id);
+        await lazyPurgeExpiredRecordInLock(st, pid, shard, idx, homeKey);
       }
       throw new ProposalError(404, 'PROPOSAL_NOT_FOUND', '提案已过期或不存在');
     }
@@ -2304,10 +2373,7 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
     // 1. 存在、未设 parentDeleted 且未过期
     if (rec.parentDeleted || isRecordExpired(rec)) {
       if (isRecordExpired(rec)) {
-        shard.proposals.splice(idx, 1);
-        await writeShardStrict(pid, shard, homeKey).catch(() => {});
-        syncShardIndexAfterWrite(st, pid, shard);
-        deleteProposalNonce(st, rec.id);
+        await lazyPurgeExpiredRecordInLock(st, pid, shard, idx, homeKey);
       }
       throw new ProposalError(404, 'PROPOSAL_NOT_FOUND', '提案已过期或不存在');
     }
@@ -2365,7 +2431,7 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
     if (rec.useWorktree) {
       const gitRoot = await findGitRoot(parentCwd).catch(() => null);
       if (!gitRoot) throw new ProposalError(400, 'NOT_GIT_REPO', '母会话目录不是有效的 Git 仓库');
-      try { mainRootReal = await realpath(gitRoot); } catch { mainRootReal = gitRoot; }
+      try { mainRootReal = await safeRealpath(gitRoot); } catch { mainRootReal = gitRoot; }
       const rootTrusted = await isWorkspaceTrusted(mainRootReal).catch(() => false);
       if (!rootTrusted) throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '仓库主目录尚未获用户信任');
       const hasHead = await hasGitHead(mainRootReal).catch(() => false);
@@ -2632,6 +2698,8 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
           name: wtName,
           strictName: true,
           requireHead: true,
+          timeoutMs: GIT_ROLLBACK_TIMEOUT_MS,
+          killTreeOnTimeout: true,
           signal: attempt.abortController.signal,
         }));
       } catch {
@@ -2639,7 +2707,7 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
       }
 
       let wtReal = wtCreated.path;
-      try { wtReal = await realpath(wtCreated.path); } catch {}
+      try { wtReal = await safeRealpath(wtCreated.path); } catch {}
       attempt.pendingWorktreePath = wtCreated.path;
       attempt.pendingWorktreeBranch = wtCreated.branch;
       attempt.pendingProjectHash = wtCreated.projectHash;
@@ -2820,7 +2888,7 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
       parentSessionId: pid,
       ...(recSnapshot.context === 'fresh' ? { newSessionId: attempt.pendingChildSessionId } : {}),
       ...(recSnapshot.useWorktree && attempt.pendingWorktreePath
-        ? { managedWorktree: { mainCwd: parentCwd, wtPath: attempt.pendingWorktreePath } }
+        ? { managedWorktree: { mainCwd: attempt.pendingMainRoot || parentCwd, wtPath: attempt.pendingWorktreePath } }
         : {}),
       onInit: step3.onInit,
       onExit: step3.onExit,
@@ -2905,7 +2973,12 @@ export async function startProposalById(proposalId, rawBody, { homeKey = current
           if (ete.summaryInfo) {
             rec.completionSummary = ete.summaryInfo.completionSummary;
             rec.completionSummaryTruncated = ete.summaryInfo.completionSummaryTruncated;
-            rec.handoffText = ete.summaryInfo.handoffText;
+            // M9: 极速首轮完成发生在步 4 落盘前时，按最终 finalBranch 兜底重构 handoffText 确保不丢 Worktree 分支名
+            rec.handoffText = buildSubsessionHandoffText({
+              title: rec.title,
+              worktreeBranch: finalBranch,
+              completionSummary: ete.summaryInfo.completionSummary,
+            });
           }
           if (readXsEnabledSync() && !recheck.pmNow.archived && rec.handoffText) {
             shouldAutoReportFirstTurn = true;
@@ -3015,7 +3088,7 @@ async function extractTurnSummaryForProposal(rec, turnInfo, { homeKey = currentH
   const completionSummary = neutralizeSubsessionHandoffField(sliced);
   const handoffText = buildSubsessionHandoffText({
     title: rec.title,
-    worktreeBranch: rec.worktreeBranch || null,
+    worktreeBranch: rec.worktreeBranch || rec.pendingWorktreeBranch || null,
     completionSummary,
   });
   return { completionSummary, completionSummaryTruncated: truncated, handoffText };
@@ -3060,23 +3133,31 @@ export function onProposalChildTurnStart(info) {
   const ref = st.childToProposal.get(sid);
   if (!ref) return;
 
-  // 第 2+ 轮：持母会话锁置 lastTurnStatus='running'、lastTurnErrorCode=null，不刷新 updatedAt，保留前次摘要
-  void withParentLock(homeKey, ref.parentSessionId, async () => {
-    let readRes;
-    try { readRes = await readShardStrict(ref.parentSessionId, homeKey); } catch { return; }
-    if (!readRes.exists || !readRes.shard) return;
-    const shard = readRes.shard;
-    const rec = shard.proposals.find((r) => r.id === ref.proposalId);
-    if (!rec || rec.status !== 'started' || rec.parentDeleted) return;
-    // 只有已结算过首轮（或非首次 running）的第 2+ 轮写盘；不刷新 updatedAt
-    rec.lastTurnStatus = 'running';
-    rec.lastTurnErrorCode = null;
-    try {
-      await writeShardStrict(ref.parentSessionId, shard, homeKey);
-      syncShardIndexAfterWrite(st, ref.parentSessionId, shard);
-      await broadcastProposalUpsert(ref.parentSessionId, rec, { homeKey, parentCwd: shard.parentCwd });
-    } catch {}
-  });
+  // 第 2+ 轮：持母会话锁置 lastTurnStatus='running'、lastTurnErrorCode=null，不刷新 updatedAt，保留前次摘要；锁外广播避免持锁 I/O
+  void (async () => {
+    let broadcastInfo = null;
+    await withParentLock(homeKey, ref.parentSessionId, async () => {
+      let readRes;
+      try { readRes = await readShardStrict(ref.parentSessionId, homeKey); } catch { return; }
+      if (!readRes.exists || !readRes.shard) return;
+      const shard = readRes.shard;
+      const rec = shard.proposals.find((r) => r.id === ref.proposalId);
+      if (!rec || rec.status !== 'started' || rec.parentDeleted) return;
+      rec.lastTurnStatus = 'running';
+      rec.lastTurnErrorCode = null;
+      try {
+        await writeShardStrict(ref.parentSessionId, shard, homeKey);
+        syncShardIndexAfterWrite(st, ref.parentSessionId, shard);
+        broadcastInfo = { rec: { ...rec }, parentCwd: shard.parentCwd };
+      } catch {}
+    });
+    if (broadcastInfo) {
+      await broadcastProposalUpsert(ref.parentSessionId, broadcastInfo.rec, {
+        homeKey,
+        parentCwd: broadcastInfo.parentCwd,
+      }).catch(() => {});
+    }
+  })();
 }
 
 export function onProposalChildTurnEnd(info) {

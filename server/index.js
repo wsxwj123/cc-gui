@@ -28,7 +28,7 @@ import { getUsageStats } from './services/usage-stats.js';
 import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTerminalInvalidJson } from './routes/terminal.js';
 import computerUseRoutes from './routes/computer-use.js';
 import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
-import { getGrantToken, grantTokenMatches, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
+import { getGrantToken, getProposalToken, grantTokenMatches, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
 import { installWindowGate, windowCredentialOk, windowLoginCookieOk } from './computer-use/window-gate.js';
 import forkRoutes from './routes/fork.js';
 import sideBranchRoutes, { sideBranchBodyErrorHandler } from './routes/side-branches.js'; // r345 支线会话
@@ -464,11 +464,12 @@ app.use((req, res, next) => {
   res.status(403).json({ error: 'Host not allowed (DNS-rebinding protection)' });
 });
 // r366: 子会话提案前置 CORS 预检（位于公网登录态、令牌校验与全局无条件跨源拦截之前）。
-// 仅当 isTauriHost() === true 且 Origin 精确命中 Tauri 三源白名单时放行 OPTIONS 返 204 并附精确 ACAO + Vary: Origin，
-// 严格不下发 Access-Control-Allow-Credentials；其余跨源不下发任何跨域放行头。
+// 仅当 isTauriHost() === true && isLocalReq(req) 且 Origin 精确命中 Tauri 三源白名单时放行 OPTIONS 返 204 并附精确 ACAO + Vary: Origin，
+// 严格不下发 Access-Control-Allow-Credentials；非本机请求交由后续公网鉴权与 local-only-gate 裁决。
 app.use((req, res, next) => {
   if (!matchesApiPrefix(req, '/api/subsession-proposals')) return next();
   res.setHeader('Cache-Control', 'no-store');
+  if (!isLocalReq(req)) return next();
   const origin = req.headers.origin;
   if (isTauriHost() && isTauriDesktopOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -651,6 +652,7 @@ app.use((req, res, next) => {
     || matchesApiPrefix(req, '/api/prefs/browser')
     || (req.method === 'DELETE' && matchesApiPrefix(req, '/api/automations'))
     || matchesApiPrefix(req, '/api/side-branches')
+    || matchesApiPrefix(req, '/api/subsession-proposals')
   ) {
     return next();
   }
@@ -1424,8 +1426,10 @@ function handleMainWsUpgrade(req, socket, head) {
       const isTauriOrigin = isTauriDesktopOrigin(origin);
       const managedTunnel = isManagedTunnelReq(req);
       if (isTauriHost() && isLocalReq(req) && isTauriOrigin) {
-        // r366: Tauri 桌面协议精确三源允许升级进入受控首帧 auth 态（或握手头直带有效原生令牌）。
-        if (windowCredentialOk(req)) {
+        // r366 F3: Tauri 桌面协议精确三源仅校验受保护握手头 X-CGUI-Grant-Token（严禁经 windowCredentialOk 接受 ?wt= 或 cgui_wt），
+        // 未带头令牌时进入受控首帧 auth 态，认证前零推送且禁止入 clients 集合。
+        const hdrTok = req?.headers?.['x-cgui-grant-token'];
+        if (typeof hdrTok === 'string' && hdrTok.length > 0 && grantTokenMatches(hdrTok)) {
           req._cguiWsTauriAuthed = true;
         } else {
           req._cguiWsPendingTauriAuth = true;
@@ -1640,8 +1644,23 @@ wss.on('connection', (ws, req) => {
     sid: authDetails.sid,
   };
   ws.__cguiCtx = wsCtx;
-  clients.add(ws);
-  registerSessionWs(ws, wsCtx);
+  const registerAuthedWs = () => {
+    clients.add(ws);
+    registerSessionWs(ws, wsCtx);
+  };
+  const sendInitialModelFrame = () => {
+    getDefaultModel()
+      .then((model) => {
+        if (ws.readyState === 1 && !wsCtx.pendingTauriAuth && !wsCtx.tauriAuthLockedOut) {
+          ws.send(JSON.stringify({ type: 'model', model }));
+        }
+      })
+      .catch((err) => console.warn('getDefaultModel on WS connect failed:', err.message));
+  };
+  // r366 F1: 未认证 Tauri 跨源 WS 建连期间禁止入 clients 与 registerSessionWs，杜绝窃听全站广播。
+  if (!wsCtx.pendingTauriAuth) {
+    registerAuthedWs();
+  }
   let tauriAuthTimer = null;
   if (wsCtx.pendingTauriAuth) {
     tauriAuthTimer = setTimeout(() => {
@@ -1666,11 +1685,18 @@ wss.on('connection', (ws, req) => {
   };
   ws.on('close', cleanupWs);
   ws.on('error', cleanupWs);
-  // r154/r250/r335/r366: 面板凭证仅在非 Tauri 宿主、本机回环且携带合法同源 Origin（browserProposalAuthed）时下发，绝不向缺失 Origin 或公网/隧道连接泄露。
-  if (!isTauriHost() && wsCtx.isLocal && wsCtx.browserProposalAuthed) {
-    try {
-      ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
-    } catch { /* 连接已不可写:无其他副作用 */ }
+  // r154/r250/r335/r366: 电脑操控面板凭证仅在非 Tauri 宿主、本机回环且携带合法同源 Origin 时下发；
+  // 非 Tauri 非本机非受限浏览器（如 LAN 或 lan-parity）下发独立内存级提案令牌 subsession-proposals:token，绝不泄露 cu:grant-token。
+  if (!isTauriHost() && wsCtx.browserProposalAuthed) {
+    if (wsCtx.isLocal) {
+      try {
+        ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
+      } catch { /* 连接已不可写:无其他副作用 */ }
+    } else if (!wsCtx.isTunnelRestricted) {
+      try {
+        ws.send(JSON.stringify({ type: 'subsession-proposals:token', token: getProposalToken() }), () => {});
+      } catch { /* 连接已不可写:无其他副作用 */ }
+    }
   }
   // 客户端应用层心跳:回 pong 供对端确认链路存活。Tailscale/手机网络的"半死连接"
   // 不触发 close 事件,客户端靠"发 ping 后收不到任何消息"判死并重连(useWebSocket)。
@@ -1711,9 +1737,11 @@ wss.on('connection', (ws, req) => {
       wsCtx.pendingTauriAuth = false;
       if (msg?.type === 'auth' && typeof msg.grantToken === 'string' && grantTokenMatches(msg.grantToken)) {
         wsCtx.tauriAuthed = true;
+        registerAuthedWs();
         if (ws.readyState === 1) {
           try { ws.send(JSON.stringify({ type: 'auth:ok' })); } catch {}
         }
+        sendInitialModelFrame();
         return;
       }
       wsCtx.tauriAuthLockedOut = true;
@@ -1759,11 +1787,9 @@ wss.on('connection', (ws, req) => {
     handleTerminalClose(ws);
   });
 
-  getDefaultModel()
-    .then((model) => {
-      if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'model', model }));
-    })
-    .catch((err) => console.warn('getDefaultModel on WS connect failed:', err.message));
+  if (!wsCtx.pendingTauriAuth) {
+    sendInitialModelFrame();
+  }
 });
 
 // File watcher → WebSocket broadcast.

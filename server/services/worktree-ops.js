@@ -1185,6 +1185,7 @@ export async function createManagedWorktree({
   signal,
   timeoutMs = 30_000,
   requireHead = false,
+  killTreeOnTimeout = false,
 } = {}) {
   const root = givenRoot || await findGitRoot(cwd, { signal, timeoutMs: Math.min(timeoutMs, 5000) });
   if (!root) {
@@ -1308,7 +1309,7 @@ export async function createManagedWorktree({
       : ['worktree', 'add', '-b', branch, '--', target, ...(validatedBase ? [validatedBase] : [])]);
 
   try {
-    await gitIn(root, addArgs, { timeout: timeoutMs, signal });
+    await gitIn(root, addArgs, { timeout: timeoutMs, signal, killTreeOnTimeout });
   } catch (err) {
     // 仅在新建前目标不存在、且目标严格位于 container 直接子目录且非符号链接时清理本次半成品
     if (!targetExistedBefore) {
@@ -1322,13 +1323,13 @@ export async function createManagedWorktree({
       } catch {}
       if (isDirectChild && !isSymlink) {
         if (existsNow) {
-          try { await gitIn(root, ['worktree', 'remove', '--force', '--', target], { timeout: 5000 }); } catch {}
+          try { await gitIn(root, ['worktree', 'remove', '--force', '--', target], { timeout: 5000, killTreeOnTimeout }); } catch {}
           try { await rm(target, { recursive: true, force: true }); } catch {}
         }
-        try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000 }); } catch {}
+        try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000, killTreeOnTimeout }); } catch {}
       }
       if (!branchExists) {
-        try { await gitIn(root, ['branch', '-D', '--', branch], { timeout: 5000 }); } catch {}
+        try { await gitIn(root, ['branch', '-D', '--', branch], { timeout: 5000, killTreeOnTimeout }); } catch {}
       }
     }
     throw err;
@@ -1401,6 +1402,7 @@ export async function removeManagedWorktree({
   mainBranch: givenMainBranch = null,
   signal,
   timeoutMs = 15_000,
+  killTreeOnTimeout = false,
 } = {}) {
   const root = givenRoot || await findGitRoot(cwd, { signal, timeoutMs: 5000 });
   if (!root) {
@@ -1441,10 +1443,10 @@ export async function removeManagedWorktree({
 
   try {
     if (listed && listed.prunable && !dirExists) {
-      await gitIn(root, ['worktree', 'prune'], { timeout: 10_000, signal, env: cLocaleEnv });
+      await gitIn(root, ['worktree', 'prune'], { timeout: Math.min(timeoutMs, 10_000), signal, env: cLocaleEnv, killTreeOnTimeout });
     } else if (listed || dirExists) {
       const args = ['worktree', 'remove', ...(force ? ['--force'] : []), '--', targetPath];
-      await gitIn(root, args, { timeout: timeoutMs, signal, env: cLocaleEnv });
+      await gitIn(root, args, { timeout: timeoutMs, signal, env: cLocaleEnv, killTreeOnTimeout });
     }
   } catch (err) {
     if (isPathBusyError(err)) {
@@ -1473,7 +1475,7 @@ export async function removeManagedWorktree({
         branchError = `refusing to delete unsafe branch ref: ${targetBranch}`;
       } else {
         try {
-          await gitIn(root, ['branch', flag, '--', targetBranch], { timeout: 10_000, signal, env: cLocaleEnv });
+          await gitIn(root, ['branch', flag, '--', targetBranch], { timeout: Math.min(timeoutMs, 10_000), signal, env: cLocaleEnv, killTreeOnTimeout });
           branchDeleted = true;
         } catch (e) {
           branchError = e.stderr || e.message;

@@ -375,14 +375,13 @@ export async function isManagedWorktreeTrustedForInternal({
     return { trusted: false, reason };
   };
 
-  // 条件 1：真实路径前缀封闭（防软链逃逸 & 防多层目录穿越）
+  // 条件 1：真实路径前缀封闭（防软链逃逸 & 防多层目录穿越；同时兼容自动化 auto- 与子会话提案受管 sub- 前缀）
   const container = pathMod.resolve(mainRootReal, '..', `${pathMod.basename(mainRootReal)}-worktrees`);
-  const expectedPrefix = pathMod.join(container, 'auto-');
+  const allowedPrefixes = ['auto-', 'sub-'].map((p) => norm(pathMod.join(container, p)));
   const normWtReal = norm(wtReal);
   const normContainer = norm(container);
-  const normPrefix = norm(expectedPrefix);
   const normWtParent = norm(pathMod.dirname(wtReal));
-  if (!normWtReal.startsWith(normPrefix) || normWtParent !== normContainer) {
+  if (normWtParent !== normContainer || !allowedPrefixes.some((p) => normWtReal.startsWith(p))) {
     return reject('prefix_mismatch');
   }
 

@@ -122,20 +122,27 @@ export function shadowingSubsessionServerScopes(cwd, { managedPath = SUBSESSION_
     try {
       raw = readRegularFileCappedSync(join(dir, '.mcp.json'), MCP_JSON_MAX_BYTES);
     } catch (e) {
-      if (e?.code === 'ENOTREG' || e?.code === 'EFBIG') {
-        scopes.push('项目(.mcp.json 不是普通文件或超过上限,按有算)');
+      if (e?.code !== 'ENOENT') {
+        scopes.push('项目(.mcp.json 读取失败或超过上限,按有算)');
         break;
       }
     }
-    try {
-      if (raw !== null) {
+    if (raw !== null) {
+      try {
         const parsed = JSON.parse(raw);
-        if (parsed?.mcpServers && Object.prototype.hasOwnProperty.call(parsed.mcpServers, SUBSESSION_TOOLS_SERVER)) {
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          scopes.push('项目(.mcp.json 格式异常,按有算)');
+          break;
+        }
+        if (parsed.mcpServers && Object.prototype.hasOwnProperty.call(parsed.mcpServers, SUBSESSION_TOOLS_SERVER)) {
           scopes.push('项目');
           break;
         }
+      } catch {
+        scopes.push('项目(.mcp.json 解析失败,按有算)');
+        break;
       }
-    } catch { /* 解析失败继续上溯 */ }
+    }
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;

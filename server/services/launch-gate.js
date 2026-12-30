@@ -12,14 +12,158 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import { isTrustedSync, isWorkspaceTrusted, notTrustedBody, noLazyFetchEnv } from './workspace-trust.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
+import { killTreeByPidAsync } from '../utils/process-tree.js';
 import { stripWin32LongPrefix, realpathNative } from '../utils/safe-path.js';
 
 const execFileP = promisify(execFile);
+
+/**
+ * r366 M7: 受控硬超时 Git 子进程执行器：使用 spawn 并在超时或 AbortSignal 触发时经 killTreeByPidAsync 强杀整棵进程树，
+ * 避免 Windows 或 Git 钩子派生孙进程残留并长时间占用 .git/index.lock。
+ */
+function runGitSpawnWithTreeKill(fullArgs, execOpts = {}) {
+  const {
+    timeout = 0,
+    signal = null,
+    env = process.env,
+    maxBuffer = 10 * 1024 * 1024,
+    windowsHide = true,
+  } = execOpts;
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Git command aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      reject(err);
+      return;
+    }
+
+    const child = spawn('git', fullArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide,
+      env,
+    });
+
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0;
+    let errLen = 0;
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let overflowed = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+    };
+
+    const terminateTree = () => {
+      if (child.pid) {
+        void killTreeByPidAsync(child.pid, { timeoutMs: 3000 }).catch(() => {});
+      } else {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    };
+
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminateTree();
+      const err = new Error('Git command aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      err.killed = true;
+      err.stdout = Buffer.concat(outChunks, outLen).toString('utf8');
+      err.stderr = Buffer.concat(errChunks, errLen).toString('utf8');
+      finishError(err);
+    };
+
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    if (Number.isFinite(timeout) && timeout > 0) {
+      timer = setTimeout(() => {
+        timer = null;
+        timedOut = true;
+        terminateTree();
+        const err = new Error(`Git command timed out after ${timeout}ms`);
+        err.code = 'ETIMEDOUT';
+        err.killed = true;
+        err.signal = 'SIGTERM';
+        err.stdout = Buffer.concat(outChunks, outLen).toString('utf8');
+        err.stderr = Buffer.concat(errChunks, errLen).toString('utf8');
+        finishError(err);
+      }, timeout);
+      timer.unref?.();
+    }
+
+    child.stdout?.on('data', (chunk) => {
+      if (settled) return;
+      outLen += chunk.length;
+      if (outLen > maxBuffer) {
+        overflowed = true;
+        terminateTree();
+        const err = new Error('stdout maxBuffer length exceeded');
+        err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        finishError(err);
+        return;
+      }
+      outChunks.push(chunk);
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      if (settled) return;
+      errLen += chunk.length;
+      if (errLen > maxBuffer) {
+        overflowed = true;
+        terminateTree();
+        const err = new Error('stderr maxBuffer length exceeded');
+        err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        finishError(err);
+        return;
+      }
+      errChunks.push(chunk);
+    });
+
+    child.on('error', (err) => {
+      finishError(err);
+    });
+
+    child.on('close', (code, sig) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = Buffer.concat(outChunks, outLen).toString('utf8');
+      const stderr = Buffer.concat(errChunks, errLen).toString('utf8');
+      if (code === 0 && !timedOut && !aborted && !overflowed) {
+        resolve({ stdout, stderr });
+        return;
+      }
+      const err = new Error(stderr.trim() || `git exited with code ${code ?? sig ?? 'unknown'}`);
+      err.code = timedOut ? 'ETIMEDOUT' : (aborted ? 'ABORT_ERR' : code);
+      err.signal = sig || null;
+      err.killed = timedOut || aborted || Boolean(sig);
+      err.stdout = stdout;
+      err.stderr = stderr;
+      reject(err);
+    });
+  });
+}
 
 /** 未信任时抛出的错误:code = WORKSPACE_NOT_TRUSTED,status 403,body 为统一返回体。 */
 export function notTrustedError(cwd) {
@@ -133,11 +277,15 @@ export function isSafeGitArgs(args) {
  * · 其余形态要求 cwd 已信任,否则抛 WORKSPACE_NOT_TRUSTED。
  */
 export async function gitIn(cwd, args, opts = {}) {
-  const execOpts = { windowsHide: true, ...opts };
-  if (isTrustedSync(cwd)) return execFileP('git', ['-C', cwd, ...args], execOpts);
-  if (isSafeGitArgs(args)) return execFileP('git', ['-C', cwd, ...args], { ...execOpts, env: noLazyFetchEnv(opts.env || process.env) });
+  const { killTreeOnTimeout = false, ...restOpts } = opts || {};
+  const execOpts = { windowsHide: true, ...restOpts };
+  const run = (o) => (killTreeOnTimeout
+    ? runGitSpawnWithTreeKill(['-C', cwd, ...args], o)
+    : execFileP('git', ['-C', cwd, ...args], o));
+  if (isTrustedSync(cwd)) return run(execOpts);
+  if (isSafeGitArgs(args)) return run({ ...execOpts, env: noLazyFetchEnv(restOpts.env || process.env) });
   if (!(await isWorkspaceTrusted(cwd))) throw notTrustedError(cwd);
-  return execFileP('git', ['-C', cwd, ...args], execOpts);
+  return run(execOpts);
 }
 
 /**

@@ -8660,7 +8660,13 @@ export const useStore = create((set, get) => ({
       const url = `/api/subsession-proposals?parentSessionId=${encodeURIComponent(parentSessionId)}`;
       const res = await fetch(url, buildProposalFetchOptions({ method: 'GET' }));
       const data = await res.json().catch(() => null);
-      if (res.status === 403 && (data?.code === 'PROPOSAL_ORIGIN_DENIED' || data?.code === 'CU_WINDOW_FORBIDDEN')) {
+      if (
+        res.status === 403
+        && (
+          data?.code === 'CU_WINDOW_FORBIDDEN'
+          || (data?.code === 'PROPOSAL_ORIGIN_DENIED' && data?.desktopHostRequired === true)
+        )
+      ) {
         set((s) => ({
           subsessionProposalsAuthBlockedByParent: {
             ...s.subsessionProposalsAuthBlockedByParent,
@@ -8768,7 +8774,7 @@ export const useStore = create((set, get) => ({
         const nextList = idx >= 0
           ? prevList.map((x, i) => (i === idx ? merged : x))
           : [...prevList, merged];
-        nextList.sort((a, b) => (Date.parse(a?.createdAt || '') || 0) - (Date.parse(b?.createdAt || '') || 0));
+        nextList.sort((a, b) => (Number(a?.createdAt) || 0) - (Number(b?.createdAt) || 0));
         return {
           subsessionProposalsByParent: {
             ...map,

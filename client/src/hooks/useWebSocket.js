@@ -10,7 +10,7 @@ import { syncMediaLyricsEnabled, getMediaLyricsPrefSeq } from '../utils/mediaBri
 import { handleXsWsEvent } from '../utils/xsession.js';
 import { useAutomationStore } from '../stores/automationStore.js';
 import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
-import { getCuGrantToken, isTauriCrossOriginPage } from '../utils/cuGrantToken.js';
+import { getCuGrantToken, isTauriCrossOriginPage, setProposalToken } from '../utils/cuGrantToken.js';
 import { completionTracker } from '../utils/sessionDots.js';
 import { isRecentlyDeleted } from '../utils/sessionDelete.js';
 
@@ -329,7 +329,7 @@ export function sendSessionFocus(sessionIds) {
   for (const sid of latestPeersBySession.keys()) {
     if (!keep.has(sid)) latestPeersBySession.delete(sid);
   }
-  if (activeWsForFocus && activeWsForFocus.readyState === 1) {
+  if (activeWsForFocus && activeWsForFocus.readyState === 1 && !activeWsForFocus._cguiTauriAuthPending) {
     try {
       activeWsForFocus.send(JSON.stringify({ type: 'session-focus', sessionIds: latestFocusSessionIds }));
     } catch {}
@@ -373,19 +373,29 @@ export function useWebSocket() {
         }
         lastMsgRef.current = Date.now();
         // r250:原生 Tauri 外壳宿主经原生命令取面板凭证(非 Tauri 立即返回空串,WS 帧路径保留在下方 switch)。
-        void loadCuGrantTokenFromTauri();
-        // r366: Tauri 跨源桌面协议连接首条消息发送原生令牌认证（必须早于其他控制帧）
-        if (isTauriCrossOriginPage()) {
-          const tok = getCuGrantToken();
-          if (tok) {
-            try { ws.send(JSON.stringify({ type: 'auth', grantToken: tok })); } catch {}
+        const tokenReady = loadCuGrantTokenFromTauri();
+        const sendFocusNow = () => {
+          if (ws.readyState !== 1 || wsRef.current !== ws) return;
+          if (latestFocusSessionIds.length > 0) {
+            try {
+              ws.send(JSON.stringify({ type: 'session-focus', sessionIds: latestFocusSessionIds }));
+            } catch {}
           }
-        }
-        // r319: 首连与重连时自动补发当前打开的聚焦会话列表，恢复多宿主冲突计数
-        if (latestFocusSessionIds.length > 0) {
-          try {
-            ws.send(JSON.stringify({ type: 'session-focus', sessionIds: latestFocusSessionIds }));
-          } catch {}
+        };
+        // r366 M10: Tauri 跨源桌面协议必须先等待原生令牌并先发首条 { type: 'auth', grantToken }，严禁 session-focus 抢跑触发 4003
+        if (isTauriCrossOriginPage()) {
+          ws._cguiTauriAuthPending = true;
+          Promise.resolve(tokenReady).then((loadedTok) => {
+            if (ws.readyState !== 1 || wsRef.current !== ws) return;
+            const tok = loadedTok || getCuGrantToken();
+            if (tok) {
+              try { ws.send(JSON.stringify({ type: 'auth', grantToken: tok })); } catch {}
+              ws._cguiTauriAuthPending = false;
+              sendFocusNow();
+            }
+          }).catch(() => {});
+        } else {
+          sendFocusNow();
         }
         // 重连成功即补拉断线期间错过的权限卡(首连时列表通常为空,幂等无害)。
         refetchPendingPermissions();
@@ -440,6 +450,19 @@ export function useWebSocket() {
               break;
             case 'subsession-proposals:delta': {
               useStore.getState().applySubsessionProposalDelta?.(data);
+              break;
+            }
+            case 'subsession-proposals:token': {
+              // r366 M5: 非 Tauri 非本机非受限浏览器（如 LAN）接收独立提案访问令牌并补拉已打开母会话提案
+              setProposalToken(data.token);
+              const stProp = useStore.getState();
+              const sids = new Set();
+              for (const p of (stProp.paneSessions || [])) {
+                if (p?.sessionId && !p.draft) sids.add(p.sessionId);
+              }
+              for (const sid of sids) {
+                void stProp.fetchSubsessionProposals?.(sid, { silent: true });
+              }
               break;
             }
             case 'side-branches:delta': {

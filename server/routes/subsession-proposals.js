@@ -5,9 +5,10 @@
 // - POST /api/subsession-proposals/:id/handle-here
 // - POST /api/subsession-proposals/:id/dismiss
 import express, { Router } from 'express';
-import { grantTokenMatches, isTauriHost } from '../computer-use/grant-token.js';
+import { grantTokenMatches, isTauriHost, proposalTokenMatches } from '../computer-use/grant-token.js';
 import {
   evaluateSubsessionProposalAccess,
+  isLocalReq,
   isTauriDesktopOrigin,
 } from '../services/auth.js';
 import {
@@ -49,7 +50,7 @@ function sendProposalError(res, err) {
 }
 
 function applyTauriCorsIfEligible(req, res) {
-  if (!isTauriHost()) return;
+  if (!isTauriHost() || !isLocalReq(req)) return;
   const origin = req?.headers?.origin;
   if (!isTauriDesktopOrigin(origin)) return;
   res.setHeader('Access-Control-Allow-Origin', origin);
@@ -74,19 +75,25 @@ function accessGuard({ isWrite }) {
       }
     }
 
+    const tauriActive = isTauriHost();
     const verdict = evaluateSubsessionProposalAccess(req, {
       isWrite,
-      isTauri: isTauriHost(),
+      isTauri: tauriActive,
       isAllowedHost: runtimeOriginDeps.isAllowedHost,
       checkOrigin: runtimeOriginDeps.checkOrigin,
       isTunnelRestricted: () => restricted,
-      grantTokenOk: (tok) => grantTokenMatches(tok),
+      // r366 M5: Tauri 桌面宿主仅认原生 GRANT_TOKEN；非 Tauri 宿主同时认独立 PROPOSAL_TOKEN（供 LAN 非受限浏览器）或 GRANT_TOKEN（本机）
+      grantTokenOk: (tok) => (tauriActive
+        ? grantTokenMatches(tok)
+        : (grantTokenMatches(tok) || proposalTokenMatches(tok))),
     });
     if (!verdict.ok) {
+      const desktopHostRequired = tauriActive && verdict.code === 'PROPOSAL_ORIGIN_DENIED';
       return res.status(verdict.status).json({
         ok: false,
         code: verdict.code,
         error: verdict.error,
+        ...(desktopHostRequired ? { desktopHostRequired: true } : {}),
       });
     }
     req._proposalAccessDomain = verdict;
@@ -147,6 +154,17 @@ router.post('/subsession-proposals/:id/dismiss', accessGuard({ isWrite: true }),
   } catch (err) {
     return sendProposalError(res, err);
   }
+});
+
+// r366 F3: 兜底拦截未匹配的 /api/subsession-proposals* 子路径与非法方法，先过 accessGuard 防止 window-gate 放行后穿透至静态 SPA fallback
+router.use('/subsession-proposals', accessGuard({ isWrite: true }), (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const methodUp = String(req.method || '').toUpperCase();
+  const isKnownCollection = req.path === '/' || req.path === '';
+  if (isKnownCollection && methodUp !== 'GET') {
+    return res.status(405).json({ ok: false, code: 'PROPOSAL_INVALID_INPUT', error: '该子会话提案路径不支持当前 HTTP 方法' });
+  }
+  return res.status(404).json({ ok: false, code: 'PROPOSAL_NOT_FOUND', error: '子会话提案接口路径不存在' });
 });
 
 // 路由专属 JSON 解析错误处理（挂在 router 之后、全局错误处理器之前）
