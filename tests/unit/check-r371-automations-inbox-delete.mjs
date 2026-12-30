@@ -16,9 +16,11 @@ import {
   parseStrictQueryBool,
   rejectNonEmptyDeleteBody,
   precheckRunWorkspaceTrust,
+  evaluateAndDisposeRunWorktree,
   hasOtherStaticWorktreeRef,
   clearManagedWorktreePointersForPath,
 } from '../../server/routes/automations.js';
+import { isTrustedSync } from '../../server/services/workspace-trust.js';
 import { readTasksState, mutateTasksState } from '../../server/services/automations-store.js';
 import {
   isTunnelRestrictedLocalOnly,
@@ -333,6 +335,118 @@ await check('3. precheckRunWorkspaceTrust：未信任目录/.git 软链/未信�
     });
     assert.equal(rOk.ok, true);
     assert.equal(gitCalls, 1);
+  } finally {
+    await fsp.rm(work, { recursive: true, force: true });
+  }
+});
+
+// 3b. 工作树 <wtPath>/.git 软链与篡改 gitdir 双向指针拦截（全程零 git 子进程且信任表零污染）
+await check('3b. evaluateAndDisposeRunWorktree：<wtPath>/.git 软链或伪造 gitdir 均零 git 子进程拦截且不污染信任表', async () => {
+  const work = await fsp.mkdtemp(join(tmpdir(), 'cgui-r371-wtgit-'));
+  try {
+    const mainRepo = join(work, 'main-repo');
+    const evilRepo = join(work, 'evil-repo');
+    await fsp.mkdir(mainRepo);
+    await fsp.mkdir(evilRepo);
+    gitSync(mainRepo, ['init']);
+    await fsp.writeFile(join(mainRepo, 'a.txt'), 'main\n');
+    gitSync(mainRepo, ['add', '.']);
+    gitSync(mainRepo, ['commit', '-m', 'init main']);
+
+    gitSync(evilRepo, ['init']);
+    await fsp.writeFile(join(evilRepo, 'e.txt'), 'evil\n');
+    gitSync(evilRepo, ['add', '.']);
+    gitSync(evilRepo, ['commit', '-m', 'init evil']);
+
+    const mainReal = await fsp.realpath(mainRepo);
+    const evilReal = await fsp.realpath(evilRepo);
+    const container = join(path.dirname(mainReal), `${path.basename(mainReal)}-worktrees`);
+    await fsp.mkdir(container, { recursive: true });
+
+    // 建两棵真实受管工作树，随后篡改其内部 .git
+    const wtSym = join(container, 'auto-audit-sym');
+    const wtFakeGitdir = join(container, 'auto-audit-gitdir');
+    gitSync(mainReal, ['worktree', 'add', '-b', 'gui/auto-audit-sym', '--', wtSym, 'HEAD']);
+    gitSync(mainReal, ['worktree', 'add', '-b', 'gui/auto-audit-gitdir', '--', wtFakeGitdir, 'HEAD']);
+
+    // 夹具 1：受管工作树目录本身是普通目录，但内部 <wtPath>/.git 被替换为指向未信任仓库 .git 的软链
+    await fsp.rm(join(wtSym, '.git'), { force: true });
+    await fsp.symlink(join(evilReal, '.git'), join(wtSym, '.git'));
+
+    // 夹具 2：受管工作树目录本身是普通目录，但内部 <wtPath>/.git 被篡改为指向未信任仓库的 gitdir: 普通文件
+    const evilWtMeta = join(evilReal, '.git', 'worktrees', 'fake-wt');
+    await fsp.mkdir(evilWtMeta, { recursive: true });
+    await fsp.writeFile(join(evilWtMeta, 'gitdir'), `${join(wtFakeGitdir, '.git')}\n`, 'utf8');
+    await fsp.writeFile(join(wtFakeGitdir, '.git'), `gitdir: ${evilWtMeta}\n`, 'utf8');
+
+    const trustedMainKey = normalizeWorktreePathKey(mainReal);
+    let gitCalls = 0;
+    let internalTrustCalls = 0;
+    const sharedDeps = {
+      trustGateFn: async (dir) => {
+        const k = normalizeWorktreePathKey(await fsp.realpath(dir));
+        return k === trustedMainKey
+          ? null
+          : { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: 'untrusted' } };
+      },
+      findGitRootFn: async (cwd) => { gitCalls += 1; return cwd; },
+      isManagedWorktreeTrustedForInternalFn: async () => { internalTrustCalls += 1; return { trusted: true }; },
+      listWorktreesFn: async () => { gitCalls += 1; return []; },
+      inspectWorktreeChangesFn: async () => { gitCalls += 1; return { dirtyFileCount: 0, aheadCommitCount: 0 }; },
+      verifyManagedBranchesMergedFn: async () => { gitCalls += 1; return { status: 'ok', verifiedBranches: [] }; },
+      removeManagedWorktreeFn: async () => { gitCalls += 1; return { ok: true }; },
+    };
+
+    for (const [label, wtPath, branch] of [
+      ['.git 软链', wtSym, 'gui/auto-audit-sym'],
+      ['伪造 gitdir: 文件', wtFakeGitdir, 'gui/auto-audit-gitdir'],
+    ]) {
+      const fakeRun = {
+        id: `run-${branch}`,
+        cwd: mainReal,
+        worktree: { path: wtPath, branch, baseHead: 'a'.repeat(40), status: 'retained' },
+      };
+
+      // force_clean -> 403 AUTO_WORKTREE_UNTRUSTED
+      await assert.rejects(
+        () => evaluateAndDisposeRunWorktree({ run: fakeRun, policy: 'force_clean', deps: sharedDeps }),
+        (err) => err?.status === 403 && err?.code === 'AUTO_WORKTREE_UNTRUSTED',
+        `${label}: force_clean 必须拒返 403 AUTO_WORKTREE_UNTRUSTED`,
+      );
+
+      // block -> untrusted (null, null)
+      const blockRes = await evaluateAndDisposeRunWorktree({ run: fakeRun, policy: 'block', deps: sharedDeps });
+      assert.equal(blockRes.action, 'block', `${label}: block 必须阻断`);
+      assert.equal(blockRes.reason, 'untrusted', `${label}: block 原因须为 untrusted`);
+      assert.equal(blockRes.dirtyFileCount, null);
+      assert.equal(blockRes.aheadCommitCount, null);
+
+      assert.equal(gitCalls, 0, `${label}: 拦截时全程必须零 git 子进程`);
+      assert.equal(internalTrustCalls, 0, `${label}: 绝不得进入 isManagedWorktreeTrustedForInternal 污染信任表`);
+      assert.equal(isTrustedSync(wtPath), false, `${label}: managedWorktreeInternal 信任表必须保持未污染`);
+    }
+
+    // 夹具 3：普通 .git 文件指向不存在路径（损坏 gitfile）→ block 返 unverifiable，force_clean 返 403 AUTO_WORKTREE_UNTRUSTED，均零 git 且不污染信任表
+    const wtBroken = join(container, 'auto-audit-broken');
+    gitSync(mainReal, ['worktree', 'add', '-b', 'gui/auto-audit-broken', '--', wtBroken, 'HEAD']);
+    await fsp.writeFile(join(wtBroken, '.git'), 'gitdir: /nonexistent/broken-gitdir-audit\n', 'utf8');
+    const brokenRun = {
+      id: 'run-broken-gitfile',
+      cwd: mainReal,
+      worktree: { path: wtBroken, branch: 'gui/auto-audit-broken', baseHead: 'a'.repeat(40), status: 'retained' },
+    };
+    const brokenBlock = await evaluateAndDisposeRunWorktree({ run: brokenRun, policy: 'block', deps: sharedDeps });
+    assert.equal(brokenBlock.action, 'block');
+    assert.equal(brokenBlock.reason, 'unverifiable');
+    assert.equal(brokenBlock.dirtyFileCount, null);
+    assert.equal(brokenBlock.aheadCommitCount, null);
+    await assert.rejects(
+      () => evaluateAndDisposeRunWorktree({ run: brokenRun, policy: 'force_clean', deps: sharedDeps }),
+      (err) => err?.status === 403 && err?.code === 'AUTO_WORKTREE_UNTRUSTED',
+    );
+    assert.equal(gitCalls, 0);
+    assert.equal(internalTrustCalls, 0);
+    assert.equal(isTrustedSync(wtBroken), false);
   } finally {
     await fsp.rm(work, { recursive: true, force: true });
   }
@@ -683,6 +797,44 @@ try {
     assert.equal(_getAutomationStoreInternalForTest().hasPendingDeletedRefresh, false, '切页必须立即取消挂起防抖定时器');
     await new Promise((r) => setTimeout(r, 220));
     assert.equal(fetchedUrls.length, 0, '已取消的防抖刷新不得在切页后发出旧视图请求');
+
+    setAutomationStoreAdapters(null);
+    useAutomationStore.getState().reset();
+  });
+
+  await check('7. 前端网络异常兜底：deleteRun / clearArchivedRuns 捕获 fetch reject 返 NETWORK_ERROR，且删除处理器含 finally 释放忙态', async () => {
+    const { useAutomationStore, setAutomationStoreAdapters } = fe.automationStore;
+    useAutomationStore.getState().reset();
+    setAutomationStoreAdapters({
+      fetch: async () => { throw new TypeError('Failed to fetch'); },
+    });
+
+    const delRes = await useAutomationStore.getState().deleteRun('r-net-err');
+    assert.equal(delRes.ok, false);
+    assert.equal(delRes.status, 0);
+    assert.equal(delRes.code, 'NETWORK_ERROR');
+    assert.ok(typeof delRes.error === 'string' && delRes.error.length > 0);
+
+    const clearRes = await useAutomationStore.getState().clearArchivedRuns();
+    assert.equal(clearRes.ok, false);
+    assert.equal(clearRes.status, 0);
+    assert.equal(clearRes.code, 'NETWORK_ERROR');
+    assert.ok(typeof clearRes.error === 'string' && clearRes.error.length > 0);
+
+    // 核验 AutomationsPanel 的 handleDeleteRun / handleClearArchived 均采用 try/finally 复位忙态
+    const panelSrc = fs.readFileSync(join(CLIENT_DIR, 'src/components/AutomationsPanel.jsx'), 'utf8');
+    const delFnMatch = panelSrc.match(/const handleDeleteRun = async[\s\S]*?const handleClearArchived = async/);
+    assert.ok(delFnMatch, '应存在 handleDeleteRun 定义');
+    assert.ok(
+      delFnMatch[0].includes('finally {') && delFnMatch[0].includes('setBusy(key, false)'),
+      'handleDeleteRun 必须在 finally 中复位 setBusy(key, false)',
+    );
+    const clearFnMatch = panelSrc.match(/const handleClearArchived = async[\s\S]*?\/\/ ── 表单子视图/);
+    assert.ok(clearFnMatch, '应存在 handleClearArchived 定义');
+    assert.ok(
+      clearFnMatch[0].includes('finally {') && clearFnMatch[0].includes("setBusy('clearArchived', false)"),
+      "handleClearArchived 必须在 finally 中复位 setBusy('clearArchived', false)",
+    );
 
     setAutomationStoreAdapters(null);
     useAutomationStore.getState().reset();

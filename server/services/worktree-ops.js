@@ -167,17 +167,18 @@ async function readSmallRegularFile(filePath, maxBytes = DOT_GIT_FILE_MAX_BYTES,
 }
 
 /**
- * r333: 纯 FS 双向互指校验（零 git 子进程）：
- * 校验 wtEntryDir/.git 为普通文件且 gitdir 指向 expectedMainRoot/.git/worktrees/<id>，
- * 并且该 worktree 管理目录下的反向 gitdir 文件（经 lstat 拒软链）回指 wtEntryDir/.git。
+ * r333 / r371: 纯 FS 双向互指详检（零 git 子进程）：
+ * - 校验 wtEntryDir/.git 为普通文件（拒软链）且 gitdir 指向 expectedMainRoot/.git/worktrees/<id>，
+ *   并且该 worktree 管理目录下的反向 gitdir 文件（经 lstat 拒软链）回指 wtEntryDir/.git；
+ * - 精确区分 `untrusted`（软链/目录/指向外部或他仓目标/反向指针异常）与 `broken_gitfile`（.git 缺失或普通 gitfile 指向 ENOENT 损坏目标）。
  */
-export async function verifyWorktreeBidirectionalPointer(
+export async function inspectWorktreeBidirectionalPointer(
   wtEntryDir,
   expectedMainRoot,
   { platform = process.platform, realpathFn = null, lstatFn = lstat } = {},
 ) {
   if (typeof wtEntryDir !== 'string' || !wtEntryDir || typeof expectedMainRoot !== 'string' || !expectedMainRoot) {
-    return false;
+    return { ok: false, kind: 'untrusted' };
   }
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
   const rp = realpathFn || (platform === 'win32' ? realpathNative : realpath);
@@ -187,44 +188,78 @@ export async function verifyWorktreeBidirectionalPointer(
   };
   try {
     const dotGit = pathMod.join(wtEntryDir, '.git');
+    let dotGitSt;
+    try {
+      dotGitSt = await lstatFn(dotGit);
+    } catch (err) {
+      return { ok: false, kind: err?.code === 'ENOENT' ? 'broken_gitfile' : 'untrusted' };
+    }
+    if (dotGitSt.isSymbolicLink() || !dotGitSt.isFile() || dotGitSt.size > DOT_GIT_FILE_MAX_BYTES) {
+      return { ok: false, kind: 'untrusted' };
+    }
     const content = await readSmallRegularFile(dotGit, DOT_GIT_FILE_MAX_BYTES, { lstatFn });
-    if (content === null) return false;
+    if (content === null) return { ok: false, kind: 'untrusted' };
     const firstLine = content.split(/\r?\n/, 1)[0];
     const m = /^gitdir:\s*(.+)$/.exec(firstLine);
-    if (!m || !m[1].trim()) return false;
+    if (!m || !m[1].trim()) return { ok: false, kind: 'broken_gitfile' };
     const rawTarget = m[1].trim();
-    if (isUnsafeNetworkOrDevicePath(rawTarget, platform) && /^(\\\\|\/\/)/.test(rawTarget)) return false;
+    if (isUnsafeNetworkOrDevicePath(rawTarget, platform) && /^(\\\\|\/\/)/.test(rawTarget)) {
+      return { ok: false, kind: 'untrusted' };
+    }
 
     const resolvedGitDir = pathMod.resolve(wtEntryDir, rawTarget);
-    const gitDirStat = await lstatFn(resolvedGitDir);
-    if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) return false;
+    let gitDirStat;
+    try {
+      gitDirStat = await lstatFn(resolvedGitDir);
+    } catch (err) {
+      return { ok: false, kind: err?.code === 'ENOENT' ? 'broken_gitfile' : 'untrusted' };
+    }
+    if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) return { ok: false, kind: 'untrusted' };
     const realGitDir = await safeReal(resolvedGitDir);
 
     const parentName = pathMod.basename(pathMod.dirname(realGitDir)).toLowerCase();
     const grandParentName = pathMod.basename(pathMod.dirname(pathMod.dirname(realGitDir))).toLowerCase();
-    if (parentName !== 'worktrees' || grandParentName !== '.git') return false;
+    if (parentName !== 'worktrees' || grandParentName !== '.git') return { ok: false, kind: 'untrusted' };
 
     const mainDotGit = pathMod.dirname(pathMod.dirname(realGitDir));
     const mainDotGitStat = await lstatFn(mainDotGit);
-    if (mainDotGitStat.isSymbolicLink() || !mainDotGitStat.isDirectory()) return false;
+    if (mainDotGitStat.isSymbolicLink() || !mainDotGitStat.isDirectory()) return { ok: false, kind: 'untrusted' };
     const realMainFromPtr = await safeReal(pathMod.dirname(mainDotGit));
     const realExpectedMain = await safeReal(expectedMainRoot);
-    if (normPath(realMainFromPtr, platform) !== normPath(realExpectedMain, platform)) return false;
+    if (normPath(realMainFromPtr, platform) !== normPath(realExpectedMain, platform)) {
+      return { ok: false, kind: 'untrusted' };
+    }
 
     const backPtrFile = pathMod.join(realGitDir, 'gitdir');
     const backContent = await readSmallRegularFile(backPtrFile, DOT_GIT_FILE_MAX_BYTES, { lstatFn });
-    if (backContent === null) return false;
+    if (backContent === null) return { ok: false, kind: 'untrusted' };
     const rawBackPtr = backContent.split(/\r?\n/, 1)[0].trim();
-    if (!rawBackPtr) return false;
+    if (!rawBackPtr) return { ok: false, kind: 'untrusted' };
     const resolvedBackPtr = pathMod.resolve(realGitDir, rawBackPtr);
     const [normBack, normDotGit] = await Promise.all([
       canonicalizePathWithMissingTail(resolvedBackPtr, { platform, realpathFn: rp }),
       canonicalizePathWithMissingTail(dotGit, { platform, realpathFn: rp }),
     ]);
-    return Boolean(normBack && normDotGit && normBack === normDotGit);
+    return Boolean(normBack && normDotGit && normBack === normDotGit)
+      ? { ok: true }
+      : { ok: false, kind: 'untrusted' };
   } catch {
-    return false;
+    return { ok: false, kind: 'untrusted' };
   }
+}
+
+/**
+ * r333: 纯 FS 双向互指校验（零 git 子进程）：
+ * 校验 wtEntryDir/.git 为普通文件且 gitdir 指向 expectedMainRoot/.git/worktrees/<id>，
+ * 并且该 worktree 管理目录下的反向 gitdir 文件（经 lstat 拒软链）回指 wtEntryDir/.git。
+ */
+export async function verifyWorktreeBidirectionalPointer(
+  wtEntryDir,
+  expectedMainRoot,
+  opts = {},
+) {
+  const res = await inspectWorktreeBidirectionalPointer(wtEntryDir, expectedMainRoot, opts);
+  return res.ok === true;
 }
 
 /**
@@ -1420,6 +1455,8 @@ export async function removeManagedWorktree({
         branchError = `拒绝删除主工作树当前所在分支: ${targetBranch}`;
       } else if (typeof allowedBranchPrefix === 'string' && allowedBranchPrefix && !targetBranch.startsWith(allowedBranchPrefix)) {
         branchError = `refusing to delete branch outside allowed prefix: ${targetBranch}`;
+      } else if (!isSafeManagedBranchRefName(targetBranch, typeof allowedBranchPrefix === 'string' ? allowedBranchPrefix : '')) {
+        branchError = `refusing to delete unsafe branch ref: ${targetBranch}`;
       } else {
         try {
           await gitIn(root, ['branch', flag, '--', targetBranch], { timeout: 10_000, signal, env: cLocaleEnv });

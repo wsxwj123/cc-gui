@@ -718,31 +718,39 @@ export const useAutomationStore = create((set, get) => ({
   },
 
   deleteRun: async (runId, { worktreePolicy = 'block', deleteBranch = true } = {}) => {
-    const qs = new URLSearchParams();
-    if (worktreePolicy && worktreePolicy !== 'block') qs.set('worktreePolicy', worktreePolicy);
-    if (worktreePolicy === 'force_clean' && deleteBranch === false) qs.set('deleteBranch', '0');
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    const r = await requestJson(`/api/automations/runs/${encodeURIComponent(runId)}${suffix}`, {
-      method: 'DELETE',
-    });
-    if (r.ok) {
-      get().applyDeletedRunIds([runId], r.data?.summary || null, 'single');
+    try {
+      const qs = new URLSearchParams();
+      if (worktreePolicy && worktreePolicy !== 'block') qs.set('worktreePolicy', worktreePolicy);
+      if (worktreePolicy === 'force_clean' && deleteBranch === false) qs.set('deleteBranch', '0');
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const r = await requestJson(`/api/automations/runs/${encodeURIComponent(runId)}${suffix}`, {
+        method: 'DELETE',
+      });
+      if (r.ok) {
+        get().applyDeletedRunIds([runId], r.data?.summary || null, 'single');
+      }
+      return r;
+    } catch (err) {
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: err?.message || '网络异常' };
     }
-    return r;
   },
 
   clearArchivedRuns: async ({ taskId = null, keepWorktrees = false } = {}) => {
-    const qs = new URLSearchParams({ scope: 'archived' });
-    if (taskId) qs.set('taskId', taskId);
-    if (keepWorktrees) qs.set('keepWorktrees', '1');
-    const r = await requestJson(`/api/automations/runs?${qs.toString()}`, {
-      method: 'DELETE',
-    });
-    if (r.ok) {
-      const ids = Array.isArray(r.data?.deletedIds) ? r.data.deletedIds : [];
-      get().applyDeletedRunIds(ids, r.data?.summary || null, 'archived');
+    try {
+      const qs = new URLSearchParams({ scope: 'archived' });
+      if (taskId) qs.set('taskId', taskId);
+      if (keepWorktrees) qs.set('keepWorktrees', '1');
+      const r = await requestJson(`/api/automations/runs?${qs.toString()}`, {
+        method: 'DELETE',
+      });
+      if (r.ok) {
+        const ids = Array.isArray(r.data?.deletedIds) ? r.data.deletedIds : [];
+        get().applyDeletedRunIds(ids, r.data?.summary || null, 'archived');
+      }
+      return r;
+    } catch (err) {
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: err?.message || '网络异常' };
     }
-    return r;
   },
 
   cleanWorktree: async (runId, { force = false, deleteBranch = true } = {}) => {

@@ -473,6 +473,8 @@ export function AutomationsPanel({ onOpenSession = null }) {
   const selectedProject = useStore((s) => s.selectedProject);
   const remoteAuth = useStore((s) => s.remoteAuth);
   const deleteRestricted = isAutomationDeleteRestricted(remoteAuth);
+  // 清理工作树按钮在已解析的公网受限态隐藏（保留 resolved=false 下的 SSR 兼容以不破坏既定 check-r300-automations-ui.mjs）
+  const cleanWorktreeRestricted = remoteAuth?.resolved === true && deleteRestricted;
 
   const [activeTab, setActiveTab] = useState('inbox'); // 'inbox' | 'tasks'
   const [formState, setFormState] = useState(null); // null | { mode: 'create'|'edit', taskId?: string, initialTask?: object }
@@ -871,7 +873,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
   };
 
   const handleCleanWorktree = async (run) => {
-    if (!run?.id) return;
+    if (!run?.id || cleanWorktreeRestricted) return;
     const key = `wt:${run.id}`;
     setBusy(key, true);
     setNotice(null);
@@ -927,58 +929,63 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
     setBusy(key, true);
     setNotice(null);
-    let r = await useAutomationStore.getState().deleteRun(run.id, { worktreePolicy: 'block' });
-    if (!mountedRef.current) return;
-
+    let r;
     let attemptedForceClean = false;
-    if (!r.ok && r.status === 409 && r.code === 'AUTO_RUN_HAS_RETAINED_WORKTREE') {
-      const spec = buildRetainedWorktreeDialogSpec(r.data);
-      const wtRes = await confirmDialog(spec.message, {
-        detail: spec.detail,
-        danger: true,
-        confirmText: '确认删除记录',
-        checkbox: spec.checkbox,
-        testId: 'automation-run-delete-wt-dialog',
-      });
+    try {
+      r = await useAutomationStore.getState().deleteRun(run.id, { worktreePolicy: 'block' });
       if (!mountedRef.current) return;
-      const confirmed = spec.checkbox ? Boolean(wtRes?.confirmed) : Boolean(wtRes);
-      if (!confirmed) {
-        setBusy(key, false);
+
+      if (!r.ok && r.status === 409 && r.code === 'AUTO_RUN_HAS_RETAINED_WORKTREE') {
+        const spec = buildRetainedWorktreeDialogSpec(r.data);
+        const wtRes = await confirmDialog(spec.message, {
+          detail: spec.detail,
+          danger: true,
+          confirmText: '确认删除记录',
+          checkbox: spec.checkbox,
+          testId: 'automation-run-delete-wt-dialog',
+        });
+        if (!mountedRef.current) return;
+        const confirmed = spec.checkbox ? Boolean(wtRes?.confirmed) : Boolean(wtRes);
+        if (!confirmed) return;
+        const wantsForceClean = Boolean(spec.checkbox && wtRes?.checked);
+        attemptedForceClean = wantsForceClean;
+        r = await useAutomationStore.getState().deleteRun(
+          run.id,
+          wantsForceClean
+            ? { worktreePolicy: 'force_clean', deleteBranch: true }
+            : { worktreePolicy: 'keep' },
+        );
+        if (!mountedRef.current) return;
+      }
+
+      if (!r.ok) {
+        if (attemptedForceClean && (r.status === 403 || r.status === 409 || r.status >= 500)) {
+          setNotice({
+            kind: 'error',
+            text: `${r.error || '强制清理工作树失败'}。如需仅删除收件箱记录，请再次点击删除且不勾选强制清理以保留目录。`,
+          });
+        } else {
+          setNotice({ kind: 'error', text: r.error || '删除运行记录失败' });
+        }
         return;
       }
-      const wantsForceClean = Boolean(spec.checkbox && wtRes?.checked);
-      attemptedForceClean = wantsForceClean;
-      r = await useAutomationStore.getState().deleteRun(
-        run.id,
-        wantsForceClean
-          ? { worktreePolicy: 'force_clean', deleteBranch: true }
-          : { worktreePolicy: 'keep' },
-      );
-      if (!mountedRef.current) return;
-    }
 
-    setBusy(key, false);
-    if (!r.ok) {
-      if (attemptedForceClean && (r.status === 403 || r.status === 409 || r.status >= 500)) {
-        setNotice({
-          kind: 'error',
-          text: `${r.error || '强制清理工作树失败'}。如需仅删除收件箱记录，请再次点击删除且不勾选强制清理以保留目录。`,
-        });
+      const disp = r.data?.worktreeDisposition;
+      if (disp === 'auto_cleaned') {
+        setNotice({ kind: 'info', text: '已删除运行记录，并自动清理无改动工作树' });
+      } else if (disp === 'cleaned') {
+        setNotice({ kind: 'info', text: '已删除运行记录并强制清理隔离工作树' });
+      } else if (disp === 'kept' && r.data?.retainedWorktreePath) {
+        setNotice({ kind: 'info', text: `已删除运行记录，工作树目录已保留：${basenameOfPath(r.data.retainedWorktreePath)}` });
       } else {
-        setNotice({ kind: 'error', text: r.error || '删除运行记录失败' });
+        setNotice({ kind: 'info', text: '已删除运行记录' });
       }
-      return;
-    }
-
-    const disp = r.data?.worktreeDisposition;
-    if (disp === 'auto_cleaned') {
-      setNotice({ kind: 'info', text: '已删除运行记录，并自动清理无改动工作树' });
-    } else if (disp === 'cleaned') {
-      setNotice({ kind: 'info', text: '已删除运行记录并强制清理隔离工作树' });
-    } else if (disp === 'kept' && r.data?.retainedWorktreePath) {
-      setNotice({ kind: 'info', text: `已删除运行记录，工作树目录已保留：${basenameOfPath(r.data.retainedWorktreePath)}` });
-    } else {
-      setNotice({ kind: 'info', text: '已删除运行记录' });
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ kind: 'error', text: err?.message || '删除运行记录失败' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(key, false);
     }
   };
 
@@ -998,33 +1005,40 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
     setBusy('clearArchived', true);
     setNotice(null);
-    const r = await useAutomationStore.getState().clearArchivedRuns({ keepWorktrees: Boolean(res.checked) });
-    if (!mountedRef.current) return;
-    setBusy('clearArchived', false);
+    try {
+      const r = await useAutomationStore.getState().clearArchivedRuns({ keepWorktrees: Boolean(res.checked) });
+      if (!mountedRef.current) return;
 
-    if (!r.ok) {
-      setNotice({ kind: 'error', text: r.error || '清空已归档记录失败' });
-      return;
-    }
+      if (!r.ok) {
+        setNotice({ kind: 'error', text: r.error || '清空已归档记录失败' });
+        return;
+      }
 
-    const deletedCount = r.data?.deletedCount ?? 0;
-    const skippedCount = r.data?.skippedCount ?? 0;
-    const autoCleaned = r.data?.autoCleanedWorktreeCount ?? 0;
-    const retainedCount = Array.isArray(r.data?.retainedWorktreePaths) ? r.data.retainedWorktreePaths.length : 0;
+      const deletedCount = r.data?.deletedCount ?? 0;
+      const skippedCount = r.data?.skippedCount ?? 0;
+      const autoCleaned = r.data?.autoCleanedWorktreeCount ?? 0;
+      const retainedCount = Array.isArray(r.data?.retainedWorktreePaths) ? r.data.retainedWorktreePaths.length : 0;
 
-    if (skippedCount > 0) {
-      setNotice({
-        kind: 'info',
-        text: `已清空 ${deletedCount} 条已归档记录，跳过 ${skippedCount} 条（含未提交改动、未合入分支、运行中或清理失败的记录），可在列表中逐条点击删除处理。`,
-      });
-    } else if (deletedCount > 0 && autoCleaned > 0) {
-      setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录，并自动清理 ${autoCleaned} 个无改动工作树` });
-    } else if (deletedCount > 0 && retainedCount > 0) {
-      setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录，已保留 ${retainedCount} 个隔离工作树目录` });
-    } else if (deletedCount > 0) {
-      setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录` });
-    } else {
-      setNotice({ kind: 'info', text: '暂无可清空的已归档记录' });
+      if (skippedCount > 0) {
+        setNotice({
+          kind: 'info',
+          text: `已清空 ${deletedCount} 条已归档记录，跳过 ${skippedCount} 条（含未提交改动、未合入分支、运行中或清理失败的记录），可在列表中逐条点击删除处理。`,
+        });
+      } else if (deletedCount > 0 && autoCleaned > 0) {
+        setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录，并自动清理 ${autoCleaned} 个无改动工作树` });
+      } else if (deletedCount > 0 && retainedCount > 0) {
+        setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录，已保留 ${retainedCount} 个隔离工作树目录` });
+      } else if (deletedCount > 0) {
+        setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录` });
+      } else {
+        setNotice({ kind: 'info', text: '暂无可清空的已归档记录' });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ kind: 'error', text: err?.message || '清空已归档记录失败' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy('clearArchived', false);
     }
   };
 
@@ -1870,7 +1884,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                             </button>
                           )}
 
-                          {hasRetainedWt && (
+                          {hasRetainedWt && !cleanWorktreeRestricted && (
                             <button
                               type="button"
                               data-testid={`run-clean-worktree-${run.id}`}
