@@ -55,21 +55,23 @@ export R355_PIDFILE="$PIDFILE"
 cleanup() {
   if [ -f "$PIDFILE" ]; then
     local line pid
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
       pid="${line##* }"
       case "$pid" in
         ''|*[!0-9]*) continue ;;
       esac
+      [ "$pid" -gt 1 ] 2>/dev/null || continue
       if kill -0 "$pid" 2>/dev/null; then
         kill -TERM "$pid" 2>/dev/null || true
       fi
     done < "$PIDFILE"
     sleep 0.3
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
       pid="${line##* }"
       case "$pid" in
         ''|*[!0-9]*) continue ;;
       esac
+      [ "$pid" -gt 1 ] 2>/dev/null || continue
       if kill -0 "$pid" 2>/dev/null; then
         kill -KILL "$pid" 2>/dev/null || true
       fi
