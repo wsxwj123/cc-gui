@@ -77,9 +77,13 @@ function parseCliArgs(argv, mainRoot) {
     } else if (arg === '--no-sandbox') {
       opts.sandboxMode = 'off';
     } else if (arg === '--timings-file' && i + 1 < argv.length) {
-      opts.timingsFile = path.resolve(argv[++i]);
+      const raw = argv[++i];
+      if (!raw || !raw.trim()) throw new Error('--timings-file 须提供非空路径');
+      opts.timingsFile = path.resolve(raw);
     } else if (arg.startsWith('--timings-file=')) {
-      opts.timingsFile = path.resolve(arg.slice('--timings-file='.length));
+      const raw = arg.slice('--timings-file='.length);
+      if (!raw || !raw.trim()) throw new Error('--timings-file 须提供非空路径');
+      opts.timingsFile = path.resolve(raw);
     } else if (!arg.startsWith('-')) {
       opts.files.push(arg);
     } else {
@@ -93,14 +97,31 @@ function parseCliArgs(argv, mainRoot) {
   if (!Number.isFinite(opts.timeoutSec) || opts.timeoutSec <= 0) {
     throw new Error(`--timeout 须为正数（秒），收到: ${opts.timeoutSec}`);
   }
+  if (opts.grep !== null) {
+    try {
+      opts.grepRegex = new RegExp(opts.grep);
+    } catch (err) {
+      throw new Error(`--grep 正则语法非法 (${opts.grep}): ${err.message}`);
+    }
+  } else {
+    opts.grepRegex = null;
+  }
 
   return opts;
+}
+
+function resolveFileArg(rawFile) {
+  if (path.isAbsolute(rawFile)) return path.resolve(rawFile);
+  // 优先按调用者 cwd 解析，不存在时回退工作树 ROOT
+  const fromCwd = path.resolve(process.cwd(), rawFile);
+  if (fs.existsSync(fromCwd)) return fromCwd;
+  return path.resolve(ROOT, rawFile);
 }
 
 function discoverUnitFiles(opts) {
   let rawList;
   if (opts.files.length > 0) {
-    rawList = opts.files.map((f) => path.resolve(ROOT, f));
+    rawList = opts.files.map(resolveFileArg);
   } else {
     rawList = [];
     for (const dirRel of ['tests/unit', 'scripts']) {
@@ -116,13 +137,12 @@ function discoverUnitFiles(opts) {
   }
 
   const deduped = [...new Set(rawList)];
-  if (!opts.grep) return deduped;
+  if (!opts.grepRegex) return deduped;
 
-  const re = new RegExp(opts.grep);
   return deduped.filter((fp) => {
     if (!fs.existsSync(fp)) return true; // 缺失文件保留给执行阶段报错，绝不静默跳过
     try {
-      return re.test(fs.readFileSync(fp, 'utf8'));
+      return opts.grepRegex.test(fs.readFileSync(fp, 'utf8'));
     } catch {
       return true;
     }
@@ -150,14 +170,21 @@ function loadTimings(timingsFile) {
   return {};
 }
 
-function saveTimingsAtomic(timingsFile, timingsObj) {
+function saveTimingsAtomic(timingsFile, deltaTimings) {
+  let tmp = null;
   try {
     const dir = path.dirname(timingsFile);
     fs.mkdirSync(dir, { recursive: true });
-    const tmp = `${timingsFile}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, `${JSON.stringify(timingsObj, null, 2)}\n`, 'utf8');
+    // 写前重读最新磁盘 timings 合并，减少多实例并发写丢失历史记录
+    const merged = { ...loadTimings(timingsFile), ...deltaTimings };
+    tmp = `${timingsFile}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
     fs.renameSync(tmp, timingsFile);
+    tmp = null;
   } catch (err) {
+    if (tmp) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
     console.error(`[run-units-parallel] 写回 timings 文件失败 (${timingsFile}): ${err.message}`);
   }
 }
@@ -185,33 +212,95 @@ function sortFilesLpt(files, timings) {
 
 function appendTail(current, chunk) {
   const next = current + chunk;
-  if (Buffer.byteLength(next, 'utf8') <= MAX_OUTPUT_TAIL_BYTES) return next;
-  return next.slice(-MAX_OUTPUT_TAIL_BYTES);
+  const buf = Buffer.from(next, 'utf8');
+  if (buf.length <= MAX_OUTPUT_TAIL_BYTES) return next;
+  return buf.subarray(buf.length - MAX_OUTPUT_TAIL_BYTES).toString('utf8');
+}
+
+function windowsTaskkillPath() {
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  return path.join(sysRoot, 'System32', 'taskkill.exe');
+}
+
+function killWindowsTreeAsync(child) {
+  if (!child || child.pid == null) return;
+  const fallbackKill = () => {
+    try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  };
+  try {
+    // Windows 先 taskkill /PID /T /F 整树终止，再在退出或超时后兜底 child.kill，防止先杀父进程致孙进程孤儿
+    const tk = spawn(windowsTaskkillPath(), ['/PID', String(child.pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    const timer = setTimeout(fallbackKill, KILL_GRACE_MS);
+    timer.unref?.();
+    tk.on('close', () => {
+      clearTimeout(timer);
+      fallbackKill();
+    });
+    tk.on('error', () => {
+      clearTimeout(timer);
+      fallbackKill();
+    });
+    tk.unref?.();
+  } catch {
+    fallbackKill();
+  }
 }
 
 function terminateChildTree(child, signal) {
   if (!child || child.pid == null) return;
   if (process.platform === 'win32') {
-    if (signal === 'SIGKILL') {
-      try {
-        const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-        const taskkill = path.join(sysRoot, 'System32', 'taskkill.exe');
-        spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
-        }).unref();
-      } catch {
-        // 回退直接 kill
-      }
-    }
-    try { child.kill(signal); } catch { /* ignore */ }
+    killWindowsTreeAsync(child);
     return;
   }
   try { process.kill(-child.pid, signal); } catch { /* ignore */ }
   try { child.kill(signal); } catch { /* ignore */ }
 }
 
+function buildIsolatedEnv(isoHome, isoTmp) {
+  const appData = path.join(isoHome, 'AppData', 'Roaming');
+  const localAppData = path.join(isoHome, 'AppData', 'Local');
+  fs.mkdirSync(appData, { recursive: true });
+  fs.mkdirSync(localAppData, { recursive: true });
+
+  const env = {
+    ...process.env,
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    APPDATA: appData,
+    LOCALAPPDATA: localAppData,
+    TMPDIR: isoTmp,
+    TEMP: isoTmp,
+    TMP: isoTmp,
+    XDG_CONFIG_HOME: path.join(isoHome, '.config'),
+    XDG_CACHE_HOME: path.join(isoHome, '.cache'),
+    XDG_DATA_HOME: path.join(isoHome, '.local', 'share'),
+  };
+
+  if (process.platform === 'win32') {
+    const parsed = path.parse(isoHome);
+    const driveMatch = /^([A-Za-z]:)/.exec(parsed.root);
+    if (driveMatch) {
+      env.HOMEDRIVE = driveMatch[1];
+      env.HOMEPATH = isoHome.slice(driveMatch[1].length) || '\\';
+    }
+  }
+  return env;
+}
+
 const activeChildren = new Set();
+const activeIsoRoots = new Set();
+
+function cleanupIsoRootSync(isoRoot) {
+  activeIsoRoots.delete(isoRoot);
+  try {
+    fs.rmSync(isoRoot, { recursive: true, force: true });
+  } catch {
+    // 清理失败不覆盖真实测试结论
+  }
+}
 
 function runSingleUnit(item, { timeoutMs, sandboxProfile }) {
   return new Promise((resolve) => {
@@ -230,24 +319,15 @@ function runSingleUnit(item, { timeoutMs, sandboxProfile }) {
       return;
     }
 
-    // 每个单测分配严格独立的临时 HOME / USERPROFILE / TMPDIR，杜绝相互干扰或污染宿主机 HOME
+    // 每个单测分配严格独立的临时 HOME / USERPROFILE / APPDATA / TMPDIR，杜绝相互干扰或污染宿主机 HOME
     const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-unit-iso-'));
+    activeIsoRoots.add(isoRoot);
     const isoHome = path.join(isoRoot, 'home');
     const isoTmp = path.join(isoRoot, 'tmp');
     fs.mkdirSync(isoHome, { recursive: true });
     fs.mkdirSync(isoTmp, { recursive: true });
 
-    const env = {
-      ...process.env,
-      HOME: isoHome,
-      USERPROFILE: isoHome,
-      TMPDIR: isoTmp,
-      TEMP: isoTmp,
-      TMP: isoTmp,
-      XDG_CONFIG_HOME: path.join(isoHome, '.config'),
-      XDG_CACHE_HOME: path.join(isoHome, '.cache'),
-      XDG_DATA_HOME: path.join(isoHome, '.local', 'share'),
-    };
+    const env = buildIsolatedEnv(isoHome, isoTmp);
 
     const cmd = sandboxProfile ? '/usr/bin/sandbox-exec' : process.execPath;
     const args = sandboxProfile
@@ -277,11 +357,7 @@ function runSingleUnit(item, { timeoutMs, sandboxProfile }) {
       clearTimeout(killTimer);
       clearTimeout(hardSettleTimer);
       activeChildren.delete(child);
-      try {
-        fs.rmSync(isoRoot, { recursive: true, force: true });
-      } catch {
-        // 清理失败不覆盖真实测试结论
-      }
+      cleanupIsoRootSync(isoRoot);
       const durationMs = Date.now() - startMs;
       const ok = !timedOut && code === 0 && !signal;
       resolve({
@@ -303,10 +379,19 @@ function runSingleUnit(item, { timeoutMs, sandboxProfile }) {
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
+      if (process.platform === 'win32') {
+        killWindowsTreeAsync(child);
+        hardSettleTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finalize(124, 'SIGKILL');
+        }, KILL_GRACE_MS * 2);
+        hardSettleTimer.unref?.();
+        return;
+      }
       terminateChildTree(child, 'SIGTERM');
       killTimer = setTimeout(() => {
         terminateChildTree(child, 'SIGKILL');
-        // 若孙进程仍继承句柄导致 close 迟迟不触发，短兜底收口避免主池挂死
         hardSettleTimer = setTimeout(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
@@ -350,6 +435,7 @@ async function main() {
 
   const onParentSignal = (sig) => {
     for (const ch of activeChildren) terminateChildTree(ch, 'SIGKILL');
+    for (const isoRoot of [...activeIsoRoots]) cleanupIsoRootSync(isoRoot);
     process.exit(sig === 'SIGINT' ? 130 : 143);
   };
   process.on('SIGINT', onParentSignal);
@@ -375,13 +461,13 @@ async function main() {
   process.off('SIGINT', onParentSignal);
   process.off('SIGTERM', onParentSignal);
 
-  const updatedTimings = { ...timings };
+  const deltaTimings = {};
   let pass = 0;
   let fail = 0;
   const failures = [];
 
   for (const r of results) {
-    updatedTimings[r.key] = r.durationMs;
+    deltaTimings[r.key] = r.durationMs;
     if (r.ok) {
       pass += 1;
     } else {
@@ -390,7 +476,7 @@ async function main() {
     }
   }
 
-  saveTimingsAtomic(opts.timingsFile, updatedTimings);
+  saveTimingsAtomic(opts.timingsFile, deltaTimings);
 
   for (const f of failures) {
     const reason = f.timedOut

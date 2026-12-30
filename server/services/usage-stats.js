@@ -616,6 +616,10 @@ _warmupTimer.unref?.();
 
 export function stopUsageStatsWarmup() {
   clearTimeout(_warmupTimer);
+  if (_cooldownTimer) {
+    clearTimeout(_cooldownTimer);
+    _cooldownTimer = null;
+  }
 }
 
 registerShutdownTask('usage-stats-warmup', stopUsageStatsWarmup, { phase: 'kill' });

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // R356-03 / A5: 差量 AST 静态安全前置闸（<1s、零新依赖、零误报）。
 // 覆盖 5 类确定性规则：
-//   1. redos-nested-quantifier  — AST 正则嵌套量词（字符集交集与定界符隔离精确判定）
-//   2. tailwind-v3-fs-color     — Tailwind v3 text-[var(--fs-*)] 误写为 color（须 text-[length:var(--fs-*)]）
-//   3. raw-viewport-unit        — 前端裸视口单位 vw/vh/dvh（放行 var(--app-w/h, ...) 兜底与注释）
-//   4. unsafe-dom-or-href       — querySelector('#${...}') 拼接与字面 javascript: href
+//   1. redos-nested-quantifier  — AST 正则嵌套量词（字符集交集、前后置独占定界符、严格交错与分支重叠判定）
+//   2. tailwind-v3-fs-color     — Tailwind v3 不带 length: 的 --fs-* 字号类误写为 color
+//   3. raw-viewport-unit        — 前端样式上下文裸视口单位 vw/vh/dvh（括号平衡放行 var(--app-w/h, ...) 与注释）
+//   4. unsafe-dom-or-href       — querySelector/closest/matches 紧邻 # 动态拼接（放行 CSS.escape）与 javascript: href
 //   5. esm-static-cycle         — ESM 相对静态导入循环环（TDZ 风险）
 //
 // 用法:
@@ -23,20 +23,26 @@ const SUPPORTED_EXT_RE = /\.(?:js|jsx|mjs|cjs|ts|tsx|css)$/i;
 const JS_EXT_RE = /\.(?:js|jsx|mjs|cjs|ts|tsx)$/i;
 const TS_EXT_RE = /\.(?:ts|tsx)$/i;
 const MAX_GRAPH_FILES = 600;
+const MAX_REGEX_DEPTH = 128;
 
 let tsParserModule = undefined;
+let warnedTsParserFailure = false;
 async function getTsParser() {
   if (tsParserModule !== undefined) return tsParserModule;
   try {
     tsParserModule = await import('../client/node_modules/@typescript-eslint/parser/dist/index.js');
-  } catch {
+  } catch (err) {
     tsParserModule = null;
+    if (!warnedTsParserFailure) {
+      warnedTsParserFailure = true;
+      console.error(`[check-static-safety-gate] WARNING: 加载 @typescript-eslint/parser 失败，TS/TSX 将降级检查: ${err?.message || err}`);
+    }
   }
   return tsParserModule;
 }
 
 // ============================================================================
-// 1) 正则字符集模型与嵌套量词分析（规则 1: redos-nested-quantifier）
+// 1) 正则字符集模型与嵌套量词 / 分支重叠分析（规则 1: redos-nested-quantifier）
 // ============================================================================
 
 function makeEmptyCharSet() {
@@ -103,7 +109,7 @@ function makeWordSet() {
   addRange(cs, 48, 57);
   addRange(cs, 65, 90);
   addRange(cs, 97, 122);
-  addCodePoint(cs, 95); // _
+  addCodePoint(cs, 95);
   return cs;
 }
 
@@ -184,7 +190,6 @@ function readEscapeAtom(pattern, idx, inClass) {
     }
   }
   if (!inClass && next >= '1' && next <= '9') {
-    // 反向引用：保守视作可匹配任意字符
     return { nextIdx: idx + 2, charSet: CS_FULL, isAnchor: false };
   }
   const simpleEsc = { n: 10, r: 13, t: 9, f: 12, v: 11, '0': 0 };
@@ -251,6 +256,8 @@ function readCharClass(pattern, startIdx, caseInsensitive) {
   return { nextIdx: i, charSet: cs };
 }
 
+const BRACE_QUANTIFIER_STICKY_RE = /\{(\d+)(?:,(\d*))?\}/y;
+
 function readQuantifier(pattern, idx) {
   const ch = pattern[idx];
   let min = 1;
@@ -264,7 +271,8 @@ function readQuantifier(pattern, idx) {
   } else if (ch === '?') {
     min = 0; max = 1; nextIdx = idx + 1;
   } else if (ch === '{') {
-    const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(idx));
+    BRACE_QUANTIFIER_STICKY_RE.lastIndex = idx;
+    const m = BRACE_QUANTIFIER_STICKY_RE.exec(pattern);
     if (m) {
       min = Number(m[1]);
       if (m[2] === undefined) max = min;
@@ -275,12 +283,15 @@ function readQuantifier(pattern, idx) {
   }
 
   if (nextIdx > idx && pattern[nextIdx] === '?') {
-    nextIdx += 1; // 惰性修饰符
+    nextIdx += 1;
   }
   return { min, max, nextIdx };
 }
 
-function parseRegexBranches(pattern, startIdx, caseInsensitive) {
+function parseRegexBranches(pattern, startIdx, caseInsensitive, depth = 0) {
+  if (depth > MAX_REGEX_DEPTH) {
+    return { branches: [], nextIdx: pattern.length };
+  }
   const branches = [];
   let current = [];
   let i = startIdx;
@@ -316,7 +327,6 @@ function parseRegexBranches(pattern, startIdx, caseInsensitive) {
           const closeAngle = pattern.indexOf('>', innerStart + 2);
           if (closeAngle > innerStart) innerStart = closeAngle + 1;
         } else {
-          // 修饰符分组如 (?i:...)
           const colon = pattern.indexOf(':', innerStart + 1);
           const closeParen = pattern.indexOf(')', innerStart + 1);
           if (colon > innerStart && (closeParen === -1 || colon < closeParen)) {
@@ -324,7 +334,7 @@ function parseRegexBranches(pattern, startIdx, caseInsensitive) {
           }
         }
       }
-      const sub = parseRegexBranches(pattern, innerStart, caseInsensitive);
+      const sub = parseRegexBranches(pattern, innerStart, caseInsensitive, depth + 1);
       i = sub.nextIdx;
       atom = { kind: 'group', branches: sub.branches, isAssertion };
     } else if (ch === '[') {
@@ -364,124 +374,301 @@ function parseRegexBranches(pattern, startIdx, caseInsensitive) {
   return { branches, nextIdx: i };
 }
 
+// 将分支展开为紧凑字符步序列用于多分支重叠判定（(a|a)+、(a|ab)+、(\w|\d)+ 等）
+function branchToStepTokens(atoms, atomInfos) {
+  const tokens = [];
+  for (let i = 0; i < atoms.length; i += 1) {
+    const a = atoms[i];
+    const info = atomInfos[i];
+    if (a.kind === 'anchor' || (a.kind === 'group' && a.isAssertion)) continue;
+    tokens.push({
+      firstSet: info.firstSet,
+      allSet: info.allSet,
+      nullable: !info.consumesMin,
+      unbounded: a.max === Infinity,
+    });
+  }
+  return tokens;
+}
+
+function branchesCanOverlapOrPrefix(tokensA, tokensB) {
+  const lenA = tokensA.length;
+  const lenB = tokensB.length;
+  if (lenA === 0 || lenB === 0) return false;
+  const memo = new Map();
+
+  const canFinish = (tokens, idx) => {
+    for (let i = idx; i < tokens.length; i += 1) {
+      if (!tokens[i].nullable) return false;
+    }
+    return true;
+  };
+
+  const dfs = (ia, ib, matchedAny) => {
+    if (matchedAny && (canFinish(tokensA, ia) || canFinish(tokensB, ib))) {
+      return true;
+    }
+    if (ia >= lenA || ib >= lenB) return false;
+    const key = `${ia}:${ib}:${matchedAny ? 1 : 0}`;
+    if (memo.has(key)) return memo.get(key);
+    memo.set(key, false);
+
+    let hit = false;
+    const ta = tokensA[ia];
+    const tb = tokensB[ib];
+
+    if (charSetsIntersect(ta.firstSet, tb.firstSet)) {
+      if (dfs(ia + 1, ib + 1, true)) hit = true;
+    }
+    if (!hit && ta.nullable && dfs(ia + 1, ib, matchedAny)) hit = true;
+    if (!hit && tb.nullable && dfs(ia, ib + 1, matchedAny)) hit = true;
+
+    memo.set(key, hit);
+    return hit;
+  };
+
+  return dfs(0, 0, false);
+}
+
+// 判定分支内是否存在无隔离的相邻无界量词碰撞（如 (,a+a+)+、(\w+\w+)+），
+// 仅比较左项可吐出的尾部无界字符集与右项可吃进的头部无界字符集，避免 \s*(\d+|\d+\s*-\s*\d+) 误报。
+function hasAdjacentUnboundedConflict(atomInfos) {
+  for (let i = 0; i < atomInfos.length; i += 1) {
+    const left = atomInfos[i];
+    if (!left.hasTrailingUnbounded) continue;
+
+    let blockedByDisjointMandatory = false;
+    for (let j = i + 1; j < atomInfos.length; j += 1) {
+      const right = atomInfos[j];
+      if (right.hasLeadingUnbounded && !blockedByDisjointMandatory) {
+        if (charSetsIntersect(left.trailingUnboundedSet, right.leadingUnboundedSet)) {
+          return true;
+        }
+      }
+      if (right.consumesMin) {
+        // 一旦遇到必填项：若该必填项自身不含 leadingUnbounded 或与 left.trailingUnboundedSet 不相交，
+        // 后续任意项都无法再直接与 left 发生边界字符转移
+        if (!charSetsIntersect(left.trailingUnboundedSet, right.firstSet)) {
+          blockedByDisjointMandatory = true;
+          break;
+        }
+        // 必填项本身是单步固定消费但与左无界尾部相交，仍继续看其后是否紧邻无界项（如 a+aa+）
+        if (!right.hasUnbounded && right.max === 1) continue;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+// 判定被无界量词修饰的分组中，某含无界量词的分支是否具有确定的迭代切分边界
+function branchHasDeterministicIterationBoundary(atomInfos) {
+  // 规则 A: 存在至少一个非无界必填定界项，其字符集与分支内全部其他项完全不相交
+  // 覆盖前置定界 (?:\.\d+)*、后置定界 (?:[a-z0-9-]+\.)* / (?:[^/"']+\/)+ 及可选空白包裹 (\s*,\s*(...))*
+  for (let d = 0; d < atomInfos.length; d += 1) {
+    const delim = atomInfos[d];
+    if (!delim.consumesMin || delim.hasUnbounded) continue;
+    let disjointFromAllOthers = true;
+    for (let k = 0; k < atomInfos.length; k += 1) {
+      if (k === d) continue;
+      if (charSetsIntersect(delim.allSet, atomInfos[k].allSet)) {
+        disjointFromAllOthers = false;
+        break;
+      }
+    }
+    if (disjointFromAllOthers) return true;
+  }
+
+  // 规则 B: 严格交错不相交必填段（去除零宽锚点后 >=2 个全必填段，每相邻两段及首尾两段字符集均不相交）
+  // 覆盖 (?:\/+(?:\*+|\?+))* 等交替块
+  const nonZeroWidth = atomInfos.filter((info) => !info.isZeroWidth);
+  if (nonZeroWidth.length >= 2 && nonZeroWidth.every((info) => info.consumesMin)) {
+    let strictlyAlternating = true;
+    for (let i = 0; i < nonZeroWidth.length - 1; i += 1) {
+      if (charSetsIntersect(nonZeroWidth[i].allSet, nonZeroWidth[i + 1].allSet)) {
+        strictlyAlternating = false;
+        break;
+      }
+    }
+    if (strictlyAlternating && charSetsIntersect(nonZeroWidth[0].allSet, nonZeroWidth[nonZeroWidth.length - 1].allSet)) {
+      strictlyAlternating = false;
+    }
+    if (strictlyAlternating) return true;
+  }
+
+  return false;
+}
+
 function summarizeAtom(atom) {
   if (atom.kind === 'anchor' || (atom.kind === 'group' && atom.isAssertion)) {
     return {
+      isZeroWidth: true,
       consumesMin: false,
       firstSet: CS_EMPTY,
       allSet: CS_EMPTY,
       hasUnbounded: false,
-      unboundedSet: CS_EMPTY,
+      hasLeadingUnbounded: false,
+      leadingUnboundedSet: CS_EMPTY,
+      hasTrailingUnbounded: false,
+      trailingUnboundedSet: CS_EMPTY,
+      max: 1,
       nestedRedos: false,
     };
   }
   if (atom.kind === 'char') {
     const isUnbounded = atom.max === Infinity;
     return {
+      isZeroWidth: false,
       consumesMin: atom.min > 0,
       firstSet: atom.charSet,
       allSet: atom.charSet,
       hasUnbounded: isUnbounded,
-      unboundedSet: isUnbounded ? atom.charSet : CS_EMPTY,
+      hasLeadingUnbounded: isUnbounded,
+      leadingUnboundedSet: isUnbounded ? atom.charSet : CS_EMPTY,
+      hasTrailingUnbounded: isUnbounded,
+      trailingUnboundedSet: isUnbounded ? atom.charSet : CS_EMPTY,
+      max: atom.max,
       nestedRedos: false,
     };
   }
 
   // 分组
-  const branchInfos = atom.branches.map(summarizeBranch);
-  let nestedRedos = branchInfos.some((b) => b.nestedRedos);
+  const branchSummaries = atom.branches.map(summarizeBranch);
+  let nestedRedos = branchSummaries.some((b) => b.nestedRedos);
 
   if (!nestedRedos && atom.max === Infinity) {
-    for (const b of branchInfos) {
-      if (!b.hasUnbounded) continue;
-      // 1) 无界量词前没有任何必填定界字符 → 必定存在嵌套量词指数回溯
-      if (!b.hasMandatoryDelimiterBeforeUnbounded) {
+    // 1) 同支内相邻无界量词碰撞（如 /(,a+a+)+$/）或无确定迭代切分边界的嵌套无界量词（如 /(a+)+$/）
+    for (const b of branchSummaries) {
+      if (b.adjacentUnboundedConflict) {
         nestedRedos = true;
         break;
       }
-      // 2) 必填定界符的首字符集与无界重复体的字符集相交 → 迭代切分歧义（ReDoS）
-      if (charSetsIntersect(b.delimiterFirstSet, b.unboundedSet)) {
+      if (b.hasUnbounded && !branchHasDeterministicIterationBoundary(b.atomInfos)) {
         nestedRedos = true;
         break;
       }
     }
+
+    // 2) 多分支重叠/前缀歧义（如 /(a|a)+$/、/(a|ab)+$/）
+    if (!nestedRedos && branchSummaries.length >= 2) {
+      for (let i = 0; i < branchSummaries.length && !nestedRedos; i += 1) {
+        for (let j = i + 1; j < branchSummaries.length; j += 1) {
+          if (branchesCanOverlapOrPrefix(branchSummaries[i].stepTokens, branchSummaries[j].stepTokens)) {
+            nestedRedos = true;
+            break;
+          }
+        }
+      }
+    }
   }
 
-  const consumesMin = atom.min > 0 && branchInfos.length > 0 && branchInfos.every((b) => b.consumesMin);
+  const consumesMin = atom.min > 0 && branchSummaries.length > 0 && branchSummaries.every((b) => b.consumesMin);
   let firstSet = CS_EMPTY;
   let allSet = CS_EMPTY;
-  let unboundedSet = CS_EMPTY;
   let hasUnbounded = atom.max === Infinity;
+  let hasLeadingUnbounded = atom.max === Infinity;
+  let leadingUnboundedSet = CS_EMPTY;
+  let hasTrailingUnbounded = atom.max === Infinity;
+  let trailingUnboundedSet = CS_EMPTY;
 
-  for (const b of branchInfos) {
+  for (const b of branchSummaries) {
     firstSet = unionCharSets(firstSet, b.firstSet);
     allSet = unionCharSets(allSet, b.allSet);
     if (b.hasUnbounded) hasUnbounded = true;
-    unboundedSet = unionCharSets(unboundedSet, b.unboundedSet);
+    if (b.hasLeadingUnbounded) {
+      hasLeadingUnbounded = true;
+      leadingUnboundedSet = unionCharSets(leadingUnboundedSet, b.leadingUnboundedSet);
+    }
+    if (b.hasTrailingUnbounded) {
+      hasTrailingUnbounded = true;
+      trailingUnboundedSet = unionCharSets(trailingUnboundedSet, b.trailingUnboundedSet);
+    }
   }
   if (atom.max === Infinity) {
-    unboundedSet = unionCharSets(unboundedSet, allSet);
-  }
-
-  return { consumesMin, firstSet, allSet, hasUnbounded, unboundedSet, nestedRedos };
-}
-
-function summarizeBranch(atoms) {
-  let consumesMin = false;
-  let firstSet = CS_EMPTY;
-  let allSet = CS_EMPTY;
-  let hasUnbounded = false;
-  let unboundedSet = CS_EMPTY;
-  let nestedRedos = false;
-
-  let seenMandatory = false;
-  let seenMandatoryNonUnboundedBeforeFirstUnbounded = false;
-  let delimiterFirstSet = CS_EMPTY;
-  let seenFirstUnbounded = false;
-
-  for (const atom of atoms) {
-    const info = summarizeAtom(atom);
-    if (info.nestedRedos) nestedRedos = true;
-
-    if (!seenMandatory) {
-      firstSet = unionCharSets(firstSet, info.firstSet);
-      if (!seenFirstUnbounded) {
-        delimiterFirstSet = unionCharSets(delimiterFirstSet, info.firstSet);
-      }
-    }
-    allSet = unionCharSets(allSet, info.allSet);
-
-    if (info.hasUnbounded) {
-      if (!seenFirstUnbounded) {
-        seenFirstUnbounded = true;
-        seenMandatoryNonUnboundedBeforeFirstUnbounded = seenMandatory;
-      }
-      hasUnbounded = true;
-      unboundedSet = unionCharSets(unboundedSet, info.unboundedSet);
-    }
-
-    if (info.consumesMin) {
-      consumesMin = true;
-      if (!seenMandatory) seenMandatory = true;
-    }
+    leadingUnboundedSet = unionCharSets(leadingUnboundedSet, firstSet);
+    trailingUnboundedSet = unionCharSets(trailingUnboundedSet, allSet);
   }
 
   return {
+    isZeroWidth: branchSummaries.every((b) => b.isZeroWidth),
     consumesMin,
     firstSet,
     allSet,
     hasUnbounded,
-    unboundedSet,
+    hasLeadingUnbounded,
+    leadingUnboundedSet,
+    hasTrailingUnbounded,
+    trailingUnboundedSet,
+    max: atom.max,
     nestedRedos,
-    hasMandatoryDelimiterBeforeUnbounded: seenMandatoryNonUnboundedBeforeFirstUnbounded,
-    delimiterFirstSet,
+  };
+}
+
+function summarizeBranch(atoms) {
+  const atomInfos = atoms.map(summarizeAtom);
+  let consumesMin = false;
+  let firstSet = CS_EMPTY;
+  let allSet = CS_EMPTY;
+  let hasUnbounded = false;
+  let hasLeadingUnbounded = false;
+  let leadingUnboundedSet = CS_EMPTY;
+  let hasTrailingUnbounded = false;
+  let trailingUnboundedSet = CS_EMPTY;
+  let nestedRedos = false;
+
+  let seenMandatory = false;
+  for (const info of atomInfos) {
+    if (info.nestedRedos) nestedRedos = true;
+    if (!seenMandatory) {
+      firstSet = unionCharSets(firstSet, info.firstSet);
+      if (info.hasLeadingUnbounded) {
+        hasLeadingUnbounded = true;
+        leadingUnboundedSet = unionCharSets(leadingUnboundedSet, info.leadingUnboundedSet);
+      }
+    }
+    allSet = unionCharSets(allSet, info.allSet);
+    if (info.hasUnbounded) hasUnbounded = true;
+    if (info.consumesMin) {
+      consumesMin = true;
+      seenMandatory = true;
+    }
+  }
+
+  let seenMandatoryFromEnd = false;
+  for (let i = atomInfos.length - 1; i >= 0; i -= 1) {
+    const info = atomInfos[i];
+    if (!seenMandatoryFromEnd && info.hasTrailingUnbounded) {
+      hasTrailingUnbounded = true;
+      trailingUnboundedSet = unionCharSets(trailingUnboundedSet, info.trailingUnboundedSet);
+    }
+    if (info.consumesMin) seenMandatoryFromEnd = true;
+  }
+
+  const adjacentUnboundedConflict = hasAdjacentUnboundedConflict(atomInfos);
+  const stepTokens = branchToStepTokens(atoms, atomInfos);
+  const isZeroWidth = atomInfos.every((info) => info.isZeroWidth);
+
+  return {
+    isZeroWidth,
+    atomInfos,
+    stepTokens,
+    consumesMin,
+    firstSet,
+    allSet,
+    hasUnbounded,
+    hasLeadingUnbounded,
+    leadingUnboundedSet,
+    hasTrailingUnbounded,
+    trailingUnboundedSet,
+    adjacentUnboundedConflict,
+    nestedRedos,
   };
 }
 
 export function hasNestedQuantifier(pattern, flags = '') {
   if (typeof pattern !== 'string' || !pattern) return false;
   const ci = String(flags || '').includes('i');
-  const { branches } = parseRegexBranches(pattern, 0, ci);
+  const { branches } = parseRegexBranches(pattern, 0, ci, 0);
   return branches.some((b) => summarizeBranch(b).nestedRedos);
 }
 
@@ -490,15 +677,102 @@ export function hasNestedQuantifier(pattern, flags = '') {
 // ============================================================================
 
 const TAILWIND_FS_COLOR_RE = /\btext-\[var\(--fs-/;
-const APP_VIEWPORT_FALLBACK_RE = /var\(\s*--app-(?:w|h)\s*,\s*[^)]+\)/g;
 const RAW_VIEWPORT_UNIT_RE = /\b\d+(?:\.\d+)?(?:d?vh|d?vw|svh|svw|lvh|lvw)\b/i;
 const HTML_JS_HREF_RE = /\bhref\s*=\s*["']\s*javascript:/i;
+const TAILWIND_ARBITRARY_VP_CLASS_RE = /(?:^|[\s"'`])(?:[a-z0-9:-]+:)?(?:w|h|min-w|max-w|min-h|max-h|top|bottom|left|right|inset|inset-x|inset-y|p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|gap|translate-x|translate-y|basis)-\[[^\]]*\]/i;
+
+const STYLE_JSX_ATTRS = new Set(['className', 'class', 'style']);
+const STYLE_CSS_PROP_KEYS = new Set([
+  'height', 'minHeight', 'maxHeight', 'width', 'minWidth', 'maxWidth',
+  'top', 'bottom', 'left', 'right', 'inset', 'insetBlock', 'insetInline',
+  'margin', 'marginTop', 'marginBottom', 'marginLeft', 'marginRight',
+  'padding', 'paddingTop', 'paddingBottom', 'paddingLeft', 'paddingRight',
+  'fontSize', 'lineHeight', 'flexBasis', 'gap', 'rowGap', 'columnGap',
+  'transform', 'translate', 'cssText', 'className', 'class', 'style',
+  'gridTemplateColumns', 'gridTemplateRows',
+]);
+const STYLE_IDENT_NAME_RE = /(?:class|cls|style|css|size|height|width|layout)/i;
+const SELECTOR_DOM_METHODS = new Set(['querySelector', 'querySelectorAll', 'closest', 'matches']);
 
 function isFrontendViewportScope(filePath) {
   const lower = filePath.toLowerCase();
   if (/\.(?:jsx|tsx|css)$/.test(lower)) return true;
   const posix = filePath.split(path.sep).join('/');
   return /(?:^|\/)client\/src\//.test(posix) && /\.(?:js|ts)$/.test(lower);
+}
+
+// 括号平衡剥离 var(--app-w, ...) / var(--app-h, ...)，支持嵌套 calc(100dvh - 40px)
+function stripAppViewportFallbacks(text) {
+  const startRe = /var\(\s*--app-(?:w|h)\s*,/gi;
+  let result = '';
+  let lastIndex = 0;
+  let m;
+
+  while ((m = startRe.exec(text)) !== null) {
+    const start = m.index;
+    let i = m.index + m[0].length;
+    let depth = 1;
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      i += 1;
+    }
+    if (depth === 0) {
+      result += text.slice(lastIndex, start);
+      result += text.slice(start, i).replace(/[^\n]/g, ' ');
+      lastIndex = i;
+      startRe.lastIndex = i;
+    }
+  }
+  result += text.slice(lastIndex);
+  return result;
+}
+
+// 降级词法去注释：保留字符串/模板内的 https://...，只剥离真实 // 与 /* ... */ 注释
+function stripJsCommentsLexically(source) {
+  let out = '';
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
+        out += source[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      if (i < len) { out += '  '; i += 2; }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = source[i];
+        out += c;
+        i += 1;
+        if (c === '\\' && i < len) {
+          out += source[i];
+          i += 1;
+          continue;
+        }
+        if (c === quote) break;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 function stripCssComments(css) {
@@ -513,22 +787,27 @@ function findLineByIndex(text, idx) {
   return line;
 }
 
-function checkTextForStyleViolations(text, { filePath, baseLine, checkViewport, violations }) {
+function checkTextForStyleViolations(text, { filePath, baseLine, checkViewport, inStyleContext, violations }) {
   if (typeof text !== 'string' || !text) return;
 
-  const fsMatch = TAILWIND_FS_COLOR_RE.exec(text);
-  if (fsMatch) {
-    const line = baseLine + findLineByIndex(text, fsMatch.index) - 1;
-    violations.push({
-      rule: 'tailwind-v3-fs-color',
-      file: filePath,
-      line,
-      message: 'Tailwind v3 禁止不带 length: 前缀的 --fs-* 任意字号类（会被编译成 color），请改用 text-[length:var(--fs-*)]',
-    });
+  // 规则 2: Tailwind v3 text-[var(--fs-*)] 极具辨识度，在样式上下文或出现明确 Tailwind 语法时即拦
+  if (inStyleContext || TAILWIND_FS_COLOR_RE.test(text)) {
+    const fsMatch = TAILWIND_FS_COLOR_RE.exec(text);
+    if (fsMatch) {
+      const line = baseLine + findLineByIndex(text, fsMatch.index) - 1;
+      violations.push({
+        rule: 'tailwind-v3-fs-color',
+        file: filePath,
+        line,
+        message: 'Tailwind v3 禁止不带 length: 前缀的 --fs-* 任意字号类（会被编译成 color），请改用 text-[length:var(--fs-*)]',
+      });
+    }
   }
 
-  if (checkViewport) {
-    const masked = text.replace(APP_VIEWPORT_FALLBACK_RE, (m) => m.replace(/[^\n]/g, ' '));
+  // 规则 3: 裸视口单位仅在样式上下文（JSX className/style、CSS 文件、样式对象/赋值或 Tailwind 任意值类）下拦截，
+  // 避免将纯中文提示词/帮助文档中的说明文案误判为 CSS 代码。
+  if (checkViewport && (inStyleContext || TAILWIND_ARBITRARY_VP_CLASS_RE.test(text))) {
+    const masked = stripAppViewportFallbacks(text);
     const vpMatch = RAW_VIEWPORT_UNIT_RE.exec(masked);
     if (vpMatch) {
       const line = baseLine + findLineByIndex(masked, vpMatch.index) - 1;
@@ -562,33 +841,22 @@ function extractStaticString(node) {
   return null;
 }
 
-function binaryContainsHashConcat(node) {
-  if (!node || node.type !== 'BinaryExpression' || node.operator !== '+') return false;
-  let hasHashLiteral = false;
-  let hasDynamic = false;
-  const flatten = (n) => {
-    if (!n) return;
-    if (n.type === 'BinaryExpression' && n.operator === '+') {
-      flatten(n.left);
-      flatten(n.right);
-      return;
+function isJavascriptSchemeExpr(node) {
+  if (!node) return false;
+  const staticStr = extractStaticString(node);
+  if (staticStr !== null) {
+    return /^\s*javascript:/i.test(staticStr);
+  }
+  if (node.type === 'TemplateLiteral' && node.quasis?.length > 0) {
+    const head = node.quasis[0]?.value?.cooked ?? node.quasis[0]?.value?.raw ?? '';
+    return /^\s*javascript:/i.test(head);
+  }
+  if (node.type === 'BinaryExpression' && node.operator === '+') {
+    let leftMost = node.left;
+    while (leftMost && leftMost.type === 'BinaryExpression' && leftMost.operator === '+') {
+      leftMost = leftMost.left;
     }
-    const s = extractStaticString(n);
-    if (s !== null) {
-      if (s.includes('#')) hasHashLiteral = true;
-    } else {
-      hasDynamic = true;
-    }
-  };
-  flatten(node);
-  return hasHashLiteral && hasDynamic;
-}
-
-function templateHasHashInterpolation(node) {
-  if (!node || node.type !== 'TemplateLiteral' || node.expressions.length === 0) return false;
-  for (let i = 0; i < node.expressions.length; i += 1) {
-    const rawBefore = node.quasis[i]?.value?.raw || '';
-    if (rawBefore.includes('#')) return true;
+    return isJavascriptSchemeExpr(leftMost);
   }
   return false;
 }
@@ -598,6 +866,88 @@ function getMemberPropertyName(node) {
   if (!node.computed && node.property?.type === 'Identifier') return node.property.name;
   if (node.computed) return extractStaticString(node.property);
   return null;
+}
+
+function isCssEscapeCall(node) {
+  if (!node || node.type !== 'CallExpression') return false;
+  const callee = node.callee;
+  if (callee?.type === 'MemberExpression') {
+    const prop = getMemberPropertyName(callee);
+    if (prop !== 'escape') return false;
+    if (callee.object?.type === 'Identifier' && callee.object.name === 'CSS') return true;
+    if (callee.object?.type === 'MemberExpression' && getMemberPropertyName(callee.object) === 'CSS') return true;
+  }
+  return false;
+}
+
+function templateHasUnsafeHashInterpolation(node) {
+  if (!node || node.type !== 'TemplateLiteral' || node.expressions.length === 0) return false;
+  for (let i = 0; i < node.expressions.length; i += 1) {
+    const rawBefore = node.quasis[i]?.value?.raw || '';
+    // 仅当 # 紧邻动态插值且插值未被 CSS.escape(...) 包裹时触发
+    if (/#$/.test(rawBefore) && !isCssEscapeCall(node.expressions[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function binaryHasUnsafeHashConcat(node) {
+  if (!node || node.type !== 'BinaryExpression' || node.operator !== '+') return false;
+  const parts = [];
+  const flatten = (n) => {
+    if (!n) return;
+    if (n.type === 'BinaryExpression' && n.operator === '+') {
+      flatten(n.left);
+      flatten(n.right);
+      return;
+    }
+    parts.push(n);
+  };
+  flatten(node);
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const s = extractStaticString(parts[i]);
+    if (s !== null && /#$/.test(s)) {
+      const next = parts[i + 1];
+      if (extractStaticString(next) === null && !isCssEscapeCall(next)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function entersStyleContext(node) {
+  if (!node) return false;
+  if (node.type === 'JSXAttribute' && node.name?.type === 'JSXIdentifier') {
+    return STYLE_JSX_ATTRS.has(node.name.name);
+  }
+  if (node.type === 'Property' && !node.computed) {
+    const keyName = node.key?.type === 'Identifier'
+      ? node.key.name
+      : (node.key?.type === 'Literal' ? String(node.key.value) : null);
+    return Boolean(keyName && STYLE_CSS_PROP_KEYS.has(keyName));
+  }
+  if (node.type === 'AssignmentExpression' && node.left?.type === 'MemberExpression') {
+    const prop = getMemberPropertyName(node.left);
+    if (prop && STYLE_CSS_PROP_KEYS.has(prop)) return true;
+    if (node.left.object?.type === 'MemberExpression' && getMemberPropertyName(node.left.object) === 'style') return true;
+  }
+  if (node.type === 'CallExpression' && node.callee?.type === 'MemberExpression') {
+    const prop = getMemberPropertyName(node.callee);
+    if (prop === 'setProperty') return true;
+    if (prop === 'setAttribute' && node.arguments?.length >= 2) {
+      const attr = extractStaticString(node.arguments[0]);
+      if (attr && (attr.toLowerCase() === 'style' || attr.toLowerCase() === 'class')) return true;
+    }
+    if (prop === 'add' && node.callee.object?.type === 'MemberExpression' && getMemberPropertyName(node.callee.object) === 'classList') {
+      return true;
+    }
+  }
+  if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier') {
+    return STYLE_IDENT_NAME_RE.test(node.id.name);
+  }
+  return false;
 }
 
 async function parseCodeAst(filePath, source) {
@@ -611,13 +961,15 @@ async function parseCodeAst(filePath, source) {
           ecmaFeatures: { jsx: filePath.toLowerCase().endsWith('.tsx') },
           loc: true,
         });
-      } catch {
+      } catch (err) {
+        console.error(`[check-static-safety-gate] WARNING: TS AST 解析失败 (${filePath})，降级检查: ${err?.message || err}`);
         return null;
       }
     }
     return null;
   }
 
+  let lastErr = null;
   for (const sourceType of ['module', 'script']) {
     try {
       return espree.parse(source, {
@@ -626,30 +978,39 @@ async function parseCodeAst(filePath, source) {
         ecmaFeatures: { jsx: true },
         loc: true,
       });
-    } catch {
-      // module 解析失败时回退 script（例如 CJS 语法）
+    } catch (err) {
+      lastErr = err;
     }
   }
+  console.error(`[check-static-safety-gate] WARNING: JS AST 解析失败 (${filePath})，降级检查: ${lastErr?.message || lastErr}`);
   return null;
 }
 
-function walkAst(root, visitor) {
-  const stack = [root];
+function walkAstWithStyleContext(root, visitor) {
+  const stack = [{ node: root, inStyle: false }];
   while (stack.length > 0) {
-    const node = stack.pop();
+    const { node, inStyle } = stack.pop();
     if (!node || typeof node !== 'object') continue;
-    visitor(node);
+    const nextInStyle = inStyle || entersStyleContext(node);
+    visitor(node, nextInStyle);
+
     const keys = Object.keys(node);
     for (let i = keys.length - 1; i >= 0; i -= 1) {
       const k = keys[i];
       if (k === 'loc' || k === 'range' || k === 'parent' || k === 'tokens' || k === 'comments') continue;
+      // VariableDeclarator 只把 init 子树标为 style context，不对 id 标记；Property 只把 value 标为 style context
+      let childInStyle = nextInStyle;
+      if (!inStyle && node.type === 'Property' && k === 'key') childInStyle = false;
+      if (!inStyle && node.type === 'VariableDeclarator' && k === 'id') childInStyle = false;
+      if (!inStyle && node.type === 'AssignmentExpression' && k === 'left') childInStyle = false;
+
       const v = node[k];
       if (Array.isArray(v)) {
         for (let j = v.length - 1; j >= 0; j -= 1) {
-          if (v[j] && typeof v[j].type === 'string') stack.push(v[j]);
+          if (v[j] && typeof v[j].type === 'string') stack.push({ node: v[j], inStyle: childInStyle });
         }
       } else if (v && typeof v.type === 'string') {
-        stack.push(v);
+        stack.push({ node: v, inStyle: childInStyle });
       }
     }
   }
@@ -663,13 +1024,18 @@ async function analyzeJsFile(filePath, source) {
   const ast = await parseCodeAst(filePath, source);
 
   if (!ast) {
-    // 未知/降级语法不崩溃：仅剥离注释后跑确定性样式检查
-    const stripped = stripCssComments(source.replace(/\/\/[^\n]*/g, ''));
-    checkTextForStyleViolations(stripped, { filePath, baseLine: 1, checkViewport, violations });
+    const stripped = stripJsCommentsLexically(source);
+    checkTextForStyleViolations(stripped, {
+      filePath,
+      baseLine: 1,
+      checkViewport,
+      inStyleContext: false,
+      violations,
+    });
     return { violations, relativeImports };
   }
 
-  walkAst(ast, (node) => {
+  walkAstWithStyleContext(ast, (node, inStyleContext) => {
     const line = node.loc?.start?.line || 1;
 
     // 规则 1: ReDoS 嵌套量词（正则字面量 & 静态 RegExp(...)）
@@ -701,32 +1067,31 @@ async function analyzeJsFile(filePath, source) {
       }
     }
 
-    // 规则 2 & 3 & 4(HTML字面href): 字符串字面量 / 模板片段 / JSX 文本
+    // 规则 2 & 3 & 4(HTML字面href)
     if (node.type === 'Literal' && typeof node.value === 'string') {
-      checkTextForStyleViolations(node.value, { filePath, baseLine: line, checkViewport, violations });
+      checkTextForStyleViolations(node.value, { filePath, baseLine: line, checkViewport, inStyleContext, violations });
     } else if (node.type === 'TemplateElement') {
       const val = node.value?.cooked ?? node.value?.raw ?? '';
-      checkTextForStyleViolations(val, { filePath, baseLine: line, checkViewport, violations });
+      checkTextForStyleViolations(val, { filePath, baseLine: line, checkViewport, inStyleContext, violations });
     }
 
-    // 规则 4a: querySelector(`#${...}`) / querySelector('#' + ...)
+    // 规则 4a: querySelector / querySelectorAll / closest / matches 紧邻 # 动态拼接（放行 CSS.escape）
     if (node.type === 'CallExpression') {
       const propName = getMemberPropertyName(node.callee);
-      if ((propName === 'querySelector' || propName === 'querySelectorAll') && node.arguments?.length >= 1) {
+      if (propName && SELECTOR_DOM_METHODS.has(propName) && node.arguments?.length >= 1) {
         const arg0 = node.arguments[0];
-        if (templateHasHashInterpolation(arg0) || binaryContainsHashConcat(arg0)) {
+        if (templateHasUnsafeHashInterpolation(arg0) || binaryHasUnsafeHashConcat(arg0)) {
           violations.push({
             rule: 'unsafe-dom-or-href',
             file: filePath,
             line,
-            message: `禁止通过 ${propName} 拼接 # 选择器，请改用 document.getElementById 或 CSS.escape`,
+            message: `禁止通过 ${propName} 拼接未转义的 # 选择器，请改用 document.getElementById 或 CSS.escape`,
           });
         }
       }
       if (propName === 'setAttribute' && node.arguments?.length >= 2) {
         const attrName = extractStaticString(node.arguments[0]);
-        const attrVal = extractStaticString(node.arguments[1]);
-        if (attrName && attrName.toLowerCase() === 'href' && attrVal && /^\s*javascript:/i.test(attrVal)) {
+        if (attrName && attrName.toLowerCase() === 'href' && isJavascriptSchemeExpr(node.arguments[1])) {
           violations.push({
             rule: 'unsafe-dom-or-href',
             file: filePath,
@@ -735,22 +1100,43 @@ async function analyzeJsFile(filePath, source) {
           });
         }
       }
+      if ((propName === 'assign' || propName === 'replace') && node.arguments?.length >= 1) {
+        const obj = node.callee.object;
+        const isLocation = (obj?.type === 'Identifier' && obj.name === 'location')
+          || (obj?.type === 'MemberExpression' && getMemberPropertyName(obj) === 'location');
+        if (isLocation && isJavascriptSchemeExpr(node.arguments[0])) {
+          violations.push({
+            rule: 'unsafe-dom-or-href',
+            file: filePath,
+            line,
+            message: `禁止 location.${propName}("javascript:...")`,
+          });
+        }
+      }
     }
 
-    // 规则 4b: JSX href="javascript:..." / 对象属性 href: 'javascript:...'
-    if (node.type === 'JSXAttribute' && node.name?.type === 'JSXIdentifier' && node.name.name === 'href') {
-      let hrefVal = null;
-      if (node.value?.type === 'Literal' && typeof node.value.value === 'string') {
-        hrefVal = node.value.value;
-      } else if (node.value?.type === 'JSXExpressionContainer') {
-        hrefVal = extractStaticString(node.value.expression);
-      }
-      if (hrefVal && /^\s*javascript:/i.test(hrefVal)) {
+    // 规则 4b: el.href = "javascript:..." / location.href = `javascript:${x}`
+    if (node.type === 'AssignmentExpression' && node.left?.type === 'MemberExpression') {
+      const prop = getMemberPropertyName(node.left);
+      if (prop === 'href' && isJavascriptSchemeExpr(node.right)) {
         violations.push({
           rule: 'unsafe-dom-or-href',
           file: filePath,
           line,
-          message: '禁止在 JSX 中使用字面 javascript: href',
+          message: '禁止向 .href 赋值 javascript: 协议',
+        });
+      }
+    }
+
+    // 规则 4c: JSX href="javascript:..." / href={`javascript:${x}`}
+    if (node.type === 'JSXAttribute' && node.name?.type === 'JSXIdentifier' && node.name.name === 'href') {
+      const expr = node.value?.type === 'JSXExpressionContainer' ? node.value.expression : node.value;
+      if (isJavascriptSchemeExpr(expr)) {
+        violations.push({
+          rule: 'unsafe-dom-or-href',
+          file: filePath,
+          line,
+          message: '禁止在 JSX 中使用 javascript: href',
         });
       }
     }
@@ -759,16 +1145,13 @@ async function analyzeJsFile(filePath, source) {
       const keyName = node.key?.type === 'Identifier'
         ? node.key.name
         : (node.key?.type === 'Literal' ? String(node.key.value) : null);
-      if (keyName === 'href') {
-        const val = extractStaticString(node.value);
-        if (val && /^\s*javascript:/i.test(val)) {
-          violations.push({
-            rule: 'unsafe-dom-or-href',
-            file: filePath,
-            line,
-            message: '禁止字面 javascript: href 属性',
-          });
-        }
+      if (keyName === 'href' && isJavascriptSchemeExpr(node.value)) {
+        violations.push({
+          rule: 'unsafe-dom-or-href',
+          file: filePath,
+          line,
+          message: '禁止 javascript: href 属性',
+        });
       }
     }
 
@@ -803,6 +1186,7 @@ function analyzeCssFile(filePath, source) {
     filePath,
     baseLine: 1,
     checkViewport: true,
+    inStyleContext: true,
     violations,
   });
   return { violations, relativeImports: [] };
@@ -810,20 +1194,26 @@ function analyzeCssFile(filePath, source) {
 
 function resolveImportTarget(fromFile, specifier) {
   const base = path.resolve(path.dirname(fromFile), specifier);
-  const candidates = [
-    base,
+  const candidates = [base];
+  // 兼容 TypeScript ESM 规范：import './foo.js' 实际源码在 './foo.ts' / './foo.tsx' / './foo.mts'
+  if (/\.(?:js|mjs|cjs)$/i.test(base)) {
+    const stem = base.replace(/\.(?:js|mjs|cjs)$/i, '');
+    candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.jsx`);
+  }
+  candidates.push(
     `${base}.js`,
     `${base}.jsx`,
     `${base}.mjs`,
     `${base}.cjs`,
     `${base}.ts`,
     `${base}.tsx`,
+    `${base}.mts`,
     path.join(base, 'index.js'),
     path.join(base, 'index.jsx'),
     path.join(base, 'index.mjs'),
     path.join(base, 'index.ts'),
     path.join(base, 'index.tsx'),
-  ];
+  );
   for (const c of candidates) {
     try {
       if (fs.existsSync(c) && fs.statSync(c).isFile()) return fs.realpathSync.native(c);
@@ -835,7 +1225,7 @@ function resolveImportTarget(fromFile, specifier) {
 }
 
 async function detectEsmCycles(entryFiles, preloadedImports) {
-  const graph = new Map(); // absFile -> Set<absFile>
+  const graph = new Map();
   const queue = [...entryFiles];
   const visitedParse = new Set();
 
@@ -870,8 +1260,12 @@ async function detectEsmCycles(entryFiles, preloadedImports) {
     graph.set(cur, targets);
   }
 
+  if (queue.length > 0 && visitedParse.size >= MAX_GRAPH_FILES) {
+    console.error(`[check-static-safety-gate] WARNING: ESM 静态导入图达到上限 ${MAX_GRAPH_FILES} 个文件，剩余传递依赖已截断`);
+  }
+
   const entrySet = new Set(entryFiles);
-  const color = new Map(); // 0=white, 1=gray, 2=black
+  const color = new Map();
   const stack = [];
   const stackIndex = new Map();
   const seenCycleKeys = new Set();
@@ -887,7 +1281,6 @@ async function detectEsmCycles(entryFiles, preloadedImports) {
       if (c === 1) {
         const start = stackIndex.get(v);
         const cycleNodes = stack.slice(start);
-        // 仅报告与待检文件直接相交的环，避免外部无关模块噪音
         if (cycleNodes.some((n) => entrySet.has(n))) {
           let minIdx = 0;
           for (let i = 1; i < cycleNodes.length; i += 1) {
@@ -932,7 +1325,7 @@ async function detectEsmCycles(entryFiles, preloadedImports) {
   return violations;
 }
 
-async function scanFiles(filePaths) {
+export async function scanFiles(filePaths) {
   const realFiles = [];
   const allViolations = [];
   const preloadedImports = new Map();
@@ -967,13 +1360,13 @@ async function scanFiles(filePaths) {
 function collectDiffFiles(baseRev) {
   let out = '';
   try {
-    out = execFileSync('git', ['diff', '--name-only', '--diff-filter=ACMR', `${baseRev}...HEAD`], {
+    out = execFileSync('git', ['-c', 'core.quotePath=false', 'diff', '--name-only', '--diff-filter=ACMR', `${baseRev}...HEAD`], {
       cwd: ROOT,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch {
-    out = execFileSync('git', ['diff', '--name-only', '--diff-filter=ACMR', `${baseRev}..HEAD`], {
+    out = execFileSync('git', ['-c', 'core.quotePath=false', 'diff', '--name-only', '--diff-filter=ACMR', `${baseRev}..HEAD`], {
       cwd: ROOT,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -990,23 +1383,26 @@ function collectDiffFiles(baseRev) {
 async function runSelfTest() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-static-gate-selftest-'));
   try {
-    // 阳性必过样例
     const goodA = path.join(tmpDir, 'goodA.jsx');
     const goodB = path.join(tmpDir, 'goodB.js');
     const goodCss = path.join(tmpDir, 'good.css');
     fs.writeFileSync(goodB, [
       'export const VER_RE = /^v?\\d+(?:\\.\\d+)*$/i;',
-      'export const PATH_RE = /^(?:\\/[^/]+)+$/;',
+      'export const HOST_RE = /^(?:[a-zA-Z0-9-]+\\.)*localhost$/i;',
+      'export const CSV_RE = /^(\\d+|\\d+\\s*-\\s*\\d+)(\\s*,\\s*(\\d+|\\d+\\s*-\\s*\\d+))*$/;',
+      'export const ALT_RE = /^(?:\\.{1,2}|~)(?:\\/+(?:\\*+|\\?+))*\\/?$/;',
       'export const safeGet = (id) => document.getElementById(id);',
-      'export const safeSel = () => document.querySelector("[data-ok=1]");',
+      'export const safeEscape = (id) => document.querySelector(`#${CSS.escape(id)}`);',
+      'export const safeLeadingHash = (i) => document.querySelector(`#panel [data-i="${i}"]`);',
+      'export const docHint = "禁止使用 calc(100dvh - 20px) 自算高度";',
     ].join('\n'), 'utf8');
     const commentBadFs = ['text-[', 'var(--fs-ui)]'].join('');
     fs.writeFileSync(goodA, [
       "import { VER_RE } from './goodB.js';",
       `// 注释里的 100dvh 与 ${commentBadFs} 与 javascript: 均应放行`,
-      'export const Ok = () => <a href="https://example.com" className="text-[length:var(--fs-ui)] h-[var(--app-h,100dvh)]">{String(VER_RE)}</a>;',
+      'export const Ok = () => <a href="https://example.com" className="text-[length:var(--fs-ui)] h-[var(--app-h,calc(100dvh-40px))]">{String(VER_RE)}</a>;',
     ].join('\n'), 'utf8');
-    fs.writeFileSync(goodCss, '/* 100vw in comment */\n.box { height: var(--app-h, 100dvh); width: var(--app-w, 100vw); }\n', 'utf8');
+    fs.writeFileSync(goodCss, '/* 100vw in comment */\n.box { height: var(--app-h, calc(100dvh - 40px)); width: var(--app-w, 100vw); }\n', 'utf8');
 
     const posRes = await scanFiles([goodA, goodB, goodCss]);
     if (posRes.violations.length !== 0) {
@@ -1014,27 +1410,46 @@ async function runSelfTest() {
       return 1;
     }
 
-    // 5 类阴性必败样例（分段拼接构造运行时源码，避免工具自扫时将自检夹具误判为生产代码）
     const negTwClass = ['text-[', 'var(--fs-meta)]'].join('');
-    const negJsHref = ['href="', 'javascript:alert(1)"'].join('');
+    const jsScheme = ['java', 'script:'].join('');
+    const negJsHref = `href="${jsScheme}alert(1)"`;
+    const negJsTemplate = `href={\`${jsScheme}\${x}\`}`;
     const negCases = [
       {
         rule: 'redos-nested-quantifier',
-        files: { 'neg-redos.js': 'export const r1 = /(a+)+$/;\nexport const r2 = new RegExp("(\\\\w+)*$");\n' },
+        files: {
+          'neg-redos.js': [
+            'export const r1 = /(a+)+$/;',
+            'export const r2 = new RegExp("(\\\\w+)*$");',
+            'export const r3 = /(a|a)+$/;',
+            'export const r4 = /(a|ab)+$/;',
+            'export const r5 = /(,a+a+)+$/;',
+          ].join('\n') + '\n',
+        },
+        minHits: 5,
       },
       {
         rule: 'tailwind-v3-fs-color',
         files: { 'neg-tw.jsx': `export const C = () => <span className="${negTwClass}">x</span>;\n` },
+        minHits: 1,
       },
       {
         rule: 'raw-viewport-unit',
         files: { 'neg-vp.jsx': 'export const C = () => <div className="h-[100dvh] w-[50vw]">x</div>;\n' },
+        minHits: 1,
       },
       {
         rule: 'unsafe-dom-or-href',
         files: {
-          'neg-dom.jsx': `export const go = (id) => document.querySelector(\`#\${id}\`);\nexport const L = () => <a ${negJsHref}>x</a>;\n`,
+          'neg-dom.jsx': [
+            'export const go = (id) => document.querySelector(`#${id}`);',
+            'export const go2 = (el, id) => el.closest(`#${id}`);',
+            `export const nav = (el) => { el.href = "${jsScheme}void(0)"; };`,
+            `export const L = (x) => <a ${negJsHref}>x</a>;`,
+            `export const L2 = (x) => <a ${negJsTemplate}>x</a>;`,
+          ].join('\n') + '\n',
         },
+        minHits: 5,
       },
       {
         rule: 'esm-static-cycle',
@@ -1042,6 +1457,7 @@ async function runSelfTest() {
           'cycA.js': "import { b } from './cycB.js'; export const a = () => b();\n",
           'cycB.js': "import { a } from './cycA.js'; export const b = () => a();\n",
         },
+        minHits: 1,
       },
     ];
 
@@ -1054,9 +1470,9 @@ async function runSelfTest() {
         paths.push(fp);
       }
       const res = await scanFiles(paths);
-      const hit = res.violations.some((v) => v.rule === nc.rule);
-      if (!hit) {
-        console.error(`[selftest] 阴性样例未命中预期规则 ${nc.rule}，实际:`, res.violations);
+      const hits = res.violations.filter((v) => v.rule === nc.rule);
+      if (hits.length < nc.minHits) {
+        console.error(`[selftest] 阴性样例未达到预期命中数 ${nc.rule} (got ${hits.length}, need ${nc.minHits}):`, res.violations);
         return 1;
       }
     }
@@ -1123,7 +1539,12 @@ async function main() {
   process.exit(0);
 }
 
-main().catch((err) => {
-  console.error(`[check-static-safety-gate] ${err?.message || err}`);
-  process.exit(2);
-});
+const isMainEntry = Boolean(
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
+);
+if (isMainEntry) {
+  main().catch((err) => {
+    console.error(`[check-static-safety-gate] ${err?.message || err}`);
+    process.exit(2);
+  });
+}
