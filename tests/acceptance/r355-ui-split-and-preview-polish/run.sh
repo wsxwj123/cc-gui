@@ -35,6 +35,10 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --filter)
+      if [ $# -lt 2 ]; then
+        echo "错误: --filter 缺少参数" >&2
+        exit 2
+      fi
       FILTER_PATTERN="$2"
       shift 2
       ;;

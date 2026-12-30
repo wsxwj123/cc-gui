@@ -158,9 +158,15 @@ test('T01 [R355-01 / R355-02] 首页在顶栏下方严格垂直居中，古诗�
 
 test('T02 [R355-03 / R355-07] 侧栏会话悬停操作组具备实底防重影遮罩，外观→界面「显示对话头像」左侧具对齐图标', async ({ page }) => {
   const longTitle = '这是一个用于黑盒验收的超长侧栏会话标题用来验证悬停归档删除更多按钮绝不会透出底层文字产生重影现象';
+  const idleLongTitle = '这是未选中状态的超长侧栏会话标题用来验证非选中行悬停操作组同样具备完整不透明实底不透字';
   const sess = srv.seedSession(ws, {
     title: longTitle,
     turns: [{ q: '测试超长标题', a: 'LONG_TITLE_OK' }],
+  });
+  const idleSess = srv.seedSession(ws, {
+    title: idleLongTitle,
+    ageMs: 120_000,
+    turns: [{ q: '未选中测试', a: 'IDLE_LONG_TITLE_OK' }],
   });
 
   await bootApp(page, srv.base, { cleanStorage: true });
@@ -168,12 +174,14 @@ test('T02 [R355-03 / R355-07] 侧栏会话悬停操作组具备实底防重影�
     workspaceName: ws.name,
     waitText: 'LONG_TITLE_OK',
   });
+  const idleRow = page.locator('[data-cgui="session-row"]').filter({ hasText: '这是未选中状态的超长侧栏会话标题' }).first();
+  await expect(idleRow, '侧栏须展示未选中超长标题会话行').toBeVisible({ timeout: 8_000 });
 
   // 辅助：检查悬停态 [data-cgui="session-actions"] 具备完全不透明实底（alpha >= 0.99）且不会把按钮本身淡化
-  const assertOpaqueActions = async (themeLabel) => {
-    await row.hover();
+  const assertOpaqueActions = async (targetRow, themeLabel) => {
+    await targetRow.hover();
     await page.waitForTimeout(120);
-    const actions = row.locator('[data-cgui="session-actions"]').first();
+    const actions = targetRow.locator('[data-cgui="session-actions"]').first();
     await expect(actions, `${themeLabel}: 悬停会话行须显示操作按钮组`).toBeVisible({ timeout: 6_000 });
     const styleInfo = await actions.evaluate((el) => {
       const cs = getComputedStyle(el);
@@ -198,10 +206,13 @@ test('T02 [R355-03 / R355-07] 侧栏会话悬停操作组具备实底防重影�
     ).toBeGreaterThanOrEqual(0.99);
   };
 
-  await assertOpaqueActions('浅色模式');
+  await assertOpaqueActions(row, '浅色模式(选中行)');
+  await assertOpaqueActions(idleRow, '浅色模式(未选中行)');
   await switchThemeMode(page, '深色');
-  await assertOpaqueActions('深色模式');
+  await assertOpaqueActions(row, '深色模式(选中行)');
+  await assertOpaqueActions(idleRow, '深色模式(未选中行)');
   await switchThemeMode(page, '浅色');
+  void idleSess;
 
   // R355-07：外观 → 界面「显示对话头像」左侧具前置 <svg> 图标，并与紧邻「纯聊天模式」图标水平对齐
   const pop = await openAppearancePopover(page, '界面');

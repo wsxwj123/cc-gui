@@ -98,9 +98,10 @@ test('T05 [R355-08] 内存回退内联图片与工作区内联图片点击「引
   await expect(attItems.first(), '点击内存回退图「引用到输入框」后输入框须真实挂出图片附件卡片').toBeVisible({ timeout: 10_000 });
   await expect(attItems.first(), '挂出的附件卡片应携带图片文件名').toContainText(/anime_masthead/i);
 
-  // 再点击工作区内联图的「引用到输入框」，确认上下文胶囊正常添加
-  const wsQuoteBtn = page.locator('[data-testid="inline-media-quote-btn"]').first();
-  if ((await wsQuoteBtn.isEnabled().catch(() => false)) && (await memCard.count()) >= 2) {
+  // 再点击工作区内联图（ws-card.png 所属卡片）的「引用到输入框」，确认上下文胶囊正常添加
+  const wsCard = page.locator('div, span').filter({ hasText: 'ws-card.png' }).filter({ has: page.getByTestId('inline-media-quote-btn') }).last();
+  const wsQuoteBtn = wsCard.getByTestId('inline-media-quote-btn').first();
+  if ((await wsQuoteBtn.isVisible().catch(() => false)) && (await wsQuoteBtn.isEnabled().catch(() => false)) && (await memCard.count()) >= 2) {
     await wsQuoteBtn.click();
     await expect(
       page.locator('[data-testid="composer-context-chip"], [data-testid="attachment-item"]').nth(1),
