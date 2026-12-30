@@ -441,34 +441,51 @@ export async function unhideProjectInPrefs(hash) {
   });
 }
 
-// 会话删除时的 prefs GC:清掉四处按 sessionId 挂的残留(1M 标记/自动标题/自定义标题/
-// 置顶会话列表),否则 prefs.json 随删除只增不减,且被删 sid 的标记会污染未来复用同 id
-// 的水合。走 withPrefsQueue 与常规 PUT 串行;只对真有变化的类别广播。
-export async function removeSessionFromPrefs(sessionId) {
-  if (typeof sessionId !== 'string' || !sessionId) return;
+// 会话删除时的 prefs GC:清掉按 sessionId 挂的残留(1M 标记/自动标题/自定义标题/
+// 置顶会话列表/会话级同步偏好/跨会话入站设置),否则 prefs.json 随删除只增不减,
+// 且被删 sid 的标记会污染未来复用同 id 的水合。走 withPrefsQueue 与常规 PUT 串行;
+// r363 M2: 支持批量单锁 GC，整批最多写盘 1 次且仅对真有变化的类别各广播 1 次。
+export async function removeSessionsFromPrefs(sessionIds) {
+  const rawList = Array.isArray(sessionIds) ? sessionIds : [sessionIds];
+  const validIds = [];
+  const lowerSet = new Set();
+  for (const raw of rawList) {
+    if (typeof raw !== 'string') continue;
+    const id = raw.trim();
+    if (!id) continue;
+    const low = id.toLowerCase();
+    if (lowerSet.has(low)) continue;
+    lowerSet.add(low);
+    validIds.push(id);
+  }
+  if (validIds.length === 0) return { changed: false, removedCount: 0 };
+
+  let anyChanged = false;
   await withPrefsQueue(async () => {
     const prefs = await loadPrefsForWrite();
     const changed = { context1m: false, autoTitles: false, customTitles: false };
     for (const key of ['context1m', 'autoTitles', 'customTitles']) {
       const m = prefs[key];
-      if (m && typeof m === 'object' && sessionId in m) {
-        delete m[sessionId];
-        changed[key] = true;
+      if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+      for (const k of Object.keys(m)) {
+        if (lowerSet.has(k.toLowerCase())) {
+          delete m[k];
+          changed[key] = true;
+        }
       }
     }
     let pinnedChanged = false;
     const p = prefs.pinned;
     if (p && typeof p === 'object' && !Array.isArray(p)) {
-      const needle = sessionId.toLowerCase();
       if (Array.isArray(p.sessions)) {
-        const filtered = p.sessions.filter((id) => typeof id !== 'string' || id.toLowerCase() !== needle);
+        const filtered = p.sessions.filter((id) => typeof id !== 'string' || !lowerSet.has(id.toLowerCase()));
         if (filtered.length !== p.sessions.length) {
           p.sessions = filtered;
           pinnedChanged = true;
         }
       }
       if (p.sessionProjects && typeof p.sessionProjects === 'object' && !Array.isArray(p.sessionProjects)) {
-        const matchedKeys = Object.keys(p.sessionProjects).filter((k) => k.toLowerCase() === needle);
+        const matchedKeys = Object.keys(p.sessionProjects).filter((k) => lowerSet.has(k.toLowerCase()));
         if (matchedKeys.length > 0) {
           const cleanMap = normalizeSessionProjects(p.sessionProjects, new Set(Array.isArray(p.sessions) ? p.sessions : []));
           for (const k of matchedKeys) delete cleanMap[k];
@@ -482,9 +499,12 @@ export async function removeSessionFromPrefs(sessionId) {
     if (prefs.sessionSync && typeof prefs.sessionSync === 'object') {
       for (const mapKey of Object.values(SYNC_KINDS)) {
         const m = prefs.sessionSync[mapKey];
-        if (m && typeof m === 'object' && sessionId in m) {
-          delete m[sessionId];
-          syncChanged = true;
+        if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+        for (const k of Object.keys(m)) {
+          if (lowerSet.has(k.toLowerCase())) {
+            delete m[k];
+            syncChanged = true;
+          }
         }
       }
     }
@@ -493,10 +513,14 @@ export async function removeSessionFromPrefs(sessionId) {
     const inbound = prefs.xsInbound;
     if (inbound && typeof inbound === 'object' && !Array.isArray(inbound)) {
       for (const k of Object.keys(inbound)) {
-        if (k.toLowerCase() === sessionId.toLowerCase()) { delete inbound[k]; xsInboundChanged = true; }
+        if (lowerSet.has(k.toLowerCase())) {
+          delete inbound[k];
+          xsInboundChanged = true;
+        }
       }
     }
     if (!changed.context1m && !changed.autoTitles && !changed.customTitles && !pinnedChanged && !syncChanged && !xsInboundChanged) return;
+    anyChanged = true;
     await savePrefs(prefs);
     if (pinnedChanged) pinnedRevision += 1;
     // r10-11:pinned 也有广播类型了,GC 掉被删会话的置顶时同步各端。
@@ -512,6 +536,12 @@ export async function removeSessionFromPrefs(sessionId) {
     if (changed.customTitles) broadcast({ type: 'custom-titles', titles: prefs.customTitles });
     if (syncChanged) broadcast({ type: 'session-sync', ...normalizeSessionSync(prefs.sessionSync) });
   });
+  return { changed: anyChanged, removedCount: validIds.length };
+}
+
+export async function removeSessionFromPrefs(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return;
+  await removeSessionsFromPrefs([sessionId]);
 }
 
 // GET /api/prefs/hidden-projects → { hidden: string[] }

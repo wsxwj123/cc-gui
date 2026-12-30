@@ -1,12 +1,15 @@
 import { LoadingMark, ElapsedTime, LIVE_INDICATOR_PX } from './LoadingBits.jsx';
+import { useStreamProgressStore } from '../stores/streamProgressStore.js';
 
 // r154:生成中的底部状态行(主会话流式行、连接 / 压缩占位、子代理视图三处共用)。
 // 版式固定为 指示器 · 用时 · 分隔点 · 状态词;label = liveStatusLabel 的返回 { phase, verb, object }。
 // 颜色全取主题变量;流光只挂在状态词上,且只有生成中这一行挂(回合结束整行卸载)。
-export function LiveStatusLine({ label, startedAt, className = '' }) {
+export function LiveStatusLine({ label, startedAt, sessionId = null, className = '' }) {
   const phase = label?.phase || 'thinking';
   const verb = label?.verb || '';
   const object = label?.object || '';
+  const usageText = phase === 'tool' && typeof label?.usageText === 'string' ? label.usageText : '';
+  const thinkingHint = useStreamProgressStore((s) => (sessionId ? (s.thinkingHintBySid[sessionId] || '') : ''));
   // r159:随机加载动画的重抽依据 —— 思考阶段恒为 thinking;工具阶段按工具标题区分每次调用;其它阶段 = phase
   const rollKey = phase === 'thinking' ? 'thinking' : phase === 'tool' ? `tool:${object}` : phase;
   return (
@@ -31,6 +34,23 @@ export function LiveStatusLine({ label, startedAt, className = '' }) {
         {verb && object ? (phase === 'thinking' ? ' · ' : ' ') : null}
         {object ? <span data-live-object="" className="text-ink">{object}</span> : null}
       </span>
+      {phase === 'thinking' && thinkingHint && (
+        <span
+          data-live-thinking-tokens=""
+          title="当前思考块的实时近似估算，非计费精确值"
+          className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint tabular-nums"
+        >
+          {thinkingHint}
+        </span>
+      )}
+      {usageText && (
+        <span
+          data-live-task-usage=""
+          className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint tabular-nums"
+        >
+          {usageText}
+        </span>
+      )}
     </div>
   );
 }

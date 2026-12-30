@@ -1,6 +1,7 @@
 import React, { useState, useContext } from 'react';
 import { Loader2, Maximize2, CheckCircle2, XCircle, CircleSlash, Square } from '../Icon.jsx';
 import { useStore } from '../../stores/sessionStore.js';
+import { formatTaskProgressUsage, sanitizeProgressText } from '../../utils/streamProgress.js';
 import { MarkdownRenderer } from '../MarkdownRenderer.jsx';
 import { extractToolResultText } from '../../utils/toolResult.js';
 import { resolveOwnedAgent } from '../../utils/agentOwner.js';
@@ -89,6 +90,9 @@ export function TaskCard({ toolCall }) {
   const isGeneric = !rawName || rawName === 'Task' || rawName === 'Agent';
   const subagentType = (isGeneric && metaAgent?.agentType) ? metaAgent.agentType : (rawName || '子代理');
   const description = toolCall.input?.description || agent?.description || '';
+  const progressSummary = sanitizeProgressText(agent?.progressSummary, 120);
+  const displayDescription = progressSummary || description;
+  const progressUsageText = formatTaskProgressUsage(agent?.progressUsage);
   const prompt = toolCall.input?.prompt || '';
 
   // W1:完成判定与 Subagent 监控同源(activeAgents.status)。只看 toolCall.result 时,
@@ -236,6 +240,11 @@ export function TaskCard({ toolCall }) {
                 {agentModel}
               </span>
             )}
+            {progressUsageText && (
+              <span data-testid="task-progress-usage" className="text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint shrink-0 tabular-nums">
+                {progressUsageText}
+              </span>
+            )}
             {/* 后台子代理不画金额(金额只在监控面板),连「未能计价」小标也不画 —— 契约 §10.3 */}
             {!isBackgroundSubagent && (
               <SubagentCostTag
@@ -245,9 +254,9 @@ export function TaskCard({ toolCall }) {
               />
             )}
           </div>
-          {description && (
+          {displayDescription && (
             <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate mt-0.5">
-              {description}
+              {displayDescription}
             </div>
           )}
         </div>

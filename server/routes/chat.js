@@ -1312,6 +1312,8 @@ export function getActiveChatProcesses() {
       // r198:活动段编号与被用户停止的那一段(见 activitySegment)。页面停止闩锁:编号越过被停的那一段才重新接流。
       segment: activitySegment(slot),
       ...(slot.stoppedSegment ? { stoppedSegment: slot.stoppedSegment } : {}),
+      projectHash: turnCompleteProjectHash(slot),
+      sdkSessionState: slot.sdkSessionState ?? null,
     });
   }
   return out;
@@ -2007,6 +2009,57 @@ export function dropPendingForSlot(slot, procId, { procs = activeProcesses, reas
   return dropped;
 }
 
+// r363 M2: SDK 会话状态合法枚举与退出路径排他复位（防崩溃/强停后残留运行/待审批幽灵态）。
+const VALID_SDK_SESSION_STATES = new Set(['idle', 'running', 'requires_action']);
+
+export function emitSessionIdleIfNeeded(slot, { procs = activeProcesses, emit = broadcast } = {}) {
+  if (!slot || typeof slot !== 'object') return false;
+  const sid = typeof slot.lastBroadcastStateSid === 'string' && slot.lastBroadcastStateSid
+    ? slot.lastBroadcastStateSid
+    : null;
+  slot.sdkSessionState = 'idle';
+  slot.lastBroadcastStateSid = null;
+  if (!sid) return false;
+  const sidKey = normalizeSessionKey(sid);
+  let hasOtherLive = false;
+  const list = procs instanceof Map ? procs.values() : (Array.isArray(procs) ? procs : []);
+  for (const other of list) {
+    if (!other || other === slot) continue;
+    if (other.pumpEnded || other.exitCode !== null) continue;
+    const otherSid = other.sessionId || other.lastBroadcastStateSid || null;
+    const sameSid = sidKey
+      ? normalizeSessionKey(otherSid) === sidKey
+      : otherSid === sid;
+    if (sameSid) {
+      hasOtherLive = true;
+      break;
+    }
+  }
+  if (hasOtherLive) return false;
+  try {
+    emit({
+      type: 'session-state',
+      sessionId: sid,
+      state: 'idle',
+      projectHash: turnCompleteProjectHash(slot),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasLiveSessionSlot(sessionId, procs = activeProcesses) {
+  const targetSidKey = normalizeSessionKey(sessionId);
+  if (!targetSidKey) return false;
+  const list = procs instanceof Map ? procs.values() : (Array.isArray(procs) ? procs : []);
+  for (const s of list) {
+    if (!s || s.pumpEnded || s.exitCode !== null) continue;
+    if (normalizeSessionKey(s.sessionId) === targetSidKey) return true;
+  }
+  return false;
+}
+
 // 消息泵结束(result 后 generator 自然结束 / 出错 / 中断)收尾一次。
 function finishSlot(slot, procId) {
   if (slot.pumpEnded) return;
@@ -2029,6 +2082,7 @@ function finishSlot(slot, procId) {
   if (!slot.turnSawLine) wakeTurnStarters(slot, false);
   if (slot.exitCode === null) slot.exitCode = 0;
   slot.finishedAt = Date.now();
+  emitSessionIdleIfNeeded(slot);
   try { slot.nulWatcher?.close(); } catch {}
   sweepWinNulFiles(slot.cwd);
   const preserveAutoDenial = (slot.normalFinishClose === true || slot.replacingForRebuild === true)
@@ -3776,16 +3830,18 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
 // 返回 Promise:进程退出/泵收尾(finishSlot 经 closeWaiters 通知)后 resolve —— 调用方
 // (trim/compact 等)await 后再读写 jsonl,不会读到进程退出前的旧写入;slot 本就不在或
 // 已结束则立即 resolve,5s 超时兜底防进程赖死永久等待。
-export function closePersistentForSession(sessionId) {
-  if (!sessionId) return Promise.resolve();
+export function closePersistentForSession(sessionId, { timeoutMs = 5000, forceFinishOnTimeout = true } = {}) {
+  if (!sessionId) return Promise.resolve({ timedOut: false });
   // r316: 删除/关闭/回滚会话时同步吊销本会话一次性授权、续跑票据、重置熔断计数并撤除挂起拦截卡。
   cleanupSessionAutoDenialState(sessionId, { resetChain: true, reason: '会话已关闭' });
   // 先清该会话挂起的权限卡与电脑操控授权卡:否则卡片残留到进程退出才被 finishSlot 清(删/裁剪会话后
   // 前端仍看到旧卡)。幂等,与 finishSlot 里的清理重复调用无害。
   try { dropPendingForSession(sessionId); } catch {}
   try { cleanupCuAccessForSession(sessionId); } catch {}
+  const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : 5000;
   const targetSidKey = normalizeSessionKey(sessionId);
   const waits = [];
+  let anyTimedOut = false;
   for (const [procId, slot] of activeProcesses) {
     const sameSid = targetSidKey
       ? normalizeSessionKey(slot.sessionId) === targetSidKey
@@ -3796,19 +3852,22 @@ export function closePersistentForSession(sessionId) {
     if (!slot.idle) { try { slot.abort?.abort(); } catch {} }
     waits.push(new Promise((resolve) => {
       const timer = setTimeout(() => {
+        anyTimedOut = true;
         // 5s 超时兜底不能resolve了之:赖死 slot 残留 activeProcesses,后续再 trim/delete
         // 同会话会重等 5s,残余进程还可能继续写 jsonl。补一次 abort 并强制 finishSlot
         // 收尾(清 waiters/删定时器/60s 后移出表);pumpEnded 幂等,真泵随后自然结束时
         // 对 finishSlot 的二次调用自动 no-op,不双发 done。
         try { slot.abort?.abort(); } catch {}
-        finishSlot(slot, procId);
+        if (forceFinishOnTimeout) {
+          finishSlot(slot, procId);
+        }
         resolve();
-      }, 5000);
+      }, waitMs);
       timer.unref?.();
       (slot.closeWaiters ??= []).push(() => { clearTimeout(timer); resolve(); });
     }));
   }
-  return Promise.all(waits);
+  return Promise.all(waits).then(() => ({ timedOut: anyTimedOut }));
 }
 
 // r228(方案 1.7、接口 3.2.5):本会话各进程起的命令行进程号。删会话时在关进程之前记下:closePersistentForSession 只等到消息泵收尾,
@@ -5621,6 +5680,8 @@ async function handleChatPostInner(req, res, contCtx) {
     normalFinishClose: false,
     replacingForRebuild: false,
     pumpFailed: false,
+    sdkSessionState: null,
+    lastBroadcastStateSid: null,
     metricsTracker: new TurnMetricsTracker(),
   };
   slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
@@ -5921,6 +5982,9 @@ async function handleChatPostInner(req, res, contCtx) {
     slot.headless = false;
     slot.headlessDenyCount = 0;
     slot.internalGuard = null;
+    slot.pumpEnded = true;
+    if (slot.exitCode === null) slot.exitCode = 1;
+    emitSessionIdleIfNeeded(slot);
     activeProcesses.delete(procId);
     if (hasRuntimeHook('processEnded')) {
       callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'start_failed', prepared: slot.preparedSession || null });
@@ -6085,6 +6149,12 @@ async function handleChatPostInner(req, res, contCtx) {
         slot.normalFinishClose = true;
       }
       try { input.close(); } catch {}
+      // r363 M2: SDK 0.3.358 在 sessionState === 'requires_action' 时收到 interrupted result 后，
+      // streamInput() 会因 hasBidirectionalNeeds 阻塞在 waitForRunEnd() 不关子进程 stdin；
+      // 若此时 slot.closing 为真（强停/关闭），显式关闭 query 释放子进程并触发 finishSlot -> emitSessionIdleIfNeeded。
+      if (slot.closing && !slot.pumpEnded && slot.sdkSessionState && slot.sdkSessionState !== 'idle') {
+        try { slot.query?.close?.(); } catch {}
+      }
     }
   };
   // r199-1:收尾入口,给停止入口(applyStop 选择性路径)用:这一轮结果已出、收尾窗只在等输入预测时点停止,进程手上又有被保留的
@@ -6413,8 +6483,8 @@ async function handleChatPostInner(req, res, contCtx) {
               if (t) t.createdAt = Date.now();
             }
           }
-          else if (m.subtype === 'task_progress' && Array.isArray(m.workflow_progress)) {
-            // G8:带进度表的 task_progress = 该任务确实还活着,刷新新鲜度(与上面 task_updated
+          else if (m.subtype === 'task_progress' && (Array.isArray(m.workflow_progress) || (typeof m.summary === 'string' && m.summary.trim()))) {
+            // G8 / r363 M1:带进度表或实时 summary 的 task_progress = 该任务确实还活着,刷新新鲜度(与上面 task_updated
             // 非终态分支同款做法)。单独跑的工作流实测不再发 task_updated,
             // background_tasks_changed 也只在起、止各一次 → 条目的 createdAt 永远停在起跑时刻,
             // 超过 LIVE_TASK_FRESH_MS(30min)就被 idleReclaim 判陈旧、连对话进程一起关掉,
@@ -6423,22 +6493,40 @@ async function handleChatPostInner(req, res, contCtx) {
             const t = slot.liveTasks.get(m.task_id);
             if (t) t.createdAt = Date.now();
             // r317:同步更新工作流内层子代理内存账本(保留 prev?.wfToolUseId 防被 null 覆写)。
-            for (const entry of m.workflow_progress) {
-              if (!entry || entry.type !== 'workflow_agent' || typeof entry.agentId !== 'string' || !WF_AGENT_ID.test(entry.agentId)) {
-                continue;
+            if (Array.isArray(m.workflow_progress)) {
+              for (const entry of m.workflow_progress) {
+                if (!entry || entry.type !== 'workflow_agent' || typeof entry.agentId !== 'string' || !WF_AGENT_ID.test(entry.agentId)) {
+                  continue;
+                }
+                const prev = slot.wfInnerAgents.get(entry.agentId);
+                const wfToolUseId = m.tool_use_id || t?.toolUseId || prev?.wfToolUseId || null;
+                setCappedMap(slot.wfInnerAgents, entry.agentId, {
+                  wfToolUseId,
+                  wfTaskId: m.task_id || prev?.wfTaskId || null,
+                  state: typeof entry.state === 'string' ? entry.state : (prev?.state || 'running'),
+                  skipped: entry.skipped === true,
+                  cached: entry.cached === true,
+                  error: entry.error ?? null,
+                  updatedAt: Date.now(),
+                }, WF_INNER_AGENTS_MAX);
               }
-              const prev = slot.wfInnerAgents.get(entry.agentId);
-              const wfToolUseId = m.tool_use_id || t?.toolUseId || prev?.wfToolUseId || null;
-              setCappedMap(slot.wfInnerAgents, entry.agentId, {
-                wfToolUseId,
-                wfTaskId: m.task_id || prev?.wfTaskId || null,
-                state: typeof entry.state === 'string' ? entry.state : (prev?.state || 'running'),
-                skipped: entry.skipped === true,
-                cached: entry.cached === true,
-                error: entry.error ?? null,
-                updatedAt: Date.now(),
-              }, WF_INNER_AGENTS_MAX);
             }
+          }
+        }
+        // r363 M2: SDK 会话状态变更旁路推送（running / requires_action / idle），供侧栏「待处理」收拢条与 /api/agents/active 消费。
+        if (m.type === 'system' && m.subtype === 'session_state_changed' && VALID_SDK_SESSION_STATES.has(m.state)) {
+          slot.sdkSessionState = m.state;
+          const stateSid = (typeof m.session_id === 'string' && m.session_id) || slot.sessionId || null;
+          if (stateSid) {
+            slot.lastBroadcastStateSid = m.state === 'idle' ? null : stateSid;
+            try {
+              broadcast({
+                type: 'session-state',
+                sessionId: stateSid,
+                state: m.state,
+                projectHash: turnCompleteProjectHash(slot),
+              });
+            } catch {}
           }
         }
         // 停止链路 #4(level 信号,CLI 2.1.220+):无顶层 task_id,故走独立分支。tasks 是
@@ -6823,6 +6911,9 @@ async function handleChatPostInner(req, res, contCtx) {
     try { abort.abort(); } catch {}
     try { slot.query?.close?.(); } catch {}
     try { input.close(); } catch {}
+    slot.pumpEnded = true;
+    if (slot.exitCode === null) slot.exitCode = 1;
+    emitSessionIdleIfNeeded(slot);
     activeProcesses.delete(procId);
     return res.status(500).json({
       ok: false,

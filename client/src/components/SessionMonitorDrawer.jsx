@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, Trash2, X, Loader2 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
+import { formatTaskProgressUsage, sanitizeProgressText } from '../utils/streamProgress.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
 import { completionTracker, getDotsVersion, subscribeDots } from '../utils/sessionDots.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -47,6 +48,8 @@ function agentSummary(agent) {
   const texts = Array.isArray(agent.text) ? agent.text : [];
   const tail = texts.length ? String(texts[texts.length - 1] || '').trim() : '';
   if (tail) return tail.split('\n').pop()?.slice(0, 96) || tail.slice(0, 96);
+  const prog = sanitizeProgressText(agent.progressSummary, 120);
+  if (prog) return prog;
   return agent.description || agent.prompt?.slice(0, 96) || '等待输出…';
 }
 
@@ -690,6 +693,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                 const isLive = !AGENT_TERMINAL.has(agent.status);
                 const elapsed = agent.startedAt ? Math.max(0, (agent.finishedAt || now) - agent.startedAt) : 0;
                 const rate = agentRateText(agent, now);
+                const progressUsageText = formatTaskProgressUsage(agent.progressUsage);
                 const summary = agentSummary(agent);
                 const displayName = agent.teammateName || agent.name || 'Subagent';
                 return (
@@ -703,6 +707,11 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                         <span className={`font-medium ${st.tone}`}>{st.text}</span>
                         <span className="font-body font-medium text-ink truncate max-w-[180px]" title={displayName}>{displayName}</span>
                         <span className="text-ink-faint tabular-nums">{formatElapsed(elapsed)}</span>
+                        {progressUsageText && (
+                          <span data-testid="monitor-subagent-progress-usage" className="text-ink-faint tabular-nums">
+                            {progressUsageText}
+                          </span>
+                        )}
                         {rate && (
                           <span style={{ color: 'var(--cgui-rate-ink, var(--color-accent))' }}>
                             {rate}

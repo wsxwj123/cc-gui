@@ -68,6 +68,23 @@ import {
 export { bumpCanvasRecomposeGen, isLatestCanvasRecomposeGen, clearCanvasRecomposeGen };
 
 export const EMPTY_CONTEXT_CHIPS = Object.freeze([]);
+export const EMPTY_SDK_SESSION_STATE = Object.freeze({});
+const LAST_WS_SEQ_MAX = 256;
+const lastWsSeqBySid = new Map(); // sessionId -> latest monotonic wsSeq
+
+function rememberWsSeq(sid, seq) {
+  if (!sid) return;
+  if (lastWsSeqBySid.has(sid)) lastWsSeqBySid.delete(sid);
+  lastWsSeqBySid.set(sid, seq);
+  if (lastWsSeqBySid.size > LAST_WS_SEQ_MAX) {
+    const oldest = lastWsSeqBySid.keys().next().value;
+    if (oldest !== undefined) lastWsSeqBySid.delete(oldest);
+  }
+}
+
+export function _resetSdkStateSeqForTest() {
+  lastWsSeqBySid.clear();
+}
 const pendingCanvasRecomposes = new Map(); // key -> Set<Promise>
 
 export function registerPendingCanvasRecompose(key, promise) {
@@ -2333,6 +2350,110 @@ export const useStore = create((set, get) => ({
   // (只有返回原 state 才不通知),于是空闲时每 1.5 秒把所有选择器白跑一遍、整库订阅的组件整体重渲染。
   runningSessionIds: new Set(),
   runningCwds: new Set(),
+  // r363 M2: SDK 会话状态（仅存非 idle: running / requires_action）+ 单调 wsSeq 防重连对账倒灌与 idle 复活。
+  wsSeq: 0,
+  sdkSessionStateBySid: {},
+  sdkIdleExplicitBySid: {},
+  applyWsSessionState: ({ sessionId, state, projectHash = null } = {}) => set((s) => {
+    if (typeof sessionId !== 'string' || !sessionId) return s;
+    if (state !== 'idle' && state !== 'running' && state !== 'requires_action') return s;
+    const nextSeq = (s.wsSeq || 0) + 1;
+    rememberWsSeq(sessionId, nextSeq);
+    if (state === 'idle') {
+      const hadState = Object.prototype.hasOwnProperty.call(s.sdkSessionStateBySid, sessionId);
+      const nextStates = hadState ? { ...s.sdkSessionStateBySid } : s.sdkSessionStateBySid;
+      if (hadState) delete nextStates[sessionId];
+      const nextIdle = s.sdkIdleExplicitBySid[sessionId] === true
+        ? s.sdkIdleExplicitBySid
+        : { ...s.sdkIdleExplicitBySid, [sessionId]: true };
+      return {
+        wsSeq: nextSeq,
+        ...(hadState ? { sdkSessionStateBySid: nextStates } : {}),
+        ...(nextIdle !== s.sdkIdleExplicitBySid ? { sdkIdleExplicitBySid: nextIdle } : {}),
+      };
+    }
+    const cur = s.sdkSessionStateBySid[sessionId];
+    const nextHash = (typeof projectHash === 'string' && projectHash) ? projectHash : (cur?.projectHash || null);
+    const sameState = Boolean(cur && cur.state === state && cur.projectHash === nextHash);
+    const hadIdle = Object.prototype.hasOwnProperty.call(s.sdkIdleExplicitBySid, sessionId);
+    const nextIdle = hadIdle ? { ...s.sdkIdleExplicitBySid } : s.sdkIdleExplicitBySid;
+    if (hadIdle) delete nextIdle[sessionId];
+    return {
+      wsSeq: nextSeq,
+      ...(sameState ? {} : {
+        sdkSessionStateBySid: {
+          ...s.sdkSessionStateBySid,
+          [sessionId]: { state, projectHash: nextHash },
+        },
+      }),
+      ...(hadIdle ? { sdkIdleExplicitBySid: nextIdle } : {}),
+    };
+  }),
+  reconcileSdkSessionStates: (activeList, reqSeq = 0) => set((s) => {
+    const seqThreshold = Number.isFinite(reqSeq) ? reqSeq : 0;
+    const liveFromServer = new Map();
+    for (const a of Array.isArray(activeList) ? activeList : []) {
+      if (!a || a.kind !== 'chat-process' || a.stoppable !== true || !a.sessionId) continue;
+      if (a.sdkSessionState === 'running' || a.sdkSessionState === 'requires_action') {
+        liveFromServer.set(a.sessionId, {
+          state: a.sdkSessionState,
+          projectHash: typeof a.projectHash === 'string' && a.projectHash ? a.projectHash : null,
+        });
+      }
+    }
+    const nextStates = { ...s.sdkSessionStateBySid };
+    let statesChanged = false;
+    for (const sid of Object.keys(nextStates)) {
+      if (liveFromServer.has(sid)) continue;
+      if ((lastWsSeqBySid.get(sid) || 0) > seqThreshold) continue;
+      delete nextStates[sid];
+      statesChanged = true;
+    }
+    for (const [sid, info] of liveFromServer.entries()) {
+      if ((lastWsSeqBySid.get(sid) || 0) > seqThreshold) continue;
+      const cur = nextStates[sid];
+      const nextHash = info.projectHash || cur?.projectHash || null;
+      if (!cur || cur.state !== info.state || cur.projectHash !== nextHash) {
+        nextStates[sid] = { state: info.state, projectHash: nextHash };
+        statesChanged = true;
+      }
+    }
+    // 清理已退出进程的 sdkIdleExplicitBySid，保持内存精简
+    const liveAllSids = new Set();
+    for (const a of Array.isArray(activeList) ? activeList : []) {
+      if (a && a.kind === 'chat-process' && a.stoppable === true && a.sessionId) liveAllSids.add(a.sessionId);
+    }
+    let idleChanged = false;
+    const nextIdle = { ...s.sdkIdleExplicitBySid };
+    for (const sid of Object.keys(nextIdle)) {
+      if (!liveAllSids.has(sid) && (lastWsSeqBySid.get(sid) || 0) <= seqThreshold) {
+        delete nextIdle[sid];
+        idleChanged = true;
+      }
+    }
+    if (!statesChanged && !idleChanged) return s;
+    return {
+      ...(statesChanged ? { sdkSessionStateBySid: nextStates } : {}),
+      ...(idleChanged ? { sdkIdleExplicitBySid: nextIdle } : {}),
+    };
+  }),
+  clearSdkSessionStateForIds: (sessionIds) => set((s) => {
+    const ids = (Array.isArray(sessionIds) ? sessionIds : [sessionIds]).filter((x) => typeof x === 'string' && x);
+    if (ids.length === 0) return s;
+    let statesChanged = false;
+    let idleChanged = false;
+    const nextStates = { ...s.sdkSessionStateBySid };
+    const nextIdle = { ...s.sdkIdleExplicitBySid };
+    for (const sid of ids) {
+      if (Object.prototype.hasOwnProperty.call(nextStates, sid)) { delete nextStates[sid]; statesChanged = true; }
+      if (Object.prototype.hasOwnProperty.call(nextIdle, sid)) { delete nextIdle[sid]; idleChanged = true; }
+    }
+    if (!statesChanged && !idleChanged) return s;
+    return {
+      ...(statesChanged ? { sdkSessionStateBySid: nextStates } : {}),
+      ...(idleChanged ? { sdkIdleExplicitBySid: nextIdle } : {}),
+    };
+  }),
   setRunningStatus: (ids, cwds) => set((s) => {
     const sameIds = s.runningSessionIds.size === ids.size && [...ids].every((x) => s.runningSessionIds.has(x));
     const sameCwds = s.runningCwds.size === cwds.size && [...cwds].every((x) => s.runningCwds.has(x));
@@ -5890,6 +6011,7 @@ export const useStore = create((set, get) => ({
     // 回滚在 stillHere() 之前发出的旧 sid fetch)若也领号,会把新会话在飞的有效请求判过期
     // —— 新响应被丢、旧响应又被 pane 守卫丢掉 → tab0 可能永久转圈。不匹配就直接返回,不领号。
     if (!sessionId || get().paneSessions[tab]?.sessionId !== sessionId) return false;
+    if (get().pendingDeleteSessions?.has(sessionId)) return false;
     // r168:侧栏点击已拉一次、会话面板「切过来就加载」再拉一次 = 每次切换必有一条被作废的
     // 请求,后端工作量翻倍。opts.skipIfInFlight(只给切换那一刻用):本窗格本会话已有一条
     // 仍有效的刷新在路上就不再重复发。回合结束对账等刷新必须拿新数据,不传这个选项。

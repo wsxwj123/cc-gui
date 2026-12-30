@@ -1,0 +1,443 @@
+#!/usr/bin/env node
+// r363 白盒单元测试：覆盖 M1（空框 Tab/Esc 预测、过程进度纯函数与 streamProgressStore、历史 tool_use_summary 解析）
+// 与 M2（批量去重与空标识、超时环境变量、403 LOCAL_ONLY 门禁、emitSessionIdleIfNeeded 排他复位、单调 wsSeq/reqSeq 防倒灌/防 idle 复活与待处理收拢）。
+// Run: node tests/unit/check-r363-sdk-thin-shell.mjs
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// 隔离 HOME，防止读写本机真实 ~/.claude
+const fakeHome = mkdtempSync(join(tmpdir(), 'cgui-r363-unit-'));
+process.env.HOME = fakeHome;
+process.env.USERPROFILE = fakeHome;
+
+// 最小浏览器存储替身（供 sessionStore.js 顶层加载）
+if (typeof globalThis.localStorage === 'undefined') {
+  const mem = new Map();
+  globalThis.localStorage = {
+    get length() { return mem.size; },
+    key: (i) => [...mem.keys()][i] ?? null,
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+    clear: () => mem.clear(),
+  };
+}
+if (typeof globalThis.window === 'undefined') {
+  globalThis.window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+    localStorage: globalThis.localStorage,
+    location: { protocol: 'http:', host: '127.0.0.1:6821', hostname: '127.0.0.1', origin: 'http://127.0.0.1:6821' },
+  };
+}
+
+let passed = 0;
+let failed = 0;
+async function check(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  ✓ ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.log(`  ✗ ${name}\n      ${String(err?.stack || err?.message || err).split('\n').slice(0, 5).join('\n      ')}`);
+  }
+}
+
+const { canAcceptSuggestionOnTab, canDismissSuggestionOnEsc } = await import('../../client/src/utils/composerSuggestion.js');
+const {
+  sanitizeProgressText,
+  formatThinkingTokensHint,
+  formatTaskProgressUsage,
+  resolveWorkGroupSummary,
+} = await import('../../client/src/utils/streamProgress.js');
+const {
+  useStreamProgressStore,
+  EMPTY_TOOL_SUMMARIES,
+  TOOL_SUMMARIES_PER_SESSION_MAX,
+  _getPendingThinkingTimerCountForTest,
+} = await import('../../client/src/stores/streamProgressStore.js');
+const { computePendingSessions } = await import('../../client/src/utils/projectPanel.js');
+const { useStore, _resetSdkStateSeqForTest } = await import('../../client/src/stores/sessionStore.js');
+const { sanitizeToolSummaryText, TURN_TOOL_SUMMARIES_MAX, getSessionMessages } = await import('../../server/services/session-reader.js');
+const { isTunnelRestrictedLocalOnly } = await import('../../server/services/local-only-gate.js');
+const { emitSessionIdleIfNeeded } = await import('../../server/routes/chat.js');
+const {
+  normalizeBatchSessionItems,
+  resolveBatchDeleteBudgetMs,
+  resolveBatchDeleteStopTimeoutMs,
+} = await import('../../server/routes/sessions.js');
+
+const makeKeyEvent = (overrides = {}) => ({
+  key: 'Tab',
+  repeat: false,
+  shiftKey: false,
+  ctrlKey: false,
+  metaKey: false,
+  altKey: false,
+  keyCode: 9,
+  nativeEvent: { isComposing: false, keyCode: 9, key: overrides.key || 'Tab' },
+  ...overrides,
+});
+
+console.log('r363-sdk-thin-shell-sandbox-import 白盒单元测试');
+
+await check('M1-1: canAcceptSuggestionOnTab 空框单按放行，repeat/非空/空格/修饰键/菜单/历史翻页/IME 均拒绝', () => {
+  const base = {
+    e: makeKeyEvent({ key: 'Tab' }),
+    text: '',
+    suggestion: '运行全部单测',
+    isStreaming: false,
+    rcLocked: false,
+    disabled: false,
+    showCommands: false,
+    atOpen: false,
+    historyCursor: -1,
+  };
+  assert.equal(canAcceptSuggestionOnTab(base), true);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, e: makeKeyEvent({ key: 'Tab', repeat: true }) }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, text: 'a' }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, text: ' ' }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, suggestion: '   ' }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, e: makeKeyEvent({ key: 'Tab', shiftKey: true }) }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, showCommands: true }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, atOpen: true }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, historyCursor: 0 }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, isStreaming: true }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, rcLocked: true }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, disabled: true }), false);
+  // IME 守卫三态
+  assert.equal(canAcceptSuggestionOnTab({ ...base, e: makeKeyEvent({ nativeEvent: { isComposing: true } }) }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, e: makeKeyEvent({ keyCode: 229 }) }), false);
+  assert.equal(canAcceptSuggestionOnTab({ ...base, e: makeKeyEvent({ key: 'Process' }) }), false);
+});
+
+await check('M1-2: canDismissSuggestionOnEsc 仅空框非菜单非编辑重发非 IME 下消费 Esc', () => {
+  const base = {
+    e: makeKeyEvent({ key: 'Escape', keyCode: 27 }),
+    text: '',
+    suggestion: '建议文本',
+    isStreaming: false,
+    rcLocked: false,
+    disabled: false,
+    showCommands: false,
+    atOpen: false,
+    editingResend: false,
+  };
+  assert.equal(canDismissSuggestionOnEsc(base), true);
+  assert.equal(canDismissSuggestionOnEsc({ ...base, editingResend: true }), false);
+  assert.equal(canDismissSuggestionOnEsc({ ...base, showCommands: true }), false);
+  assert.equal(canDismissSuggestionOnEsc({ ...base, atOpen: true }), false);
+  assert.equal(canDismissSuggestionOnEsc({ ...base, text: 'x' }), false);
+  assert.equal(canDismissSuggestionOnEsc({ ...base, e: makeKeyEvent({ key: 'Escape', keyCode: 229 }) }), false);
+});
+
+await check('M1-3: streamProgress 纯函数（清洗控制符/Bidi、思考 token 格式化、子任务用量、工作组三级回退）', () => {
+  const cleaned = sanitizeProgressText('已核查\u202e控制符\u0007  与\n换行', 120);
+  assert.equal(cleaned, '已核查 控制符 与 换行');
+  assert.equal(cleaned.includes('\u202e'), false);
+  assert.equal(cleaned.includes('\u0007'), false);
+
+  assert.equal(formatThinkingTokensHint(NaN), '');
+  assert.equal(formatThinkingTokensHint(Infinity), '');
+  assert.equal(formatThinkingTokensHint(0), '');
+  assert.equal(formatThinkingTokensHint(-10), '');
+  assert.equal(formatThinkingTokensHint('420'), '');
+  assert.equal(formatThinkingTokensHint(420), '约 420 tokens');
+  assert.equal(formatThinkingTokensHint(1200), '约 1.2k tokens');
+
+  assert.equal(formatTaskProgressUsage({ tool_uses: 3, duration_ms: 12000 }), '3 次工具 · 12s');
+  assert.equal(formatTaskProgressUsage({ tool_uses: 2, duration_ms: 75000 }), '2 次工具 · 1m15s');
+  assert.equal(formatTaskProgressUsage(null), '');
+
+  const items = [
+    { type: 'tool_use', toolCall: { id: 't1', name: 'Read' } },
+    { type: 'tool_use', toolCall: { id: 't2', name: 'Bash' } },
+  ];
+  assert.equal(resolveWorkGroupSummary(items, { t2: '实时摘要' }, { t2: '历史摘要' }), '实时摘要');
+  assert.equal(resolveWorkGroupSummary(items, EMPTY_TOOL_SUMMARIES, { t1: '历史\u202e摘要' }), '历史 摘要');
+  assert.equal(resolveWorkGroupSummary(items, EMPTY_TOOL_SUMMARIES, null), '');
+});
+
+await check('M1-4: streamProgressStore 节流防乱序、不闪退、迁移迁 timer、64 键封顶与彻底清理', async () => {
+  const st = useStreamProgressStore.getState();
+  st.clearSessionProgress('sA');
+  st.clearSessionProgress('sB');
+  st.clearSessionProgress('draft-1');
+  st.clearSessionProgress('real-1');
+
+  // 非法值静默忽略
+  st.noteThinkingTokens('sA', NaN);
+  st.noteThinkingTokens('sA', -5);
+  st.noteThinkingTokens('sA', 0);
+  assert.equal(useStreamProgressStore.getState().thinkingHintBySid.sA, undefined);
+
+  // 首帧立即落盘，乱序小值不回跳，高频更新挂节流定时器
+  st.noteThinkingTokens('sA', 420);
+  assert.equal(useStreamProgressStore.getState().thinkingHintBySid.sA, '约 420 tokens');
+  st.noteThinkingTokens('sA', 180);
+  assert.equal(useStreamProgressStore.getState().thinkingHintBySid.sA, '约 420 tokens');
+  st.noteThinkingTokens('sA', 1200); // 在 200ms 窗内排队
+  assert.equal(useStreamProgressStore.getState().thinkingHintBySid.sB, undefined, '多会话强隔离');
+
+  // 记录 tool_use_summary 并验证 resetThinkingTokens 绝不清空 toolSummaries 且显式清除 timer
+  st.noteToolUseSummary('sA', { summary: '检查认证链路', preceding_tool_use_ids: ['tu_1', 'tu_2'] });
+  st.resetThinkingTokens('sA');
+  assert.equal(useStreamProgressStore.getState().thinkingHintBySid.sA, undefined);
+  assert.equal(useStreamProgressStore.getState().toolSummariesBySid.sA?.tu_1, '检查认证链路', 'resetThinkingTokens 绝不得清 toolSummaries');
+
+  // draft -> real 迁移同步清除旧 timer 并补刷未落盘缓冲
+  st.noteThinkingTokens('draft-1', 300);
+  st.noteThinkingTokens('draft-1', 1500); // 挂起 timer
+  st.noteToolUseSummary('draft-1', { summary: '草稿工具摘要', preceding_tool_use_ids: ['tu_d1'] });
+  st.migrateProgressOwner('draft-1', 'real-1');
+  assert.equal(useStreamProgressStore.getState().thinkingHintBySid['draft-1'], undefined);
+  assert.equal(useStreamProgressStore.getState().thinkingHintBySid['real-1'], '约 1.5k tokens', '迁入未落盘缓冲立即补刷');
+  assert.equal(useStreamProgressStore.getState().toolSummariesBySid['real-1']?.tu_d1, '草稿工具摘要');
+  assert.equal(_getPendingThinkingTimerCountForTest(), 0, '旧 timer 必须已清除');
+
+  // 64 键封顶
+  for (let i = 0; i < TOOL_SUMMARIES_PER_SESSION_MAX + 10; i += 1) {
+    st.noteToolUseSummary('real-1', { summary: `摘要${i}`, preceding_tool_use_ids: [`k_${i}`] });
+  }
+  const keys = Object.keys(useStreamProgressStore.getState().toolSummariesBySid['real-1'] || {});
+  assert.equal(keys.length, TOOL_SUMMARIES_PER_SESSION_MAX);
+  assert.equal(keys.includes('k_0'), false, '超出 64 键应淘汰最旧键');
+
+  st.clearSessionProgress('sA');
+  st.clearSessionProgress('real-1');
+  assert.equal(useStreamProgressStore.getState().toolSummariesBySid['real-1'], undefined);
+});
+
+await check('M1-5: session-reader 历史 JSONL 只读解析 tool_use_summary（含无 uuid 行、控制符/Bidi 清洗与 64 键封顶）', async () => {
+  assert.equal(sanitizeToolSummaryText('  核对\u202e\u0007文件  '), '核对 文件');
+
+  const projectHash = '-tmp-r363-unit-proj';
+  const sid = '11111111-1111-4111-8111-111111111111';
+  const projDir = join(fakeHome, '.claude', 'projects', projectHash);
+  mkdirSync(projDir, { recursive: true });
+  const lines = [
+    JSON.stringify({ type: 'user', uuid: 'u-1', sessionId: sid, cwd: '/tmp/r363-unit-proj', timestamp: '2026-12-30T10:00:00.000Z', message: { role: 'user', content: '查代码' } }),
+    JSON.stringify({
+      type: 'assistant', uuid: 'a-1', sessionId: sid, cwd: '/tmp/r363-unit-proj', timestamp: '2026-12-30T10:00:01.000Z',
+      message: {
+        id: 'msg-1', role: 'assistant', model: 'claude-sonnet-4-6',
+        content: [
+          { type: 'tool_use', id: 'tu_hist_1', name: 'Read', input: { file_path: '/tmp/a.js' } },
+          { type: 'tool_use', id: 'tu_hist_2', name: 'Bash', input: { command: 'ls' } },
+        ],
+      },
+    }),
+    // 刻意不带 uuid 验证 skipMainFileLine 放行 tool_use_summary
+    JSON.stringify({
+      type: 'tool_use_summary',
+      session_id: sid,
+      summary: '已阅读源码\u202e\u0007并检查目录',
+      preceding_tool_use_ids: ['tu_hist_1', 'tu_hist_2'],
+    }),
+    // 塞入超 64 个键测试封顶
+    ...Array.from({ length: TURN_TOOL_SUMMARIES_MAX + 5 }, (_, i) => JSON.stringify({
+      type: 'tool_use_summary',
+      session_id: sid,
+      summary: `扩展摘要_${i}`,
+      preceding_tool_use_ids: [`tu_extra_${i}`],
+    })),
+    JSON.stringify({
+      type: 'assistant', uuid: 'a-2', sessionId: sid, cwd: '/tmp/r363-unit-proj', timestamp: '2026-12-30T10:00:02.000Z',
+      message: { id: 'msg-2', role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: '检查完毕' }] },
+    }),
+    // 第二回合无 tool_use_summary -> 不应挂多余 toolSummaries 字段
+    JSON.stringify({ type: 'user', uuid: 'u-2', sessionId: sid, cwd: '/tmp/r363-unit-proj', timestamp: '2026-12-30T10:01:00.000Z', message: { role: 'user', content: '第二问' } }),
+    JSON.stringify({
+      type: 'assistant', uuid: 'a-3', sessionId: sid, cwd: '/tmp/r363-unit-proj', timestamp: '2026-12-30T10:01:01.000Z',
+      message: { id: 'msg-3', role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: '普通回复' }] },
+    }),
+  ];
+  writeFileSync(join(projDir, `${sid}.jsonl`), `${lines.join('\n')}\n`, 'utf8');
+
+  const res = await getSessionMessages(sid, projectHash);
+  assert.ok(!res.notFound && Array.isArray(res.messages));
+  const turns = res.messages.filter((m) => m.type === 'turn');
+  assert.equal(turns.length, 2);
+  assert.ok(turns[0].toolSummaries && typeof turns[0].toolSummaries === 'object');
+  assert.equal(Object.keys(turns[0].toolSummaries).length, TURN_TOOL_SUMMARIES_MAX, '单回合封顶 64 键');
+  assert.equal(turns[0].toolSummaries[`tu_extra_${TURN_TOOL_SUMMARIES_MAX + 4}`], `扩展摘要_${TURN_TOOL_SUMMARIES_MAX + 4}`);
+  assert.equal(turns[1].toolSummaries, undefined, '无 tool_use_summary 的回合不应挂载 toolSummaries');
+
+  // 独立验证单条清洗保留
+  const sid2 = '22222222-2222-4222-8222-222222222222';
+  writeFileSync(join(projDir, `${sid2}.jsonl`), [
+    JSON.stringify({ type: 'user', uuid: 'u2-1', sessionId: sid2, cwd: '/tmp/r363-unit-proj', timestamp: '2026-12-30T10:00:00.000Z', message: { role: 'user', content: '问' } }),
+    JSON.stringify({ type: 'assistant', uuid: 'a2-1', sessionId: sid2, cwd: '/tmp/r363-unit-proj', timestamp: '2026-12-30T10:00:01.000Z', message: { id: 'm2-1', role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'tool_use', id: 'tu_clean', name: 'Read', input: {} }] } }),
+    JSON.stringify({ type: 'tool_use_summary', session_id: sid2, summary: '已核查\u202e\u0007安全边界', preceding_tool_use_ids: ['tu_clean'] }),
+  ].join('\n') + '\n', 'utf8');
+  const res2 = await getSessionMessages(sid2, projectHash);
+  const turn2 = res2.messages.find((m) => m.type === 'turn');
+  assert.equal(turn2?.toolSummaries?.tu_clean, '已核查 安全边界');
+});
+
+await check('M2-1: normalizeBatchSessionItems 非法元素空标识、Windows 保留首见大小写去重、环境变量安全区间解析', () => {
+  const winRes = normalizeBatchSessionItems([
+    { projectHash: 'Proj-Alpha', sessionId: 'AAA-1' },
+    { projectHash: 'proj-alpha', sessionId: 'aaa-1' }, // Windows 下视为重复
+    null,
+    'bad-string',
+    { projectHash: '../escape', sessionId: 'bbb-2' },
+    { projectHash: 'Proj-Beta', sessionId: 'CCC-3' },
+  ], { platform: 'win32' });
+  assert.equal(winRes.deduped, 1);
+  assert.deepEqual(winRes.validItems, [
+    { projectHash: 'Proj-Alpha', sessionId: 'aaa-1' },
+    { projectHash: 'Proj-Beta', sessionId: 'ccc-3' },
+  ], 'Windows 下去重须保留首见原始大小写 projectHash，sessionId 统一小写');
+  assert.equal(winRes.invalidFailed.length, 3);
+  for (const inv of winRes.invalidFailed) {
+    assert.equal(inv.projectHash, '');
+    assert.equal(inv.sessionId, '');
+    assert.equal(inv.code, 'INVALID_SESSION_ITEM');
+  }
+
+  // POSIX 区分 projectHash 大小写
+  const posixRes = normalizeBatchSessionItems([
+    { projectHash: 'Proj-Alpha', sessionId: 'AAA-1' },
+    { projectHash: 'proj-alpha', sessionId: 'aaa-1' },
+  ], { platform: 'darwin' });
+  assert.equal(posixRes.deduped, 0);
+  assert.equal(posixRes.validItems.length, 2);
+
+  // 超时环境变量安全区间覆写与超界回落
+  assert.equal(resolveBatchDeleteBudgetMs({}), 40_000);
+  assert.equal(resolveBatchDeleteBudgetMs({ CGUI_BATCH_DELETE_BUDGET_MS: '500' }), 500);
+  assert.equal(resolveBatchDeleteBudgetMs({ CGUI_BATCH_DELETE_BUDGET_MS: '100' }), 40_000);
+  assert.equal(resolveBatchDeleteBudgetMs({ CGUI_BATCH_DELETE_BUDGET_MS: '999999' }), 40_000);
+  assert.equal(resolveBatchDeleteBudgetMs({ CGUI_BATCH_DELETE_BUDGET_MS: 'NaN' }), 40_000);
+
+  assert.equal(resolveBatchDeleteStopTimeoutMs({}), 8_000);
+  assert.equal(resolveBatchDeleteStopTimeoutMs({ CGUI_BATCH_DELETE_STOP_TIMEOUT_MS: '600' }), 600);
+  assert.equal(resolveBatchDeleteStopTimeoutMs({ CGUI_BATCH_DELETE_STOP_TIMEOUT_MS: '50' }), 8_000);
+  assert.equal(resolveBatchDeleteStopTimeoutMs({ CGUI_BATCH_DELETE_STOP_TIMEOUT_MS: '12000' }), 8_000);
+});
+
+await check('M2-2: local-only-gate 公网受限统一将批量归档与批量删除归入 403 LOCAL_ONLY', () => {
+  assert.equal(isTunnelRestrictedLocalOnly('POST', '/api/sessions/batch-archive'), true);
+  assert.equal(isTunnelRestrictedLocalOnly('POST', '/api/sessions/batch-delete'), true);
+  assert.equal(isTunnelRestrictedLocalOnly('POST', '/api/sessions/batch-delete/'), true);
+});
+
+await check('M2-3: emitSessionIdleIfNeeded 排除自身、同 sessionId 有活槽不复位、无活槽仅播一次 idle', () => {
+  const events = [];
+  const emit = (ev) => events.push(ev);
+
+  const s1 = { sessionId: 'sid-1', lastBroadcastStateSid: 'sid-1', sdkSessionState: 'requires_action', cwd: '/tmp/a', projectDirName: 'p1', projectDirNameFor: '/tmp/a', pumpEnded: true, exitCode: 1 };
+  const s1OtherLive = { sessionId: 'sid-1', lastBroadcastStateSid: 'sid-1', sdkSessionState: 'running', cwd: '/tmp/a', pumpEnded: false, exitCode: null };
+  const s2OtherSid = { sessionId: 'sid-2', lastBroadcastStateSid: 'sid-2', sdkSessionState: 'running', cwd: '/tmp/b', pumpEnded: false, exitCode: null };
+
+  // 同 sessionId 还有其他活槽 -> 不广播 idle，但清空自身状态
+  const procsBusy = new Map([['p1', s1], ['p2', s1OtherLive]]);
+  assert.equal(emitSessionIdleIfNeeded(s1, { procs: procsBusy, emit }), false);
+  assert.equal(events.length, 0);
+  assert.equal(s1.sdkSessionState, 'idle');
+  assert.equal(s1.lastBroadcastStateSid, null);
+
+  // 仅剩其他 sessionId 活槽（及自身） -> 广播 1 次 idle，二次调用幂等 no-op
+  s1.lastBroadcastStateSid = 'sid-1';
+  s1.sdkSessionState = 'requires_action';
+  const procsOnlyOtherSid = new Map([['p1', s1], ['p3', s2OtherSid]]);
+  assert.equal(emitSessionIdleIfNeeded(s1, { procs: procsOnlyOtherSid, emit }), true);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0], { type: 'session-state', sessionId: 'sid-1', state: 'idle', projectHash: 'p1' });
+  assert.equal(emitSessionIdleIfNeeded(s1, { procs: procsOnlyOtherSid, emit }), false, '二次调用幂等');
+  assert.equal(events.length, 1);
+});
+
+await check('M2-4: sessionStore 单调 wsSeq/reqSeq 防倒灌、防 idle 复活与陈旧项正常收敛', () => {
+  _resetSdkStateSeqForTest();
+  useStore.setState({ wsSeq: 0, sdkSessionStateBySid: {}, sdkIdleExplicitBySid: {} });
+
+  // 初始 running
+  useStore.getState().applyWsSessionState({ sessionId: 's1', state: 'running', projectHash: 'p1' });
+  const reqSeq1 = useStore.getState().wsSeq;
+
+  // 在途期间 WS 抢先推 requires_action
+  useStore.getState().applyWsSessionState({ sessionId: 's1', state: 'requires_action', projectHash: 'p1' });
+  // 晚到的旧 HTTP running 回包到达 -> 绝不倒灌覆写 requires_action
+  useStore.getState().reconcileSdkSessionStates([
+    { kind: 'chat-process', stoppable: true, sessionId: 's1', sdkSessionState: 'running', projectHash: 'p1' },
+  ], reqSeq1);
+  assert.equal(useStore.getState().sdkSessionStateBySid.s1?.state, 'requires_action');
+
+  // 再次发起对账记 reqSeq2，期间 WS 抢先推 idle 删键
+  const reqSeq2 = useStore.getState().wsSeq;
+  useStore.getState().applyWsSessionState({ sessionId: 's1', state: 'idle', projectHash: 'p1' });
+  assert.equal(useStore.getState().sdkSessionStateBySid.s1, undefined);
+  assert.equal(useStore.getState().sdkIdleExplicitBySid.s1, true);
+
+  // 晚到的旧 HTTP running 回包到达 -> 绝不复活 s1！
+  useStore.getState().reconcileSdkSessionStates([
+    { kind: 'chat-process', stoppable: true, sessionId: 's1', sdkSessionState: 'running', projectHash: 'p1' },
+  ], reqSeq2);
+  assert.equal(useStore.getState().sdkSessionStateBySid.s1, undefined, '已转 idle 的会话绝不可被旧 HTTP 复活');
+
+  // 新一次对账（无并发更新）-> 收敛陈旧 ghost，并补入服务端新活跃 s2
+  useStore.setState((s) => ({ sdkSessionStateBySid: { ...s.sdkSessionStateBySid, sGhost: { state: 'running', projectHash: 'p2' } } }));
+  const reqSeq3 = useStore.getState().wsSeq;
+  useStore.getState().reconcileSdkSessionStates([
+    { kind: 'chat-process', stoppable: true, sessionId: 's2', sdkSessionState: 'requires_action', projectHash: 'p2' },
+  ], reqSeq3);
+  assert.equal(useStore.getState().sdkSessionStateBySid.sGhost, undefined, '陈旧 ghost 项应被收敛');
+  assert.equal(useStore.getState().sdkSessionStateBySid.s2?.state, 'requires_action');
+});
+
+await check('M2-5: computePendingSessions 过滤已归档、纯 WS 未展开兜底、严格优先级排序与显式 idle 防复活', () => {
+  const res = computePendingSessions({
+    projects: [
+      { hash: 'p1', path: '/ws/proj-alpha' },
+      { hash: 'p2', path: '/ws/proj-beta' },
+      { hash: 'p3', path: '/ws/proj-gamma' },
+    ],
+    sessionsByProject: {
+      p2: [
+        { sessionId: 'sRun', projectHash: 'p2', firstPrompt: '运行中会话', lastActivity: '2026-12-30T10:00:00Z' },
+        { sessionId: 'sArch', projectHash: 'p2', firstPrompt: '已归档会话', archived: true, lastActivity: '2026-12-30T10:05:00Z' },
+      ],
+    },
+    sdkSessionStateBySid: {
+      // p1 未展开（sessionsByProject 无 p1），仅靠纯 WS 推送 requires_action
+      sReqUnexpanded: { state: 'requires_action', projectHash: 'p1' },
+      sArch: { state: 'requires_action', projectHash: 'p2' }, // 已归档必须被过滤
+    },
+    sdkIdleExplicitBySid: {
+      sExplicitIdle: true,
+    },
+    runningSessionIds: new Set(['sRun', 'sExplicitIdle']),
+    unreadEntries: [
+      { sessionId: 'sUnread', projectHash: 'p3' },
+      { sessionId: 'sNoHash', projectHash: null },
+    ],
+    customTitles: {
+      sReqUnexpanded: '未展开待审批',
+      sUnread: '未读完成会话',
+      sNoHash: '无哈希会话',
+    },
+  });
+
+  assert.equal(res.counts.total, 4);
+  assert.equal(res.counts.requiresAction, 1);
+  assert.equal(res.counts.running, 1);
+  assert.equal(res.counts.unread, 2);
+  assert.deepEqual(res.items.map((x) => [x.sessionId, x.kind]), [
+    ['sReqUnexpanded', 'requires_action'],
+    ['sRun', 'running'],
+    ['sUnread', 'unread'],
+    ['sNoHash', 'unread'],
+  ]);
+  assert.equal(res.items[0].projectName, 'proj-alpha');
+  assert.equal(res.items[3].projectHash, null, '缺失 projectHash 保持安全 null');
+});
+
+rmSync(fakeHome, { recursive: true, force: true });
+console.log(`\ncheck-r363-sdk-thin-shell: ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

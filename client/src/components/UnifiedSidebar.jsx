@@ -12,7 +12,9 @@ import {
   Check, CheckSquare, SlidersHorizontal, GripVertical, CornerLeftUp, AlertTriangle, RotateCcw,
 } from './Icon.jsx';
 import { useMultiSelect, BatchBar } from './MultiSelect.jsx';
-import { useStore } from '../stores/sessionStore.js';
+import { SidebarPendingDrawer } from './SidebarPendingDrawer.jsx';
+import { useStore, EMPTY_SDK_SESSION_STATE } from '../stores/sessionStore.js';
+import { useStreamProgressStore } from '../stores/streamProgressStore.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
 import { forkTitleFor, beginFork, endFork } from '../utils/forkTitle.js';
@@ -40,6 +42,7 @@ import {
   filterProjectsByCriteria,
   composePinnedEntries,
   collectVisibleSessionKeys,
+  computePendingSessions,
   WORKTREE_PATH_RE,
   stripWorkspaceTrailingSlash,
   normalizeWorkspacePathForCompare,
@@ -444,6 +447,8 @@ export function UnifiedSidebar() {
   const setSearchQuery = useStore((s) => s.setSearchQuery);
   const runningCwds = useStore((s) => s.runningCwds);
   const runningSessionIds = useStore((s) => s.runningSessionIds);
+  const sdkSessionStateBySid = useStore((s) => s.sdkSessionStateBySid) || EMPTY_SDK_SESSION_STATE;
+  const sdkIdleExplicitBySid = useStore((s) => s.sdkIdleExplicitBySid) || EMPTY_SDK_SESSION_STATE;
   const selectedProject = useStore((s) => s.selectedProject);
   const splitMode = useStore((s) => s.splitMode);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
@@ -815,10 +820,29 @@ export function UnifiedSidebar() {
         }
       }
     };
+    const onBatchChanged = (e) => {
+      const hashes = Array.isArray(e?.detail?.projectHashes) ? e.detail.projectHashes.filter((h) => typeof h === 'string' && h) : [];
+      const st = useStore.getState();
+      const loadedSet = new Set([
+        ...watcherRefreshTargets(st.expandedProjects, st.hiddenProjects ?? hiddenRef.current),
+        ...watcherRefreshTargets(st.pinnedExpandedProjects, st.hiddenProjects ?? hiddenRef.current),
+      ]);
+      for (const h of hashes) {
+        if (loadedSet.has(h) || Array.isArray(st.sessionsByProject?.[h])) {
+          st.fetchSessionsForPanel(h);
+        }
+        if (st.selectedProject?.hash === h) {
+          st.fetchSessions(h, { silent: true });
+        }
+      }
+      scheduleProjectsRefresh();
+    };
     window.addEventListener('cgui:sessions-changed', onChange);
+    window.addEventListener('cgui:sessions-batch-changed', onBatchChanged);
     window.addEventListener('cgui:ws-reconnected', onChange);
     return () => {
       window.removeEventListener('cgui:sessions-changed', onChange);
+      window.removeEventListener('cgui:sessions-batch-changed', onBatchChanged);
       window.removeEventListener('cgui:ws-reconnected', onChange);
       if (timer) clearTimeout(timer);
       if (pinnedTimer) clearTimeout(pinnedTimer);
@@ -1297,8 +1321,10 @@ export function UnifiedSidebar() {
   }, []);
   const pendingIds = useMemo(() => new Set(pendingDeletes.map((p) => p.session.sessionId)), [pendingDeletes]);
 
-  // ── r295:批量多选删除会话(跨工作区支持;复用 MultiSelect.jsx) ────────────────
+  // ── r295 / r363 M2: 批量多选归档与删除会话（跨工作区支持；公网受限 Fail-Closed 禁用） ──
   const ms = useMultiSelect();
+  const [batchOp, setBatchOp] = useState(null); // null | 'archive' | 'delete'
+  const batchBusyRef = useRef(false);
   const sessionMetaRef = useRef(new Map());
   const sessKey = (s) => `${s?.projectHash || ''}::${s?.sessionId || ''}`;
   const parseSessKey = (key) => {
@@ -1322,88 +1348,325 @@ export function UnifiedSidebar() {
   };
   const exitBatchSelect = useCallback(() => {
     if (ms.busy) return;
+    if (batchBusyRef.current) return;
     ms.exit();
     sessionMetaRef.current.clear();
   }, [ms.busy, ms.exit]);
+
+  const batchArchiveIsRestore = useMemo(() => {
+    if (sidebarFilters.archivedOnly) return true;
+    if (ms.selected.size === 0) return false;
+    for (const key of ms.selected) {
+      const s = resolveSessionByKey(key);
+      if (s?.archived !== true) return false;
+    }
+    return true;
+  }, [sidebarFilters.archivedOnly, ms.selected, sessionsByProject, pinnedSessionMeta]);
+
+  const formatBatchFailedNotice = (actionLabel, succeededCount, failedList) => {
+    const details = failedList
+      .slice(0, 5)
+      .map((f) => {
+        const key = f?.projectHash && f?.sessionId ? `${f.projectHash}::${f.sessionId}` : '';
+        const name = key ? (titleOf(resolveSessionByKey(key)) || f.sessionId) : '非法条目';
+        const reason = f?.error || f?.code || '失败';
+        return `${name}（${reason}）`;
+      })
+      .join('；');
+    const suffix = failedList.length > 5 ? `…等共 ${failedList.length} 条` : '';
+    return `${actionLabel}完成：成功 ${succeededCount} 条，失败 ${failedList.length} 条：${details}${suffix}`;
+  };
+
+  const handleBatchArchive = async () => {
+    if (isSidebarRestricted || batchBusyRef.current || ms.busy || ms.selected.size === 0) return;
+    const selectedKeys = [...ms.selected];
+    const targetArchived = !batchArchiveIsRestore;
+    const actionLabel = targetArchived ? '批量归档' : '批量取消归档';
+    const items = selectedKeys.map((key) => {
+      const { projectHash, sessionId } = parseSessKey(key);
+      const meta = resolveSessionByKey(key);
+      return {
+        projectHash: projectHash || meta?.projectHash || '',
+        sessionId: sessionId || meta?.sessionId || '',
+      };
+    });
+    batchBusyRef.current = true;
+    setBatchOp('archive');
+    setSidebarNotice('');
+    try {
+      const r = await fetch('/api/sessions/batch-archive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items, archived: targetArchived }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setSidebarNotice(`${actionLabel}失败：${data?.error || `HTTP ${r.status}`}`);
+        return;
+      }
+      const succeeded = Array.isArray(data.succeeded) ? data.succeeded : [];
+      const failed = Array.isArray(data.failed) ? data.failed : [];
+      const touchedHashes = new Set();
+
+      if (succeeded.length > 0) {
+        const byHash = new Map();
+        for (const item of succeeded) {
+          if (!item?.projectHash || !item?.sessionId) continue;
+          touchedHashes.add(item.projectHash);
+          if (!byHash.has(item.projectHash)) byHash.set(item.projectHash, new Set());
+          byHash.get(item.projectHash).add(item.sessionId.toLowerCase());
+          useStore.getState().patchPinnedSessionMeta(item.sessionId, { archived: targetArchived });
+        }
+        for (const [hash, sidLowSet] of byHash.entries()) {
+          const curList = useStore.getState().sessionsByProject?.[hash];
+          if (Array.isArray(curList)) {
+            const updated = curList.map((s) => (
+              s?.sessionId && sidLowSet.has(s.sessionId.toLowerCase())
+                ? { ...s, archived: targetArchived }
+                : s
+            ));
+            useStore.setState((cur) => ({
+              sessionsByProject: { ...cur.sessionsByProject, [hash]: updated },
+            }));
+            useStore.getState().syncProjectArchivedCount(hash, updated);
+          } else {
+            useStore.getState().adjustProjectArchivedCount(hash, targetArchived ? sidLowSet.size : -sidLowSet.size);
+          }
+        }
+        for (const hash of touchedHashes) {
+          if (Array.isArray(useStore.getState().sessionsByProject?.[hash])) {
+            refreshProjectSessions(hash);
+          }
+        }
+        void fetchProjects();
+      }
+
+      if (failed.length > 0) {
+        const validFailedKeys = failed
+          .filter((f) => typeof f?.projectHash === 'string' && f.projectHash && typeof f?.sessionId === 'string' && f.sessionId)
+          .map((f) => `${f.projectHash}::${f.sessionId}`);
+        setSidebarNotice(formatBatchFailedNotice(actionLabel, succeeded.length, failed));
+        if (validFailedKeys.length > 0) {
+          ms.setAll(validFailedKeys);
+        } else {
+          ms.exit();
+          sessionMetaRef.current.clear();
+        }
+      } else {
+        ms.exit();
+        sessionMetaRef.current.clear();
+      }
+    } catch (err) {
+      setSidebarNotice(`${actionLabel}失败：${err?.message || '网络异常，请重试'}`);
+    } finally {
+      batchBusyRef.current = false;
+      setBatchOp(null);
+    }
+  };
+
   const handleBatchDelete = async () => {
-    const touchedHashes = new Set();
-    const deletedEntries = [];
+    if (isSidebarRestricted || batchBusyRef.current || ms.busy || ms.selected.size === 0) return;
+    const selectedKeys = [...ms.selected];
     const nameOf = (key) => {
       const s = resolveSessionByKey(key);
       return titleOf(s) || s.sessionId || key;
     };
-    const deleteOne = async (key) => {
-      const { projectHash: keyHash, sessionId: sid } = parseSessKey(key);
-      const meta = resolveSessionByKey(key);
-      const projectHash = keyHash || meta.projectHash || '';
-      const wasArchived = meta?.archived === true;
-      if (!sid) throw new Error('无效的会话 ID');
-      if (projectHash) touchedHashes.add(projectHash);
-      // 若该会话恰好在单删撤销倒计时中,摘掉旧计时器避免重复 DELETE
-      const pending = pendingDeletesRef.current.find((p) => p.session.sessionId === sid);
-      if (pending) {
-        clearInterval(pending.timer);
-        setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
-      }
-      const delRes = await deleteSessionPermanently(
-        { sessionId: sid, projectHash, archived: wasArchived },
-        {
-          finalizeSessionAgentsFn: finalizeSessionAgents,
-          fallbackToParent: false,
-        },
-      );
-      if (!delRes.ok) {
-        throw new Error(delRes.error || '删除失败');
-      }
-      deletedEntries.push({ sid, projectHash, archived: wasArchived });
-    };
-    const res = await ms.runDelete(deleteOne, { noun: '个会话', nameOf, sequential: true });
-    if (!res) return;
-    const failureDetail = res.failed.length > 0
-      ? res.failed
-        .slice(0, 8)
-        .map((f) => `${nameOf(f.id)}：${f.error}`)
-        .join('\n') + (res.failed.length > 8 ? `\n…等共 ${res.failed.length} 条失败` : '')
-      : '';
-    sessionMetaRef.current.clear();
+    const labels = selectedKeys.map(nameOf);
+    const preview = labels.slice(0, 8).join('\n') + (labels.length > 8 ? `\n…等共 ${labels.length} 个` : '');
+    if (!(await confirmDialog(`删除所选 ${selectedKeys.length} 个会话?\n\n${preview}\n\n删除后不可恢复。`, { danger: true, confirmText: '删除' }))) {
+      return;
+    }
 
-    if (deletedEntries.length > 0) {
-      const st = useStore.getState();
-      const delIds = deletedEntries.map((x) => x.sid);
-      const delSet = new Set(delIds);
-      st.removePinnedSessionMeta?.(delIds);
-      const byHash = new Map();
-      for (const item of deletedEntries) {
-        if (!item.projectHash) continue;
-        if (!byHash.has(item.projectHash)) byHash.set(item.projectHash, []);
-        byHash.get(item.projectHash).push(item);
+    const items = selectedKeys.map((key) => {
+      const { projectHash, sessionId } = parseSessKey(key);
+      const meta = resolveSessionByKey(key);
+      return {
+        projectHash: projectHash || meta?.projectHash || '',
+        sessionId: sessionId || meta?.sessionId || '',
+      };
+    });
+
+    const targetSids = items.map((x) => x.sessionId).filter(Boolean);
+    batchBusyRef.current = true;
+    setBatchOp('delete');
+    setSidebarNotice('');
+    useStore.getState().markSessionDeleting?.(targetSids);
+    try {
+      const r = await fetch('/api/sessions/batch-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setSidebarNotice(`批量删除失败：${data?.error || `HTTP ${r.status}`}`);
+        return;
       }
-      for (const [hash, items] of byHash.entries()) {
-        const curList = useStore.getState().sessionsByProject?.[hash];
-        if (Array.isArray(curList)) {
-          const updated = curList.filter((s) => !delSet.has(s?.sessionId));
-          useStore.setState((s) => ({
-            sessionsByProject: { ...s.sessionsByProject, [hash]: updated },
-          }));
-          useStore.getState().syncProjectArchivedCount(hash, updated);
-        } else {
-          const archDelta = items.filter((x) => x.archived).length;
-          if (archDelta > 0) useStore.getState().adjustProjectArchivedCount(hash, -archDelta);
+      const succeeded = Array.isArray(data.succeeded) ? data.succeeded : [];
+      const failed = Array.isArray(data.failed) ? data.failed : [];
+      const touchedHashes = new Set();
+
+      if (succeeded.length > 0) {
+        const st = useStore.getState();
+        const delIds = succeeded.map((x) => x.sessionId).filter(Boolean);
+        const delLowSet = new Set(delIds.map((id) => id.toLowerCase()));
+
+        for (const item of succeeded) {
+          const sid = item.sessionId;
+          if (!sid) continue;
+          const pending = pendingDeletesRef.current.find((p) => p.session.sessionId === sid);
+          if (pending) {
+            clearInterval(pending.timer);
+            setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
+          }
+          cancelPendingUndo(sid);
+          completionTracker.forget(sid);
+          st.clearQueue?.(sid);
+          removeInputHistory(localStorage, sid);
+          dropRetained(sid);
+          try { finalizeSessionAgents(sid); } catch {}
+          try { useStreamProgressStore.getState().clearSessionProgress(sid); } catch {}
         }
+
+        st.clearSdkSessionStateForIds?.(delIds);
+        st.removePinnedSessionMeta?.(delIds);
+
+        // 重置任何打开了被删除会话的窗格
+        const stPane = useStore.getState();
+        if (Array.isArray(stPane.paneSessions)) {
+          stPane.paneSessions.forEach((p, idx) => {
+            if (p?.sessionId && delLowSet.has(p.sessionId.toLowerCase())) {
+              stPane.setViewingAgent?.(idx, null);
+              stPane.setPaneSession?.(idx, null);
+              stPane.setPaneMessages?.(idx, []);
+            }
+          });
+        }
+
+        const byHash = new Map();
+        for (const item of succeeded) {
+          if (!item?.projectHash) continue;
+          touchedHashes.add(item.projectHash);
+          if (!byHash.has(item.projectHash)) byHash.set(item.projectHash, []);
+          byHash.get(item.projectHash).push(item);
+        }
+        for (const [hash, deletedInHash] of byHash.entries()) {
+          const curList = useStore.getState().sessionsByProject?.[hash];
+          if (Array.isArray(curList)) {
+            const updated = curList.filter((s) => !s?.sessionId || !delLowSet.has(s.sessionId.toLowerCase()));
+            useStore.setState((s) => ({
+              sessionsByProject: { ...s.sessionsByProject, [hash]: updated },
+            }));
+            useStore.getState().syncProjectArchivedCount(hash, updated);
+          } else {
+            const archDelta = deletedInHash.filter((x) => {
+              const meta = resolveSessionByKey(`${hash}::${x.sessionId}`);
+              return meta?.archived === true;
+            }).length;
+            if (archDelta > 0) useStore.getState().adjustProjectArchivedCount(hash, -archDelta);
+          }
+        }
+        for (const hash of touchedHashes) {
+          if (Array.isArray(useStore.getState().sessionsByProject?.[hash])) {
+            refreshProjectSessions(hash);
+          }
+        }
+        void fetchProjects();
       }
-    }
-    for (const hash of touchedHashes) {
-      if (Array.isArray(useStore.getState().sessionsByProject?.[hash])) {
-        refreshProjectSessions(hash);
+
+      if (failed.length > 0) {
+        const validFailedKeys = failed
+          .filter((f) => typeof f?.projectHash === 'string' && f.projectHash && typeof f?.sessionId === 'string' && f.sessionId)
+          .map((f) => `${f.projectHash}::${f.sessionId}`);
+        setSidebarNotice(formatBatchFailedNotice('批量删除', succeeded.length, failed));
+        if (validFailedKeys.length > 0) {
+          ms.setAll(validFailedKeys);
+        } else {
+          ms.exit();
+          sessionMetaRef.current.clear();
+        }
+      } else {
+        ms.exit();
+        sessionMetaRef.current.clear();
       }
-    }
-    if (res.failed.length > 0) {
-      await confirmDialog(
-        `批量删除完成：成功 ${res.ok} 条，失败 ${res.failed.length} 条。`,
-        { confirmText: '知道了', detail: failureDetail },
-      );
+    } catch (err) {
+      setSidebarNotice(`批量删除失败：${err?.message || '网络异常，请重试'}`);
+    } finally {
+      useStore.getState().unmarkSessionDeleting?.(targetSids);
+      batchBusyRef.current = false;
+      setBatchOp(null);
     }
   };
+
+  // ── r363 M2: 侧栏顶部「待处理」会话收拢（含未展开工作区与纯 WS requires_action 兜底） ──
+  const pendingSessions = useMemo(() => computePendingSessions({
+    projects,
+    sessionsByProject,
+    pinnedSessionMeta,
+    paneSessions,
+    runningSessionIds,
+    pendingPermissions,
+    unreadEntries,
+    sdkSessionStateBySid,
+    sdkIdleExplicitBySid,
+    customTitles,
+    autoTitles,
+    titleOf,
+    formatProjectName: formatPathShort,
+  }), [
+    projects, sessionsByProject, pinnedSessionMeta, paneSessions,
+    runningSessionIds, pendingPermissions, unreadEntries,
+    sdkSessionStateBySid, sdkIdleExplicitBySid, customTitles, autoTitles, titleOf,
+  ]);
+
+  const handleOpenPendingSession = useCallback((item) => {
+    const sid = item?.sessionId;
+    if (!sid) return;
+    const st = useStore.getState();
+    let projectHash = item.projectHash || null;
+    if (!projectHash) {
+      const fromPinned = st.pinnedSessionMeta?.[sid]?.projectHash;
+      if (fromPinned) projectHash = fromPinned;
+    }
+    if (!projectHash) {
+      for (const p of (st.paneSessions || [])) {
+        if (p?.sessionId === sid && p.projectHash) { projectHash = p.projectHash; break; }
+      }
+    }
+    if (!projectHash) {
+      for (const [h, list] of Object.entries(st.sessionsByProject || {})) {
+        if (Array.isArray(list) && list.some((s) => s?.sessionId === sid)) { projectHash = h; break; }
+      }
+    }
+    if (!projectHash && item.projectPath) {
+      const normP = normalizeWorkspacePathForCompare(item.projectPath);
+      const hitProj = (st.projects || []).find((p) => p?.path && normalizeWorkspacePathForCompare(p.path) === normP);
+      if (hitProj) projectHash = hitProj.hash;
+    }
+    if (!projectHash) {
+      void fetchProjects();
+      notifySidebarError('正在同步该会话所属工作区，请稍后再试');
+      return;
+    }
+
+    completionTracker.markRead(sid);
+    const proj = (st.projects || []).find((p) => p.hash === projectHash)
+      || { hash: projectHash, path: item.projectPath || '' };
+    const known = item.session
+      || (st.sessionsByProject?.[projectHash] || []).find((s) => s?.sessionId === sid)
+      || st.pinnedSessionMeta?.[sid]
+      || null;
+    const targetSession = known || {
+      sessionId: sid,
+      projectHash,
+      projectPath: proj.path || item.projectPath || '',
+      firstPrompt: item.title || '',
+    };
+    handleSelect(targetSession, proj);
+    if (!known) {
+      void st.fetchSessionsForPanel?.(projectHash);
+    }
+  }, [fetchProjects, handleSelect]);
 
   const handleToggleUnread = (session) => {
     const sid = session?.sessionId;
@@ -2553,6 +2816,7 @@ export function UnifiedSidebar() {
         </div>
         <SidebarSearchBox value={searchQuery} onChange={setSearchQuery} />
       </div>
+      <SidebarPendingDrawer pending={pendingSessions} onOpenSession={handleOpenPendingSession} />
       {sidebarNotice && (
         <div
           role="status"
@@ -2605,7 +2869,12 @@ export function UnifiedSidebar() {
       {ms.selMode && (
         <BatchBar
           count={ms.count}
-          busy={ms.busy}
+          busy={ms.busy || batchOp !== null}
+          onArchive={handleBatchArchive}
+          archiveLabel={batchArchiveIsRestore ? '取消归档所选' : '归档所选'}
+          archiveDisabled={isSidebarRestricted}
+          deleteDisabled={isSidebarRestricted}
+          busyLabel={batchOp === 'archive' ? (batchArchiveIsRestore ? '恢复中…' : '归档中…') : '删除中…'}
           onDelete={handleBatchDelete}
           onExit={exitBatchSelect}
           noun="个会话"

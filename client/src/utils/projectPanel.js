@@ -1043,3 +1043,230 @@ export function excludeNestedSessions(nested, excludedIds) {
     excludedTopCount,
   };
 }
+
+// ── r363 M2: 侧栏顶部「待处理」会话收拢纯函数（优先级：待审批 > 运行中 > 未读完成） ──
+const PENDING_KIND_PRIORITY = Object.freeze({
+  requires_action: 0,
+  running: 1,
+  unread: 2,
+});
+
+function leafNameOfPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  const segs = rawPath.replace(/[/\\]+$/, '').split(/[/\\]+/).filter(Boolean);
+  return segs.length > 0 ? segs[segs.length - 1] : '';
+}
+
+/**
+ * 聚合全部未归档待处理会话（支持未展开工作区与纯 WS requires_action 兜底）。
+ * 优先级严格为 requires_action(待审批) > running(运行中) > unread(未读完成)。
+ */
+export function computePendingSessions({
+  projects = [],
+  sessionsByProject = {},
+  pinnedSessionMeta = {},
+  paneSessions = [],
+  activeProcesses = [],
+  runningSessionIds = null,
+  pendingPermissions = [],
+  unreadEntries = [],
+  sdkSessionStateBySid = null,
+  sdkIdleExplicitBySid = null,
+  customTitles = {},
+  autoTitles = {},
+  titleOf = null,
+  formatProjectName = null,
+} = {}) {
+  const projByHash = new Map();
+  const projByNormPath = new Map();
+  for (const p of Array.isArray(projects) ? projects : []) {
+    if (!p || !p.hash) continue;
+    projByHash.set(p.hash, p);
+    const np = normalizeComparePath(p.path);
+    if (np && !projByNormPath.has(np)) projByNormPath.set(np, p);
+  }
+
+  // 收集全量已归档会话 ID（大小写双索引），以及已加载会话元数据索引
+  const archivedLower = new Set();
+  const sessionBySid = new Map();
+  const sessionByLower = new Map();
+
+  for (const [hash, list] of Object.entries(sessionsByProject || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const s of list) {
+      if (!s || typeof s.sessionId !== 'string' || !s.sessionId) continue;
+      const low = s.sessionId.toLowerCase();
+      if (s.archived === true) archivedLower.add(low);
+      const entry = s.projectHash ? s : { ...s, projectHash: hash };
+      if (!sessionBySid.has(s.sessionId)) sessionBySid.set(s.sessionId, entry);
+      if (!sessionByLower.has(low)) sessionByLower.set(low, entry);
+    }
+  }
+  for (const [sid, meta] of Object.entries(pinnedSessionMeta || {})) {
+    if (!meta || typeof meta !== 'object') continue;
+    const id = typeof meta.sessionId === 'string' && meta.sessionId ? meta.sessionId : sid;
+    if (!id) continue;
+    const low = id.toLowerCase();
+    if (meta.archived === true) archivedLower.add(low);
+    if (!sessionBySid.has(id)) sessionBySid.set(id, { ...meta, sessionId: id });
+    if (!sessionByLower.has(low)) sessionByLower.set(low, { ...meta, sessionId: id });
+  }
+  for (const ps of Array.isArray(paneSessions) ? paneSessions : []) {
+    if (!ps || typeof ps.sessionId !== 'string' || !ps.sessionId) continue;
+    const low = ps.sessionId.toLowerCase();
+    if (ps.archived === true) archivedLower.add(low);
+    if (!sessionBySid.has(ps.sessionId)) sessionBySid.set(ps.sessionId, ps);
+    if (!sessionByLower.has(low)) sessionByLower.set(low, ps);
+  }
+
+  const procByLower = new Map();
+  for (const proc of Array.isArray(activeProcesses) ? activeProcesses : []) {
+    if (!proc || typeof proc.sessionId !== 'string' || !proc.sessionId) continue;
+    const low = proc.sessionId.toLowerCase();
+    if (!procByLower.has(low)) procByLower.set(low, proc);
+  }
+
+  const sdkStateMap = sdkSessionStateBySid && typeof sdkSessionStateBySid === 'object' ? sdkSessionStateBySid : {};
+  const sdkIdleMap = sdkIdleExplicitBySid && typeof sdkIdleExplicitBySid === 'object' ? sdkIdleExplicitBySid : {};
+  const isExplicitlyIdle = (sid) => {
+    if (!sid) return false;
+    if (sdkIdleMap[sid] === true) return true;
+    const low = sid.toLowerCase();
+    for (const [k, v] of Object.entries(sdkIdleMap)) {
+      if (v === true && k.toLowerCase() === low) return true;
+    }
+    return false;
+  };
+
+  const candidates = new Map(); // sidLower -> { sessionId, kind, projectHash, cwd }
+  const upsert = (sid, kind, { projectHash = null, cwd = null } = {}) => {
+    if (typeof sid !== 'string' || !sid.trim()) return;
+    const cleanSid = sid.trim();
+    const low = cleanSid.toLowerCase();
+    if (archivedLower.has(low)) return;
+    const prev = candidates.get(low);
+    const nextHash = projectHash || prev?.projectHash || null;
+    const nextCwd = cwd || prev?.cwd || null;
+    if (!prev) {
+      candidates.set(low, { sessionId: cleanSid, kind, projectHash: nextHash, cwd: nextCwd });
+      return;
+    }
+    const chosenKind = PENDING_KIND_PRIORITY[kind] < PENDING_KIND_PRIORITY[prev.kind] ? kind : prev.kind;
+    candidates.set(low, {
+      sessionId: prev.sessionId,
+      kind: chosenKind,
+      projectHash: nextHash,
+      cwd: nextCwd,
+    });
+  };
+
+  // 1. 权限待审批卡片
+  for (const perm of Array.isArray(pendingPermissions) ? pendingPermissions : []) {
+    if (!perm?.sessionId) continue;
+    upsert(perm.sessionId, 'requires_action', {
+      projectHash: perm.projectHash || null,
+      cwd: perm.cwd || null,
+    });
+  }
+
+  // 2. SDK 实时会话状态推送（覆盖未展开工作区的纯 WS requires_action / running）
+  for (const [sid, info] of Object.entries(sdkStateMap)) {
+    if (!info || typeof info !== 'object') continue;
+    if (info.state === 'requires_action') {
+      upsert(sid, 'requires_action', { projectHash: info.projectHash || null });
+    } else if (info.state === 'running') {
+      upsert(sid, 'running', { projectHash: info.projectHash || null });
+    }
+  }
+
+  // 3. 活跃进程列表兜底（排除已显式转 idle 的会话）
+  for (const proc of Array.isArray(activeProcesses) ? activeProcesses : []) {
+    if (!proc || proc.kind !== 'chat-process' || proc.stoppable !== true || !proc.sessionId) continue;
+    if (proc.sdkSessionState === 'requires_action') {
+      upsert(proc.sessionId, 'requires_action', { projectHash: proc.projectHash || null, cwd: proc.cwd || null });
+    } else if (proc.sdkSessionState === 'running') {
+      upsert(proc.sessionId, 'running', { projectHash: proc.projectHash || null, cwd: proc.cwd || null });
+    } else if (proc.status !== 'idle' && proc.sdkSessionState !== 'idle' && !isExplicitlyIdle(proc.sessionId)) {
+      upsert(proc.sessionId, 'running', { projectHash: proc.projectHash || null, cwd: proc.cwd || null });
+    }
+  }
+
+  // 4. runningSessionIds 兜底（同样排除已由 SDK 显式声明为 idle 的会话，防轮询复活）
+  for (const sid of toSet(runningSessionIds)) {
+    if (!sid || isExplicitlyIdle(sid)) continue;
+    upsert(sid, 'running');
+  }
+
+  // 5. 未读完成会话
+  for (const entry of Array.isArray(unreadEntries) ? unreadEntries : []) {
+    if (!entry?.sessionId) continue;
+    upsert(entry.sessionId, 'unread', { projectHash: entry.projectHash || null });
+  }
+
+  const items = [];
+  for (const cand of candidates.values()) {
+    const sid = cand.sessionId;
+    const low = sid.toLowerCase();
+    const sess = sessionBySid.get(sid) || sessionByLower.get(low) || null;
+    if (sess?.archived === true) continue;
+    const proc = procByLower.get(low) || null;
+    let projectHash = cand.projectHash || sess?.projectHash || proc?.projectHash || null;
+    const cwd = cand.cwd || sess?.projectPath || sess?.cwd || proc?.cwd || '';
+    if (!projectHash && cwd) {
+      const matchedProj = projByNormPath.get(normalizeComparePath(cwd));
+      if (matchedProj) projectHash = matchedProj.hash;
+    }
+    const proj = projectHash ? projByHash.get(projectHash) : null;
+    const projectPath = proj?.path || cwd || '';
+    const projectName = proj
+      ? (typeof formatProjectName === 'function' ? formatProjectName(proj.path) : (proj.name || leafNameOfPath(proj.path)))
+      : (projectPath ? (typeof formatProjectName === 'function' ? formatProjectName(projectPath) : leafNameOfPath(projectPath)) : '');
+    const title = (typeof titleOf === 'function' && sess ? titleOf(sess) : '')
+      || customTitles?.[sid]
+      || autoTitles?.[sid]
+      || sess?.customTitle
+      || sess?.aiTitle
+      || sess?.firstPrompt
+      || proc?.promptPreview
+      || sid.slice(0, 8);
+    const ts = activityTs(sess) > 0
+      ? activityTs(sess)
+      : (typeof proc?.startedAt === 'number' && Number.isFinite(proc.startedAt) ? proc.startedAt : 0);
+
+    items.push({
+      sessionId: sid,
+      kind: cand.kind,
+      projectHash: projectHash || null,
+      projectPath,
+      projectName: projectName || '',
+      title: String(title || sid.slice(0, 8)).trim(),
+      session: sess,
+      lastActivity: ts,
+    });
+  }
+
+  items.sort((a, b) => {
+    const prio = (PENDING_KIND_PRIORITY[a.kind] ?? 9) - (PENDING_KIND_PRIORITY[b.kind] ?? 9);
+    if (prio !== 0) return prio;
+    return (b.lastActivity || 0) - (a.lastActivity || 0);
+  });
+
+  let requiresAction = 0;
+  let running = 0;
+  let unread = 0;
+  for (const it of items) {
+    if (it.kind === 'requires_action') requiresAction += 1;
+    else if (it.kind === 'running') running += 1;
+    else unread += 1;
+  }
+
+  return {
+    items,
+    counts: {
+      total: items.length,
+      requiresAction,
+      running,
+      unread,
+    },
+  };
+}

@@ -172,6 +172,8 @@ const TUNNEL_RESTRICTED_LOCAL_ONLY_PREFIXES = [
   '/api/image-providers',
   '/api/image',
   '/api/sessions/archived',
+  '/api/sessions/batch-archive',
+  '/api/sessions/batch-delete',
   '/api/mcp/registry-search',
   '/api/plugins/available',
   '/api/skills/official',

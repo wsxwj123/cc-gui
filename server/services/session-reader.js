@@ -1763,10 +1763,45 @@ function reconstructCommandPrompt(text, { bareToName = false } = {}) {
 // r207:主会话文件里行首 type 不是这四类的(元数据行:api-request、queue-operation、last-prompt……)整理时用不到,
 // 快速扫描直接跳过、不解析。唯一的例外照常解析:行里出现 "uuid" 键 —— dedupReplayedRecords 按顶层 uuid 认重复、
 // 不看类型,跳过带 uuid 的行可能改变哪一条算首见;照常解析就与原来逐条全解析的结果相同。
-const MAIN_RECORD_TYPES = new Set(['user', 'assistant', 'system', 'attachment']);
+const MAIN_RECORD_TYPES = new Set(['user', 'assistant', 'system', 'attachment', 'tool_use_summary']);
 const UUID_KEY_BYTES = Buffer.from('"uuid"');
 function skipMainFileLine(type, rawLine) {
   return !MAIN_RECORD_TYPES.has(type) && rawLine.indexOf(UUID_KEY_BYTES) === -1;
+}
+
+// r363 M1: 清洗历史 tool_use_summary 摘要纯文本（剥控制符与 Bidi 覆盖符，按码点截断防 HTML/界面欺骗）。
+const TOOL_SUMMARY_CTRL_BIDI_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+export const TURN_TOOL_SUMMARIES_MAX = 64;
+
+export function sanitizeToolSummaryText(raw, maxLen = 120) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(TOOL_SUMMARY_CTRL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const limit = Number.isFinite(maxLen) && maxLen > 0 ? Math.floor(maxLen) : 120;
+  const chars = Array.from(cleaned);
+  return chars.length > limit ? `${chars.slice(0, limit).join('').trimEnd()}…` : cleaned;
+}
+
+function attachToolSummaryToTurn(turn, toolUseIds, summary) {
+  if (!turn || !summary || !Array.isArray(toolUseIds) || toolUseIds.length === 0) return;
+  if (!turn.toolSummaries || typeof turn.toolSummaries !== 'object') {
+    turn.toolSummaries = {};
+  }
+  const map = turn.toolSummaries;
+  for (const rawId of toolUseIds) {
+    if (typeof rawId !== 'string') continue;
+    const id = rawId.trim();
+    if (!id) continue;
+    if (Object.prototype.hasOwnProperty.call(map, id)) {
+      delete map[id];
+    }
+    map[id] = summary;
+    const keys = Object.keys(map);
+    if (keys.length > TURN_TOOL_SUMMARIES_MAX) {
+      delete map[keys[0]];
+    }
+  }
+  if (Object.keys(map).length === 0) delete turn.toolSummaries;
 }
 
 export function dedupReplayedRecords(rawRecords) {
@@ -2688,6 +2723,31 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         }
       }
       if (record.timestamp) currentTurn.timestamp = record.timestamp;
+    } else if (record.type === 'tool_use_summary') {
+      const summary = sanitizeToolSummaryText(record.summary, 120);
+      const ids = Array.isArray(record.preceding_tool_use_ids)
+        ? record.preceding_tool_use_ids.filter((id) => typeof id === 'string' && id.trim())
+        : [];
+      if (summary && ids.length > 0) {
+        const idSet = new Set(ids.map((id) => id.trim()));
+        const turnHasAny = (t) => Boolean(t && Array.isArray(t.toolCalls) && t.toolCalls.some((tc) => tc && idSet.has(tc.id)));
+        let targetTurn = null;
+        if (turnHasAny(currentTurn)) {
+          targetTurn = currentTurn;
+        } else if (turnHasAny(lastFlushedTurn)) {
+          targetTurn = lastFlushedTurn;
+        } else {
+          for (let mi = messages.length - 1; mi >= 0; mi -= 1) {
+            const m = messages[mi];
+            if (m && m.type === 'turn' && turnHasAny(m)) {
+              targetTurn = m;
+              break;
+            }
+          }
+          if (!targetTurn) targetTurn = currentTurn || lastFlushedTurn;
+        }
+        attachToolSummaryToTurn(targetTurn, ids, summary);
+      }
     } else if (record.type === 'system' && record.subtype === 'turn_duration') {
       const dur = Number(record.durationMs);
       if (Number.isFinite(dur) && dur > 0) {

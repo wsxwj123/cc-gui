@@ -2,6 +2,8 @@ import React, { startTransition, useContext, useEffect, useLayoutEffect, useRef,
 import { createPortal, flushSync } from 'react-dom';
 import { TopbarSessionSlotContext } from './utils/topbarSlot.js';
 import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust, cancelWorkspaceTrustPrompt } from './utils/workspaceTrust'; // r249a
+import { useStreamProgressStore } from './stores/streamProgressStore.js';
+import { sanitizeProgressText, formatTaskProgressUsage } from './utils/streamProgress.js';
 
 // Stable empty array reference for zustand selectors — prevents React error
 // #185 (Maximum update depth exceeded) caused by returning fresh `[]` on
@@ -3340,6 +3342,7 @@ export const SessionItem = React.memo(function SessionItem({
           tabIndex={0}
           data-cgui="session-row"
           data-active={!selMode && isSelected ? 'true' : undefined}
+          data-selected={selMode && checked ? 'true' : undefined}
           aria-pressed={selMode ? checked : undefined}
           aria-checked={selMode ? checked : undefined}
           onClick={() => (selMode ? onToggleSelect?.(session) : onSelect(session))}
@@ -5077,15 +5080,30 @@ function streamingLineLabel({ blocks = [], thinking, text, toolCalls = [], sawMo
   return liveStatusLabel({ stopping, compacting, pendingTool, pendingTitle, lastType, lastThinkingText, text: !!text, thinking: !!thinking, sawModelOutput });
 }
 
-function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamStart, lastUpdateAt = null, sawModelOutput = true, stopping = false, compacting = false, tokenRate = null }) {
+function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamStart, lastUpdateAt = null, sawModelOutput = true, stopping = false, compacting = false, tokenRate = null, sessionId = null }) {
   const showChatAvatar = useStore((s) => s.showChatAvatar);
-  const label = streamingLineLabel({ blocks, thinking, text, toolCalls, sawModelOutput, stopping, compacting });
+  const pendingTool = [...(Array.isArray(toolCalls) ? toolCalls : [])].reverse().find((tc) => tc && !tc.result) || null;
+  const pendingToolId = pendingTool?.id || null;
+  const pendingAgentSummary = useStore((s) => (pendingToolId ? (s.activeAgents[pendingToolId]?.progressSummary || '') : ''));
+  const pendingAgentUsage = useStore((s) => (pendingToolId ? (s.activeAgents[pendingToolId]?.progressUsage || null) : null));
+  const baseLabel = streamingLineLabel({ blocks, thinking, text, toolCalls, sawModelOutput, stopping, compacting });
+  const label = (() => {
+    if (!baseLabel || baseLabel.phase !== 'tool') return baseLabel;
+    const cleanProg = sanitizeProgressText(pendingAgentSummary, 120);
+    const usageText = formatTaskProgressUsage(pendingAgentUsage);
+    if (!cleanProg && !usageText) return baseLabel;
+    return {
+      ...baseLabel,
+      ...(cleanProg ? { verb: '', object: cleanProg } : {}),
+      ...(usageText ? { usageText } : {}),
+    };
+  })();
   const rateText = formatTokenRate(tokenRate);
   // 有头像态缩进 50px(34px 头像 + 16px gap)对齐正文列；无头像态左缘 0px 对齐。
   return (
     <div className="px-6 -mt-2 pb-3 animate-fade-in">
       <div className={`max-w-[var(--content-max)] mx-auto flex items-center gap-2 ${showChatAvatar ? 'pl-[50px]' : ''} min-w-0`}>
-        <LiveStatusLine label={label} startedAt={streamStart} className="min-w-0" />
+        <LiveStatusLine label={label} startedAt={streamStart} sessionId={sessionId} className="min-w-0" />
         {rateText && (
           <span
             data-testid="live-tok-rate"
@@ -9706,6 +9724,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // Carry the draft's per-session model/permission pins to the real
               // session id so a model picked for a brand-new chat doesn't revert.
               useStore.getState().migrateSessionKey(_draftOwnerKey, event.session_id);
+              useStreamProgressStore.getState().migrateProgressOwner(_draftOwnerKey, event.session_id);
               // I4:草稿流拿到真 sessionId,把流归属 key 一并升级,否则 setSelectedSession
               // 把当前会话 key 变成真 id 后,渲染层会判定"流不属于当前会话"而误隐藏本条流。
               if (streamOwnerKeyRef.current === _draftOwnerKey) {
@@ -9761,6 +9780,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // selIsOrigin=true 时上面已迁空,这里幂等 no-op。
               const _dk = queueKeyFor(selectedSession);
               promoteDraftArtifacts(_dk, event.session_id);
+              useStreamProgressStore.getState().migrateProgressOwner(_dk, event.session_id);
               // r193 F1:切走前挂在本窗格、所属草稿键的提示条同样改挂(selIsOrigin=true 时上面已改挂,这里 no-op)。窗格级状态,留在窗格。
               if (!selIsOrigin) setProviderSwitchNotice((prev) => migrateNoticeOwner(prev, _dk, event.session_id));
               endFinalizing.add(event.session_id); // r196:收尾登记追加正式编号
@@ -10055,27 +10075,49 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               }
             }
           }
-          // 进度:滚动更新描述(同 tool_use_id),不改状态。两个来源——
-          //   workflow 单元:description 随步骤变化;
-          //   普通子代理:开了 agentProgressSummaries 后每 ~30s 一条 summary(现在时的
-          //     "正在做什么"),优先于静态的派发 description。
-          // 原来这里带 `?.workflow` 守卫,子代理的 summary 全被丢掉,故放宽到任意已建条目
-          // (条目不存在时不建,避免凭空冒出卡片)。
-          if (event.type === 'system' && event.subtype === 'task_progress' && event.tool_use_id) {
+          // r363 M1: SDK 过程进度（thinking_tokens / tool_use_summary / task_progress 含缺 tool_use_id 兜底）。
+          if (event.type === 'system' && event.subtype === 'thinking_tokens' && !event.parent_tool_use_id) {
+            const _pSid = streamSid || streamOwnerKeyRef.current || sessionQueueKey;
+            useStreamProgressStore.getState().noteThinkingTokens(_pSid, event.estimated_tokens);
+          }
+          if (event.type === 'tool_use_summary' && !event.parent_tool_use_id) {
+            const _pSid = streamSid || streamOwnerKeyRef.current || sessionQueueKey;
+            useStreamProgressStore.getState().noteToolUseSummary(_pSid, event);
+          }
+          // 进度:滚动更新描述(同 tool_use_id，缺 tool_use_id 时经 task_id 反查 activeAgents),不改状态。
+          if (event.type === 'system' && event.subtype === 'task_progress') {
             const _st = useStore.getState();
-            const _tpId = resolveSendAlias(event.tool_use_id) || event.tool_use_id;
-            const desc = event.summary || event.description;
-            if (desc && _st.activeAgents[_tpId]) {
-              _st.upsertAgent(_tpId, { description: desc });
+            const rawTpId = event.tool_use_id || (event.task_id ? taskIdToToolUse[event.task_id] : null);
+            const _tpId = (rawTpId ? (resolveSendAlias(rawTpId) || rawTpId) : null)
+              || findAgentIdByTaskId(_st, event.task_id);
+            const cleanSummary = sanitizeProgressText(event.summary, 120);
+            const cleanDesc = sanitizeProgressText(event.description, 120);
+            if (_tpId && _st.activeAgents[_tpId]) {
+              const patch = {};
+              if (cleanSummary) {
+                patch.progressSummary = cleanSummary;
+                patch.description = cleanSummary;
+              } else if (cleanDesc) {
+                patch.description = cleanDesc;
+              }
+              if (typeof event.last_tool_name === 'string' && event.last_tool_name.trim()) {
+                patch.lastToolName = sanitizeProgressText(event.last_tool_name, 64);
+              }
+              if (event.usage && typeof event.usage === 'object') {
+                patch.progressUsage = event.usage;
+              }
+              if (Object.keys(patch).length > 0) {
+                _st.upsertAgent(_tpId, patch);
+              }
             }
             // 工作流阶段/助手表:有表才整表替换(缺表保留上一份),权威终态之后到达的
             // 整条丢弃,乐观 stopped 只冻 status 不冻表。判据与 applyWorkflowProgress
             // (WS 兜底那条路)逐字一致,改一处必须改两处。
-            const _wfa = _st.activeAgents[_tpId];
-            if (Array.isArray(event.workflow_progress) && _wfa
+            const _wfa = _tpId ? _st.activeAgents[_tpId] : null;
+            if (_tpId && Array.isArray(event.workflow_progress) && _wfa
                 && (!['done', 'error', 'stopped'].includes(_wfa.status) || _wfa.optimisticStop)) {
               _st.upsertAgent(_tpId, { wfProgress: event.workflow_progress, wfProgressAt: Date.now() });
-            } else if (Array.isArray(event.workflow_progress) && !_wfa) {
+            } else if (_tpId && Array.isArray(event.workflow_progress) && !_wfa) {
               // 刷新/重开后正在跑的工作流:条目随内存没了(它只由 live 的 task_started 建),
               // 这段空窗里的进度事件原来整批丢掉 → 卡片停在"状态未知"。带表的事件就是
               // "工作流在跑"的证据(缺表的心跳分不清工作流/普通子代理,一律不建),
@@ -10313,6 +10355,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 }
               }
             } else if (ev.type === 'content_block_start') {
+              // r363 M1: 开启新思考块、进入正文或进入工具调用时，立即归零当前思考块估算量（不触碰 toolSummaries）。
+              useStreamProgressStore.getState().resetThinkingTokens(streamSid || streamOwnerKeyRef.current || sessionQueueKey);
               setLiveStatus((prev) => (prev?.kind === 'hook_heartbeat' ? null : prev));
               markSawOutput(); // r65:主回合有块开始(text/thinking/tool_use)= 已有产出,离开 Connecting
               partialBlocksSeen = true; // 主回合的块已由 partial 路径接管(见 partialBlocksSeen 声明处)
@@ -11083,6 +11127,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // result 兜底标 done 就是【正在工作却显示已完成】。凡 taskManaged 交给 task_notification 权威
           // 收尾(哪怕迟来),兜底只兜"根本不发 task 事件的第三方 provider"(其 agent 无 taskManaged)。
           // r317:顶层主回合 result 到达时按精确 turnEpoch 结算，若该回合未触发子代理唤醒则自动回滚防死锁。
+          if (event.type === 'result' && !event.parent_tool_use_id) {
+            useStreamProgressStore.getState().resetThinkingTokens(streamSid || streamOwnerKeyRef.current || sessionQueueKey);
+          }
           if (event.type === 'result' && !event.parent_tool_use_id && pid) {
             const _stRes = useStore.getState();
             const _ep = (Number.isFinite(event.turnEpoch) && event.turnEpoch > 0)
@@ -11133,6 +11180,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             continue;
           }
           if (event.type === 'done') {
+            useStreamProgressStore.getState().resetThinkingTokens(streamSid || streamOwnerKeyRef.current || sessionQueueKey);
             sawDoneEvent = true;
             streamSawDone = true;
             if (Number.isFinite(event.turnEpoch) && event.turnEpoch > 0) streamLastTurnEpoch = event.turnEpoch;
@@ -11645,6 +11693,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // otherwise we'd fetch the old session into the now-current tab and clear
           // the wrong session's local messages.
           if (getLocalSession()?.sessionId !== finalizeSid) break;
+          if (useStore.getState().pendingDeleteSessions?.has(finalizeSid)) break;
           if (!isCurrentTurn()) break; // 同会话已开新回合:保护 turn-2 在途本地消息
           // PEEK persisted WITHOUT committing to the store. A mid-round jsonl
           // (text+tool written, trailing text C not yet) must NEVER render — if we
@@ -12184,7 +12233,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 记下「这一轮已被要求停止」并立即进入「停止中」;拿到进程号后由发送流程调 stopCurrentTurn(false) 停下
   // (见 handleSend 里 killedRef 重置之后)。只认本窗格当前这一代流、发起后没切过会话的那次发送。
   const handleStop = useCallback(() => {
-    clearLiveWorkGroupBucket(streamOwnerKeyRef.current || selectedSession?.sessionId || sessionQueueKey);
+    const _stopKey = streamOwnerKeyRef.current || selectedSession?.sessionId || sessionQueueKey;
+    clearLiveWorkGroupBucket(_stopKey);
+    useStreamProgressStore.getState().resetThinkingTokens(_stopKey);
     // r249-20:发送后正等用户在「信任此工作区？」框里选择(尚无命令行进程在跑):点停止等同取消这次发送并收起信任框。
     // 正在写入信任记录时吞掉这次停止(不关框、不记延迟停止记号,等写入结果);有真实进程时一律走原停止链路。
     const _trust = (!activeProcRef.current && !backgroundPid) ? cancelWorkspaceTrustPrompt() : 'none';
@@ -15540,6 +15591,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                       stopping={stopping}
                       compacting={liveCompacting}
                       tokenRate={liveTokenRate}
+                      sessionId={selectedSession?.sessionId || streamOwnerKeyRef.current || sessionQueueKey}
                     />
                   )}
                 </>
@@ -15570,6 +15622,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                         <LiveStatusLine
                           label={liveStatusLabel({ stopping, compacting, sawModelOutput: false })}
                           startedAt={streamStartRef.current}
+                          sessionId={selectedSession?.sessionId || streamOwnerKeyRef.current || sessionQueueKey}
                         />
                       </div>
                       {/* 压缩进行中:不确定态动画条(SDK 无真实百分比)。 */}
@@ -15597,6 +15650,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   sawModelOutput={sawModelOutput}
                   stopping={stopping}
                   compacting={!!liveStatus?.compacting}
+                  sessionId={selectedSession?.sessionId || streamOwnerKeyRef.current || sessionQueueKey}
                 />
               )}
               {/* 等待状态行(G):压缩中/API 重试/限流等待的明确说明。与 StreamingStatusLine
@@ -20318,8 +20372,10 @@ export default function App() {
     const poll = (d) => {
       try {
         if (cancelled) return;
-        // #26:排除 idle(常驻保活)——它不是"正在跑",否则会话绿点永远亮着
-        const running = (d.agents || []).filter((a) => a.kind === 'chat-process' && a.stoppable === true && a.status !== 'idle');
+        // #26 / r363 M2:排除 idle(常驻保活)及已由 SDK 显式声明为 idle 的会话——避免绿点与待处理条误亮
+        const running = (d.agents || []).filter((a) => (
+          a.kind === 'chat-process' && a.stoppable === true && a.status !== 'idle' && a.sdkSessionState !== 'idle'
+        ));
         useStore.getState().setRunningStatus(
           new Set(running.map((a) => a.sessionId).filter(Boolean)),
           new Set(running.map((a) => a.cwd).filter(Boolean)),

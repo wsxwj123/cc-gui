@@ -6,16 +6,16 @@ import { join, dirname, isAbsolute, resolve } from 'path';
 import { isLocalReq } from '../services/auth.js';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
-import { cleanupSessionAutoDenialState, clearSubagentSessionBypass, closePersistentForSession, sessionCliPids } from './chat.js';
+import { cleanupSessionAutoDenialState, clearSubagentSessionBypass, closePersistentForSession, hasLiveSessionSlot, sessionCliPids } from './chat.js';
 import { dropPendingForSession } from './permissions.js';
 import { cleanupCuAccessForSession } from '../computer-use/cu-access.js';
 import { processAlive } from '../services/cli-session-registry.js';
 import { removeNativeBackupDir } from '../services/file-history-restore.js';
-import { abortSideRewindsForSession } from '../services/native-file-rewind.js';
+import { abortSideRewindsForSession, hasActiveSideRewindsForSession } from '../services/native-file-rewind.js';
 import { withSessionOp } from '../services/session-op-lock.js';
 import { isRealUserQuestion } from './fork.js';
 import { accessDeniedHint, canOpenAccessSettings, isAccessDenied } from '../utils/access-hint.js';
-import { removeSessionFromPrefs } from './prefs.js';
+import { removeSessionFromPrefs, removeSessionsFromPrefs } from './prefs.js';
 import { dropSessionCheckpoints } from '../utils/checkpoint-paths.js';
 import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.js';
 import { detachChildrenOf, removeSideBranch } from '../services/side-branches.js';
@@ -52,7 +52,7 @@ import { checkWorkspacePath, isSessionUuid, isWindowsNetworkPath, PATH_GATE_MESS
 import { readJsonlEdges } from '../utils/jsonl-parser.js';
 import { createMemorySwr } from '../utils/memory-swr.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
-import { broadcastSessionFileChange } from '../broadcast.js';
+import { broadcast, broadcastSessionFileChange } from '../broadcast.js';
 import { mergeDraftBindingsBestEffort } from '../services/draft-session-bindings.js';
 import { createAttachmentSidecarStore } from '../services/attachment-sidecar-store.js';
 import {
@@ -855,6 +855,500 @@ async function removeNativeBackupForDeletedSession(sessionId) {
   }
 }
 
+// r363 M2: 批量归档/删除公共上限、运行期安全超时覆写与元素校验去重纯函数
+export const BATCH_ARCHIVE_MAX = 100;
+export const BATCH_DELETE_MAX = 50;
+export const BATCH_DELETE_BUDGET_DEFAULT_MS = 40_000;
+export const BATCH_DELETE_BUDGET_MIN_MS = 200;
+export const BATCH_DELETE_STOP_TIMEOUT_DEFAULT_MS = 8_000;
+export const BATCH_DELETE_STOP_TIMEOUT_MIN_MS = 100;
+
+function parseBoundedEnvMs(env, key, minMs, maxMs, fallbackMs) {
+  const raw = env?.[key];
+  if (raw == null || String(raw).trim() === '') return fallbackMs;
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n < minMs || n > maxMs) return fallbackMs;
+  return Math.floor(n);
+}
+
+export function resolveBatchDeleteBudgetMs(env = process.env) {
+  return parseBoundedEnvMs(
+    env,
+    'CGUI_BATCH_DELETE_BUDGET_MS',
+    BATCH_DELETE_BUDGET_MIN_MS,
+    BATCH_DELETE_BUDGET_DEFAULT_MS,
+    BATCH_DELETE_BUDGET_DEFAULT_MS,
+  );
+}
+
+export function resolveBatchDeleteStopTimeoutMs(env = process.env) {
+  return parseBoundedEnvMs(
+    env,
+    'CGUI_BATCH_DELETE_STOP_TIMEOUT_MS',
+    BATCH_DELETE_STOP_TIMEOUT_MIN_MS,
+    BATCH_DELETE_STOP_TIMEOUT_DEFAULT_MS,
+    BATCH_DELETE_STOP_TIMEOUT_DEFAULT_MS,
+  );
+}
+
+export function normalizeBatchSessionItems(items, { platform = process.platform } = {}) {
+  const validItems = [];
+  const invalidFailed = [];
+  const seen = new Set();
+  let deduped = 0;
+
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)
+      || typeof item.projectHash !== 'string' || typeof item.sessionId !== 'string') {
+      invalidFailed.push({
+        projectHash: '',
+        sessionId: '',
+        code: 'INVALID_SESSION_ITEM',
+        error: '会话条目格式非法',
+      });
+      continue;
+    }
+    const projectHash = item.projectHash;
+    const sessionId = item.sessionId.toLowerCase();
+    if (!safeId(projectHash) || !safeId(sessionId)) {
+      invalidFailed.push({
+        projectHash: '',
+        sessionId: '',
+        code: 'INVALID_SESSION_ITEM',
+        error: '会话标识格式非法',
+      });
+      continue;
+    }
+    const dedupeKey = `${platform === 'win32' ? projectHash.toLowerCase() : projectHash}:${sessionId}`;
+    if (seen.has(dedupeKey)) {
+      deduped += 1;
+      continue;
+    }
+    seen.add(dedupeKey);
+    validItems.push({ projectHash, sessionId });
+  }
+  return { validItems, invalidFailed, deduped };
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const results = new Array(list.length);
+  const cap = Math.max(1, Math.min(limit, list.length));
+  let cursor = 0;
+  const runWorker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= list.length) break;
+      results[idx] = await worker(list[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: cap }, runWorker));
+  return results;
+}
+
+export async function archiveSingleSession(projectHash, sessionId, archived, {
+  skipBroadcast = false,
+  skipCacheInvalidate = false,
+} = {}) {
+  const projectDir = join(projectsRoot(), projectHash);
+  const jsonl = join(projectDir, `${sessionId}.jsonl`);
+  const marker = `${jsonl}.archived`;
+  try {
+    await stat(jsonl);
+  } catch (e) {
+    if (e?.code === 'ENOENT') {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: 'session not found' };
+    }
+    return {
+      ok: false,
+      status: 500,
+      code: 'ARCHIVE_FAILED',
+      error: e?.message || '无法访问会话文件',
+    };
+  }
+  try {
+    if (archived) {
+      await writeFile(marker, String(Date.now()), 'utf-8');
+    } else {
+      try { await unlink(marker); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+    }
+    if (!skipCacheInvalidate) invalidateArchivedSessionsCache();
+    if (!skipBroadcast) broadcastSessionFileChange(jsonl);
+    return { ok: true, status: 200, archived: !!archived };
+  } catch (e) {
+    return {
+      ok: false,
+      status: 500,
+      code: 'ARCHIVE_FAILED',
+      error: e?.message || '无法更新归档状态',
+    };
+  }
+}
+
+export async function deleteSingleSession(projectHash, rawSessionId, {
+  skipBroadcast = false,
+  skipCacheInvalidate = false,
+  skipPrefsWrite = false,
+  skipProcessStop = false,
+} = {}) {
+  const sid = String(rawSessionId || '').toLowerCase();
+  const file = join(projectsRoot(), projectHash, `${sid}.jsonl`);
+  // r268 (R228-3): 进锁前先确认记录文件在当前 projectHash 下存在（防伪造 projectHash 误杀同名会话）
+  try {
+    await stat(file);
+    if (!skipProcessStop) await abortSideRewindsForSession(sid);
+  } catch (e) {
+    if (e?.code === 'ENOENT') {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', body: { error: 'session not found' }, error: 'session not found' };
+    }
+  }
+  const runDelete = async () => {
+    if (!skipProcessStop) {
+      const ownCliPids = sessionCliPids(sid);
+      await closePersistentForSession(sid);
+      try { cleanupSessionAutoDenialState(sid, { resetChain: true, reason: '会话已删除' }); } catch {}
+      try { dropPendingForSession(sid, { reason: '会话已删除' }); } catch {}
+      try { cleanupCuAccessForSession(sid); } catch {}
+      await abortSideRewindsForSession(sid);
+      await waitCliExit(ownCliPids);
+    } else {
+      try { cleanupSessionAutoDenialState(sid, { resetChain: true, reason: '会话已删除' }); } catch {}
+      try { dropPendingForSession(sid, { reason: '会话已删除' }); } catch {}
+      try { cleanupCuAccessForSession(sid); } catch {}
+    }
+    let deletedJsonl = false;
+    try {
+      await unlink(file);
+      deletedJsonl = true;
+    } catch (e) {
+      if (e.code === 'ENOENT') {
+        return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', body: { error: 'session not found' }, error: 'session not found' };
+      }
+      console.warn(`[session-delete] 删除会话记录失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+      return { ok: false, status: 500, code: 'DELETE_FAILED', body: { error: '无法删除会话文件' }, error: '无法删除会话文件' };
+    }
+    await removeSessionSidecarDir(projectsRoot(), projectHash, sid);
+    await removeNativeBackupForDeletedSession(sid);
+    try { await deleteRewindPoint(sid); } catch (e) {
+      console.warn(`[rewind-point] 删除会话时未能删回退点:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    try { await deleteTurnMetrics(sid); } catch (e) {
+      console.warn(`[turn-metrics] 删除会话时未能删测速旁路:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    for (const suffix of SESSION_SIDECAR_SUFFIXES) {
+      try {
+        await unlink(file + suffix);
+      } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          console.warn(`[session-delete] 清理侧车标记(${suffix})失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+        }
+      }
+    }
+    try { await unlink(join(homedir(), '.claude', 'sessions', `${sid}.json`)); } catch {}
+    try { await forgetDeletedAutomationSession(sid); } catch (e) {
+      console.warn(`[session-delete] 清理自动化会话关联失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    if (!skipPrefsWrite) {
+      try { await removeSessionFromPrefs(sid); } catch {}
+    }
+    try { clearSubagentSessionBypass(sid); } catch {}
+    try { await dropXsMessagesForSession(sid); } catch (e) {
+      console.warn(`[xsession] 删除会话时未能清理以它为目标的跨会话消息:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    try { await forgetXsSession(sid); } catch (e) {
+      console.warn(`[xsession] 删除会话时未能清理它的发送档案:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    try { await removeSideBranch(sid); } catch (e) {
+      console.warn(`[side-branches] 删除会话时清理支线映射失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    try { await detachChildrenOf(sid); } catch (e) {
+      console.warn(`[side-branches] 删除父会话时解绑子支线失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    await dropSessionCheckpoints(sid);
+    await dropSessionBackups(projectsRoot(), projectHash, sid);
+    if (!skipCacheInvalidate) invalidateArchivedSessionsCache();
+    if (!skipBroadcast) broadcastSessionFileChange(file, 'unlink');
+    return { ok: true, status: 200, body: { deleted: deletedJsonl } };
+  };
+  const out = isSessionIdShape(sid)
+    ? await withSessionOp(file, 'delete', async () => runDelete())
+    : await runDelete();
+  if (out && out.ok === false && out.status === 503) {
+    return {
+      ok: false,
+      status: 503,
+      code: out.code || 'SESSION_BUSY',
+      body: { ok: false, code: out.code, error: out.error },
+      error: out.error || '会话正忙，请稍后重试',
+    };
+  }
+  return out;
+}
+
+async function stopActiveSessionWithin(sid, deadlineMs) {
+  const trackedPids = new Set(sessionCliPids(sid));
+  const rem0 = Math.max(0, deadlineMs - Date.now());
+  if (rem0 === 0) return { ok: false };
+
+  let stopSettled = false;
+  let closeTimedOut = false;
+  const stopPromise = Promise.allSettled([
+    closePersistentForSession(sid, { timeoutMs: Math.max(50, rem0), forceFinishOnTimeout: false })
+      .then((r) => { if (r?.timedOut) closeTimedOut = true; }),
+    abortSideRewindsForSession(sid),
+  ]).finally(() => {
+    stopSettled = true;
+  });
+
+  while (Date.now() < deadlineMs) {
+    for (const pid of sessionCliPids(sid)) trackedPids.add(pid);
+    const anyPidAlive = [...trackedPids].some((pid) => processAlive(pid));
+    const slotAlive = hasLiveSessionSlot(sid);
+    const rewindAlive = hasActiveSideRewindsForSession(sid);
+    if (stopSettled && !closeTimedOut && !anyPidAlive && !slotAlive && !rewindAlive) {
+      return { ok: true };
+    }
+    const waitSlice = Math.min(40, Math.max(1, deadlineMs - Date.now()));
+    await Promise.race([
+      stopPromise,
+      new Promise((resolve) => setTimeout(resolve, waitSlice)),
+    ]);
+  }
+  for (const pid of sessionCliPids(sid)) trackedPids.add(pid);
+  const anyPidAlive = [...trackedPids].some((pid) => processAlive(pid));
+  const slotAlive = hasLiveSessionSlot(sid);
+  const rewindAlive = hasActiveSideRewindsForSession(sid);
+  if (stopSettled && !closeTimedOut && !anyPidAlive && !slotAlive && !rewindAlive) {
+    return { ok: true };
+  }
+  return { ok: false };
+}
+
+/**
+ * POST /api/sessions/batch-archive
+ * r363 M2: 跨工作区批量归档/取消归档（上限 100 条，复用单条侧车逻辑，单次缓存刷新与聚合广播）。
+ */
+router.post('/sessions/batch-archive', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '公网受限模式下禁止批量归档会话' });
+  }
+  const { items, archived } = req.body || {};
+  if (!Array.isArray(items) || items.length === 0 || items.length > BATCH_ARCHIVE_MAX || typeof archived !== 'boolean') {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_BATCH_INPUT',
+      error: `参数错误：items 须为 1–${BATCH_ARCHIVE_MAX} 条数组且 archived 须为布尔值`,
+    });
+  }
+  try {
+    const { validItems, invalidFailed, deduped } = normalizeBatchSessionItems(items);
+    const results = await runWithConcurrency(validItems, 4, async (item) => {
+      const out = await archiveSingleSession(item.projectHash, item.sessionId, archived, {
+        skipBroadcast: true,
+        skipCacheInvalidate: true,
+      });
+      return { item, out };
+    });
+
+    const succeeded = [];
+    const failed = [...invalidFailed];
+    for (const { item, out } of results) {
+      if (out?.ok) {
+        succeeded.push({ projectHash: item.projectHash, sessionId: item.sessionId });
+      } else {
+        failed.push({
+          projectHash: item.projectHash,
+          sessionId: item.sessionId,
+          code: out?.code || 'ARCHIVE_FAILED',
+          error: out?.error || '归档失败',
+        });
+      }
+    }
+
+    invalidateArchivedSessionsCache();
+    if (succeeded.length > 0) {
+      broadcast({
+        type: 'sessions-batch-changed',
+        action: archived ? 'archive' : 'unarchive',
+        projectHashes: [...new Set(succeeded.map((x) => x.projectHash))],
+        sessionIds: succeeded.map((x) => x.sessionId),
+      });
+    }
+    return res.json({
+      ok: true,
+      archived,
+      total: succeeded.length + failed.length,
+      deduped,
+      succeeded,
+      failed,
+    });
+  } catch (err) {
+    console.warn(`[session-batch-archive] 批量归档失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    return res.status(500).json({ ok: false, code: 'BATCH_ARCHIVE_FAILED', error: '批量归档失败' });
+  }
+});
+
+/**
+ * POST /api/sessions/batch-delete
+ * r363 M2: 跨工作区批量删除（上限 50 条，归属预检 + 仅活跃进程并发 8 停池 + 全流程共享软超时预算 + 批末单次 prefs GC 与聚合广播）。
+ */
+router.post('/sessions/batch-delete', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '公网受限模式下禁止批量删除会话' });
+  }
+  const { items } = req.body || {};
+  if (!Array.isArray(items) || items.length === 0 || items.length > BATCH_DELETE_MAX) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_BATCH_INPUT',
+      error: `参数错误：items 须为 1–${BATCH_DELETE_MAX} 条数组`,
+    });
+  }
+  const batchStartedAt = Date.now();
+  const budgetMs = resolveBatchDeleteBudgetMs();
+  const stopTimeoutMs = resolveBatchDeleteStopTimeoutMs();
+  const batchDeadline = batchStartedAt + budgetMs;
+
+  try {
+    const { validItems, invalidFailed, deduped } = normalizeBatchSessionItems(items);
+    const failed = [...invalidFailed];
+    const succeeded = [];
+
+    // Step 1: 批前归属预检（仅确认 <projectsRoot>/<projectHash>/<sid>.jsonl 存在，防伪造 projectHash 误杀同名活进程）
+    const rootDir = projectsRoot();
+    const probeResults = await runWithConcurrency(validItems, 8, async (item) => {
+      const file = join(rootDir, item.projectHash, `${item.sessionId}.jsonl`);
+      try {
+        await stat(file);
+        return { item, exists: true };
+      } catch (e) {
+        if (e?.code === 'ENOENT') {
+          return { item, exists: false, code: 'SESSION_NOT_FOUND', error: 'session not found' };
+        }
+        return { item, exists: false, code: 'DELETE_FAILED', error: '无法访问会话文件' };
+      }
+    });
+
+    const existingItems = [];
+    for (const r of probeResults) {
+      if (r.exists) {
+        existingItems.push(r.item);
+      } else {
+        failed.push({
+          projectHash: r.item.projectHash,
+          sessionId: r.item.sessionId,
+          code: r.code,
+          error: r.error,
+        });
+      }
+    }
+
+    // Step 2: 仅活跃进程/续接进程进入并发 8 停池（无活跃进程的空闲会话直接跳过停池）
+    const activeItems = [];
+    const idleItems = [];
+    for (const item of existingItems) {
+      const isActive = hasLiveSessionSlot(item.sessionId)
+        || sessionCliPids(item.sessionId).length > 0
+        || hasActiveSideRewindsForSession(item.sessionId);
+      if (isActive) activeItems.push(item);
+      else idleItems.push(item);
+    }
+
+    const stoppedOkSet = new Set(idleItems);
+    if (activeItems.length > 0) {
+      const stopPoolDeadline = Math.min(Date.now() + stopTimeoutMs, batchDeadline);
+      const budgetCappedStop = batchDeadline < (Date.now() + stopTimeoutMs);
+      const stopResults = await runWithConcurrency(activeItems, 8, async (item) => {
+        if (Date.now() >= batchDeadline) {
+          return { item, ok: false, timedOutByBudget: true };
+        }
+        const resStop = await stopActiveSessionWithin(item.sessionId, stopPoolDeadline);
+        if (resStop.ok) return { item, ok: true };
+        const timedOutByBudget = budgetCappedStop && Date.now() >= batchDeadline;
+        return { item, ok: false, timedOutByBudget };
+      });
+      for (const r of stopResults) {
+        if (r.ok) {
+          stoppedOkSet.add(r.item);
+        } else if (r.timedOutByBudget) {
+          failed.push({
+            projectHash: r.item.projectHash,
+            sessionId: r.item.sessionId,
+            code: 'BATCH_TIMEOUT',
+            error: '批量删除超时，已中止剩余会话，请稍后重试',
+          });
+        } else {
+          failed.push({
+            projectHash: r.item.projectHash,
+            sessionId: r.item.sessionId,
+            code: 'SESSION_BUSY',
+            error: '会话进程正在退出，请稍后重试',
+          });
+        }
+      }
+    }
+
+    // Step 3: 对已确认停稳的条目按原序串行删盘，并与批前停进程共享 batchDeadline 软预算
+    const deleteQueue = existingItems.filter((item) => stoppedOkSet.has(item));
+    for (let i = 0; i < deleteQueue.length; i += 1) {
+      const item = deleteQueue[i];
+      if (Date.now() >= batchDeadline) {
+        for (let j = i; j < deleteQueue.length; j += 1) {
+          const rest = deleteQueue[j];
+          failed.push({
+            projectHash: rest.projectHash,
+            sessionId: rest.sessionId,
+            code: 'BATCH_TIMEOUT',
+            error: '批量删除超时，已中止剩余会话，请稍后重试',
+          });
+        }
+        break;
+      }
+      const out = await deleteSingleSession(item.projectHash, item.sessionId, {
+        skipProcessStop: true,
+        skipBroadcast: true,
+        skipCacheInvalidate: true,
+        skipPrefsWrite: true,
+      });
+      if (out?.ok) {
+        succeeded.push({ projectHash: item.projectHash, sessionId: item.sessionId });
+      } else {
+        failed.push({
+          projectHash: item.projectHash,
+          sessionId: item.sessionId,
+          code: out?.code || 'DELETE_FAILED',
+          error: out?.error || '无法删除会话文件',
+        });
+      }
+    }
+
+    // Step 4: 批末单次合并清理 prefs.json、单次缓存失效与单次聚合广播
+    if (succeeded.length > 0) {
+      try { await removeSessionsFromPrefs(succeeded.map((x) => x.sessionId)); } catch {}
+      invalidateArchivedSessionsCache();
+      broadcast({
+        type: 'sessions-batch-changed',
+        action: 'delete',
+        projectHashes: [...new Set(succeeded.map((x) => x.projectHash))],
+        sessionIds: succeeded.map((x) => x.sessionId),
+      });
+    }
+
+    return res.json({
+      ok: true,
+      total: succeeded.length + failed.length,
+      deduped,
+      succeeded,
+      failed,
+    });
+  } catch (err) {
+    console.warn(`[session-batch-delete] 批量删除失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    return res.status(500).json({ ok: false, code: 'BATCH_DELETE_FAILED', error: '批量删除失败' });
+  }
+});
+
 /**
  * DELETE /api/sessions/:sessionId?projectHash=...
  * Permanently removes the session jsonl, its <sessionId>/ directory (r220) + sidecar metadata.
@@ -868,103 +1362,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     if (!safeId(projectHash) || !safeId(sid)) {
       return res.status(400).json({ error: 'invalid projectHash or sessionId' });
     }
-    const file = join(homedir(), '.claude', 'projects', projectHash, `${sid}.jsonl`);
-    // r268 (R228-3): 进锁前先确认记录文件在当前 projectHash 下存在（防伪造 projectHash 误杀同名会话），
-    // 再立即中止当前持锁的续接进程；进锁后再兜底中止一次排队期间新起的续接进程。
-    try {
-      await stat(file);
-      await abortSideRewindsForSession(sid);
-    } catch (e) {
-      if (e?.code === 'ENOENT') {
-        return res.status(404).json({ error: 'session not found' });
-      }
-    }
-    const runDelete = async () => {
-      // #26:删除前关掉该会话的常驻/在跑进程 —— 残余进程可能把刚删的 jsonl 写"复活"。
-      // 客户端删除链路已先调 /stop,这里是服务端兜底(直连 API 删除也安全)。
-      // await 等进程真退出再 unlink,彻底排除退出前旧写入复活文件。
-      // r228(方案 1.7):关之前记下本会话各进程起的命令行进程号,关掉之后等它们真正退出再删
-      // r268(R228-3):同步中止本会话在跑的续接进程，避免退出前续写或占着原生备份目录
-      const ownCliPids = sessionCliPids(sid);
-      await closePersistentForSession(sid);
-      try { cleanupSessionAutoDenialState(sid, { resetChain: true, reason: '会话已删除' }); } catch {}
-      try { dropPendingForSession(sid, { reason: '会话已删除' }); } catch {}
-      try { cleanupCuAccessForSession(sid); } catch {}
-      await abortSideRewindsForSession(sid);
-      await waitCliExit(ownCliPids);
-      let deletedJsonl = false;
-      try {
-        await unlink(file);
-        deletedJsonl = true;
-      } catch (e) {
-        if (e.code === 'ENOENT') {
-          return { status: 404, body: { error: 'session not found' } };
-        }
-        console.warn(`[session-delete] 删除会话记录失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-        return { status: 500, body: { error: '无法删除会话文件' } };
-      }
-      // r220:记录文件删掉之后、其余附带清理之前删同名附属目录(同开发包 deleteSession 先记录后目录);
-      // 记录文件不在时上面已回 404,只剩 <编号>/ 的残留不动。内部吞错只记日志,不改变响应。
-      await removeSessionSidecarDir(projectsRoot(), projectHash, sid);
-      // r228(方案 1.7、接口 3.2.5):连带删命令行的原生备份目录;内部吞错只记日志,不改变响应
-      await removeNativeBackupForDeletedSession(sid);
-      // r217(接口 3.6、3.0.6):会话删了,它的待生效回退点一并删(回退点只在提交、发送、删会话三处删)。
-      // 删不掉只记日志(只记错误代码,不记路径),不改变删除会话的结果;留下的回退点对不上任何会话记录,读取时按无效忽略。
-      try { await deleteRewindPoint(sid); } catch (e) {
-        console.warn(`[rewind-point] 删除会话时未能删回退点:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      }
-      try { await deleteTurnMetrics(sid); } catch (e) {
-        console.warn(`[turn-metrics] 删除会话时未能删测速旁路:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      }
-      // Best-effort: remove sibling sidecars (.archived, .automation) and the registry sidecar if present.
-      for (const suffix of SESSION_SIDECAR_SUFFIXES) {
-        try {
-          await unlink(file + suffix);
-        } catch (e) {
-          if (e?.code !== 'ENOENT') {
-            console.warn(`[session-delete] 清理侧车标记(${suffix})失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-          }
-        }
-      }
-      try { await unlink(join(homedir(), '.claude', 'sessions', `${sid}.json`)); } catch {}
-      try { await forgetDeletedAutomationSession(sid); } catch (e) {
-        console.warn(`[session-delete] 清理自动化会话关联失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      }
-      // Best-effort prefs GC(1M 标记/双份标题/置顶),失败不阻断删除响应。
-      try { await removeSessionFromPrefs(sid); } catch {}
-      try { clearSubagentSessionBypass(sid); } catch {}
-      // r151b:以它为目标、还没结束的跨会话消息连同正文一并删除并广播(否则 Dock 角标留下没处可清的数字)。
-      // best-effort:清理失败只记日志,不阻断删除(消息留在收件箱,不丢别的数据)。
-      try { await dropXsMessagesForSession(sid); } catch (e) {
-        console.warn(`[xsession] 删除会话时未能清理以它为目标的跨会话消息:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      }
-      // r151c:同时删它的发送档案(接收设置已随上面的 prefs GC 清掉)。best-effort,失败只记日志。
-      try { await forgetXsSession(sid); } catch (e) {
-        console.warn(`[xsession] 删除会话时未能清理它的发送档案:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      }
-      // r345: 清理支线元数据映射（删支线时移除自身映射，删父会话时彻底移除其下全部支线映射并广播 detach）。
-      try { await removeSideBranch(sid); } catch (e) {
-        console.warn(`[side-branches] 删除会话时清理支线映射失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      }
-      try { await detachChildrenOf(sid); } catch (e) {
-        console.warn(`[side-branches] 删除父会话时解绑子支线失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      }
-      // R4:回滚检查点连带清理 —— 会话没了,它的快照目录(可能几十 G)必须一并清掉,
-      // 否则空间永远只涨不跌。best-effort:清理失败只记日志,绝不阻断会话删除。
-      await dropSessionCheckpoints(sid);
-      // r209:连带删掉这个会话在本目录的三种备份(.histbak-<时刻>-<令牌>、.histbak-<时刻>、.bak-<时刻>,不论新旧;
-      // .jsonl.bak 不删,会话忙的跳过)。内部吞掉一切错误、只记日志,不改变删除会话的结果与响应。
-      await dropSessionBackups(projectsRoot(), projectHash, sid);
-      invalidateArchivedSessionsCache();
-      broadcastSessionFileChange(file, 'unlink'); // 文件已删,path 仍发原 jsonl 路径(客户端判据纯字符串)
-      return { status: 200, body: { deleted: deletedJsonl } };
-    };
-    const out = isSessionIdShape(sid)
-      ? await withSessionOp(file, 'delete', async () => runDelete())
-      : await runDelete();
-    if (out && out.ok === false && out.status === 503) {
-      return res.status(503).json({ ok: false, code: out.code, error: out.error });
-    }
+    const out = await deleteSingleSession(projectHash, sid);
     res.status(out.status).json(out.body);
   } catch (err) {
     console.warn(`[session-delete] 删除会话失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
@@ -985,24 +1383,11 @@ router.post('/sessions/:sessionId/archive', async (req, res) => {
     if (!safeId(projectHash) || !safeId(req.params.sessionId)) {
       return res.status(400).json({ error: 'invalid projectHash or sessionId' });
     }
-    const projectDir = join(homedir(), '.claude', 'projects', projectHash);
-    const jsonl = join(projectDir, `${req.params.sessionId}.jsonl`);
-    const marker = `${jsonl}.archived`;
-    const { writeFile: wf, unlink, stat: st } = await import('fs/promises');
-    // Verify the session jsonl actually exists before flipping its archive
-    // state — otherwise a bad client could create stray `.archived` files
-    // anywhere we have write access, and a missing project dir would leak
-    // an ENOENT to the response.
-    try { await st(jsonl); }
-    catch { return res.status(404).json({ error: 'session not found' }); }
-    if (archived) {
-      await wf(marker, String(Date.now()), 'utf-8');
-    } else {
-      try { await unlink(marker); } catch {}
+    const out = await archiveSingleSession(projectHash, req.params.sessionId, archived);
+    if (!out.ok) {
+      return res.status(out.status).json({ error: out.error });
     }
-    invalidateArchivedSessionsCache();
-    broadcastSessionFileChange(jsonl); // 归档只写 sidecar,但他端侧栏要感知 → 仍按 jsonl 路径发
-    res.json({ archived: !!archived });
+    res.json({ archived: out.archived });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

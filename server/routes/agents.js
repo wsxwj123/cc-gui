@@ -188,6 +188,7 @@ export function buildCliSessionEntry(s, fallbackId, job = null) {
     // 连坐全停(见 background/stop 注释)。它们的停止走 `claude stop <id>`,由
     // /api/agents/background 那条通道提供按钮。
     stoppable: !isBg,
+    sdkSessionState: null,
   };
 }
 
@@ -238,6 +239,8 @@ router.get('/agents/active', async (req, res) => {
       ...(typeof p.segment === 'string' ? { segment: p.segment } : {}),
       ...(p.stoppedSegment ? { stoppedSegment: p.stoppedSegment } : {}),
       ...(Array.isArray(p.liveSubagents) && p.liveSubagents.length ? { liveSubagents: p.liveSubagents } : {}),
+      ...(p.projectHash ? { projectHash: p.projectHash } : {}),
+      sdkSessionState: p.sdkSessionState ?? null,
     });
     seenPids.add(Number(p.pid));
     if (p.sessionId) seenSessionIds.add(p.sessionId);
