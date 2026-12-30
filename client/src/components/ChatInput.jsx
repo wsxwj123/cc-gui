@@ -1349,7 +1349,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       )}
     <div className="chat-input-shell px-4 pt-2 pb-3">
       <div ref={composerColRef} data-cgui="composer" data-tour={paneIsActive ? 'section-composer' : undefined} className="max-w-[var(--content-max)] mx-auto relative">
-        {/* r349 M3 / r355: 外层绝定栈（pointer-events: none 透明阴影外扩区）+ 内层可滚视口（溢出滚条可拖拽、空态 :empty 零占位、卡片阴影在缓冲区内完整不裁角） */}
+        {/* r349 M3 / r355: 外层绝定栈（pointer-events: none 透明外扩区）+ 内层滚动层（非空态 pointer-events: auto 保障溢出滚条可拖拽且 padding 承接投影不裁角，空态经 :empty 归零不拦截背景点击） */}
         <div
           ref={drawerStackRef}
           data-testid="upward-drawer-stack"

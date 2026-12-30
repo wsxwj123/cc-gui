@@ -69,16 +69,29 @@ check('R355-02: pickDailyPoetry 同自然日确定性一致、连续 4 天 >= 3 
   assert.match(barSrc, /visibilitychange/, '回到前台须监听 visibilitychange 立即校准自然日');
 });
 
-check('R355-03: 侧栏悬停/焦点操作组实底与 .cgui-cds-soft 行底色对齐（零 glass-classic/skin 错覆写）且具左侧渐隐遮罩', () => {
+check('R355-03: 侧栏操作组实底覆盖全部主题/glass-classic/内置皮肤（grand-line & nerv-eva）与第三方皮肤兜底且具渐隐遮罩', () => {
   const css = read('client/src/index.css');
-  assert.match(css, /--cgui-sidebar-hover-solid:\s*color-mix\(in srgb,\s*var\(--color-ink\)\s*5\.5%,\s*var\(--color-canvas-warm\)\);/, '命名主题悬停实底须以 var(--color-canvas-warm) 为混色基准');
+  const glCss = read('client/src/builtin-skins/grand-line/skin.css');
+  const evaCss = read('client/src/builtin-skins/nerv-eva/skin.css');
+
+  assert.match(css, /--cgui-sidebar-base-solid:\s*var\(--color-canvas-warm\);/, '须定义 --cgui-sidebar-base-solid 实底基准变量');
+  assert.match(css, /--cgui-sidebar-active-solid:\s*var\(--cgui-sidebar-active\);/, '须定义 --cgui-sidebar-active-solid 选中实底变量');
+  assert.match(css, /--cgui-sidebar-hover-solid:\s*color-mix\(in srgb,\s*var\(--color-ink\)\s*5\.5%,\s*var\(--cgui-sidebar-base-solid\)\);/, '命名主题悬停实底须基于 --cgui-sidebar-base-solid 混色');
   assert.equal(/--cgui-sidebar-hover-solid:[^;]*--cgui-rail-bg/.test(css), false, '不得用 --cgui-rail-bg 混出与侧栏底色不齐的色块补丁');
+  assert.match(css, /:root\[data-cgui-theme="glass-classic"\]\s*\{[\s\S]*?--cgui-sidebar-base-solid:\s*#FFFFFF;[\s\S]*?--cgui-sidebar-hover-solid:\s*#F1F1F1;/, 'glass-classic 浅色须显式声明 #FFFFFF / #F1F1F1 实底消除色差');
   assert.match(css, /\.sidebar-item\.cgui-cds-soft:not\(\.active\):focus-within\s*\{[\s\S]*?background-color:\s*var\(--cgui-sidebar-hover\)/, '桌面 focus-within 非选中行须与 hover 同底色防菜单移出鼠标色差');
   assert.match(css, /\.sidebar-item\s+\[data-cgui="session-actions"\]\s*\{[\s\S]*?background-color:\s*var\(--cgui-session-act-bg\)/, '操作组须设置实底背景');
-  assert.match(css, /\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*\{\s*--cgui-session-act-bg:\s*var\(--cgui-sidebar-active\);\s*\}/, '选中态操作组须统一对齐 --cgui-sidebar-active');
+  assert.match(css, /\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*\{\s*--cgui-session-act-bg:\s*var\(--cgui-sidebar-active-solid\);\s*\}/, '选中态操作组须统一对齐 --cgui-sidebar-active-solid');
+  assert.match(css, /:root\[data-cgui-skin\]\s+\.sidebar-item\s+\[data-cgui="session-actions"\]\s*\{[\s\S]*?background-color:\s*var\(--color-canvas,\s*#1a1a1d\);[\s\S]*?background-image:\s*linear-gradient\(var\(--cgui-session-act-bg\),\s*var\(--cgui-session-act-bg\)\);/, '第三方皮肤须配双层不透明底防半透明 --color-canvas-warm 击穿 alpha');
   assert.equal(/:root\[data-cgui-theme\^="glass-classic"\]\s+\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*[,{]/.test(css), false, '不得对 glass-classic 选中态做与 .cgui-cds-soft 冲突的独立覆写');
   assert.equal(/:root\[data-cgui-skin\]\s+\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*[,{]/.test(css), false, '不得对自定义皮肤选中态做与 .cgui-cds-soft 冲突的独立覆写');
   assert.match(css, /\.sidebar-item\s+\[data-cgui="session-actions"\]::before\s*\{[\s\S]*?linear-gradient/, '操作组左侧须含渐隐遮罩');
+
+  for (const [name, skinCss] of [['grand-line', glCss], ['nerv-eva', evaCss]]) {
+    assert.match(skinCss, /--cgui-sidebar-base-solid:\s*#[0-9a-fA-F]{6};/, `${name} 须定义 100% 实色 --cgui-sidebar-base-solid`);
+    assert.match(skinCss, /--cgui-sidebar-hover-solid:\s*#[0-9a-fA-F]{6};/, `${name} 须定义 100% 实色 --cgui-sidebar-hover-solid`);
+    assert.match(skinCss, /--cgui-sidebar-active-solid:\s*#[0-9a-fA-F]{6};/, `${name} 须定义 100% 实色 --cgui-sidebar-active-solid`);
+  }
 });
 
 check('R355-04: 可批注 Diff 行 .tc-dl.tc-dl-annotatable 使用 3 列网格（auto 18px 1fr）', () => {
@@ -133,11 +146,14 @@ check('R355-08: HomeState 与 ChatInput 统一 Fail-Closed/readonly 门禁，Cha
   assert.match(chatInput, /const writeBlocked = !stNow\.remoteAuth\?\.resolved \|\| stNow\.remoteAccessProfile === 'readonly-approve';/, 'ChatInput 须统一 Fail-Closed/readonly-approve 门禁口径');
   assert.match(chatInput, /if \(\(detail\.requireEditable \|\| fillUploadFiles\) && \(coveredBySubagent \|\| disabled \|\| rcLocked \|\| writeBlocked\)\)/, 'ChatInput onFill 须拦截 locked/只读/未落定态');
 
-  const homeFill = app.slice(app.indexOf('if (fillUploadFiles && !detail.targetKey)'), app.indexOf("window.addEventListener('cgui:composer-fill', onFill)"));
+  const homeFillStart = app.indexOf('if ((useStore.getState().activeTabIndex || 0) !== tabIndex) return;');
+  assert.ok(homeFillStart > 0, 'HomeState onFill 入口须校验 activeTabIndex === tabIndex 防多空窗格重复消费');
+  const homeFill = app.slice(homeFillStart, app.indexOf('}, [tabIndex]);', homeFillStart) + 15);
   assert.match(homeFill, /const writeBlocked = !stNow\.remoteAuth\?\.resolved \|\| stNow\.remoteAccessProfile === 'readonly-approve';/, 'HomeState 须与 ChatInput 使用一致的 Fail-Closed/readonly-approve 门禁口径');
   assert.equal(/isLocal !== true/.test(homeFill), false, 'HomeState onFill 不得误杀公网可写档（lan-parity/standard）');
   assert.match(homeFill, /reason:\s*stNow\.remoteAccessProfile === 'readonly-approve' \? 'readonly' : 'auth-unresolved'/, 'HomeState onFill 须回执 readonly / auth-unresolved');
   assert.match(homeFill, /uploadHomeAttachment\(f\)/, 'HomeState onFill 须调用 uploadHomeAttachment');
+  assert.match(homeFill, /\}, \[tabIndex\]\);/, 'HomeState onFill useEffect 须依赖 [tabIndex]');
 
   const quoteBlock = inlineMedia.slice(inlineMedia.indexOf('async function quoteMediaToActiveComposer'), inlineMedia.indexOf('function OutOfWorkspaceMediaCard'));
   assert.match(quoteBlock, /requireEditable:\s*true/, 'quoteMediaToActiveComposer 须附带 requireEditable: true');
@@ -145,6 +161,8 @@ check('R355-08: HomeState 与 ChatInput 统一 Fail-Closed/readonly 门禁，Cha
   assert.match(quoteBlock, /当前输入框已锁定或不可编辑，无法引用/, '引用失败须给出告警提示');
   assert.match(quoteBlock, /当前图片暂不支持直接引用到输入框/, '转 File 失败时须提示不静默');
   assert.match(quoteBlock, /const latestTargetKey = focusedComposerKey\(useStore\.getState\(\)\);/, 'fetch 完成后须重读最新 focusedComposerKey 防切窗漂移');
+  const pathBranch = quoteBlock.slice(quoteBlock.indexOf('if (path)'), quoteBlock.indexOf('if (!src)'));
+  assert.equal(/if \(!targetKey\) return;/.test(pathBranch), false, 'path 分支空 targetKey 须统一交由 dispatchQuoteFill 弹出告警');
 });
 
 check('R355-09/10/11: 分屏均分、同会话刷新保专开标记、分屏打开跳过子代理格、缩屏防越界', () => {

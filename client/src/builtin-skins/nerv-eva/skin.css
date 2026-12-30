@@ -71,6 +71,11 @@ body[data-cgui-nerv-eva] [data-cgui="sidebar"] {
   --color-canvas-warm: rgba(255, 107, 0, 0.16);
   --color-canvas-deep: rgba(124, 58, 237, 0.28);
   --cgui-surface-elevated: #24193b;
+  --cgui-sidebar-base-solid: #1a122a;
+  --cgui-sidebar-hover: rgba(255, 107, 0, 0.14);
+  --cgui-sidebar-hover-solid: #3a1f24;
+  --cgui-sidebar-active: #4c2621;
+  --cgui-sidebar-active-solid: #4c2621;
   border-right: 1px solid #3f2b63;
 }
 body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="sidebar-search"] {
@@ -99,9 +104,17 @@ body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"],
 body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="settings-btn"] {
   color: #d6c8ed;
 }
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"]:hover,
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"]:not(.active):focus-within {
+  background: rgba(255, 107, 0, 0.14);
+}
 body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"].active {
-  background: rgba(255, 107, 0, 0.22);
+  background: var(--cgui-sidebar-active-solid);
   color: #ffffff;
+}
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] .sidebar-item [data-cgui="session-actions"] {
+  background-color: var(--cgui-session-act-bg);
+  background-image: none;
 }
 
 /* 消息与战术输入框 */

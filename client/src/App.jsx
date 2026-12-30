@@ -3877,6 +3877,7 @@ function HomeState({ tabIndex = 0 }) {
   // 文字、附件的合并口径与 ChatInput 的 onFill 一致;首页附件按 id 作键、按 id 重试,没有 id 的补一个。
   useEffect(() => {
     const onFill = (e) => {
+      if ((useStore.getState().activeTabIndex || 0) !== tabIndex) return;
       const detail = e?.detail || {};
       const fillText = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
@@ -3932,7 +3933,7 @@ function HomeState({ tabIndex = 0 }) {
     };
     window.addEventListener('cgui:composer-fill', onFill);
     return () => window.removeEventListener('cgui:composer-fill', onFill);
-  }, []);
+  }, [tabIndex]);
   // 斜杠命令(与会话内同一套:utils/slashCommands.js + SlashCommandMenu.jsx)
   const [slash, setSlash] = useState({ commands: [], provider: 'Anthropic', isAnthropic: true });
   const [showCmds, setShowCmds] = useState(false);

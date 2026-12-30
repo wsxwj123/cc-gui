@@ -347,9 +347,11 @@
   --cgui-surface-opaque: var(--cgui-surface-elevated, #FFFFFF);
   --cgui-upward-drawer-shadow: 0 -4px 14px -2px rgba(0, 0, 0, 0.10), 0 1px 4px rgba(0, 0, 0, 0.06);
   --cgui-user-bubble-bg: #F3F3F5;
+  --cgui-sidebar-base-solid: var(--color-canvas-warm);
   --cgui-sidebar-hover: rgba(0, 0, 0, 0.055);
-  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 5.5%, var(--color-canvas-warm));
+  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 5.5%, var(--cgui-sidebar-base-solid));
   --cgui-sidebar-active: #E4E4E8;
+  --cgui-sidebar-active-solid: var(--cgui-sidebar-active);
   --cgui-card-border: rgba(24, 24, 27, 0.085);
   --cgui-card-shadow: 0 6px 24px rgba(0, 0, 0, 0.048), 0 1px 3px rgba(0, 0, 0, 0.028);
   --cgui-glass-pop-bg: rgba(255, 255, 255, 0.80);
@@ -423,9 +425,11 @@
   --cgui-surface-opaque: var(--cgui-surface-elevated, #232328);
   --cgui-upward-drawer-shadow: 0 -4px 16px -2px rgba(0, 0, 0, 0.34), 0 1px 4px rgba(0, 0, 0, 0.22);
   --cgui-user-bubble-bg: #2B2B32;
+  --cgui-sidebar-base-solid: var(--color-canvas-warm);
   --cgui-sidebar-hover: rgba(255, 255, 255, 0.075);
-  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 7.5%, var(--color-canvas-warm));
+  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 7.5%, var(--cgui-sidebar-base-solid));
   --cgui-sidebar-active: #2C2C32;
+  --cgui-sidebar-active-solid: var(--cgui-sidebar-active);
   --cgui-card-border: rgba(255, 255, 255, 0.095);
   --cgui-card-shadow: 0 8px 28px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
   --cgui-glass-pop-bg: rgba(35, 35, 40, 0.78);
@@ -497,9 +501,11 @@
   --cgui-rail-bg: var(--color-canvas-warm);
   --cgui-surface-elevated: var(--color-canvas);
   --cgui-user-bubble-bg: color-mix(in srgb, var(--color-ink) 5%, var(--color-canvas));
+  --cgui-sidebar-base-solid: var(--color-canvas-warm);
   --cgui-sidebar-hover: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
-  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 5.5%, var(--color-canvas-warm));
+  --cgui-sidebar-hover-solid: color-mix(in srgb, var(--color-ink) 5.5%, var(--cgui-sidebar-base-solid));
   --cgui-sidebar-active: color-mix(in srgb, var(--color-ink) 9%, var(--cgui-rail-bg));
+  --cgui-sidebar-active-solid: var(--cgui-sidebar-active);
   --cgui-card-border: color-mix(in srgb, var(--color-ink) 9%, transparent);
   --cgui-glass-pop-bg: color-mix(in srgb, var(--cgui-surface-elevated) 84%, transparent);
 }
@@ -548,6 +554,11 @@
   --backdrop-soft: blur(4px);
   --glass-underlay: transparent;
   --glass-border-w: 0.5px;
+}
+/* r355: 浅色玻璃侧栏操作组精确对齐纯白底与 5.5% 悬停合成色（零色差且 alpha = 1） */
+:root[data-cgui-theme="glass-classic"] {
+  --cgui-sidebar-base-solid: #FFFFFF;
+  --cgui-sidebar-hover-solid: #F1F1F1;
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -2590,7 +2601,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     color: var(--color-ink);
   }
   .sidebar-item [data-cgui="session-actions"] {
-    --cgui-session-act-bg: var(--color-canvas-warm);
+    --cgui-session-act-bg: var(--cgui-sidebar-base-solid);
     background-color: var(--cgui-session-act-bg);
     border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
   }
@@ -2599,7 +2610,12 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     --cgui-session-act-bg: var(--cgui-sidebar-hover-solid);
   }
   .sidebar-item.active [data-cgui="session-actions"] {
-    --cgui-session-act-bg: var(--cgui-sidebar-active);
+    --cgui-session-act-bg: var(--cgui-sidebar-active-solid);
+  }
+  /* 第三方自定义皮肤兜底：若皮肤将 --color-canvas-warm 覆写为半透明 rgba，双层不透明底保底绝不击穿 alpha >= 0.99 */
+  :root[data-cgui-skin] .sidebar-item [data-cgui="session-actions"] {
+    background-color: var(--color-canvas, #1a1a1d);
+    background-image: linear-gradient(var(--cgui-session-act-bg), var(--cgui-session-act-bg));
   }
   .sidebar-item [data-cgui="session-actions"]::before {
     content: '';
@@ -4637,6 +4653,8 @@ html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
   z-index: 60;
   pointer-events: none;
 }
+/* 非空态内层滚动层负责 overflow-y: auto 与 pointer-events: auto（保证溢出滚条可鼠标拖拽），
+   四周透明 padding 承接卡片柔和投影不裁角；空态经 :empty 归零 padding 与 pointer-events 不拦截背景点击。 */
 .cgui-upward-drawer-scroll {
   display: flex;
   flex-direction: column;

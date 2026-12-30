@@ -117,7 +117,6 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
   };
   if (path) {
     const targetKey = focusedComposerKey(useStore.getState());
-    if (!targetKey) return;
     const label = safeMediaBasename(path) || name || '图片';
     dispatchQuoteFill({
       chips: [{
