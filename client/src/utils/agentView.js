@@ -518,8 +518,8 @@ export async function fetchAgentHistory({ agentSessionId, projectHash, signal = 
   const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
   try {
     const r = await fetch(
-      `/api/sessions/${encodeURIComponent(agentSessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}`,
-      { signal: ctl.signal },
+      `/api/sessions/${encodeURIComponent(agentSessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&includeTurnIndex=0`,
+      { signal: ctl.signal, cache: 'no-store' },
     );
     const body = await r.json().catch(() => null);
     if (!r.ok) return { ok: false, status: r.status, code: body?.code || null, message: historyReadFailureText(r.status, body?.code) };

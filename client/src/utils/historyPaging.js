@@ -1,6 +1,7 @@
 // r151l:历史分页的前端纯逻辑 —— 请求窗口大小、静默刷新合并、前插去重、2000 条上限。
 // 窗口/游标语义在服务端(server/utils/history-pagination.js);这里只做客户端侧的账。
 // 单测:tests/unit/check-r151l-history-page.mjs。
+import { isRoundPrompt } from '../../../server/utils/turn-index.js';
 
 /** 首屏与每次「加载更早」取多少条(接口文件 §2)。 */
 export const HISTORY_PAGE_SIZE = 120;
@@ -44,6 +45,96 @@ export function mergeRefreshedMessages(existing, incoming) {
   const idx = firstKey ? base.findIndex((m) => historyMessageKey(m) === firstKey) : -1;
   if (idx > 0) return { messages: [...base.slice(0, idx), ...next], preservedPrefix: idx };
   return { messages: next, preservedPrefix: 0 };
+}
+
+/**
+ * r364: 白名单式静默对账合并（严格区分增量更新 vs 整份替换，避免重叠无交集双时间线）：
+ * - 记录缩短（incomingTotal < existingTotal）→ replace；
+ * - 白名单 A（重叠交点，放宽至 idx >= 0）：incoming[0] 稳定键命中 owned[idx]，且坐标完整时
+ *   满足 incomingBeforeCursor === existingBeforeCursor + idx → incremental（idx === 0 也归增量不中止 older）；
+ * - 白名单 B（末轮接缝同分支精确尾接）：无交集但 existingBeforeCursor + owned.length === respStart、
+ *   尾首键不同、且 owned 中最后一个带 uuid 的真实用户提问存在于 incomingTurnIndex 且其 msgIndex < respStart → incremental；
+ * - 其余一切情况（断档空洞、重叠区零交集整窗重写、白名单 B 无法验证）→ replace（调用方须同步中止同窗格 older）。
+ */
+export function reconcileRefreshedMessages(existing, incoming, {
+  existingBeforeCursor = null,
+  incomingBeforeCursor = null,
+  existingTotal = null,
+  incomingTotal = null,
+  incomingTurnIndex = null,
+} = {}) {
+  const base = Array.isArray(existing) ? existing : [];
+  const next = Array.isArray(incoming) ? incoming : [];
+  const respStart = Number.isInteger(incomingBeforeCursor)
+    ? incomingBeforeCursor
+    : (Number.isInteger(incomingTotal) ? Math.max(0, incomingTotal - next.length) : 0);
+
+  if (!next.length) {
+    return { mode: 'replace', messages: [], preservedPrefix: 0, beforeCursor: 0 };
+  }
+  if (!base.length) {
+    return { mode: 'replace', messages: next, preservedPrefix: 0, beforeCursor: respStart };
+  }
+  if (Number.isInteger(incomingTotal) && Number.isInteger(existingTotal) && incomingTotal < existingTotal) {
+    return { mode: 'replace', messages: next, preservedPrefix: 0, beforeCursor: respStart };
+  }
+
+  // 白名单 A：重叠交点（放宽至 idx >= 0）
+  const firstKey = historyMessageKey(next[0]);
+  const idx = firstKey ? base.findIndex((m) => historyMessageKey(m) === firstKey) : -1;
+  if (idx >= 0) {
+    const coordsComplete = Number.isInteger(existingBeforeCursor) && Number.isInteger(incomingBeforeCursor);
+    if (!coordsComplete || incomingBeforeCursor === existingBeforeCursor + idx) {
+      if (idx > 0) {
+        const beforeCursor = Number.isInteger(existingBeforeCursor)
+          ? existingBeforeCursor
+          : Math.max(0, respStart - idx);
+        return {
+          mode: 'incremental',
+          messages: [...base.slice(0, idx), ...next],
+          preservedPrefix: idx,
+          beforeCursor,
+        };
+      }
+      return {
+        mode: 'incremental',
+        messages: next,
+        preservedPrefix: 0,
+        beforeCursor: Number.isInteger(existingBeforeCursor) ? existingBeforeCursor : respStart,
+      };
+    }
+  }
+
+  // 白名单 B：末轮接缝同分支精确尾接
+  if (
+    Number.isInteger(existingBeforeCursor)
+    && existingBeforeCursor + base.length === respStart
+    && historyMessageKey(base[base.length - 1]) !== firstKey
+    && Array.isArray(incomingTurnIndex)
+    && incomingTurnIndex.length > 0
+  ) {
+    let lastPrompt = null;
+    for (let i = base.length - 1; i >= 0; i -= 1) {
+      const m = base[i];
+      if (isRoundPrompt(m) && typeof m.uuid === 'string' && m.uuid) {
+        lastPrompt = m;
+        break;
+      }
+    }
+    if (lastPrompt) {
+      const hit = incomingTurnIndex.find((t) => t && t.uuid === lastPrompt.uuid);
+      if (hit && Number.isInteger(hit.msgIndex) && hit.msgIndex < respStart) {
+        return {
+          mode: 'incremental',
+          messages: [...base, ...next],
+          preservedPrefix: base.length,
+          beforeCursor: existingBeforeCursor,
+        };
+      }
+    }
+  }
+
+  return { mode: 'replace', messages: next, preservedPrefix: 0, beforeCursor: respStart };
 }
 
 /**
@@ -153,6 +244,30 @@ export function isHistoryRequestCurrent(seqs, tab, sessionId, lane, seq) {
   if (!rec || typeof rec !== 'object' || rec.sessionId !== (sessionId || null)) return false;
   const key = lane === 'older' ? 'older' : 'refresh';
   return rec[key] === seq;
+}
+
+/** r364: 独立 jump 线递增代号（与 refresh/older 严格三线分离，且保持既有 seqs 形状零破坏）。 */
+export function nextHistoryJumpSeq(seqs, tab, sessionId) {
+  const idx = historyTabIndex(tab);
+  const arr = Array.isArray(seqs) ? [...seqs] : [];
+  const prev = arr[idx] && typeof arr[idx] === 'object' ? arr[idx] : null;
+  const seq = (Number.isFinite(prev?.seq) ? prev.seq : 0) + 1;
+  arr[idx] = { sessionId: sessionId || null, seq };
+  return { seqs: arr, seq };
+}
+
+export function resetHistoryJumpSeq(seqs, tab) {
+  const idx = historyTabIndex(tab);
+  const arr = Array.isArray(seqs) ? [...seqs] : [];
+  const prev = arr[idx] && typeof arr[idx] === 'object' ? arr[idx] : null;
+  arr[idx] = { sessionId: null, seq: (Number.isFinite(prev?.seq) ? prev.seq : 0) + 1 };
+  return arr;
+}
+
+export function isHistoryJumpCurrent(seqs, tab, sessionId, seq) {
+  const idx = historyTabIndex(tab);
+  const rec = Array.isArray(seqs) ? seqs[idx] : null;
+  return !!rec && rec.sessionId === (sessionId || null) && rec.seq === seq;
 }
 
 // r207:本窗格分页账说「左边还有更早的页」(账不属于这个会话时按没有算 —— 不知道窗口时照原来的判法)。

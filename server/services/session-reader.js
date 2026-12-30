@@ -16,9 +16,10 @@ import {
 export { isApprovedPlanToolCall };
 import { parseJsonl, readJsonlEdges, scanJsonlRange, leadingRecordType } from '../utils/jsonl-parser.js';
 // r207:子代理用量搬到 subagent-usage.js(逐转写缓存);readSubagentUsageForToolUse 原名从这里转出,已有调用方不改 import。
-import { readSessionSubagentUsage, attachSubagentUsage, readAgentToolUseId, realModelName } from './subagent-usage.js';
+import { readSessionSubagentUsage, attachSubagentUsage, readAgentToolUseId, realModelName, listSubagentTranscripts } from './subagent-usage.js';
 export { readSubagentUsageForToolUse } from './subagent-usage.js';
-import { sliceMessagesForPage } from '../utils/history-pagination.js';
+import { sliceMessagesForPage, HISTORY_ANCHOR_DEFAULT_LIMIT } from '../utils/history-pagination.js';
+import { buildTurnIndex, estimateValueBytes } from '../utils/turn-index.js';
 import { buildHistoryStats } from '../utils/history-stats.js';
 import {
   WF_SAFE_ID, WF_RUN_ID, WF_AGENT_ID, WF_TOOL_USE_ID,
@@ -36,7 +37,7 @@ import {
   REALPATH_TIMEOUT_MS, workspaceDirPresent, isWindowsNetworkPath, readSidecarCwd, registeredCwdOf,
 } from '../utils/safe-path.js';
 import { aggregateTurnMetrics } from './turn-metrics.js';
-import { loadTurnMetrics } from './turn-metrics-store.js';
+import { loadTurnMetrics, metricsDir } from './turn-metrics-store.js';
 import {
   hydrateSessionMediaFromRecords,
   registerSessionFileLocator,
@@ -211,9 +212,8 @@ function toolResultBody(content) {
 
 // L4: 附件元数据 sidecar。cc CLI 的 jsonl 由 CLI 写,GUI 无法注入 attachments 字段,
 // 改用旁路文件按 textHash 索引,session-reader 读历史消息时 merge 回来。
-const ATTACHMENTS_DIR = join(homedir(), '.claude-gui', 'attachments');
 function attachmentsSidecarPath(sessionId) {
-  return join(ATTACHMENTS_DIR, `${sessionId}.json`);
+  return join(homedir(), '.claude-gui', 'attachments', `${sessionId}.json`);
 }
 export function attachmentTextHash(text) {
   return createHash('sha1').update(String(text || '')).digest('hex').slice(0, 16);
@@ -1515,7 +1515,7 @@ function collapseCompactChains(sessions, chainMeta) {
  * Normalize message content to always be an array.
  * Some messages have content as a plain string instead of an array of content blocks.
  */
-function normalizeContent(content) {
+export function normalizeContent(content) {
   if (!content) return [];
   if (typeof content === 'string') return [{ type: 'text', text: content }];
   if (Array.isArray(content)) return content;
@@ -1555,7 +1555,7 @@ function classifyTool(name) {
  * R10:消息流里它不再整条消失,而是经 classifyTaskNotification 投影成一行系统通知
  * (见下);本函数对它的作用仍只是"不当作真实首条/标题"。
  */
-function isLocalCommandEcho(text) {
+export function isLocalCommandEcho(text) {
   return /^\s*<(local-command-(caveat|stdout|stderr)|command-(name|message|args)|task-notification|agent-message|cgui-tool-retry)\b/.test(text);
 }
 
@@ -1711,7 +1711,7 @@ const isGenuiAction = (t) => typeof t === 'string' && t.startsWith(GENUI_ACTION_
  * bare control command (/clear, /compact, /context) stays hidden so we don't
  * reintroduce the old "斜杠命令多出两条隐藏消息" noise.
  */
-function reconstructCommandPrompt(text, { bareToName = false } = {}) {
+export function reconstructCommandPrompt(text, { bareToName = false } = {}) {
   const nameM = text.match(/<command-name>\s*([^<]*?)\s*<\/command-name>/);
   if (!nameM) return null;
   const argsM = text.match(/<command-args>\s*([\s\S]*?)\s*<\/command-args>/);
@@ -1913,13 +1913,18 @@ export function foldRepeatedGoalNotices(messages) {
   return out;
 }
 
+function dynamicProjectsDir() {
+  return join(homedir(), '.claude', 'projects');
+}
+
 /** 在某个 projectHash 下按"父会话目录/subagents[/workflows/wf_*]/<sid>.jsonl"找子代理转写。 */
 async function findAgentTranscript(projectHash, sessionId) {
+  const rootDir = dynamicProjectsDir();
   let entries;
-  try { entries = await readdir(join(PROJECTS_DIR, projectHash), { withFileTypes: true }); } catch { return null; }
+  try { entries = await readdir(join(rootDir, projectHash), { withFileTypes: true }); } catch { return null; }
   for (const e of entries) {
     if (!e.isDirectory()) continue;
-    const subDir = join(PROJECTS_DIR, projectHash, e.name, 'subagents');
+    const subDir = join(rootDir, projectHash, e.name, 'subagents');
     const cand = join(subDir, `${sessionId}.jsonl`);
     if (existsSync(cand)) {
       return { filePath: cand, parentSessionId: e.name, toolUseId: await readAgentToolUseId(join(subDir, `${sessionId}.meta.json`)) };
@@ -1948,12 +1953,13 @@ async function findAgentTranscript(projectHash, sessionId) {
  * 在别的项目下 = 这次请求的目标不存在(404),不借代理的错误码。
  */
 async function locateSessionFile(sessionId, projectHash) {
-  const direct = join(PROJECTS_DIR, projectHash, `${sessionId}.jsonl`);
+  const rootDir = dynamicProjectsDir();
+  const direct = join(rootDir, projectHash, `${sessionId}.jsonl`);
   if (existsSync(direct)) return { filePath: direct, parentSessionId: null, toolUseId: null };
   const here = await findAgentTranscript(projectHash, sessionId);
   if (here) return here;
   let dirs;
-  try { dirs = await readdir(PROJECTS_DIR); } catch { return null; }
+  try { dirs = await readdir(rootDir); } catch { return null; }
   for (const d of dirs) {
     if (d === projectHash) continue;
     if (await findAgentTranscript(d, sessionId)) return { conflict: true };
@@ -2246,70 +2252,436 @@ export async function rewindPointIsStale(sessionId, filePath) {
   return !isRewindPointLive(point, records, sdkMessages);
 }
 
-export async function getSessionMessages(sessionId, projectHash, paging = {}) {
+// ── r364: 历史指纹、ETag、分页版本与组装分层缓存 / 订阅去重 ────────────────────
+const HISTORY_FORMAT_VERSION = 'r364-v1';
+export const PARSED_CACHE_MAX_ENTRIES = 6;
+export const PARSED_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+export const PARSED_CACHE_SINGLE_FULL_MAX_BYTES = 64 * 1024 * 1024;
+
+const parsedSessionCache = new Map(); // contentSig -> { kind: 'full'|'meta', ..., estimatedBytes }
+let parsedSessionCacheBytes = 0;
+const parsedInflight = new Map();     // contentSig -> { controller, refCount, promise }
+
+function makeAbortError() {
+  return Object.assign(new Error('history read aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+
+/** 跨平台相对路径归一化（\ -> /、去 ./，win32 下可选转小写）。 */
+export function normalizeRelKey(relPath, { platform = process.platform } = {}) {
+  let s = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (platform === 'win32') s = s.toLowerCase();
+  return s;
+}
+
+function statToken(st) {
+  if (!st) return 'none';
+  return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+}
+
+async function optionalStatToken(filePath) {
+  if (!filePath) return 'none';
+  try {
+    const st = await stat(filePath);
+    return statToken(st);
+  } catch {
+    return 'none';
+  }
+}
+
+/**
+ * 计算当前会话/子代理内容的强校验指纹 contentSig（严禁包含分页参数元组）。
+ * 覆盖主文件、回退点、附件 sidecar、turnMetrics 与按 normalizeRelKey 字典序排序的子代理转写与 meta。
+ */
+export async function computeHistoryFingerprint(loc, sessionId, projectHash) {
+  const mainStat = await stat(loc.filePath);
+  const regularFile = mainStat.isFile();
+  const viewKey = loc.parentSessionId ? `agent:${loc.parentSessionId}` : 'session';
+  const parts = [
+    projectHash,
+    sessionId,
+    viewKey,
+    statToken(mainStat),
+    await optionalStatToken(attachmentsSidecarPath(sessionId)),
+  ];
+
+  if (!loc.parentSessionId) {
+    const rewindFile = rewindPointPath(sessionId);
+    parts.push(await optionalStatToken(rewindFile));
+    const lowerSid = String(sessionId || '').toLowerCase();
+    const metricsFile = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(lowerSid)
+      ? join(metricsDir(), `${lowerSid}.json`)
+      : null;
+    parts.push(await optionalStatToken(metricsFile));
+
+    const subDir = join(dynamicProjectsDir(), projectHash, sessionId, 'subagents');
+    const subFiles = await listSubagentTranscripts(subDir);
+    if (subFiles.length > 0) {
+      const normalized = await Promise.all(subFiles.map(async (f) => {
+        const relRaw = f.filePath.startsWith(subDir)
+          ? f.filePath.slice(subDir.length).replace(/^[/\\]+/, '')
+          : f.filePath;
+        const rel = normalizeRelKey(relRaw, { platform: 'posix' });
+        const metaSig = await optionalStatToken(f.metaPath);
+        const st = f.st;
+        return {
+          rel,
+          sig: `${rel}|${st.size}:${st.mtimeMs}:${st.ino}|${metaSig}`,
+        };
+      }));
+      normalized.sort((a, b) => (a.rel < b.rel ? -1 : (a.rel > b.rel ? 1 : 0)));
+      for (const item of normalized) parts.push(item.sig);
+    }
+  } else {
+    const metaPath = loc.filePath.endsWith('.jsonl')
+      ? `${loc.filePath.slice(0, -'.jsonl'.length)}.meta.json`
+      : null;
+    parts.push(await optionalStatToken(metaPath));
+  }
+
+  const contentSig = createHash('sha1').update(JSON.stringify(parts)).digest('hex');
+  return { contentSig, mainStat, regularFile };
+}
+
+/**
+ * 由 contentSig + 十进制规范化查询参数元组 + 格式版本号生成 24 位 hex historyVersion。
+ * 等价十进制参数（如 limit=0120 与 limit=120；传 anchorUuid 缺 limit 归一 '120'）共享同一版本号。
+ */
+export function computeHistoryVersion(contentSig, paging = {}) {
+  const hasAnchor = typeof paging?.anchorUuid === 'string' && paging.anchorUuid.length > 0;
+  let effectiveLimit = 'all';
+  if (Number.isSafeInteger(paging?.limit) && paging.limit >= 1) {
+    effectiveLimit = String(paging.limit);
+  } else if (hasAnchor) {
+    effectiveLimit = String(HISTORY_ANCHOR_DEFAULT_LIMIT);
+  }
+  const effectiveBefore = Number.isSafeInteger(paging?.before) && paging.before >= 0
+    ? String(paging.before)
+    : '';
+  const untilUuid = typeof paging?.untilUuid === 'string' ? paging.untilUuid : '';
+  const anchorUuid = hasAnchor ? paging.anchorUuid : '';
+  const includeTurnIndex = paging?.includeTurnIndex === false ? '0' : '1';
+  const payload = [
+    HISTORY_FORMAT_VERSION,
+    contentSig,
+    [effectiveLimit, effectiveBefore, untilUuid, anchorUuid, includeTurnIndex],
+  ];
+  return createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 24);
+}
+
+/** RFC 9110 If-None-Match 弱比较（支持 * 与多实体标签逗号列表）。 */
+export function matchesIfNoneMatch(headerValue, etag) {
+  if (typeof headerValue !== 'string' || !headerValue.trim() || typeof etag !== 'string' || !etag) {
+    return false;
+  }
+  const raw = headerValue.trim();
+  if (raw === '*') return true;
+  const targetOpaque = etag.startsWith('W/') ? etag.slice(2) : etag;
+  if (!targetOpaque.startsWith('"') || !targetOpaque.endsWith('"')) return false;
+
+  // 解析逗号分隔的实体标签列表，避免在引号内误切
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && (raw[i] === ' ' || raw[i] === '\t' || raw[i] === ',')) i += 1;
+    if (i >= len) break;
+    if (raw[i] === '*') return true;
+    let start = i;
+    if (raw[i] === 'W' && raw[i + 1] === '/') {
+      start = i + 2;
+      i = start;
+    }
+    if (raw[i] !== '"') {
+      // 跳过非标准段直到下一个逗号
+      while (i < len && raw[i] !== ',') i += 1;
+      continue;
+    }
+    const openQuote = i;
+    i += 1;
+    while (i < len && raw[i] !== '"') {
+      if (raw[i] === '\\' && i + 1 < len) i += 2;
+      else i += 1;
+    }
+    if (i < len && raw[i] === '"') {
+      const candidateOpaque = raw.slice(openQuote, i + 1);
+      if (candidateOpaque === targetOpaque) return true;
+      i += 1;
+    }
+    while (i < len && raw[i] !== ',') i += 1;
+  }
+  return false;
+}
+
+/** 供路由层先做定位与指纹/ETag 判定（404/409 先于 304），未命中 304 再传给 getSessionMessages 复用。 */
+export async function prepareSessionHistory(sessionId, projectHash, paging = {}) {
+  const signal = paging?.signal;
+  const onProgress = typeof paging?.onProgress === 'function' ? paging.onProgress : null;
+  signal?.throwIfAborted();
   const loc = await locateSessionFile(sessionId, projectHash);
+  signal?.throwIfAborted();
   if (!loc) return { notFound: true };
   if (loc.conflict) return { conflict: true };
-  const filePath = loc.filePath;
-  // r168:paging.signal = 请求方已断开(只有历史路由传)。读到一半就停(parseJsonl 以 AbortError
-  // 拒绝);刚好读完才断开的,也不再往下组装 —— 大会话的组装与全量统计同样要几百毫秒。
-  // 不传 signal(/api/session-ref 等)= 旧行为。
-  const signal = paging?.signal;
-  // r207:paging.onProgress(可选,只有历史路由传)= 读取进展回报,路由据此按进展算超时:
-  // { step:'open', regularFile } 先报一次;之后 { step, bytes }(bytes = 本次累计读到的字节,主文件 + 子代理转写)。
-  const onProgress = typeof paging?.onProgress === 'function' ? paging.onProgress : null;
-  const fileStat = await stat(filePath);   // 定位后文件又没了 → 抛,路由回 500(与读到一半消失同)
-  const regularFile = fileStat.isFile();
-  onProgress?.({ step: 'open', regularFile, bytes: 0 });
-  let bytesRead = 0;
-  let rawRecords;
-  if (regularFile) {
-    // r207:快速扫描(元数据行不解析,见 skipMainFileLine);末行与断行口径同原来的 readline(requireNewline:false)。
-    rawRecords = [];
-    await scanJsonlRange(filePath, {
-      requireNewline: false,
-      skipTypes: skipMainFileLine,
-      signal,
-      onRecord: (record) => { rawRecords.push(record); },
-      onProgress: (bytes) => { bytesRead = bytes; onProgress?.({ step: 'read', bytes }); },
-    });
-  } else {
-    // 命名管道等非普通文件:没有大小、不能按位置读,照原来流式读(r171:路由对它们维持 15 秒硬超时)。
-    rawRecords = await parseJsonl(filePath, { signal });
-  }
+  onProgress?.({ step: 'prepare' });
+  const fp = await computeHistoryFingerprint(loc, sessionId, projectHash);
   signal?.throwIfAborted();
-  // r217(接口 3.0.3、3.5):最后一段里不在当前分支上的对话记录、有效回退点之后的记录不显示;筛选在去重放记录之前
-  // (主干外的原记录先去掉,重放记录才不会被当成重复误删)。没有废弃分支也没有有效回退点时 branchFilter 原样返回同一数组。
-  // 子代理转写不是会话记录(开发包按会话编号读不到它),不筛。
-  let shownRawRecords = rawRecords;
-  if (!loc.parentSessionId) {
-    const sdkMessages = await readCurrentBranch(sessionId, rawRecords, filePath);
-    shownRawRecords = branchFilter(rawRecords, { sdkMessages, rewindPoint: wellFormedRewindPoint(sessionId) }).records;
-    signal?.throwIfAborted();
-  }
-  onProgress?.({ step: 'sidecar', bytes: bytesRead });
-  const records = dedupReplayedRecords(rawRecords);
-  const shownRecords = shownRawRecords === rawRecords ? records : dedupReplayedRecords(shownRawRecords);
-  // r361b: 分页切片前消费全量 records 预热本会话单文件媒体授权表（仅更新当前文件水位，不误标子代理文件已扫）。
-  hydrateSessionMediaFromRecords(loc.parentSessionId || sessionId, records, {
-    filePath,
-    fileStat,
-    isSubagent: Boolean(loc.parentSessionId),
-  });
-  // L4/R07: 加载附件 sidecar,在 user 消息 push 时注入 attachments/displayText
-  // (身份索引 messageId 优先,旧 textHash 兜底)。
-  const attachmentsSidecar = await readAttachmentsSidecar(sessionId);
-  const turnMetricsIndex = !loc.parentSessionId
-    ? await loadTurnMetrics(sessionId).catch(() => null)
-    : null;
-  // r171:上面让出过执行权,期间断开或超时的,不再往下组装。
-  signal?.throwIfAborted();
-  onProgress?.({ step: 'assemble', bytes: bytesRead });
+  const historyVersion = computeHistoryVersion(fp.contentSig, paging);
+  const etag = `W/"${historyVersion}"`;
+  return {
+    loc,
+    contentSig: fp.contentSig,
+    mainStat: fp.mainStat,
+    regularFile: fp.regularFile,
+    historyVersion,
+    etag,
+  };
+}
 
-  // r217:下面到 finalMessages 为止是按一组记录组装消息的原有逻辑,包成 assembleView 是为了对显示的记录(筛选后)与
-  // 整份文件各组装一次(usageTotals、historyStats 按整份文件,接口 3.5);没有记录被去掉时只组装一次。
-  // 函数体原样保留、不改缩进(只多了开头这一行与末尾的 return),参数名 records 遮住外层同名变量。
-  const assembleView = (records) => {
+function getParsedCache(contentSig) {
+  const hit = parsedSessionCache.get(contentSig);
+  if (!hit) return null;
+  parsedSessionCache.delete(contentSig);
+  parsedSessionCache.set(contentSig, hit);
+  return hit;
+}
+
+function putParsedCache(contentSig, entry) {
+  const existing = parsedSessionCache.get(contentSig);
+  if (existing) {
+    parsedSessionCacheBytes -= existing.estimatedBytes;
+    parsedSessionCache.delete(contentSig);
+  }
+  if (entry.estimatedBytes > PARSED_CACHE_MAX_BYTES) return;
+  while (
+    parsedSessionCache.size >= PARSED_CACHE_MAX_ENTRIES
+    || (parsedSessionCacheBytes + entry.estimatedBytes > PARSED_CACHE_MAX_BYTES && parsedSessionCache.size > 0)
+  ) {
+    const oldestKey = parsedSessionCache.keys().next().value;
+    const oldest = parsedSessionCache.get(oldestKey);
+    parsedSessionCache.delete(oldestKey);
+    parsedSessionCacheBytes -= oldest.estimatedBytes;
+  }
+  parsedSessionCache.set(contentSig, entry);
+  parsedSessionCacheBytes += entry.estimatedBytes;
+}
+
+/**
+ * 订阅计数型解析在途去重（键严格仅绑定 contentSig）：
+ * - 入口先判 reqSignal?.aborted（不增 refCount、不挂监听）；
+ * - 维护 progressListeners 集合向所有活跃订阅者广播进度并在取消/完成时注销，防首端断连或慢解析致后来者误 504；
+ * - 每订阅者局部 released 幂等释放锁；
+ * - refCount 归零时先验身份删键再 controller.abort()；
+ * - finally 验身份删键并清空监听集合。
+ */
+export function subscribeParsedInflight(key, reqSignal, runner, onProgress = null) {
+  if (reqSignal?.aborted) {
+    return Promise.reject(makeAbortError());
+  }
+  const progressFn = typeof onProgress === 'function' ? onProgress : null;
+  let entry = parsedInflight.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const progressListeners = new Set();
+    if (progressFn) progressListeners.add(progressFn);
+    const emitProgress = (ev) => {
+      for (const fn of [...progressListeners]) {
+        try { fn(ev); } catch {}
+      }
+    };
+    entry = { controller, refCount: 0, promise: null, progressListeners };
+    parsedInflight.set(key, entry);
+    let started;
+    try {
+      started = Promise.resolve(runner(controller.signal, emitProgress));
+    } catch (err) {
+      started = Promise.reject(err);
+    }
+    const run = started.finally(() => {
+      entry.progressListeners.clear();
+      if (parsedInflight.get(key) === entry) {
+        parsedInflight.delete(key);
+      }
+    });
+    run.catch(() => {});
+    entry.promise = run;
+  } else if (progressFn) {
+    entry.progressListeners.add(progressFn);
+  }
+
+  entry.refCount += 1;
+  return new Promise((resolve, reject) => {
+    let released = false;
+    let onAbort = null;
+
+    const release = (isAbort) => {
+      if (released) return;
+      released = true;
+      if (progressFn) entry.progressListeners.delete(progressFn);
+      if (reqSignal && onAbort) {
+        try { reqSignal.removeEventListener('abort', onAbort); } catch {}
+        onAbort = null;
+      }
+      entry.refCount = Math.max(0, entry.refCount - 1);
+      if (isAbort && entry.refCount === 0) {
+        if (parsedInflight.get(key) === entry) {
+          parsedInflight.delete(key);
+        }
+        try { entry.controller.abort(); } catch {}
+      }
+    };
+
+    if (reqSignal) {
+      onAbort = () => {
+        release(true);
+        reject(makeAbortError());
+      };
+      reqSignal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    entry.promise.then(
+      (val) => {
+        if (released) return;
+        release(false);
+        resolve(val);
+      },
+      (err) => {
+        if (released) return;
+        release(false);
+        reject(err);
+      },
+    );
+  });
+}
+
+export function _resetParsedSessionCacheForTest() {
+  parsedSessionCache.clear();
+  parsedSessionCacheBytes = 0;
+  for (const [, entry] of parsedInflight) {
+    try { entry.controller.abort(); } catch {}
+  }
+  parsedInflight.clear();
+}
+
+export function _getParsedSessionCacheStatsForTest() {
+  return {
+    entries: parsedSessionCache.size,
+    bytes: parsedSessionCacheBytes,
+    inflight: parsedInflight.size,
+    kinds: [...parsedSessionCache.values()].map((e) => e.kind),
+  };
+}
+
+function formatHistoryResponse({
+  finalMessages, usageTotals, historyStats, owner, view, turnIndexData, historyVersion, paging,
+}) {
+  const page = sliceMessagesForPage(finalMessages, paging);
+  const includeTurnIndex = paging?.includeTurnIndex !== false;
+  const hasAnchor = typeof paging?.anchorUuid === 'string' && paging.anchorUuid.length > 0;
+  const hasUntil = typeof paging?.untilUuid === 'string' && paging.untilUuid.length > 0;
+
+  const response = {
+    messages: page.messages,
+    usageTotals,
+    historyStats,
+    owner,
+    view,
+    hasMore: page.hasMore,
+    beforeCursor: page.beforeCursor,
+    total: page.total,
+    historyVersion,
+    hasNewer: page.hasNewer === true,
+    anchorMode: page.anchorMode === true,
+  };
+
+  if (includeTurnIndex) {
+    if (view.kind === 'agent') {
+      response.turnIndex = [];
+      response.turnIndexTotal = 0;
+      response.turnIndexTruncated = false;
+    } else {
+      response.turnIndex = turnIndexData.turnIndex;
+      response.turnIndexTotal = turnIndexData.turnIndexTotal;
+      response.turnIndexTruncated = turnIndexData.turnIndexTruncated;
+    }
+  }
+
+  if (hasAnchor) {
+    response.anchorFound = page.anchorFound === true;
+  } else if (hasUntil) {
+    response.anchorFound = page.anchorFound === true;
+    response.untilReached = page.untilReached === true;
+  }
+
+  return response;
+}
+
+export async function getSessionMessages(sessionId, projectHash, paging = {}) {
+  const prepared = paging?._prepared || await prepareSessionHistory(sessionId, projectHash, paging);
+  if (prepared?.notFound) return { notFound: true };
+  if (prepared?.conflict) return { conflict: true };
+  const { loc, contentSig, mainStat: fileStat, regularFile, historyVersion } = prepared;
+  const filePath = loc.filePath;
+  const signal = paging?.signal;
+  const onProgress = typeof paging?.onProgress === 'function' ? paging.onProgress : null;
+
+  signal?.throwIfAborted();
+  onProgress?.({ step: 'open', regularFile, bytes: 0 });
+
+  // 1. 常规普通文件优先命中完整解析缓存（按 contentSig 跨分页复用，< 10 ms）
+  const cached = regularFile ? getParsedCache(contentSig) : null;
+  if (cached && cached.kind === 'full') {
+    onProgress?.({ step: 'page' });
+    return formatHistoryResponse({
+      finalMessages: cached.finalMessages,
+      usageTotals: cached.usageTotals,
+      historyStats: cached.historyStats,
+      owner: cached.owner,
+      view: cached.view,
+      turnIndexData: cached.turnIndexData,
+      historyVersion,
+      paging,
+    });
+  }
+
+  // 2. 解析执行器（完整解析并按 64 MiB 分层缓存；或对 > 64 MiB 命中轻量元缓存时跳过重算统计与索引）
+  const parseFull = async (readSignal, metaCached = null, reportProgress = null) => {
+    const notifyProgress = typeof reportProgress === 'function' ? reportProgress : onProgress;
+    let bytesRead = 0;
+    let rawRecords;
+    if (regularFile) {
+      rawRecords = [];
+      await scanJsonlRange(filePath, {
+        requireNewline: false,
+        skipTypes: skipMainFileLine,
+        signal: readSignal,
+        onRecord: (record) => { rawRecords.push(record); },
+        onProgress: (bytes) => { bytesRead = bytes; notifyProgress?.({ step: 'read', bytes }); },
+      });
+    } else {
+      rawRecords = await parseJsonl(filePath, { signal: readSignal });
+    }
+    readSignal?.throwIfAborted();
+
+    let shownRawRecords = rawRecords;
+    if (!loc.parentSessionId) {
+      const sdkMessages = await readCurrentBranch(sessionId, rawRecords, filePath);
+      shownRawRecords = branchFilter(rawRecords, { sdkMessages, rewindPoint: wellFormedRewindPoint(sessionId) }).records;
+      readSignal?.throwIfAborted();
+    }
+    notifyProgress?.({ step: 'sidecar', bytes: bytesRead });
+    const records = dedupReplayedRecords(rawRecords);
+    const shownRecords = shownRawRecords === rawRecords ? records : dedupReplayedRecords(shownRawRecords);
+    hydrateSessionMediaFromRecords(loc.parentSessionId || sessionId, records, {
+      filePath,
+      fileStat,
+      isSubagent: Boolean(loc.parentSessionId),
+    });
+    const attachmentsSidecar = await readAttachmentsSidecar(sessionId);
+    const turnMetricsIndex = !loc.parentSessionId
+      ? await loadTurnMetrics(sessionId).catch(() => null)
+      : null;
+    readSignal?.throwIfAborted();
+    notifyProgress?.({ step: 'assemble', bytes: bytesRead });
+
+    const assembleView = (records) => {
   // Collect all tool results first, keyed by tool_use_id
   const toolResultMap = new Map();
   // A 项:runId → 承载它的那次 tool_use 调用(按记录顺序 = 时间顺序)。同一 runId 可有多条
@@ -2483,6 +2855,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         const content = normalizeContent(record.message?.content);
         const textParts = content.filter((c) => c.type === 'text');
         const text = textParts.map((c) => c.text).join('\n').trim();
+        const hasToolResult = content.some((c) => c?.type === 'tool_result');
+        const hasMediaBlock = content.some((c) => c && (c.type === 'image' || c.type === 'document'));
 
         // R10:先做协议通知分类,再谈斜杠命令/人工气泡。通知在转写里插在回合中间 →
         // 切一刀保住它的真实位置(切的是 AI 回合,不造人工气泡,也就不多一个"你")。
@@ -2500,17 +2874,17 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         }
 
         // CI-6:开场 bare 斜杠命令(首条只发 `/skillname`,无 args)也要渲染成用户气泡。
-        // 渲染路径此前恒 bareToName=false → 无 args 命令重建为 null → 整条被
-        // isLocalCommandEcho 吞掉 → 刷新后首条 /xxx 消失、且"重做"因找不到对应用户
-        // 消息而报错(用户实报)。只对"会话尚未出现任何真实用户消息"的开场记录放开
-        // bareToName(与列表路径 findFirstRealUser 的口径一致),会话中途的 /clear
-        // /compact 等控制命令保持隐藏,不回归"斜杠命令多出隐藏消息"旧 bug。
         const cmdPrompt = reconstructCommandPrompt(text, { bareToName: !sawRealUser });
         const shownText = cmdPrompt || text;
         // 经 classifyTaskNotification 判定非系统通知（返回 null）后，仍以 <task-notification / <agent-message 开头的文本
         // 属于人工消息（人工粘贴、半闭合标签或信封后附提问等），不得再被 isLocalCommandEcho 二次吞没。
         const isHumanNoticeLike = /^\s*<(task-notification|agent-message)\b/.test(text);
-        if (shownText && (cmdPrompt || isHumanNoticeLike || !isLocalCommandEcho(text))) {
+        const mergedUuids = mergedSendUuidsOf(record);
+        const attFields = mergedUuids
+          ? { ...mergedAttachmentFields(attachmentsSidecar, [...mergedUuids, record.uuid], text), mergedUuids }
+          : attachmentMessageFields(attachmentsSidecar, [record.uuid], text);
+        const isMediaOnlyPrompt = !shownText && !hasToolResult && (hasMediaBlock || Boolean(attFields.attachments?.length));
+        if ((shownText && (cmdPrompt || isHumanNoticeLike || !isLocalCommandEcho(text))) || isMediaOnlyPrompt) {
           // This is a real user prompt — flush previous turn and start new user message
           flushTurn();
           userPromptsSinceFlush += 1;
@@ -2523,22 +2897,17 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             const promptTs = Date.parse(record.timestamp);
             if (Number.isFinite(promptTs)) lastPromptTsMs = promptTs;
           }
-          // r223(接口 3.8):合批提问行多给 mergedUuids,附件按推入顺序合并(合并前各编号在前、提问行自己的 uuid 最后,
-          // 与命令行拼接文字的先后一致);其余提问行与改动前逐字节相同。
-          const mergedUuids = mergedSendUuidsOf(record);
-          const syntheticAction = !loc.parentSessionId ? parseControlledPrompt(shownText) : null;
+          const syntheticAction = !loc.parentSessionId && shownText ? parseControlledPrompt(shownText) : null;
           messages.push({
             type: 'user',
             uuid: record.uuid,
-            text: shownText,
+            text: shownText || '',
             timestamp: record.timestamp,
             sessionId: record.sessionId,
             permissionMode: record.permissionMode,
             ...(syntheticAction ? { syntheticAction } : {}),
-            ...(isGenuiAction(shownText) ? { genuiAction: true } : {}),
-            ...(mergedUuids
-              ? { ...mergedAttachmentFields(attachmentsSidecar, [...mergedUuids, record.uuid], text), mergedUuids }
-              : attachmentMessageFields(attachmentsSidecar, [record.uuid], text)),
+            ...(shownText && isGenuiAction(shownText) ? { genuiAction: true } : {}),
+            ...attFields,
           });
         }
         // tool_result-only messages are silently merged via toolResultMap
@@ -2813,59 +3182,128 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   const finalMessages = foldRepeatedGoalNotices(foldedMessages);
   return { finalMessages, workflowCalls, sessionUsageById };
   };
-  const whole = assembleView(records);
-  const shown = shownRecords === records ? whole : assembleView(shownRecords);
-  const finalMessages = shown.finalMessages;
-  // A 项:子代理用量按归属挂到各自回合(契约 §10.1)。只读、失败静默 —— 读不到就不挂,
-  // 绝不影响既有字段与错误契约(轮末 usage/costUsd/命中率口径一个字不动)。
-  onProgress?.({ step: 'subagents', bytes: bytesRead });
+  const shown = metaCached
+    ? assembleView(shownRecords)
+    : (shownRecords === records ? null : assembleView(shownRecords));
+  const whole = metaCached ? null : assembleView(records);
+  const shownResult = shown || whole;
+  const finalMessages = shownResult.finalMessages;
+
+  notifyProgress?.({ step: 'subagents', bytes: bytesRead });
   try {
     const agents = await readSessionSubagentUsage(projectHash, sessionId, {
-      onProgress: onProgress && ((bytes) => onProgress({ step: 'subagents', bytes: bytesRead + bytes })),
+      onProgress: notifyProgress && ((bytes) => notifyProgress({ step: 'subagents', bytes: bytesRead + bytes })),
     });
-    attachSubagentUsage(finalMessages, agents, shown.workflowCalls);
-    if (whole !== shown) attachSubagentUsage(whole.finalMessages, agents, whole.workflowCalls);
+    attachSubagentUsage(finalMessages, agents, shownResult.workflowCalls);
+    if (whole && whole !== shownResult) attachSubagentUsage(whole.finalMessages, agents, whole.workflowCalls);
   } catch { /* 子代理用量读不出来 = 这条会话没有金额可显示,历史照常返回 */ }
-  // r171:必须在上面吞异常的 try/catch 之外检查,否则中止会被吞掉;读子代理用量让出过执行权,
-  // 期间断开或超时的,不再做后面的切页(逐条算字节)与全量统计。
-  signal?.throwIfAborted();
-  onProgress?.({ step: 'page' });
-  // 聚合用量(R22/R23):五类量 + 缓存写 TTL 分项 + 无效/冲突 code,归一规则只在
-  // utils/usage-normalize.js 一处(顶层 creation 与 5m/1h 分项不重复相加)。
-  // apiCalls = 去重后的底层 API 调用次数,供前端明细展示/排查。
-  const usageTotals = accumulateUsage([...whole.sessionUsageById.values()]);
-  usageTotals.apiCalls = whole.sessionUsageById.size;
-  // R12:owner 明确母归属(子代理带真实 parentSessionId+toolUseId,普通会话两者为 null);
-  // view 区分本次读的是会话还是子代理视图,子代理的有序展示块在 view.blocks。
-  // 既有字段 messages/usageTotals 一字不改(GUI 与两个卡片组件都在读)。
-  const owner = {
-    sessionId,
-    projectHash,
-    parentSessionId: loc.parentSessionId || null,
-    toolUseId: loc.toolUseId || null,
-  };
-  const view = loc.parentSessionId
-    ? { kind: 'agent', blocks: agentViewBlocks(finalMessages), ...agentModelTrail(records) } // r200:子代理页的模型先后与被拦信息
-    : { kind: 'session', blocks: [] };
-  // r151l:分页窗口在**完整 messages 与 usageTotals 都算完之后**才切 —— usageTotals
-  // 始终按全文件口径,与是否分页无关;不传 paging(旧调用)时返回全量,新增字段按全量语义
-  // (hasMore=false / beforeCursor=0 / total=len)。
-  const page = sliceMessagesForPage(finalMessages, paging);
-  // r151l 判官修正:会话徽章/弹层/手机条的费用、工具数、曾用模型必须按**全量**统计,
-  // 不能只算已加载窗口(否则同一张弹层里 token 是全量、费用是窗口,数字互相矛盾)。
-  // 与 usageTotals 一样在切窗前算,不受是否分页影响;不传 paging 的旧调用也随时带。
-  // r217:按整份文件(含不在当前分支上的记录;费用与 usageTotals 同口径,接口 3.5)。
-  const historyStats = buildHistoryStats(whole.finalMessages);
+  readSignal?.throwIfAborted();
+  notifyProgress?.({ step: 'page' });
+
+  let usageTotals;
+  let historyStats;
+  let owner;
+  let view;
+  let turnIndexData;
+
+  if (metaCached) {
+    usageTotals = metaCached.usageTotals;
+    historyStats = metaCached.historyStats;
+    owner = metaCached.owner;
+    view = metaCached.view;
+    turnIndexData = metaCached.turnIndexData;
+  } else {
+    usageTotals = accumulateUsage([...whole.sessionUsageById.values()]);
+    usageTotals.apiCalls = whole.sessionUsageById.size;
+    owner = {
+      sessionId,
+      projectHash,
+      parentSessionId: loc.parentSessionId || null,
+      toolUseId: loc.toolUseId || null,
+    };
+    view = loc.parentSessionId
+      ? { kind: 'agent', blocks: agentViewBlocks(finalMessages), ...agentModelTrail(records) }
+      : { kind: 'session', blocks: [] };
+    historyStats = buildHistoryStats(whole.finalMessages);
+    turnIndexData = view.kind === 'agent'
+      ? { turnIndex: [], turnIndexTotal: 0, turnIndexTruncated: false }
+      : buildTurnIndex(finalMessages);
+
+    if (regularFile) {
+      // 读盘完复核指纹未变才写入缓存，防止边读边写写入半截缓存
+      const afterFp = await computeHistoryFingerprint(loc, sessionId, projectHash).catch(() => null);
+      if (afterFp && afterFp.contentSig === contentSig) {
+        const estFull = estimateValueBytes(
+          { finalMessages, usageTotals, historyStats, owner, view, turnIndexData },
+          PARSED_CACHE_SINGLE_FULL_MAX_BYTES,
+        );
+        if (estFull <= PARSED_CACHE_SINGLE_FULL_MAX_BYTES) {
+          putParsedCache(contentSig, {
+            kind: 'full',
+            finalMessages,
+            usageTotals,
+            historyStats,
+            owner,
+            view,
+            turnIndexData,
+            estimatedBytes: estFull,
+          });
+        } else {
+          // 极端巨图会话（> 64 MiB）：仅缓 < 1 MiB 轻量元信息与索引，零 OOM
+          const metaOnly = { usageTotals, historyStats, owner, view, turnIndexData };
+          const estMeta = estimateValueBytes(metaOnly, 2 * 1024 * 1024);
+          if (estMeta <= 2 * 1024 * 1024) {
+            putParsedCache(contentSig, {
+              kind: 'meta',
+              ...metaOnly,
+              estimatedBytes: estMeta,
+            });
+          }
+        }
+      }
+    }
+  }
+
   return {
-    messages: page.messages,
+    finalMessages,
     usageTotals,
     historyStats,
     owner,
     view,
-    hasMore: page.hasMore,
-    beforeCursor: page.beforeCursor,
-    total: page.total,
+    turnIndexData,
   };
+  };
+
+  let parsed;
+  if (!regularFile) {
+    parsed = await parseFull(signal, null, onProgress);
+  } else if (cached && cached.kind === 'meta') {
+    parsed = await subscribeParsedInflight(
+      contentSig,
+      signal,
+      (sharedSignal, emitProgress) => parseFull(sharedSignal, cached, emitProgress),
+      onProgress,
+    );
+  } else {
+    parsed = await subscribeParsedInflight(
+      contentSig,
+      signal,
+      (sharedSignal, emitProgress) => parseFull(sharedSignal, null, emitProgress),
+      onProgress,
+    );
+  }
+  signal?.throwIfAborted();
+
+  return formatHistoryResponse({
+    finalMessages: parsed.finalMessages,
+    usageTotals: parsed.usageTotals,
+    historyStats: parsed.historyStats,
+    owner: parsed.owner,
+    view: parsed.view,
+    turnIndexData: parsed.turnIndexData,
+    historyVersion,
+    paging,
+  });
 }
 
 // R12:子代理的终态词汇(与 SDK 的 task_notification.status 及 GUI 的终态判据同一套)。

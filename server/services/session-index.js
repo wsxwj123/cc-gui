@@ -113,6 +113,17 @@ export function getRawEntry(filePath) {
   return cache.get(filePath) || null;
 }
 
+/**
+ * r364: 只读查询进程内会话画像缓存（不扫盘、不修改统计计数、不落盘）。
+ * 仅在 (v, size, mtimeMs, ino) 全匹配且为 full 画像时返回条目，否则返回 null。
+ */
+export function getCachedEntry(filePath, st) {
+  if (!indexEnabled() || !filePath || !st) return null;
+  const entry = cache.get(filePath);
+  if (!isProfileValid(entry, st) || profileLevel(entry) !== 'full') return null;
+  return entry;
+}
+
 /** 写缓存条目;dirty:true 触发该项目的 ≤3 s 尾随落盘。不抛。 */
 export function putEntry(filePath, profile, opts = {}) {
   if (!indexEnabled() || !profile) return;

@@ -510,7 +510,25 @@ export function useWebSocket() {
               if (typeof data.path === 'string'
                   && (data.path.includes('/projects/') || data.path.includes('\\projects\\'))
                   && data.path.endsWith('.jsonl')) {
+                // r364: 任何会话文件（含 subagents/<agent>.jsonl）落盘变动同步将前端内存缓存对应会话与母会话标脏（跨平台按 [/\\] 切段）
+                const segs = data.path.split(/[/\\]/).filter(Boolean);
+                const baseName = segs[segs.length - 1] || '';
+                const changedSid = baseName.endsWith('.jsonl') ? baseName.slice(0, -'.jsonl'.length) : '';
+                const stWs = useStore.getState();
+                if (changedSid) stWs.markSessionHistoryDirty?.(changedSid);
+                const subIdx = segs.lastIndexOf('subagents');
+                if (subIdx >= 1) {
+                  const parentSid = segs[subIdx - 1];
+                  if (parentSid && parentSid !== 'projects') {
+                    stWs.markSessionHistoryDirty?.(parentSid);
+                  }
+                }
                 window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: data.path } }));
+              }
+              break;
+            case 'session-updated':
+              if (typeof data.sessionId === 'string' && data.sessionId) {
+                useStore.getState().markSessionHistoryDirty?.(data.sessionId, data.projectHash || null);
               }
               break;
             case 'project-file-change':

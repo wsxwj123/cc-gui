@@ -4,6 +4,7 @@
 // 2. 维护 inFlightDeletes (Map<sid, Promise>) 复用同一在飞 Promise 不吞错 + cancelPendingUndo + 10s TTL recentlyDeletedIds 双向去重；
 // 3. 200 后执行全量本地收尾，并将占格窗格安全清出（回退父会话前检查父会话是否已在其他活跃分屏打开，避免双开冲突）。
 import { useStore } from '../stores/sessionStore.js';
+import { sessionHistoryCache } from './sessionHistoryCache.js';
 import { removeInputHistory } from './inputHistory.js';
 import { dropRetained } from './retainedCopies.js';
 import { completionTracker } from './sessionDots.js';
@@ -150,6 +151,7 @@ export function deleteSessionPermanently(session, options = {}) {
       try { if (storage) removeInputHistoryFn(storage, rawSid); } catch {}
       try { st?.clearRoundAbnormal?.(rawSid); } catch {}
       try { dropRetainedFn(rawSid); } catch {}
+      try { sessionHistoryCache.invalidateSession(rawSid, projectHash); } catch {}
       try { st?.removePinnedSessionMeta?.([rawSid]); } catch {}
       try { completionTrackerObj?.forget?.(rawSid); } catch {}
 

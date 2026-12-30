@@ -7,7 +7,12 @@
 //   - 活跃 forceInflight 复用于冷读普通请求并跳过 stale 后台刷新；
 //   - 每订阅者独立 Promise，signal 已 aborted 立即 reject 不计 refCount，refCount 归零且引用匹配才 abort() 摘槽，必清理事件监听。
 
-import { useStore } from '../stores/sessionStore.js';
+import {
+  useStore,
+  deriveAuthScopeFromState,
+  subscribeAuthScopeChange,
+  dispatchAuthScopeChange,
+} from '../stores/sessionStore.js';
 
 export const DEFAULT_SWR_MAX_ENTRIES = 128;
 
@@ -24,13 +29,7 @@ export function normalizeSwrScope(profile) {
   return profile.trim();
 }
 
-export function deriveScopeFromState(state) {
-  const ra = state?.remoteAuth;
-  if (!ra?.resolved) return 'pending';
-  if (ra.isLocal === true) return 'local';
-  if (ra.viaTunnel) return `tunnel:${ra.accessProfile || 'restricted'}`;
-  return `remote:${ra.accessProfile || 'lan'}`;
-}
+export const deriveScopeFromState = deriveAuthScopeFromState;
 
 export function createSwrCache({
   maxEntries = DEFAULT_SWR_MAX_ENTRIES,
@@ -356,19 +355,25 @@ const defaultSwr = createSwrCache({
   initialScope,
 });
 
-if (typeof useStore?.subscribe === 'function') {
-  useStore.subscribe((state) => {
-    const nextScope = deriveScopeFromState(state);
-    if (nextScope !== defaultSwr.getScope()) {
-      defaultSwr.setScope(nextScope);
-    }
-  });
+// 复用 sessionStore 唯一作用域派发总线，避免双监听或 ESM 循环依赖 TDZ
+export function subscribeSwrScopeChange(listener) {
+  return subscribeAuthScopeChange(listener);
 }
+
+subscribeAuthScopeChange((nextScope) => {
+  if (nextScope !== defaultSwr.getScope()) {
+    defaultSwr.setScope(nextScope);
+  }
+});
 
 export const peekSwr = (key, opts) => defaultSwr.peek(key, opts);
 export const fetchSwr = (key, fetcher, opts) => defaultSwr.fetch(key, fetcher, opts);
 export const setSwrValue = (key, value) => defaultSwr.setValue(key, value);
 export const invalidateSwr = (keyOrPrefix, opts) => defaultSwr.invalidate(keyOrPrefix, opts);
-export const setSwrScope = (nextScope) => defaultSwr.setScope(nextScope);
+export const setSwrScope = (nextScope) => {
+  const changed = defaultSwr.setScope(nextScope);
+  dispatchAuthScopeChange(defaultSwr.getScope());
+  return changed;
+};
 export const getSwrScope = () => defaultSwr.getScope();
 export const clearSwrCache = () => defaultSwr.invalidate();

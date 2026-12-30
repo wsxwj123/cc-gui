@@ -1085,6 +1085,17 @@ export function UnifiedSidebar() {
         const d = await r.json().catch(() => ({}));
         throw new Error(d?.error || `HTTP ${r.status}`);
       }
+      // r364: 归档状态变更成功后精准失效会话历史内存缓存与滚位记忆；归档当前已打开会话时同步清空对应窗格，不残留旧消息
+      useStore.getState().invalidateSessionHistoryCache?.(sid, hash);
+      if (nextArchived) {
+        const curSt = useStore.getState();
+        (curSt.paneSessions || []).forEach((p, i) => {
+          if (p?.sessionId && p.sessionId === sid) {
+            curSt.setPaneSession(i, null);
+            curSt.setPaneMessages(i, []);
+          }
+        });
+      }
       if (isLoaded) {
         refreshProjectSessions(hash);
       } else if ((useStore.getState().pinnedSessions || []).includes(sid)) {

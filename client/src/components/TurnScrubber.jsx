@@ -48,7 +48,15 @@ function bandEdgeOpacity(item, isHovered) {
   return 0.36 + t * 0.44;
 }
 
-export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpToTurn, scope = null }) {
+export default function TurnScrubber({
+  containerRef,
+  turns,
+  onNavigate,
+  onJumpToTurn,
+  scope = null,
+  jumpingUuid = null,
+  totalTurnCount = null,
+}) {
   const rootRef = useRef(null);
   const cardRef = useRef(null);
   const chatMode = useStore((s) => s.chatMode);
@@ -75,6 +83,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
   hoveredRef.current = hovered;
   const [cardHeight, setCardHeight] = useState(0);
   const [olderLoading, setOlderLoading] = useState(false);
+  const [localJumpingUuid, setLocalJumpingUuid] = useState(null);
 
   const showTimerRef = useRef(0);
   const hideTimerRef = useRef(0);
@@ -82,8 +91,35 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
   const scrollAnimRef = useRef(0);
   const mountPollRef = useRef(0);
   const programmaticLockUntilRef = useRef(0);
+  const jumpGenRef = useRef(0);
+  const highlightTimerRef = useRef(0);
+  const highlightedElRef = useRef(null);
+
+  const clearHighlight = useCallback(() => {
+    clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = 0;
+    if (highlightedElRef.current) {
+      highlightedElRef.current.classList.remove('ring-2', 'ring-accent/60', 'rounded-lg', 'transition-shadow');
+      highlightedElRef.current = null;
+    }
+  }, []);
+
+  const applyJumpHighlight = useCallback((node) => {
+    if (!node || !node.isConnected) return;
+    clearHighlight();
+    node.classList.add('ring-2', 'ring-accent/60', 'rounded-lg', 'transition-shadow');
+    highlightedElRef.current = node;
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = 0;
+      if (highlightedElRef.current === node) {
+        node.classList.remove('ring-2', 'ring-accent/60', 'rounded-lg', 'transition-shadow');
+        highlightedElRef.current = null;
+      }
+    }, 1400);
+  }, [clearHighlight]);
 
   const clearTransientState = useCallback(() => {
+    jumpGenRef.current += 1;
     clearTimeout(showTimerRef.current);
     showTimerRef.current = 0;
     clearTimeout(hideTimerRef.current);
@@ -95,8 +131,10 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
     cancelAnimationFrame(mountPollRef.current);
     mountPollRef.current = 0;
     programmaticLockUntilRef.current = 0;
+    clearHighlight();
+    setLocalJumpingUuid(null);
     setHovered(null);
-  }, []);
+  }, [clearHighlight]);
 
   const isProgrammaticScrollActive = () => (
     scrollAnimRef.current !== 0
@@ -273,7 +311,8 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
   }, [hovered]);
 
   // 平滑滚动到目标回合。保持 onNavigate?.() 严格早于 requestAnimationFrame(step) 启动。
-  const scrollToTurn = (uuid) => {
+  const scrollToTurn = (uuid, { highlight = false, expectedGen = null } = {}) => {
+    if (expectedGen !== null && jumpGenRef.current !== expectedGen) return;
     const el = containerRef.current;
     const node = findTurnNode(el, uuid);
     if (!el || !node) {
@@ -285,6 +324,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
     const start = el.scrollTop;
     const initialTarget = Math.max(0, node.offsetTop - 8);
     onNavigate?.();
+    if (highlight) applyJumpHighlight(node);
     if (Math.abs(initialTarget - start) < 2) {
       programmaticLockUntilRef.current = 0;
       return;
@@ -294,15 +334,13 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
     let t0 = null;
     const ease = (p) => 1 - Math.pow(1 - p, 3);
     const step = (ts) => {
-      if (!node.isConnected || !el.isConnected) {
+      if ((expectedGen !== null && jumpGenRef.current !== expectedGen) || !node.isConnected || !el.isConnected) {
         scrollAnimRef.current = 0;
         programmaticLockUntilRef.current = 0;
         return;
       }
       if (t0 == null) t0 = ts;
       const p = Math.min(1, (ts - t0) / dur);
-      // r340: 历史消息块启用 content-visibility: auto 时，视口上方块实测高度可能在滚动过程中更新，
-      // 每帧重读 node.offsetTop 并在末尾对齐真实位置，确保跳转精准无偏差。
       const liveTarget = Math.max(0, node.offsetTop - 8);
       el.scrollTop = start + (liveTarget - start) * ease(p);
       if (p < 1) {
@@ -315,7 +353,8 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
     scrollAnimRef.current = requestAnimationFrame(step);
   };
 
-  // 跳转到指定回合索引：立刻切换 focusIndex（触发分层窗口即时展开）并滚动至该回合。
+  // 跳转到指定回合索引：立刻切换 focusIndex（触发分层窗口即时展开）并滚动至该回合；
+  // 支持 onJumpToTurn 返回 Promise（跨页 untilUuid/anchorUuid/退尾接力），新点击或切会话自动取消旧跳转。
   const jumpToIndex = (idx) => {
     const list = turnsRef.current;
     if (!list.length) return;
@@ -323,34 +362,71 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
     const target = list[clamped];
     if (!target) return;
 
-    focusUuidRef.current = target.uuid;
-    setFocusIndex(clamped);
+    const myGen = jumpGenRef.current + 1;
+    jumpGenRef.current = myGen;
     cancelAnimationFrame(mountPollRef.current);
     mountPollRef.current = 0;
     cancelAnimationFrame(scrollAnimRef.current);
     scrollAnimRef.current = 0;
-    programmaticLockUntilRef.current = performance.now() + SCROLL_ANIM_DURATION_MS + SCROLL_ANIM_LOCK_TAIL_MS;
 
-    if (!onJumpToTurn || !onJumpToTurn(target.uuid)) {
-      scrollToTurn(target.uuid);
+    const waitAndScroll = (maxTries, highlight) => {
+      let tries = 0;
+      const tryScroll = () => {
+        if (jumpGenRef.current !== myGen) {
+          mountPollRef.current = 0;
+          return;
+        }
+        if (findTurnNode(containerRef.current, target.uuid)) {
+          mountPollRef.current = 0;
+          scrollToTurn(target.uuid, { highlight, expectedGen: myGen });
+          return;
+        }
+        if (tries < maxTries) {
+          tries += 1;
+          mountPollRef.current = requestAnimationFrame(tryScroll);
+        } else {
+          mountPollRef.current = 0;
+          programmaticLockUntilRef.current = 0;
+        }
+      };
+      mountPollRef.current = requestAnimationFrame(tryScroll);
+    };
+
+    const jumpRes = onJumpToTurn ? onJumpToTurn(target.uuid, target) : false;
+    if (jumpRes && typeof jumpRes.then === 'function') {
+      setLocalJumpingUuid(target.uuid);
+      // 跨页异步加载期间保留当前视口焦点布局，避免近焦点圆点在数据落地前就移位导致用户改点其他圆点错位
+      programmaticLockUntilRef.current = performance.now() + 15_000;
+      Promise.resolve(jumpRes)
+        .then((outcome) => {
+          if (jumpGenRef.current !== myGen) return;
+          setLocalJumpingUuid(null);
+          if (outcome === false || (outcome && outcome.ok === false)) {
+            programmaticLockUntilRef.current = 0;
+            return;
+          }
+          focusUuidRef.current = target.uuid;
+          setFocusIndex(clamped);
+          programmaticLockUntilRef.current = performance.now() + SCROLL_ANIM_DURATION_MS + SCROLL_ANIM_LOCK_TAIL_MS;
+          waitAndScroll(36, true);
+        })
+        .catch(() => {
+          if (jumpGenRef.current !== myGen) return;
+          setLocalJumpingUuid(null);
+          programmaticLockUntilRef.current = 0;
+        });
       return;
     }
-    let tries = 0;
-    const tryScroll = () => {
-      if (findTurnNode(containerRef.current, target.uuid)) {
-        mountPollRef.current = 0;
-        scrollToTurn(target.uuid);
-        return;
-      }
-      if (tries < 20) {
-        tries += 1;
-        mountPollRef.current = requestAnimationFrame(tryScroll);
-      } else {
-        mountPollRef.current = 0;
-        programmaticLockUntilRef.current = 0;
-      }
-    };
-    mountPollRef.current = requestAnimationFrame(tryScroll);
+
+    focusUuidRef.current = target.uuid;
+    setFocusIndex(clamped);
+    programmaticLockUntilRef.current = performance.now() + SCROLL_ANIM_DURATION_MS + SCROLL_ANIM_LOCK_TAIL_MS;
+    setLocalJumpingUuid(null);
+    if (!jumpRes) {
+      scrollToTurn(target.uuid, { highlight: true, expectedGen: myGen });
+      return;
+    }
+    waitAndScroll(20, true);
   };
 
   const loadOlder = async (e) => {
@@ -456,6 +532,14 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
   const groupCardW = Math.min(304, maxCardW);
   const bandBarH = Math.min(13, Math.max(10, layoutConfig.bandSlot - 3));
 
+  const activeJumpingUuid = jumpingUuid || localJumpingUuid || null;
+  const displayTotalTurns = Number.isInteger(totalTurnCount) && totalTurnCount >= turns.length
+    ? totalTurnCount
+    : turns.length;
+  const focusTurnNo = Number.isInteger(turns[safeFocus]?.turnIndex)
+    ? turns[safeFocus].turnIndex + 1
+    : (safeFocus + 1);
+
   return (
     <div
       ref={rootRef}
@@ -463,8 +547,8 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
       style={{ position: 'absolute', right: 4, top: box.top, height: box.height, width: 20, zIndex: 45 }}
       className="max-md:hidden pointer-events-none select-none"
     >
-      {/* r151l 范围提示：与 role="slider" 保持同级，避免 ARIA 嵌套交互控件。 */}
-      {scope && scope.total > scope.loaded && (
+      {/* r151l 范围提示：仅在缺少全会话回合索引时显示，避免全索引模式下误导。 */}
+      {scope && !scope.hasFullTurnIndex && scope.total > scope.loaded && (
         <button
           type="button"
           data-cgui="scrubber-scope"
@@ -482,15 +566,16 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
       <div
         data-cgui="turn-scrubber"
         data-testid="turn-scrubber"
+        data-scrubber-jumping={activeJumpingUuid ? '1' : undefined}
         onKeyDown={keyBar}
         tabIndex={0}
         role="slider"
         aria-orientation="vertical"
         aria-label="回合导航"
         aria-valuemin={1}
-        aria-valuemax={turns.length}
-        aria-valuenow={safeFocus + 1}
-        aria-valuetext={`第 ${safeFocus + 1} 回合`}
+        aria-valuemax={displayTotalTurns}
+        aria-valuenow={focusTurnNo}
+        aria-valuetext={`第 ${focusTurnNo} 回合`}
         className="w-full h-full pointer-events-auto flex flex-col items-center justify-center focus:outline-none focus-visible:ring-1 focus-visible:ring-accent/50 rounded"
       >
         {/* 顶部远端折叠柔和微箭头 */}
@@ -557,15 +642,19 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
           }
 
           const isHov = hovered?.kind === 'dot' && hovered.index === item.index;
+          const dotTurn = turns[item.index];
+          const isJumpingDot = Boolean(activeJumpingUuid && dotTurn?.uuid === activeJumpingUuid);
           const distFromHover = hovered?.kind === 'dot' ? Math.abs(hovered.index - item.index) : 99;
           const waveBoost = distFromHover <= 2 ? Math.cos((distFromHover / 2.5) * (Math.PI / 2)) * 2.4 : 0;
-          const size = Number((Math.max(item.isActive ? 6 : 5, 5 + waveBoost)).toFixed(1));
+          const size = Number((Math.max(item.isActive || isJumpingDot ? 6 : 5, 5 + waveBoost)).toFixed(1));
           return (
             <div
               key={item.key}
               data-scrubber-kind="dot"
               data-turn-index={item.index}
+              data-turn-uuid={dotTurn?.uuid || undefined}
               data-scrubber-active={item.isActive ? '1' : undefined}
+              data-scrubber-loading={isJumpingDot ? '1' : undefined}
               onMouseEnter={(e) => scheduleHover({
                 kind: 'dot',
                 index: item.index,
@@ -587,7 +676,9 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
                   borderRadius: 999,
                 }}
                 className={`block transition-[width,height,background-color,opacity,box-shadow] duration-150 ease-out ${
-                  item.isActive
+                  isJumpingDot
+                    ? 'bg-accent opacity-100 ring-2 ring-accent/40 animate-pulse'
+                    : item.isActive
                     ? 'bg-ink opacity-100 ring-2 ring-ink/15'
                     : (isHov
                       ? 'bg-ink/80 opacity-100'
@@ -632,11 +723,12 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
             const timeStr = formatTurnTime(turn.ts);
             const question = String(turn.text ?? '').replace(/\s+/g, ' ').trim() || '(空消息)';
             const reply = String(turn.reply ?? '').trim();
+            const globalNo = Number.isInteger(turn.turnIndex) ? (turn.turnIndex + 1) : (hovered.index + 1);
             return (
               <div
                 ref={cardRef}
                 data-testid="scrubber-preview-card"
-                style={{ width: previewCardW, maxWidth: 'calc(var(--cgui-pane-w, var(--app-w, 100vw)) - 44px)' }}
+                style={{ width: previewCardW, maxWidth: 'calc(var(--cgui-pane-w, var(--app-w, 100%)) - 44px)' }}
                 className="glass-popover cgui-pop-surface rounded-xl px-3.5 py-2.5 text-left"
               >
                 <div
@@ -655,9 +747,9 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
                 )}
                 <div className="mt-2 pt-1.5 border-t border-canvas-deep/50 flex items-center justify-between gap-2 text-[0.75rem] text-ink-faint font-mono tabular-nums">
                   <span className="truncate">
-                    {timeStr || (scope && scope.total > scope.loaded ? `已加载 ${scope.loaded}/${scope.total}` : '')}
+                    {timeStr || (scope && !scope.hasFullTurnIndex && scope.total > scope.loaded ? `已加载 ${scope.loaded}/${scope.total}` : '')}
                   </span>
-                  <span className="shrink-0">{hovered.index + 1}/{turns.length}</span>
+                  <span className="shrink-0">{globalNo}/{displayTotalTurns}</span>
                 </div>
               </div>
             );
@@ -667,14 +759,16 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
             const start = Math.max(0, Math.min(turns.length - 1, hovered.startIndex));
             const end = Math.max(start, Math.min(turns.length - 1, hovered.endIndex));
             const headTurn = turns[start];
-            const headTitle = String(headTurn?.text ?? '').replace(/\s+/g, ' ').trim() || `第 ${start + 1}–${end + 1} 回合`;
+            const headGlobalStart = Number.isInteger(turns[start]?.turnIndex) ? turns[start].turnIndex + 1 : start + 1;
+            const headGlobalEnd = Number.isInteger(turns[end]?.turnIndex) ? turns[end].turnIndex + 1 : end + 1;
+            const headTitle = String(headTurn?.text ?? '').replace(/\s+/g, ' ').trim() || `第 ${headGlobalStart}–${headGlobalEnd} 回合`;
             const metaText = formatBandMeta(turns, start, end);
             const slice = turns.slice(start, end + 1);
             return (
               <div
                 ref={cardRef}
                 data-testid="scrubber-group-card"
-                style={{ maxHeight: groupMaxH, width: groupCardW, maxWidth: 'calc(var(--cgui-pane-w, var(--app-w, 100vw)) - 44px)' }}
+                style={{ maxHeight: groupMaxH, width: groupCardW, maxWidth: 'calc(var(--cgui-pane-w, var(--app-w, 100%)) - 44px)' }}
                 className="glass-popover cgui-pop-surface rounded-xl overflow-hidden flex flex-col text-left"
               >
                 <div className="px-3.5 pt-2.5 pb-2 border-b border-canvas-deep/50 shrink-0">
@@ -688,7 +782,8 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
                 <div className="py-1 overflow-y-auto flex-1 min-h-0">
                   {slice.map((t, offset) => {
                     const turnIdx = start + offset;
-                    const tStr = formatTurnTime(t.ts) || `#${turnIdx + 1}`;
+                    const globalNo = Number.isInteger(t.turnIndex) ? t.turnIndex + 1 : turnIdx + 1;
+                    const tStr = formatTurnTime(t.ts) || `#${globalNo}`;
                     const label = String(t.text ?? '').replace(/\s+/g, ' ').trim() || '(空消息)';
                     return (
                       <button
@@ -696,6 +791,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
                         type="button"
                         data-testid="scrubber-group-turn"
                         data-turn-index={turnIdx}
+                        data-turn-uuid={t.uuid || undefined}
                         onClick={(e) => {
                           e.stopPropagation();
                           cancelHoverTimers();

@@ -13,7 +13,7 @@ import { join, basename } from 'path';
 import { homedir } from 'os';
 import { scanJsonlRange } from '../utils/jsonl-parser.js';
 
-const PROJECTS_DIR = join(homedir(), '.claude', 'projects');
+const projectsDir = () => join(homedir(), '.claude', 'projects');
 
 // 上限保护:历史会话 + 面板轮询都会往里放,只留最近用到的这么多份(按最近使用淘汰;被淘汰的下次用时重读)。
 const AGENT_CACHE_MAX = 2048;
@@ -176,7 +176,7 @@ async function readAgentUsage(filePath, knownStat = null) {
  * **若将来新增调用点,必须自行先过 safeId**,否则会打开任意文件读取。
  */
 export async function readSessionSubagentUsage(projectHash, sid, { onProgress } = {}) {
-  const dir = join(PROJECTS_DIR, projectHash, sid, 'subagents');
+  const dir = join(projectsDir(), projectHash, sid, 'subagents');
   const files = await listSubagentTranscripts(dir);
   if (!files.length) return [];
   const agents = [];
@@ -236,7 +236,7 @@ async function agentEntryFromTranscript(filePath, metaPath, fallbackToolUseId) {
 export async function readSubagentUsageForToolUse(projectHash, sid, { toolUseId, taskId } = {}) {
   if (!pathSegSafe(projectHash) || !pathSegSafe(sid)) return null;
   if (!toolUseId && !taskId) return null;
-  const dir = join(PROJECTS_DIR, projectHash, sid, 'subagents');
+  const dir = join(projectsDir(), projectHash, sid, 'subagents');
   if (typeof taskId === 'string' && /^[A-Za-z0-9_-]+$/.test(taskId)) {
     const filePath = join(dir, `agent-${taskId}.jsonl`);
     if (existsSync(filePath)) {
