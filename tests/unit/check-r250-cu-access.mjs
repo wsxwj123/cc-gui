@@ -150,7 +150,7 @@ await check('A01', '请求校验与令牌/停用顺序', async () => {
   assert.ok(ok.ok && ok.text.includes('不打扰'), '500 字 reason 合法');
 });
 
-await check('A02-1', 'WS 载荷字段/items 形状/pending/expiresAt 约 10 分钟', async () => {
+await check('A02-1', 'WS 载荷字段/items 形状/pending/expiresAt 为 null（永不超时）', async () => {
   const env = makeEnv();
   const tok = env.issue('s1');
   const p = env.svc.handleRequest({ token: tok, body: { apps: ['TextEdit'], reason: '整理 TextEdit 文档' } });
@@ -161,10 +161,11 @@ await check('A02-1', 'WS 载荷字段/items 形状/pending/expiresAt 约 10 分�
   assert.equal(ev.payload.sessionId, 's1');
   assert.equal(ev.payload.sessionTitle, 'Title s1');
   assert.deepEqual(ev.payload.items, [{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', forbidden: null }]);
-  assert.equal(Date.parse(ev.payload.expiresAt) - env.clock.now(), 600_000);
+  assert.equal(ev.payload.expiresAt, null);
   const pend = env.svc.listPending();
   assert.equal(pend.length, 1);
   assert.equal(pend[0].id, ev.payload.id);
+  assert.equal(pend[0].expiresAt, null);
   assert.equal(env.logs.length, 0, '弹卡时不记决定日志');
   env.svc.respond(ev.payload.id, 'deny');
   const res = await p;
@@ -253,7 +254,7 @@ await check('A04-mode', '权限档:不打扰/规划直接拒绝不弹卡,文案�
   await p;
 });
 
-await check('A04-queue', '同会话排队串行、共用 10 分钟窗口、拒绝后 30 秒冷却同批', async () => {
+await check('A04-queue', '同会话排队串行、expiresAt 为 null、拒绝后 30 秒冷却同批', async () => {
   const env = makeEnv();
   const tok = env.issue('s1');
   const call = (body) => env.svc.handleRequest({ token: tok, body });
@@ -261,6 +262,7 @@ await check('A04-queue', '同会话排队串行、共用 10 分钟窗口、拒�
   await flush();
   const e1 = env.requestEvents()[0];
   assert.ok(e1);
+  assert.equal(e1.payload.expiresAt, null);
   const p2 = call({ browserProfile: true, reason: '队列二' });
   await flush();
   await new Promise((r) => setTimeout(r, 20));
@@ -270,7 +272,7 @@ await check('A04-queue', '同会话排队串行、共用 10 分钟窗口、拒�
   await flush();
   const e2 = env.requestEvents()[1];
   assert.ok(e2, '第一个结束后第二个应弹卡');
-  assert.ok(Date.parse(e2.payload.expiresAt) <= Date.parse(e1.payload.expiresAt), '排队共用窗口');
+  assert.equal(e2.payload.expiresAt, null, '排队项激活后 expiresAt 同样为 null');
   await env.svc.respond(e2.payload.id, 'deny');
   const [r1, r2] = await Promise.all([p1, p2]);
   assert.ok(r1.text.includes('用户拒绝了：读写剪贴板。'));
@@ -295,7 +297,7 @@ await check('A04-queue', '同会话排队串行、共用 10 分钟窗口、拒�
   await again;
 });
 
-await check('A04-timeout', '10 分钟从入队计时:活动卡与排队项都按时超时不弹第二张卡', async () => {
+await check('A04-no-timeout', 'r358 无本地超时：推进 24 小时活动卡与排队项均不超时，随后点击正常结算', async () => {
   const env = makeEnv();
   const tok = env.issue('s1');
   const p1 = env.svc.handleRequest({ token: tok, body: { apps: ['TextEdit'], reason: '一' } });
@@ -303,27 +305,20 @@ await check('A04-timeout', '10 分钟从入队计时:活动卡与排队项都按
   const p2 = env.svc.handleRequest({ token: tok, body: { clipboard: true, reason: '二' } });
   await flush();
   assert.equal(env.requestEvents().length, 1);
-  env.clock.advance(599_999);
+  assert.equal(env.clock.pending(), 0, '不注册本地超时定时器');
+  env.clock.advance(24 * 60 * 60 * 1000);
   await flush();
-  assert.equal(env.resolvedEvents().length, 0);
-  env.clock.advance(1);
-  const [r1, r2] = await Promise.all([p1, p2]);
-  assert.equal(r1.text, '用户未在 10 分钟内答复，本次申请按拒绝处理。');
-  assert.equal(r2.text, '用户未在 10 分钟内答复，本次申请按拒绝处理。');
-  assert.equal(r1.denied[0].reason, 'timeout');
-  assert.equal(r2.denied[0].reason, 'timeout');
-  assert.equal(env.requestEvents().length, 1, '排队项超时也不弹卡');
-  assert.equal(env.resolvedEvents().filter((e) => e.payload.decision === 'timeout').length, 2);
-  assert.equal(env.svc.listPending().length, 0);
-  assert.ok(env.logs.some((l) => l.includes('decision=timeout')));
-  const cool = await env.svc.handleRequest({ token: tok, body: { clipboard: true, reason: '超时冷却' } });
-  assert.equal(cool.text, '刚刚已拒绝过相同申请，请勿在 30 秒内重复申请。');
-  env.clock.advance(30_000);
-  const p3 = env.svc.handleRequest({ token: tok, body: { clipboard: true, reason: '冷却完' } });
+  assert.equal(env.resolvedEvents().length, 0, '24 小时后仍不产生任何超时撤卡');
+  assert.equal(env.svc.listPending().length, 1);
+  assert.equal(env.svc.countPendingForSession('s1'), 2);
+  await env.svc.respond(env.requestEvents()[0].payload.id, 'session', { grantToken: 'good-panel-token' });
   await flush();
-  assert.equal(env.requestEvents().length, 2);
+  assert.equal(env.requestEvents().length, 2, '第一条结算后激活第二条排队卡');
   await env.svc.respond(env.requestEvents()[1].payload.id, 'deny');
-  await p3;
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.granted[0].scope, 'session');
+  assert.equal(r2.denied[0].reason, 'user');
+  assert.equal(env.svc.listPending().length, 0);
 });
 
 await check('A04-session', '批准「只这个会话」:写内存、等重启完成、文本与结构、会话授权 API', async () => {
@@ -440,50 +435,169 @@ await check('A05-respond', 'respond 校验:400/403/404/409 与拒绝免凭证', 
   await assert.rejects(() => env.svc.respond(id, 'deny'), (e) => e.status === 404);
 });
 
-await check('A05b', '批准写授权失败:恢复 active 并重建超时定时器,超时后同会话可继续申请', async () => {
+await check('A05b', '批准写授权失败：恢复 active 永不超时，推进 24 小时后修复写盘可二次批准成功', async () => {
   let fail = true;
-  const env = makeEnv({ deps: { writeGrants: () => { if (fail) throw new Error('disk full'); } } });
+  const env = makeEnv({
+    deps: {
+      writeGrants: (next) => {
+        if (fail) throw new Error('disk full');
+        return next;
+      },
+    },
+  });
   const tok = env.issue('s1');
   const p = env.svc.handleRequest({ token: tok, body: { apps: ['TextEdit'], reason: '写盘失败' } });
   await flush();
   const id = env.requestEvents()[0].payload.id;
-  assert.equal(env.clock.pending(), 1);
   await assert.rejects(() => env.svc.respond(id, 'always', { grantToken: 'good-panel-token' }),
     (e) => e.status === 500 && e.code === 'CU_WRITE_FAILED' && e.error === '写授权文件失败。');
   assert.equal(env.svc.listPending().length, 1, '失败后卡片仍为未决');
   assert.equal(env.svc.listPending()[0].id, id);
-  assert.equal(env.clock.pending(), 1, '超时定时器已重建');
-  env.clock.advance(599_999);
+  env.clock.advance(24 * 60 * 60 * 1000);
   await flush();
-  assert.equal(env.resolvedEvents().length, 0, '未到点仍挂起');
-  env.clock.advance(1);
-  const r = await p;
-  assert.equal(r.denied[0].reason, 'timeout');
-  assert.equal(r.text, '用户未在 10 分钟内答复，本次申请按拒绝处理。');
-  assert.equal(env.svc.listPending().length, 0);
-  assert.equal(env.clock.pending(), 0);
+  assert.equal(env.resolvedEvents().length, 0, '推进 24 小时仍不超时');
+  assert.equal(env.svc.listPending().length, 1);
   fail = false;
-  env.clock.advance(30_001);
-  const p3 = env.svc.handleRequest({ token: tok, body: { clipboard: true, reason: '超时后继续' } });
-  await flush();
-  assert.equal(env.requestEvents().length, 2, '超时后同会话新申请可再次弹卡');
-  await env.svc.respond(env.requestEvents()[1].payload.id, 'deny');
-  await p3;
+  assert.deepEqual(await env.svc.respond(id, 'always', { grantToken: 'good-panel-token' }), { ok: true });
+  const r = await p;
+  assert.equal(r.granted[0].scope, 'always');
+  assert.equal(env.svc.listPending().length, 0);
 });
 
-await check('A05c', '批准写授权时已到期:恢复后立即按 timeout 收尾,不挂起', async () => {
-  let env;
-  env = makeEnv({ deps: { writeGrants: () => { env.clock.advance(600_000); throw new Error('late fail'); } } });
-  const tok = env.issue('s1');
-  const p = env.svc.handleRequest({ token: tok, body: { clipboard: true, reason: '到期失败' } });
+await check('A05c-race-quota-and-abort', 'r358 resolving 占位/abort/五重复检/批量 skipActivateNext/inflightScans 预检/大小写归一/零惰性初始化', async () => {
+  // 1) resolving 期间 signal.aborted 立即取消并唤醒队头，且随后 respond() 抛 404 CU_ACCESS_NOT_FOUND
+  let releaseRestart;
+  const restartGate = new Promise((r) => { releaseRestart = r; });
+  const env1 = makeEnv({ triggerRestart: () => restartGate });
+  const tok1 = env1.issue('Sess-Case');
+  const ac1 = new AbortController();
+  const p1 = env1.svc.handleRequest({ token: tok1, body: { apps: ['TextEdit'], reason: '一' }, signal: ac1.signal });
   await flush();
-  const id = env.requestEvents()[0].payload.id;
-  await assert.rejects(() => env.svc.respond(id, 'always', { grantToken: 'good-panel-token' }),
-    (e) => e.status === 500 && e.code === 'CU_WRITE_FAILED');
-  const r = await p;
-  assert.equal(r.denied[0].reason, 'timeout');
-  assert.equal(env.svc.listPending().length, 0);
-  assert.equal(env.clock.pending(), 0);
+  const p2 = env1.svc.handleRequest({ token: tok1, body: { clipboard: true, reason: '二' } });
+  await flush();
+  const id1 = env1.requestEvents()[0].payload.id;
+  // 大小写变体 listPending & countPendingForSession 命中同一会话
+  assert.equal(env1.svc.listPending('sess-case').length, 1);
+  assert.equal(env1.svc.countPendingForSession('SESS-CASE'), 2);
+  const rp1 = env1.svc.respond(id1, 'session', { grantToken: 'good-panel-token' });
+  await flush();
+  // resolving 期间二次 respond 返 404
+  await assert.rejects(() => env1.svc.respond(id1, 'deny'), (e) => e.status === 404 && e.code === 'CU_ACCESS_NOT_FOUND');
+  // resolving 期间 signal 中止 → 立即 cancelled 并唤醒队头第 2 张
+  ac1.abort();
+  await flush();
+  const r1 = await p1;
+  assert.equal(r1.denied[0].reason, 'cancelled');
+  assert.equal(env1.requestEvents().length, 2, 'resolving 中单卡断连须唤醒队头下一条');
+  releaseRestart({ restarted: true });
+  await assert.rejects(() => rp1, (e) => e.status === 404 && e.code === 'CU_ACCESS_NOT_FOUND', '异步返回见已结算须固定抛 404');
+  // 批量取消全表含 resolving 传 skipActivateNext: true 绝不误弹队头
+  const p3 = env1.svc.handleRequest({ token: tok1, body: { browserProfile: true, reason: '三' } });
+  await flush();
+  assert.equal(env1.svc.countPendingForSession('sess-case'), 2);
+  const beforeEvs = env1.requestEvents().length;
+  env1.svc.cancelRequestsForSession('SESS-CASE');
+  const [r2, r3] = await Promise.all([p2, p3]);
+  assert.equal(r2.denied[0].reason, 'cancelled');
+  assert.equal(r3.denied[0].reason, 'cancelled');
+  assert.equal(env1.requestEvents().length, beforeEvs, '批量取消绝不触发队头虚假弹出');
+  // 取消不触发 30s 冷却：同批 clipboard 取消后立即可再次弹卡
+  const pAfterCancel = env1.svc.handleRequest({ token: tok1, body: { clipboard: true, reason: '取消后立即可重申' } });
+  await flush();
+  assert.equal(env1.requestEvents().length, beforeEvs + 1, '取消后不得触发 30s 冷却，同批应立即重新弹卡');
+  env1.svc.cancelRequestsForSession('sess-case');
+  await pAfterCancel;
+
+  // 2) resolving 写盘失败时 restoreActive：a) 单卡 signal/令牌失效唤醒队头；b) 停用/世代变化 skipActivateNext 不误弹队头
+  {
+    const acFail = new AbortController();
+    const envSingle = makeEnv({
+      deps: {
+        writeGrants: () => { acFail.abort(); throw new Error('write fail'); },
+      },
+    });
+    const tS = envSingle.issue('s-single');
+    const ps1 = envSingle.svc.handleRequest({ token: tS, body: { apps: ['TextEdit'], reason: '1' }, signal: acFail.signal });
+    await flush();
+    const ps2 = envSingle.svc.handleRequest({ token: tS, body: { clipboard: true, reason: '2' } });
+    await flush();
+    await assert.rejects(() => envSingle.svc.respond(envSingle.requestEvents()[0].payload.id, 'always', { grantToken: 'good-panel-token' }), (e) => e.status === 500 && e.code === 'CU_WRITE_FAILED');
+    assert.equal((await ps1).denied[0].reason, 'cancelled');
+    assert.equal(envSingle.requestEvents().length, 2, '单卡断连写盘失败应唤醒队头');
+    await envSingle.svc.respond(envSingle.requestEvents()[1].payload.id, 'deny');
+    await ps2;
+  }
+  {
+    let envDis;
+    envDis = makeEnv({
+      deps: {
+        writeGrants: () => { envDis.state.enabled = false; throw new Error('write fail on disable'); },
+      },
+    });
+    const tD = envDis.issue('s-dis');
+    const pd1 = envDis.svc.handleRequest({ token: tD, body: { apps: ['TextEdit'], reason: '1' } });
+    await flush();
+    const pd2 = envDis.svc.handleRequest({ token: tD, body: { clipboard: true, reason: '2' } });
+    await flush();
+    await assert.rejects(() => envDis.svc.respond(envDis.requestEvents()[0].payload.id, 'always', { grantToken: 'good-panel-token' }), (e) => e.status === 500 && e.code === 'CU_WRITE_FAILED');
+    assert.equal((await pd1).denied[0].reason, 'cancelled');
+    assert.equal(envDis.requestEvents().length, 1, '停用导致 restoreActive 撤卡绝不误弹队头');
+    envDis.svc.onComputerUseDisabled();
+    await pd2;
+  }
+
+  // 3) 并发扫描 inflightScans 预检返 429 CU_ACCESS_QUEUE_FULL + 扫描期间 cancel 不入队不广播
+  {
+    let releaseScan;
+    const scanGate = new Promise((r) => { releaseScan = r; });
+    const envQ = makeEnv({ deps: { listInstalledApps: () => scanGate } });
+    const tokQ = envQ.issue('s-quota');
+    const inflightPs = [];
+    for (let i = 0; i < cu.MAX_CU_ACCESS_QUEUE_PER_SESSION; i += 1) {
+      inflightPs.push(envQ.svc.handleRequest({ token: tokQ, body: { clipboard: true, reason: `scan-${i}` } }));
+    }
+    await assert.rejects(
+      () => envQ.svc.handleRequest({ token: tokQ, body: { clipboard: true, reason: 'overflow-17' } }),
+      (e) => e.status === 429 && e.code === 'CU_ACCESS_QUEUE_FULL',
+      '单会话 16 条扫描预占满时第 17 条须立即 429 CU_ACCESS_QUEUE_FULL',
+    );
+    // 扫描未结束时取消会话 → 世代变化导致扫描返回后四重复检直接取消、不入队不广播
+    envQ.svc.handleSessionEnded('S-QUOTA');
+    releaseScan(APPS);
+    const scanRes = await Promise.all(inflightPs);
+    assert.ok(scanRes.every((r) => r.denied.some((d) => d.reason === 'cancelled')), '扫描期间会话结束须全部取消');
+    assert.equal(envQ.requestEvents().length, 0, '扫描期已取消不得入队或广播');
+    assert.equal(envQ.svc.countPendingForSession('s-quota'), 0);
+  }
+
+  // 3b) 全局上限 64（4 会话 × 16 条 = 64 条全部未决，第 5 会话第 1 条返 429 CU_ACCESS_QUEUE_FULL）
+  {
+    const envG = makeEnv();
+    const allPs = [];
+    for (let s = 1; s <= 4; s += 1) {
+      const tokS = envG.issue(`s-glob-${s}`);
+      for (let i = 0; i < cu.MAX_CU_ACCESS_QUEUE_PER_SESSION; i += 1) {
+        allPs.push(envG.svc.handleRequest({ token: tokS, body: { clipboard: true, reason: `g-${s}-${i}` } }));
+      }
+    }
+    await flush();
+    assert.equal(envG.svc.countAllPending(), cu.MAX_CU_ACCESS_PENDING_GLOBAL, '4 会话 × 16 条应全部保持未决（64 条）');
+    const tok5 = envG.issue('s-glob-5');
+    await assert.rejects(
+      () => envG.svc.handleRequest({ token: tok5, body: { clipboard: true, reason: 'global-65' } }),
+      (e) => e.status === 429 && e.code === 'CU_ACCESS_QUEUE_FULL',
+      '全局第 65 条须立即 429 CU_ACCESS_QUEUE_FULL',
+    );
+    envG.svc.cancelAllAccessRequests();
+    await Promise.all(allPs);
+    assert.equal(envG.svc.countAllPending(), 0);
+  }
+
+  // 4) 零惰性初始化导出验证
+  cu.setCuAccessServiceForTests(null);
+  assert.equal(cu.pendingCuAccessCount('any-session'), 0);
+  assert.equal(cu.shutdownCuAccessSync(), 0);
+  assert.equal(cu.cleanupCuAccessForSession('any-session'), undefined);
 });
 
 await check('A06-cancel', '卸载/会话结束/停止:未决申请 cancelled 收尾与广播、清空会话授权与冷却', async () => {
@@ -792,6 +906,106 @@ await check('A11-allapps-portable', 'allApps=true 仅短路已扫描清单应用
   });
   assert.equal(rDont.denied[0].reason, 'mode');
   assert.ok(rDont.text.includes('全部普通桌面应用'), `dontAsk 应含全部普通桌面应用: ${rDont.text}`);
+});
+
+await check('A12-access-server-r358', 'access-server: UTF-8 多字节 Content-Length、notifications/cancelled 类型隔离与禁回写、stdin 关闭 <=2s 退出', async () => {
+  const held = new Map();
+  let closedCount = 0;
+  const receivedBodies = [];
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : null;
+      receivedBodies.push(body);
+      if (body?.reason?.startsWith('hold:')) {
+        const tag = body.reason.slice(5);
+        held.set(tag, res);
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            closedCount += 1;
+            held.delete(tag);
+          }
+        });
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, granted: [], denied: [], text: `收到:${body?.reason || ''}` }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const script = join(ROOT, 'server', 'computer-use', 'access-server.js');
+  const child = spawn(process.execPath, [script], {
+    env: { ...process.env, CCGUI_CU_ACCESS_URL: base, CCGUI_CU_ACCESS_TOKEN: 'tok-r358' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const lines = [];
+  let buf = '';
+  child.stdout.on('data', (c) => {
+    buf += c.toString('utf8');
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const l = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (l) { try { lines.push(JSON.parse(l)); } catch {} }
+    }
+  });
+  const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+  const waitCond = async (fn, ms = 3000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (fn()) return true;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return false;
+  };
+  try {
+    // 1) 多字节中文 + emoji UTF-8 Content-Length 完整无截断
+    const utf8Reason = '中文多字节测试🚀✨——完整传输校验'.repeat(5);
+    send({ jsonrpc: '2.0', id: 100, method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: utf8Reason } } });
+    assert.ok(await waitCond(() => lines.some((m) => m.id === 100)), '应完整收到多字节中文响应');
+    assert.equal(receivedBodies[0].reason, utf8Reason);
+
+    // 2) 同时挂起 number id=1 与 string id="1"，发畸形取消与 string "1" 取消 → 仅取消 "1" 且禁回写 stdout，数字 1 不受影响
+    send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: 'hold:num1' } } });
+    send({ jsonrpc: '2.0', id: '1', method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: 'hold:str1' } } });
+    assert.ok(await waitCond(() => held.has('num1') && held.has('str1')), '两条挂起请求均应到达后端');
+    // 缺 requestId / 非法类型取消通知不误杀
+    send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: {} });
+    send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: null } });
+    send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: true } });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(closedCount, 0, '畸形取消通知不得误杀在途连接');
+    // 精准取消 string "1"
+    send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: '1' } });
+    assert.ok(await waitCond(() => !held.has('str1') && closedCount === 1), '取消 string "1" 应断开对应后端连接');
+    assert.equal(held.has('num1'), true, '数字 id=1 不得被 string "1" 误杀');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(lines.some((m) => m.id === '1'), false, '已取消调用严禁向 stdout 回写 JSON-RPC 响应');
+    // 放行数字 id=1
+    const resNum1 = held.get('num1');
+    resNum1.writeHead(200, { 'content-type': 'application/json' });
+    resNum1.end(JSON.stringify({ ok: true, granted: [], denied: [], text: 'num1-ok' }));
+    assert.ok(await waitCond(() => lines.some((m) => m.id === 1)), '数字 id=1 应正常返回');
+
+    // 3) 再挂起一条后关闭 stdin → 断开后端连接并在 <=2s 内退出码 0 干净退出
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: 'hold:eof' } } });
+    assert.ok(await waitCond(() => held.has('eof')), 'hold:eof 应到达后端');
+    const tClose = Date.now();
+    const exitP = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+    child.stdin.end();
+    const exitCode = await exitP;
+    const elapsed = Date.now() - tClose;
+    assert.equal(exitCode, 0, 'stdin 关闭应以退出码 0 干净退出');
+    assert.ok(elapsed < 2000, `stdin 关闭应在 <=2s 内退出，实际 ${elapsed}ms`);
+    assert.ok(await waitCond(() => !held.has('eof')), 'stdin 关闭应同步断开后端挂起连接');
+  } finally {
+    try { child.kill('SIGKILL'); } catch {}
+    for (const r of held.values()) { try { r.destroy(); } catch {} }
+    await new Promise((r) => srv.close(r));
+  }
 });
 
 console.log(`${passed} passed, ${failed} failed`);

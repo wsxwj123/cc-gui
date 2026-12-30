@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// r250 T5 —— 模型侧 stdio MCP 服务 `ccgui-cu-access`(只暴露 request_access / list_granted)。
-// 手写 JSON-RPC 行协议(不引第三方依赖);只通过本机 HTTP(CCGUI_CU_ACCESS_URL + CCGUI_CU_ACCESS_TOKEN)
-// 与后端确认卡通道交互。令牌只放请求头,不写日志/不打印。
+// r250 T5 / r358 —— 模型侧 stdio MCP 服务 `ccgui-cu-access`(只暴露 request_access / list_granted)。
+// 手写 JSON-RPC 行协议(不引第三方依赖);通过原生 node:http/node:https(绕开 undici 300s headersTimeout,
+// 支持长挂起授权请求无本地超时)与本机后端确认卡通道交互。令牌只放请求头,不写日志/不打印。
+import http from 'node:http';
+import https from 'node:https';
+
 const URL_BASE = (() => {
   const raw = process.env.CCGUI_CU_ACCESS_URL;
   return typeof raw === 'string' && raw.trim() ? raw.trim().replace(/\/+$/, '') : '';
 })();
 const TOKEN = typeof process.env.CCGUI_CU_ACCESS_TOKEN === 'string' ? process.env.CCGUI_CU_ACCESS_TOKEN : '';
-const REQUEST_TIMEOUT_MS = 630_000;
 const QUICK_TIMEOUT_MS = 30_000;
 
 const REQUEST_ACCESS_DESC = '向用户申请电脑操控授权：可申请应用（apps，字符串数组，填应用名按大小写不敏感精确匹配，或 bundle id（macOS）/可执行文件完整路径（Windows），精确匹配）、剪贴板（clipboard）与已登录的浏览器（browserProfile），并必须给出理由 reason（1–500 字）。整屏截图工具 get_desktop_state 只能由用户在电脑操控面板开启「允许读取主屏」后使用，模型不能通过本工具申请整屏，只能请用户到电脑操控面板开启。可用 list_granted 查看当前生效的授权与 screenScope 状态。';
@@ -47,28 +49,118 @@ function errResult(text) {
   return { content: [{ type: 'text', text: String(text) }], isError: true };
 }
 
-async function backendCall(method, path, body, timeoutMs) {
-  if (!URL_BASE || !TOKEN) return { errorText: OK_UNCONFIGURED };
-  const headers = { 'X-CGUI-CU-Access': TOKEN };
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  let res;
+function httpJsonCall(method, path, body, { timeoutMs = 0, signal = null } = {}) {
+  if (!URL_BASE || !TOKEN) return Promise.resolve({ errorText: OK_UNCONFIGURED });
+  if (signal?.aborted) return Promise.resolve({ aborted: true });
+  let targetUrl;
   try {
-    res = await fetch(`${URL_BASE}${path}`, {
+    targetUrl = new URL(`${URL_BASE}${path}`);
+  } catch {
+    return Promise.resolve({ errorText: OK_UNCONFIGURED });
+  }
+  const mod = targetUrl.protocol === 'https:' ? https : http;
+  const bodyBuf = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
+  const headers = {
+    'X-CGUI-CU-Access': TOKEN,
+    Connection: 'close',
+  };
+  if (bodyBuf !== null) {
+    headers['content-type'] = 'application/json';
+    headers['content-length'] = String(bodyBuf.length);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let responseReceived = false;
+    let timer = null;
+    let req = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+      }
+    };
+
+    const settleOnce = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      if (req && !req.destroyed) {
+        try { req.destroy(); } catch { /* ignore */ }
+      }
+      settleOnce({ aborted: true });
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      try { signal.addEventListener('abort', onAbort, { once: true }); } catch { /* ignore */ }
+    }
+
+    req = mod.request(targetUrl, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      agent: false,
+    }, (res) => {
+      responseReceived = true;
+      const chunks = [];
+      res.on('data', (chunk) => { chunks.push(chunk); });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+        const status = res.statusCode || 0;
+        settleOnce({ ok: status >= 200 && status < 300, status, json });
+      });
+      res.on('error', (e) => {
+        if (signal?.aborted) { settleOnce({ aborted: true }); return; }
+        settleOnce({ errorText: `无法连接电脑操控后端：${e && e.message ? e.message : String(e)}` });
+      });
+      res.on('close', () => {
+        if (!res.complete) {
+          if (signal?.aborted) settleOnce({ aborted: true });
+          else settleOnce({ errorText: '与电脑操控后端的连接异常中断。' });
+        }
+      });
     });
-  } catch (e) {
-    const name = e && typeof e.name === 'string' ? e.name : '';
-    if (name === 'TimeoutError' || name === 'AbortError') return { errorText: '请求电脑操控授权超时，后端未响应。' };
-    return { errorText: `无法连接电脑操控后端：${e && e.message ? e.message : String(e)}` };
-  }
-  let text = '';
-  try { text = await res.text(); } catch { text = ''; }
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-  return { ok: res.ok, status: res.status, json };
+
+    req.setTimeout(timeoutMs > 0 ? timeoutMs : 0);
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try { req.destroy(); } catch { /* ignore */ }
+        settleOnce({ errorText: '请求电脑操控授权超时，后端未响应。' });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    req.on('timeout', () => {
+      if (timeoutMs > 0) {
+        try { req.destroy(); } catch { /* ignore */ }
+        settleOnce({ errorText: '请求电脑操控授权超时，后端未响应。' });
+      }
+    });
+    req.on('error', (e) => {
+      if (signal?.aborted) { settleOnce({ aborted: true }); return; }
+      settleOnce({ errorText: `无法连接电脑操控后端：${e && e.message ? e.message : String(e)}` });
+    });
+    req.on('close', () => {
+      if (!responseReceived) {
+        if (signal?.aborted) settleOnce({ aborted: true });
+        else settleOnce({ errorText: '无法连接电脑操控后端：连接已关闭。' });
+      }
+    });
+
+    if (bodyBuf !== null) req.write(bodyBuf);
+    req.end();
+  });
 }
 
 function mapBackendError(status, json, tool) {
@@ -81,7 +173,7 @@ function mapBackendError(status, json, tool) {
   return `电脑操控后端错误（HTTP ${status}）。`;
 }
 
-async function requestAccess(args) {
+async function requestAccess(args, signal) {
   const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
   let apps = [];
   if (a.apps !== undefined) {
@@ -95,7 +187,8 @@ async function requestAccess(args) {
   const reason = a.reason;
   const len = typeof reason === 'string' ? Array.from(reason).length : -1;
   if (typeof reason !== 'string' || !reason.trim() || len < 1 || len > 500) return errResult(OK_BAD_REASON);
-  const r = await backendCall('POST', '/computer-use/access/request', { apps, clipboard, browserProfile, reason }, REQUEST_TIMEOUT_MS);
+  const r = await httpJsonCall('POST', '/computer-use/access/request', { apps, clipboard, browserProfile, reason }, { timeoutMs: 0, signal });
+  if (r.aborted) return errResult('本次申请已取消。');
   if (r.errorText) return errResult(r.errorText);
   if (!r.ok) return errResult(mapBackendError(r.status, r.json, 'request_access'));
   const b = r.json;
@@ -111,8 +204,9 @@ async function requestAccess(args) {
   return out;
 }
 
-async function listGranted() {
-  const r = await backendCall('GET', '/computer-use/access/grants', undefined, QUICK_TIMEOUT_MS);
+async function listGranted(signal) {
+  const r = await httpJsonCall('GET', '/computer-use/access/grants', undefined, { timeoutMs: QUICK_TIMEOUT_MS, signal });
+  if (r.aborted) return errResult('本次申请已取消。');
   if (r.errorText) return errResult(r.errorText);
   if (!r.ok) return errResult(mapBackendError(r.status, r.json, 'list_granted'));
   const b = r.json;
@@ -136,17 +230,54 @@ async function listGranted() {
 let buf = '';
 let inflight = 0;
 let stdinEnded = false;
+let shutdownStarted = false;
+const inflightControllers = new Map(); // rpcKey(id) → { controller, cancelled }
+const rpcKey = (id) => `${typeof id}:${String(id)}`;
+
 function writeLine(obj) {
   try { process.stdout.write(`${JSON.stringify(obj)}\n`); } catch { /* 管道已断 */ }
 }
 function maybeExit() {
   if (stdinEnded && inflight === 0) process.exit(0);
 }
+function beginShutdown() {
+  stdinEnded = true;
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  for (const entry of [...inflightControllers.values()]) {
+    entry.cancelled = true;
+    try { entry.controller.abort(); } catch { /* ignore */ }
+  }
+  try { process.stdin.destroy(); } catch { /* ignore */ }
+  if (inflight === 0) {
+    process.exit(0);
+  }
+  const forceTimer = setTimeout(() => { process.exit(0); }, 1500);
+  if (typeof forceTimer.unref === 'function') forceTimer.unref();
+}
 
 async function handleMessage(msg) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
   const { id, method, params } = msg;
-  if (id === undefined || id === null) return; // 通知不回包
+  if (method === 'notifications/cancelled') {
+    if (
+      params
+      && typeof params === 'object'
+      && !Array.isArray(params)
+      && params.requestId !== undefined
+      && params.requestId !== null
+      && (typeof params.requestId === 'string' || typeof params.requestId === 'number')
+    ) {
+      const key = rpcKey(params.requestId);
+      const entry = inflightControllers.get(key);
+      if (entry) {
+        entry.cancelled = true;
+        try { entry.controller.abort(); } catch { /* ignore */ }
+      }
+    }
+    return;
+  }
+  if (id === undefined || id === null) return; // 其他通知不回包
   if (method === 'initialize') {
     const proto = params && typeof params.protocolVersion === 'string' && params.protocolVersion ? params.protocolVersion : '2024-11-05';
     writeLine({ jsonrpc: '2.0', id, result: { protocolVersion: proto, capabilities: { tools: {} }, serverInfo: { name: 'ccgui-cu-access', version: '1.0.0' } } });
@@ -155,18 +286,30 @@ async function handleMessage(msg) {
   if (method === 'ping') { writeLine({ jsonrpc: '2.0', id, result: {} }); return; }
   if (method === 'tools/list') { writeLine({ jsonrpc: '2.0', id, result: { tools: TOOLS } }); return; }
   if (method === 'tools/call') {
+    const hasKey = typeof id === 'string' || typeof id === 'number';
+    const key = hasKey ? rpcKey(id) : null;
+    const controller = new AbortController();
+    const entry = { controller, cancelled: false };
+    if (key !== null) inflightControllers.set(key, entry);
     inflight += 1;
     try {
       const name = params && typeof params === 'object' ? params.name : '';
       const args = params && typeof params === 'object' ? params.arguments : undefined;
       let result;
-      if (name === 'request_access') result = await requestAccess(args);
-      else if (name === 'list_granted') result = await listGranted(args);
+      if (name === 'request_access') result = await requestAccess(args, controller.signal);
+      else if (name === 'list_granted') result = await listGranted(controller.signal);
       else result = errResult(`未知工具：${String(name ?? '')}`);
-      writeLine({ jsonrpc: '2.0', id, result });
+      if (!entry.cancelled && !stdinEnded) {
+        writeLine({ jsonrpc: '2.0', id, result });
+      }
     } catch (e) {
-      writeLine({ jsonrpc: '2.0', id, result: errResult(`电脑操控授权工具出错：${e && e.message ? e.message : String(e)}`) });
+      if (!entry.cancelled && !stdinEnded) {
+        writeLine({ jsonrpc: '2.0', id, result: errResult(`电脑操控授权工具出错：${e && e.message ? e.message : String(e)}`) });
+      }
     } finally {
+      if (key !== null && inflightControllers.get(key) === entry) {
+        inflightControllers.delete(key);
+      }
       inflight -= 1;
       maybeExit();
     }
@@ -187,5 +330,9 @@ process.stdin.on('data', (chunk) => {
     void handleMessage(msg);
   }
 });
-process.stdin.on('end', () => { stdinEnded = true; maybeExit(); });
-process.stdin.on('error', () => { stdinEnded = true; maybeExit(); });
+process.stdin.on('end', beginShutdown);
+process.stdin.on('close', beginShutdown);
+process.stdin.on('error', beginShutdown);
+process.stdout.on('error', beginShutdown);
+process.on('SIGTERM', beginShutdown);
+process.on('SIGINT', beginShutdown);

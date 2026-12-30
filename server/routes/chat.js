@@ -16,7 +16,8 @@ import { workspaceTrustGate, isWorkspaceTrusted, isManagedWorktreeTrustedForInte
 import { resolveWorktreeTrustPrecheck } from '../services/worktree-ops.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence, readSessionRecordedCwdAndMode, verifySubagentOwnership, findWorkflowRunForToolUse } from '../services/session-reader.js';
-import { dropAutoDenialsForSession, dropPendingForProc, dropPendingForSession, pendingUserCardCount, requestAutoDenialCard, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
+import { dropAutoDenialsForSession, dropPendingForProc, dropPendingForSession, pendingUserCardCount, registerPermissionSettledHook, requestAutoDenialCard, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
+import { pendingCuAccessCount, registerCuAccessSettledHook } from '../computer-use/cu-access.js';
 import { appendUserAllowRules } from './settings.js';
 import {
   checkContinuationCircuitBreaker,
@@ -1908,7 +1909,7 @@ function sessionIsStillAutoMode(sessionId) {
   return lastMode === null || lastMode === 'auto';
 }
 
-function cleanupSessionAutoDenialState(sessionId, { resetChain = false, reason = '已取消' } = {}) {
+export function cleanupSessionAutoDenialState(sessionId, { resetChain = false, reason = '已取消' } = {}) {
   if (!normalizeSessionKey(sessionId)) return;
   try { revokeAutoAllowForSession(sessionId); } catch {}
   try { revokeContinuationTicketsForSession(sessionId); } catch {}
@@ -1949,6 +1950,28 @@ function recordMainTurnToolUse(slot, id, toolName, toolInput, stepIndex) {
     stepIndex,
   });
 }
+
+/** r358: 人工结算阻塞权限卡/电脑操控授权卡或切档重裁时，立即为该会话活跃槽位刷新一整轮完整静默超时窗口。 */
+export function touchStallWatchdogForSession(sessionId) {
+  const sidKey = normalizeSessionKey(sessionId);
+  if (!sidKey) return 0;
+  let touched = 0;
+  for (const slot of activeProcesses.values()) {
+    if (!slot || typeof slot.touchStallWatchdog !== 'function') continue;
+    if (normalizeSessionKey(slot.sessionId) !== sidKey) continue;
+    try {
+      if (slot.touchStallWatchdog() !== false) touched += 1;
+    } catch {}
+  }
+  return touched;
+}
+
+registerPermissionSettledHook(({ sessionId } = {}) => {
+  if (sessionId) touchStallWatchdogForSession(sessionId);
+});
+registerCuAccessSettledHook(({ sessionId } = {}) => {
+  if (sessionId) touchStallWatchdogForSession(sessionId);
+});
 
 // r313:单槽位退出/停止时精准清理本槽挂起权限卡;同一 sessionId 下仍有其他存活槽位时,
 // 只清本槽 procId 与无主卡(procId 缺失),绝不误杀其他存活槽位仍在等待用户的挂起卡。
@@ -3068,6 +3091,7 @@ export function makeCanUseTool(slot) {
         ...(decisionReasonCode ? { decisionReasonCode } : {}),
         ...(requireUserConfirmed ? { requireUserConfirmed: true } : {}),
         ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}),
+        ...(opts?.signal ? { signal: opts.signal } : {}),
         ...extra,
         ...(isRuleAsk || extra.noSession === true ? { noSession: true } : {}),
         // r151a 审查 M1 / r316 / r321: 第三方 auto 档、未检查回退、连拦上交、requiresUserInteraction 与 permissions.ask 均不吃会话白名单。
@@ -3176,9 +3200,15 @@ export function makeCanUseTool(slot) {
         slot.sdkMode = nextMode;
         return { behavior: 'allow', updatedInput: input };
       }
-      // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
-      // "修订后重新提交 ExitPlanMode"指引(自相矛盾),原样返回。无人值守自动化同样原样返回引导停步文案。
-      if (slot.headless === true || r.reason === EXIT_PLAN_DENY_REASON) return { behavior: 'deny', message: r.reason };
+      // 切档重裁(resolvePendingForSession)送来的 U5 deny 及非人工系统撤卡（停止/退出/停服/上游取消）:
+      // 不能再附"修订后重新提交 ExitPlanMode"指引(自相矛盾),原样返回。无人值守自动化同样原样返回引导停步文案。
+      if (
+        slot.headless === true
+        || r.reason === EXIT_PLAN_DENY_REASON
+        || (r.byUser !== true && typeof r.reason === 'string' && r.reason)
+      ) {
+        return { behavior: 'deny', message: r.reason };
+      }
       // CQ-6:用户点"修改"= deny。强化回写文案,明确要求模型【修订后再次调用 ExitPlanMode
       // 重新提交计划】,不要直接开始执行——否则模型常把 deny 当"放行去做"而在规划模式下直接动手。
       const refineReason = r.reason || '用户要求修改计划';
@@ -6075,7 +6105,7 @@ async function handleChatPostInner(req, res, contCtx) {
         // closeTimer 在挂 = 已经收到 result、正在等 4s 去抖收尾(子代理回合):回合逻辑上
         // 已经结束,abort 只会拆掉一个马上要 finalize 的进程;默认 5 分钟阈值下永远碰不到,
         // 但验收把阈值缩到 1.5s 时会先于 4s 去抖触发,必须让路。
-        if (pendingUserCardCount(slot.sessionId) > 0 || closeTimer) {
+        if (pendingUserCardCount(slot.sessionId) > 0 || pendingCuAccessCount(slot.sessionId) > 0 || closeTimer) {
           armStall();
           return;
         }
@@ -6109,6 +6139,11 @@ async function handleChatPostInner(req, res, contCtx) {
         onStallTimeout();
       }, stallMs);
     }
+  };
+  slot.touchStallWatchdog = () => {
+    if (slot.pumpEnded || slot.idle || slot.closing || slot.abort?.signal?.aborted || closeTimer) return false;
+    armStall();
+    return true;
   };
   // r217(接口 3.3):这个进程带回退点冷启动时,吐出 system/init 之前出现错误结果或报错退出(不看文字)→ 删回退点,发送流里先发一行
   // cgui_rewind_cleared,再照现有方式发错误结果与结束(只做一次;删不掉时不发这一行,记一行日志)。
@@ -6739,6 +6774,7 @@ async function handleChatPostInner(req, res, contCtx) {
       }
     } finally {
       clearTimeout(stallTimer); // 看门狗随流关闭,不留孤儿定时器
+      slot.touchStallWatchdog = null;
       if (acwTmpFile) { try { unlinkSync(acwTmpFile); } catch {} } // 压缩窗口覆盖临时文件清理
       cancelClose();
       if (lastResultLine) maybeBroadcastTurnComplete(slot, lastResultLine);

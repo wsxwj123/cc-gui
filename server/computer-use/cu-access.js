@@ -3,8 +3,8 @@
 // 职责:
 //   - 会话级授权内存存储(「只这个会话」):addSessionGrant / listSessionGrants / revokeSessionGrant /
 //     listAllSessionGrants / clearAllSessionGrants / getSessionGrantSummary;
-//   - POST /computer-use/access/request 的申请校验、应用匹配、权限档拒绝、冷却、同会话排队(共用 10 分钟窗口)、
-//     超时/取消收尾;
+//   - POST /computer-use/access/request 的申请校验、应用匹配、权限档拒绝、冷却、同会话排队(无本地超时)、
+//     容量防耗尽与显式终态取消收尾;
 //   - 页面作答(respond)后的授权写入、运行时重启、返回文本与审计日志;WS 事件 cu:access-request / cu:access-resolved。
 // 不在本模块:HTTP 路由与令牌来源(见 routes/computer-use-access.js)、运行时管理器(cu-runtime.js)。
 import { createHash, randomUUID } from 'node:crypto';
@@ -18,9 +18,9 @@ import { readGrants, readState, writeGrants, effectiveGrants, effectiveForegroun
 import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, sanitizeDisplayText } from './cu-common.js';
 import { listInstalledAppsAsync, resolveMacAppInput, resolveWindowsAppInput, formatAppCandidates } from './cu-apps.js';
 
-export const ACCESS_WINDOW_MS = 600_000;
 export const ACCESS_COOLDOWN_MS = 30_000;
-export const ACCESS_HTTP_MAX_MS = 630_000;
+export const MAX_CU_ACCESS_QUEUE_PER_SESSION = 16;
+export const MAX_CU_ACCESS_PENDING_GLOBAL = 64;
 export const ACCESS_EVENT_REQUEST = 'cu:access-request';
 export const ACCESS_EVENT_RESOLVED = 'cu:access-resolved';
 export const CLIPBOARD_ITEM = Object.freeze({ kind: 'clipboard', id: 'clipboard', name: '读写剪贴板' });
@@ -36,7 +36,26 @@ export const ACCESS_ERRORS = Object.freeze({
   NOT_FOUND: '这条申请已结束或不存在。',
   BAD_DECISION: 'decision 必须是 session、always 或 deny。',
   GRANT_NOT_FOUND: '这条授权已失效或不存在。',
+  QUEUE_FULL: '当前待处理的电脑操控授权申请过多，请先处理现有卡片后再试。',
 });
+
+// r358: 电脑操控授权卡人工结算（session/always/deny）依赖反转钩子，由 chat.js 顶层注册，刷新看门狗完整窗口。
+const cuAccessSettledHooks = new Set();
+export function registerCuAccessSettledHook(fn) {
+  if (typeof fn !== 'function') return () => {};
+  cuAccessSettledHooks.add(fn);
+  return () => { cuAccessSettledHooks.delete(fn); };
+}
+function notifyCuAccessSettled(info) {
+  for (const fn of [...cuAccessSettledHooks]) {
+    try { fn(info); } catch {}
+  }
+}
+
+export function normalizeCuSessionKey(sessionId) {
+  if (typeof sessionId !== 'string') return '';
+  return sessionId.trim().toLowerCase();
+}
 
 export class CuAccessError extends Error {
   constructor(status, code, message) {
@@ -136,29 +155,38 @@ export function createCuAccessService(provided = {}) {
     realpath: options.realpath || null,
   };
 
-  const sessionGrants = new Map(); // sessionId → Map<itemId, {itemId, kind, id, name}>
-  const titleCache = new Map(); // sessionId → title
-  const cooldowns = new Map(); // sessionId → Map<key, untilMs>
-  const queues = new Map(); // sessionId → { activeId, waiting: [], windowExpiresAt }
+  const sessionGrants = new Map(); // sidKey → { sessionId, items: Map<itemId, {itemId, kind, id, name}> }
+  const titleCache = new Map(); // sidKey → title
+  const cooldowns = new Map(); // sidKey → Map<key, untilMs>
+  const queues = new Map(); // sidKey → { activeId, waiting: [] }
   const requests = new Map(); // id → req(含 waiting/active/resolving)
-  const activeRequests = new Map(); // id → req(已广播待作答/作答中)
+  const activeRequests = new Map(); // id → req(已广播待作答/作答中; resolving 保留占位)
+
+  // r358: 全局单调世代计数器 + 扫描前在途预占计数，杜绝删键世代复用与并发扫描超发。
+  let nextEpoch = 0;
+  let disableEpoch = 0;
+  const sessionCancelEpoch = new Map(); // sidKey → number
+  let inflightScansGlobal = 0;
+  const inflightScansBySession = new Map(); // sidKey → number
+  const endedSessionsWithInflight = new Set(); // sidKey
 
   const logAccess = (decision, sessionId, items) => {
     try { deps.log(`[cu-access] session=${cuShortSessionId(sessionId)} decision=${decision} items=${logItemsText(items)}`); } catch { /* 日志失败不影响流程 */ }
   };
   const resolveTitle = (sessionId) => {
     const sid = String(sessionId ?? '');
-    if (titleCache.has(sid)) return titleCache.get(sid);
+    const sidKey = normalizeCuSessionKey(sid);
+    if (sidKey && titleCache.has(sidKey)) return titleCache.get(sidKey);
     let title = '';
     try { title = deps.getSessionTitle(sid); } catch { title = ''; }
     const text = typeof title === 'string' && title.trim() ? title.trim() : sid;
-    if (sid) titleCache.set(sid, text);
+    if (sidKey) titleCache.set(sidKey, text);
     return text;
   };
   const rememberTitle = (sessionId, title) => {
-    const sid = String(sessionId ?? '');
+    const sidKey = normalizeCuSessionKey(sessionId);
     const text = typeof title === 'string' && title.trim() ? title.trim() : '';
-    if (sid && text) titleCache.set(sid, text);
+    if (sidKey && text) titleCache.set(sidKey, text);
   };
   const normalizeGrantItem = (raw) => {
     if (!raw || typeof raw !== 'object') return null;
@@ -173,17 +201,21 @@ export function createCuAccessService(provided = {}) {
     return { itemId, kind: 'app', id, name };
   };
   const mapForSession = (sessionId, create = false) => {
-    const sid = String(sessionId ?? '');
-    let map = sessionGrants.get(sid);
-    if (!map && create) { map = new Map(); sessionGrants.set(sid, map); }
-    return map || null;
+    const sidKey = normalizeCuSessionKey(sessionId);
+    if (!sidKey) return null;
+    let entry = sessionGrants.get(sidKey);
+    if (!entry && create) {
+      entry = { sessionId: String(sessionId).trim(), items: new Map() };
+      sessionGrants.set(sidKey, entry);
+    }
+    return entry ? entry.items : null;
   };
   /** 写「只这个会话」授权(内存)。item 可为单条或数组;禁止项与非法条目忽略。返回生效条目列表。 */
   function addSessionGrant(sessionId, itemOrItems) {
-    const sid = typeof sessionId === 'string' ? sessionId : '';
-    if (!sid) return [];
+    const sidKey = normalizeCuSessionKey(sessionId);
+    if (!sidKey) return [];
     const list = Array.isArray(itemOrItems) ? itemOrItems : [itemOrItems];
-    const map = mapForSession(sid, true);
+    const map = mapForSession(sessionId, true);
     const added = [];
     for (const raw of list) {
       const it = normalizeGrantItem(raw);
@@ -191,7 +223,7 @@ export function createCuAccessService(provided = {}) {
       map.set(it.itemId, it);
       added.push({ itemId: it.itemId, kind: it.kind, id: it.id, name: it.name });
     }
-    if (!map.size) sessionGrants.delete(sid);
+    if (!map.size) sessionGrants.delete(sidKey);
     return added;
   }
   /** 某会话的会话级授权条目 [{itemId, kind, id, name}](副本)。 */
@@ -202,9 +234,9 @@ export function createCuAccessService(provided = {}) {
   }
   /** 撤销一条会话级授权;返回被移除的条目(副本)或 null。 */
   function revokeSessionGrant(sessionId, itemId) {
-    const sid = typeof sessionId === 'string' ? sessionId : '';
-    const map = mapForSession(sid);
-    if (!map) return null;
+    const sidKey = normalizeCuSessionKey(sessionId);
+    const map = mapForSession(sessionId);
+    if (!sidKey || !map) return null;
     const key = String(itemId ?? '');
     let foundKey = map.has(key) ? key : null;
     if (foundKey === null) {
@@ -213,7 +245,7 @@ export function createCuAccessService(provided = {}) {
     if (foundKey === null) return null;
     const removed = map.get(foundKey);
     map.delete(foundKey);
-    if (!map.size) sessionGrants.delete(sid);
+    if (!map.size) sessionGrants.delete(sidKey);
     return { itemId: removed.itemId, kind: removed.kind, id: removed.id, name: removed.name };
   }
   const decodeURIComponentSafe = (value) => { try { return decodeURIComponent(value); } catch { return value; } };
@@ -227,17 +259,20 @@ export function createCuAccessService(provided = {}) {
   /** 全部会话级授权(GET /grants 的 sessionGrants 形状)。 */
   function listAllSessionGrants() {
     const out = [];
-    for (const [sessionId, map] of sessionGrants) {
-      if (!map || !map.size) continue;
+    for (const entry of sessionGrants.values()) {
+      if (!entry || !entry.items || !entry.items.size) continue;
       out.push({
-        sessionId,
-        sessionTitle: resolveTitle(sessionId),
-        items: [...map.values()].map((it) => ({ itemId: it.itemId, kind: it.kind, id: it.id, name: it.name })),
+        sessionId: entry.sessionId,
+        sessionTitle: resolveTitle(entry.sessionId),
+        items: [...entry.items.values()].map((it) => ({ itemId: it.itemId, kind: it.kind, id: it.id, name: it.name })),
       });
     }
     return out;
   }
-  function clearSessionGrants(sessionId) { sessionGrants.delete(String(sessionId ?? '')); }
+  function clearSessionGrants(sessionId) {
+    const sidKey = normalizeCuSessionKey(sessionId);
+    if (sidKey) sessionGrants.delete(sidKey);
+  }
   function clearAllSessionGrants() { sessionGrants.clear(); }
   /** 给 T4 setSessionGrantsProvider 的摘要(该会话的「只这个会话」授权)。 */
   function getSessionGrantSummary(sessionId) {
@@ -322,32 +357,56 @@ export function createCuAccessService(provided = {}) {
       id: sanitizeDisplayText(it.id, 200),
       forbidden: it.forbidden ? { ...it.forbidden } : null,
     })),
-    expiresAt: new Date(req.expiresAtMs).toISOString(),
+    expiresAt: null,
   });
   function listPending(sessionId = '') {
-    const list = [...activeRequests.values()].filter((r) => r.state === 'active');
-    const sid = typeof sessionId === 'string' ? sessionId : '';
-    return (sid ? list.filter((r) => r.sessionId === sid) : list).map((r) => pendingPayload(r));
+    const list = [...activeRequests.values()].filter((r) => r.state === 'active' && !r.settled);
+    const sidKey = normalizeCuSessionKey(sessionId);
+    return (sidKey ? list.filter((r) => (r.sidKey || normalizeCuSessionKey(r.sessionId)) === sidKey) : list).map((r) => pendingPayload(r));
   }
-  const cooldownFor = (sessionId) => cooldowns.get(String(sessionId ?? '')) || null;
+  function countPendingForSession(sessionId) {
+    const sidKey = normalizeCuSessionKey(sessionId);
+    if (!sidKey) return 0;
+    let n = 0;
+    for (const r of requests.values()) {
+      if (!r || r.settled) continue;
+      if ((r.sidKey || normalizeCuSessionKey(r.sessionId)) === sidKey) n += 1;
+    }
+    return n;
+  }
+  function countAllPending() {
+    let n = 0;
+    for (const r of requests.values()) {
+      if (r && !r.settled) n += 1;
+    }
+    return n;
+  }
+  const cooldownFor = (sessionId) => {
+    const sidKey = normalizeCuSessionKey(sessionId);
+    return sidKey ? (cooldowns.get(sidKey) || null) : null;
+  };
   function setCooldown(sessionId, key, nowMs) {
-    if (!key) return;
-    const sid = String(sessionId ?? '');
-    let m = cooldowns.get(sid);
-    if (!m) { m = new Map(); cooldowns.set(sid, m); }
+    const sidKey = normalizeCuSessionKey(sessionId);
+    if (!sidKey || !key) return;
+    let m = cooldowns.get(sidKey);
+    if (!m) { m = new Map(); cooldowns.set(sidKey, m); }
     m.set(key, nowMs + ACCESS_COOLDOWN_MS);
   }
   function isCooling(sessionId, key, nowMs) {
+    const sidKey = normalizeCuSessionKey(sessionId);
     const m = cooldownFor(sessionId);
-    if (!m || !key) return false;
+    if (!sidKey || !m || !key) return false;
     for (const [k, until] of [...m.entries()]) {
       if (until <= nowMs) { m.delete(k); continue; }
       if (k === key) return true;
     }
-    if (!m.size) cooldowns.delete(String(sessionId ?? ''));
+    if (!m.size) cooldowns.delete(sidKey);
     return false;
   }
-  const clearCooldown = (sessionId) => { cooldowns.delete(String(sessionId ?? '')); };
+  const clearCooldown = (sessionId) => {
+    const sidKey = normalizeCuSessionKey(sessionId);
+    if (sidKey) cooldowns.delete(sidKey);
+  };
 
   function validateRequestBody(body) {
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
@@ -534,6 +593,34 @@ export function createCuAccessService(provided = {}) {
     return null;
   }
 
+  function buildImmediateCancelled(analysis) {
+    const granted = orderedItems(analysis.alreadyItems, analysis.orderKeys)
+      .map(({ kind, id, name, scope }) => ({ kind, id, name, scope }));
+    const deniedPending = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'cancelled' }));
+    const denied = orderedItems([
+      ...analysis.forbiddenEntries.map((e) => e.denied),
+      ...analysis.notFoundEntries.map((e) => e.denied),
+      ...(analysis.browserDisabledEntries || []).map((e) => e.denied),
+      ...deniedPending,
+    ], analysis.orderKeys).map(({ kind, id, name, reason }) => ({ kind, id, name, reason }));
+    if (
+      !analysis.forbiddenEntries.length
+      && !analysis.notFoundEntries.length
+      && !(analysis.browserDisabledEntries && analysis.browserDisabledEntries.length)
+      && !analysis.alreadyItems.length
+    ) {
+      return { ok: true, granted, denied, text: '本次申请已取消。' };
+    }
+    const segs = [];
+    for (const e of analysis.forbiddenEntries) segs.push(e.text);
+    for (const e of analysis.notFoundEntries.filter((x) => !x.ambiguous)) segs.push(e.text);
+    for (const e of analysis.notFoundEntries.filter((x) => x.ambiguous)) segs.push(e.text);
+    for (const e of (analysis.browserDisabledEntries || [])) segs.push(e.text);
+    segs.push('本次申请已取消。');
+    if (analysis.alreadyItems.length) segs.push(alreadyLine(analysis.alreadyItems));
+    return { ok: true, granted, denied, text: segs.join('\n') };
+  }
+
   function buildCardResult(req, outcome, extra = {}) {
     const pending = req.pendingItems;
     const grantedNew = (outcome === 'session' || outcome === 'always')
@@ -545,9 +632,6 @@ export function createCuAccessService(provided = {}) {
     if (outcome === 'deny') {
       deniedPending = pending.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'user' }));
       pendingText = `用户拒绝了：${namesOf(pending)}。不要再次申请这些项目，也不要换用其他工具绕过；请告诉用户你需要什么，或改用不需要这些项目的做法。`;
-    } else if (outcome === 'timeout') {
-      deniedPending = pending.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'timeout' }));
-      pendingText = '用户未在 10 分钟内答复，本次申请按拒绝处理。';
     } else if (outcome === 'cancelled') {
       deniedPending = pending.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'cancelled' }));
       pendingText = '本次申请已取消。';
@@ -568,7 +652,7 @@ export function createCuAccessService(provided = {}) {
     for (const e of req.notFoundEntries.filter((x) => !x.ambiguous)) segs.push(e.text);
     for (const e of req.notFoundEntries.filter((x) => x.ambiguous)) segs.push(e.text);
     for (const e of (req.browserDisabledEntries || [])) segs.push(e.text);
-    if (outcome === 'timeout' || outcome === 'cancelled') segs.push(pendingText);
+    if (outcome === 'cancelled') segs.push(pendingText);
     if (req.alreadyItems.length) segs.push(alreadyLine(req.alreadyItems));
     if (extra.restartErr) {
       const failText = `授权已保存，但电脑操控运行时重启失败：${formatRestartReason(extra.restartErr)}。请告诉用户到电脑操控面板点「重新检测」。`;
@@ -582,45 +666,50 @@ export function createCuAccessService(provided = {}) {
   }
 
   function getQueue(sessionId) {
-    const sid = String(sessionId ?? '');
-    let q = queues.get(sid);
-    if (!q) { q = { activeId: null, waiting: [], windowExpiresAt: 0 }; queues.set(sid, q); }
+    const sidKey = normalizeCuSessionKey(sessionId);
+    let q = queues.get(sidKey);
+    if (!q) { q = { activeId: null, waiting: [] }; queues.set(sidKey, q); }
     return q;
   }
-  const clearReqTimer = (req) => {
-    if (req.timer !== null && req.timer !== undefined) { try { deps.clearTimer(req.timer); } catch { /* ignore */ } }
-    req.timer = null;
-  };
   function activateNext(sessionId) {
-    const sid = String(sessionId ?? '');
-    const q = queues.get(sid);
+    const sidKey = normalizeCuSessionKey(sessionId);
+    const q = queues.get(sidKey);
     if (!q || q.activeId) return;
     while (q.waiting.length) {
       const id = q.waiting.shift();
       const req = requests.get(id);
       if (!req || req.state !== 'waiting' || req.settled) continue;
-      if (req.expiresAtMs <= deps.now()) { settleRequest(req, 'timeout'); return; }
+      if (req.signal?.aborted) {
+        settleRequest(req, 'cancelled');
+        return;
+      }
       q.activeId = id;
       req.state = 'active';
       activeRequests.set(id, req);
       try { deps.broadcast({ type: ACCESS_EVENT_REQUEST, payload: pendingPayload(req) }); } catch { /* 广播失败不影响等待 */ }
       return;
     }
-    if (!q.activeId && !q.waiting.length) queues.delete(sid);
+    if (!q.activeId && !q.waiting.length) queues.delete(sidKey);
   }
-  function settleRequest(req, outcome, extra = {}) {
+  function settleRequest(req, outcome, opts = {}) {
     if (!req || req.settled) return;
+    const { skipActivateNext = false, ...extra } = opts || {};
     req.settled = true;
-    clearReqTimer(req);
+    if (req.signal && req.abortListener) {
+      try { req.signal.removeEventListener('abort', req.abortListener); } catch { /* ignore */ }
+      req.abortListener = null;
+    }
     activeRequests.delete(req.id);
-    const q = queues.get(String(req.sessionId ?? ''));
+    const sidKey = req.sidKey || normalizeCuSessionKey(req.sessionId);
+    const q = queues.get(sidKey);
     if (q) {
       const wi = q.waiting.indexOf(req.id);
       if (wi >= 0) q.waiting.splice(wi, 1);
       if (q.activeId === req.id) q.activeId = null;
     }
     const result = buildCardResult(req, outcome, extra);
-    if (outcome === 'deny' || outcome === 'timeout') {
+    // r358: 30s 冷却仅用户主动 deny 时触发，cancelled 不触发冷却。
+    if (outcome === 'deny') {
       if (req.cardKey) setCooldown(req.sessionId, req.cardKey, deps.now());
     }
     const logSource = [
@@ -633,20 +722,22 @@ export function createCuAccessService(provided = {}) {
     logAccess(outcome, req.sessionId, logSource);
     req.state = 'done';
     requests.delete(req.id);
+    if (outcome === 'session' || outcome === 'always' || outcome === 'deny') {
+      const settledInfo = { id: req.id, sessionId: req.sessionId, decision: outcome };
+      if (typeof options.onSettled === 'function') {
+        try { options.onSettled(settledInfo); } catch { /* ignore */ }
+      }
+      notifyCuAccessSettled(settledInfo);
+    }
     const resolve = req.resolve;
     req.resolve = null;
     if (typeof resolve === 'function') { try { resolve(result); } catch { /* ignore */ } }
-    const q2 = queues.get(String(req.sessionId ?? ''));
-    if (q2 && !q2.activeId) activateNext(req.sessionId);
-    const q3 = queues.get(String(req.sessionId ?? ''));
-    if (q3 && !q3.activeId && !q3.waiting.length) queues.delete(String(req.sessionId ?? ''));
-  }
-  function armRequestTimer(req, delayMs = req.expiresAtMs - deps.now()) {
-    req.timer = deps.setTimer(() => {
-      const cur = requests.get(req.id);
-      if (!cur || cur.settled || cur.state === 'resolving') return;
-      settleRequest(cur, 'timeout');
-    }, Math.max(0, delayMs));
+    if (!skipActivateNext) {
+      const q2 = queues.get(sidKey);
+      if (q2 && !q2.activeId) activateNext(req.sessionId);
+    }
+    const q3 = queues.get(sidKey);
+    if (q3 && !q3.activeId && !q3.waiting.length) queues.delete(sidKey);
   }
 
   function requireToken(token) {
@@ -661,69 +752,156 @@ export function createCuAccessService(provided = {}) {
   }
 
   /** 模型侧 request_access:返回 {ok:true, granted, denied, text, isError?} 或抛 CuAccessError(HTTP 映射)。 */
-  async function handleRequest({ token, body } = {}) {
+  async function handleRequest({ token, body, signal } = {}) {
     if (!readEnabled()) throw new CuAccessError(409, 'CU_ACCESS_DISABLED', ACCESS_ERRORS.DISABLED);
     const sessionId = requireToken(token);
     validateRequestBody(body); // 先于枚举应用/读目录,非法参数立即 400
-    let installed = [];
-    try { installed = await deps.listInstalledApps(); } catch { installed = []; }
-    const analysis = analyzeRequest(sessionId, body, Array.isArray(installed) ? installed : []);
-    if (!analysis.pendingItems.length) {
-      const refused = [
-        ...analysis.forbiddenItems,
-        ...analysis.notFoundEntries.map((e) => e.denied),
-        ...analysis.browserDisabledEntries.map((e) => e.denied),
-      ];
-      if (refused.length) logAccess('deny', sessionId, refused);
-      return buildImmediateResult(analysis);
+    if (signal?.aborted) {
+      return { ok: true, granted: [], denied: [], text: '本次申请已取消。' };
     }
-    let mode = 'default';
-    try { mode = await deps.getSessionMode(sessionId); } catch { mode = 'default'; }
-    const modeText = modeDenial(mode, sessionId);
-    if (modeText) {
-      const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'mode' }));
-      logAccess('deny', sessionId, [
-        ...analysis.pendingItems,
-        ...analysis.forbiddenItems,
-        ...analysis.notFoundEntries.map((e) => e.denied),
-        ...analysis.browserDisabledEntries.map((e) => e.denied),
-      ]);
-      return buildImmediateResult(analysis, { extraDenied, extraTexts: [modeText] });
+    const sidKey = normalizeCuSessionKey(sessionId);
+    const sessionInflight = inflightScansBySession.get(sidKey) || 0;
+    if (
+      (requests.size + inflightScansGlobal) >= MAX_CU_ACCESS_PENDING_GLOBAL
+      || (countPendingForSession(sessionId) + sessionInflight) >= MAX_CU_ACCESS_QUEUE_PER_SESSION
+    ) {
+      throw new CuAccessError(429, 'CU_ACCESS_QUEUE_FULL', ACCESS_ERRORS.QUEUE_FULL);
     }
-    const nowMs = deps.now();
-    if (analysis.cardKey && isCooling(sessionId, analysis.cardKey, nowMs)) {
-      const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'user' }));
-      logAccess('deny', sessionId, [
-        ...analysis.pendingItems,
-        ...analysis.forbiddenItems,
-        ...analysis.notFoundEntries.map((e) => e.denied),
-        ...analysis.browserDisabledEntries.map((e) => e.denied),
-      ]);
-      return buildImmediateResult(analysis, { extraDenied, extraTexts: ['刚刚已拒绝过相同申请，请勿在 30 秒内重复申请。'] });
-    }
-    const q = getQueue(sessionId);
-    if (!q.windowExpiresAt || q.windowExpiresAt <= nowMs) q.windowExpiresAt = nowMs + ACCESS_WINDOW_MS;
-    const expiresAtMs = q.windowExpiresAt; // 同一会话共用 10 分钟窗口(排队等待也计入)
-    const id = deps.generateId();
-    const req = {
-      id, sessionId, sessionTitle: resolveTitle(sessionId), reason: analysis.reason,
-      expiresAtMs, enqueuedAtMs: nowMs,
-      pendingItems: analysis.pendingItems, forbiddenItems: analysis.forbiddenItems,
-      alreadyItems: analysis.alreadyItems, cardItems: analysis.cardItems, orderKeys: analysis.orderKeys,
-      notFoundEntries: analysis.notFoundEntries, forbiddenEntries: analysis.forbiddenEntries,
-      browserDisabledEntries: analysis.browserDisabledEntries,
-      cardKey: analysis.cardKey, state: 'waiting', timer: null, settled: false, resolve: null,
-    };
-    const waitPromise = new Promise((resolve) => { req.resolve = resolve; });
-    requests.set(id, req);
-    armRequestTimer(req, expiresAtMs - nowMs);
-    if (!q.activeId) {
-      q.activeId = id;
-      req.state = 'active';
-      activeRequests.set(id, req);
-      try { deps.broadcast({ type: ACCESS_EVENT_REQUEST, payload: pendingPayload(req) }); } catch { /* 页面断线由 pending 补拉兜底 */ }
-    } else {
-      q.waiting.push(id);
+    const entryDisableEpoch = disableEpoch;
+    const entrySessionEpoch = sessionCancelEpoch.get(sidKey) || 0;
+    endedSessionsWithInflight.delete(sidKey);
+    inflightScansGlobal += 1;
+    inflightScansBySession.set(sidKey, sessionInflight + 1);
+    let waitPromise = null;
+    try {
+      let installed = [];
+      try { installed = await deps.listInstalledApps(); } catch { installed = []; }
+      let mode = 'default';
+      try {
+        const rawMode = deps.getSessionMode(sessionId);
+        mode = rawMode && typeof rawMode.then === 'function' ? await rawMode : rawMode;
+      } catch { mode = 'default'; }
+
+      // ── 以下至同步入队结束严格纯同步、零 await ──
+      const analysis = analyzeRequest(sessionId, body, Array.isArray(installed) ? installed : []);
+      // ① 复检 signal?.aborted
+      if (signal?.aborted) {
+        return buildImmediateCancelled(analysis);
+      }
+      // ② 复检 !readEnabled() → 409 CU_ACCESS_DISABLED
+      if (!readEnabled()) {
+        throw new CuAccessError(409, 'CU_ACCESS_DISABLED', ACCESS_ERRORS.DISABLED);
+      }
+      // ③ 复检双世代号变化（扫描窗口内被停用或单会话取消）→ 返回取消，不入队不广播
+      if (disableEpoch !== entryDisableEpoch || (sessionCancelEpoch.get(sidKey) || 0) !== entrySessionEpoch) {
+        return buildImmediateCancelled(analysis);
+      }
+      // ④ 复检 requireToken(token) → 吊销则 409 CU_SESSION_GONE
+      requireToken(token);
+
+      if (!analysis.pendingItems.length) {
+        const refused = [
+          ...analysis.forbiddenItems,
+          ...analysis.notFoundEntries.map((e) => e.denied),
+          ...analysis.browserDisabledEntries.map((e) => e.denied),
+        ];
+        if (refused.length) logAccess('deny', sessionId, refused);
+        return buildImmediateResult(analysis);
+      }
+      const modeText = modeDenial(mode, sessionId);
+      if (modeText) {
+        const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'mode' }));
+        logAccess('deny', sessionId, [
+          ...analysis.pendingItems,
+          ...analysis.forbiddenItems,
+          ...analysis.notFoundEntries.map((e) => e.denied),
+          ...analysis.browserDisabledEntries.map((e) => e.denied),
+        ]);
+        return buildImmediateResult(analysis, { extraDenied, extraTexts: [modeText] });
+      }
+      const nowMs = deps.now();
+      if (analysis.cardKey && isCooling(sessionId, analysis.cardKey, nowMs)) {
+        const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'user' }));
+        logAccess('deny', sessionId, [
+          ...analysis.pendingItems,
+          ...analysis.forbiddenItems,
+          ...analysis.notFoundEntries.map((e) => e.denied),
+          ...analysis.browserDisabledEntries.map((e) => e.denied),
+        ]);
+        return buildImmediateResult(analysis, { extraDenied, extraTexts: ['刚刚已拒绝过相同申请，请勿在 30 秒内重复申请。'] });
+      }
+      // 最终容量复检（同步临界区，基于当前 requests 计数）
+      if (
+        requests.size >= MAX_CU_ACCESS_PENDING_GLOBAL
+        || countPendingForSession(sessionId) >= MAX_CU_ACCESS_QUEUE_PER_SESSION
+      ) {
+        throw new CuAccessError(429, 'CU_ACCESS_QUEUE_FULL', ACCESS_ERRORS.QUEUE_FULL);
+      }
+      const q = getQueue(sessionId);
+      const id = deps.generateId();
+      const req = {
+        id,
+        sessionId,
+        sidKey,
+        sessionTitle: resolveTitle(sessionId),
+        reason: analysis.reason,
+        enqueuedAtMs: nowMs,
+        entryDisableEpoch,
+        entrySessionEpoch,
+        signal: signal || null,
+        abortListener: null,
+        isTokenStillValid: () => {
+          try {
+            const info = deps.verifyToken(typeof token === 'string' ? token : '');
+            return Boolean(info && typeof info.sessionId === 'string' && info.sessionId);
+          } catch { return false; }
+        },
+        pendingItems: analysis.pendingItems,
+        forbiddenItems: analysis.forbiddenItems,
+        alreadyItems: analysis.alreadyItems,
+        cardItems: analysis.cardItems,
+        orderKeys: analysis.orderKeys,
+        notFoundEntries: analysis.notFoundEntries,
+        forbiddenEntries: analysis.forbiddenEntries,
+        browserDisabledEntries: analysis.browserDisabledEntries,
+        cardKey: analysis.cardKey,
+        state: 'waiting',
+        settled: false,
+        resolve: null,
+      };
+      waitPromise = new Promise((resolve) => { req.resolve = resolve; });
+      requests.set(id, req);
+      if (signal && typeof signal.addEventListener === 'function') {
+        const onAbort = () => {
+          const cur = requests.get(id);
+          if (!cur || cur.settled) return;
+          settleRequest(cur, 'cancelled');
+        };
+        req.abortListener = onAbort;
+        try { signal.addEventListener('abort', onAbort, { once: true }); } catch { /* ignore */ }
+      }
+      if (!q.activeId) {
+        q.activeId = id;
+        req.state = 'active';
+        activeRequests.set(id, req);
+        try { deps.broadcast({ type: ACCESS_EVENT_REQUEST, payload: pendingPayload(req) }); } catch { /* 页面断线由 pending 补拉兜底 */ }
+      } else {
+        q.waiting.push(id);
+      }
+      if (signal?.aborted && !req.settled) {
+        settleRequest(req, 'cancelled');
+      }
+    } finally {
+      inflightScansGlobal = Math.max(0, inflightScansGlobal - 1);
+      const curInflight = (inflightScansBySession.get(sidKey) || 1) - 1;
+      if (curInflight <= 0) {
+        inflightScansBySession.delete(sidKey);
+        if (endedSessionsWithInflight.delete(sidKey)) {
+          sessionCancelEpoch.delete(sidKey);
+        }
+      } else {
+        inflightScansBySession.set(sidKey, curInflight);
+      }
     }
     return waitPromise;
   }
@@ -754,18 +932,29 @@ export function createCuAccessService(provided = {}) {
       settleRequest(req, 'deny');
       return { ok: true };
     }
-    // 进入 resolving 前清掉定时器并撤下未决卡;写授权失败时把申请放回 active 并重建超时定时器。
+    // r358: 进入 resolving 时保留 activeRequests 占位；写盘失败时执行五重复检。
     const restoreActive = () => {
+      // ① 已结算直接退出
       if (req.settled) return;
+      const sidKey = req.sidKey || normalizeCuSessionKey(req.sessionId);
+      // ② 停用或双世代变化（批量取消/停用）→ skipActivateNext: true，不误弹队头
+      if (
+        !readEnabled()
+        || disableEpoch !== req.entryDisableEpoch
+        || (sessionCancelEpoch.get(sidKey) || 0) !== req.entrySessionEpoch
+      ) {
+        settleRequest(req, 'cancelled', { skipActivateNext: true });
+        return;
+      }
+      // ③ 单卡 signal 已中止或会话令牌已吊销 → 取消当前卡并激活队头下一条
+      if (req.signal?.aborted || (typeof req.isTokenStillValid === 'function' && !req.isTokenStillValid())) {
+        settleRequest(req, 'cancelled');
+        return;
+      }
       req.state = 'active';
       activeRequests.set(req.id, req);
-      const remaining = req.expiresAtMs - deps.now();
-      if (remaining <= 0) settleRequest(req, 'timeout');
-      else armRequestTimer(req, remaining);
     };
     req.state = 'resolving';
-    clearReqTimer(req);
-    activeRequests.delete(req.id);
     // 批准前实时复核 disableBrowserTools:防止挂起确认卡期间用户已开启禁用开关,仍将 browserProfile 写入会话或磁盘授权。
     const latestGrants = readGrantsSafe();
     const browserDisabledNow = Boolean(latestGrants.disableBrowserTools && latestGrants.disableBrowserTools.granted === true);
@@ -816,26 +1005,30 @@ export function createCuAccessService(provided = {}) {
         else await deps.restartAll({ reason: 'grant' });
       } catch (e) { restartErr = e; }
     }
-    if (!req.settled) {
-      req.state = 'active';
-      settleRequest(req, decision, { restartErr });
+    if (req.settled) {
+      throw new CuAccessError(404, 'CU_ACCESS_NOT_FOUND', ACCESS_ERRORS.NOT_FOUND);
     }
+    req.state = 'active';
+    settleRequest(req, decision, { restartErr });
     return { ok: true };
   }
 
   function cancelRequestsForSession(sessionId, opts = {}) {
-    const sid = String(sessionId ?? '');
-    queues.delete(sid);
-    const list = [...requests.values()].filter((r) => r.sessionId === sid && !r.settled && r.state !== 'resolving');
-    for (const req of list) settleRequest(req, 'cancelled');
-    if (opts.clearGrants) clearSessionGrants(sid);
-    if (opts.clearCooldown) clearCooldown(sid);
-    if (opts.clearGrants) titleCache.delete(sid);
+    const sidKey = normalizeCuSessionKey(sessionId);
+    if (!sidKey) return;
+    sessionCancelEpoch.set(sidKey, ++nextEpoch);
+    queues.delete(sidKey);
+    const list = [...requests.values()].filter((r) => !r.settled && (r.sidKey || normalizeCuSessionKey(r.sessionId)) === sidKey);
+    for (const req of list) settleRequest(req, 'cancelled', { skipActivateNext: true });
+    if (opts.clearGrants) clearSessionGrants(sessionId);
+    if (opts.clearCooldown) clearCooldown(sessionId);
+    if (opts.clearGrants) titleCache.delete(sidKey);
   }
   function cancelAllAccessRequests() {
+    disableEpoch = ++nextEpoch;
     queues.clear();
     const list = [...requests.values()].filter((r) => !r.settled);
-    for (const req of list) settleRequest(req, 'cancelled');
+    for (const req of list) settleRequest(req, 'cancelled', { skipActivateNext: true });
     activeRequests.clear();
     requests.clear();
   }
@@ -846,14 +1039,22 @@ export function createCuAccessService(provided = {}) {
     titleCache.clear();
   }
   function handleSessionEnded(sessionId) {
+    const sidKey = normalizeCuSessionKey(sessionId);
     cancelRequestsForSession(sessionId, { clearGrants: true, clearCooldown: true });
+    if (sidKey) {
+      if ((inflightScansBySession.get(sidKey) || 0) === 0) {
+        sessionCancelEpoch.delete(sidKey);
+      } else {
+        endedSessionsWithInflight.add(sidKey);
+      }
+    }
   }
   function handleTurnStopped(sessionId) {
     cancelRequestsForSession(sessionId);
   }
 
   return {
-    handleRequest, handleListGrants, respond, listPending, getEffectiveGrants,
+    handleRequest, handleListGrants, respond, listPending, countPendingForSession, countAllPending, getEffectiveGrants,
     addSessionGrant, listSessionGrants, revokeSessionGrant, revokeSessionGrantAndRestart,
     listAllSessionGrants, clearSessionGrants, clearAllSessionGrants, getSessionGrantSummary,
     cancelRequestsForSession, cancelAllAccessRequests, onComputerUseDisabled,
@@ -913,3 +1114,19 @@ export const cancelRequestsForSession = (sessionId, opts) => getCuAccessService(
 export const onComputerUseDisabled = () => getCuAccessService().onComputerUseDisabled();
 export const handleSessionEnded = (sessionId) => getCuAccessService().handleSessionEnded(sessionId);
 export const handleTurnStopped = (sessionId) => getCuAccessService().handleTurnStopped(sessionId);
+
+// r358: 零惰性初始化查询/停服/删会话兜底接口（!singleton 时零副作用直返，绝不拉起默认单例）。
+export function pendingCuAccessCount(sessionId) {
+  if (!singleton) return 0;
+  return singleton.countPendingForSession(sessionId);
+}
+export function shutdownCuAccessSync() {
+  if (!singleton) return 0;
+  const count = singleton.countAllPending();
+  singleton.onComputerUseDisabled();
+  return count;
+}
+export function cleanupCuAccessForSession(sessionId) {
+  if (!singleton) return;
+  singleton.handleSessionEnded(sessionId);
+}

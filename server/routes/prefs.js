@@ -68,11 +68,12 @@ export function registerMediaLyricsDisabledHook(fn) {
   return () => { mediaLyricsDisabledHooks.delete(fn); };
 }
 
-// r344:「派子代理前先询问我」全局总开关（subagentSpawnApproval，默认开启 true）。
+// r344 / r358:「派子代理前先询问我」全局总开关（subagentSpawnApproval，默认关闭 false）。
 // 同步读取供 PreToolUse / canUseTool 直接判：
-//   - ENOENT → 重置签名缓存为 'missing' 且重置 lastGood = true，返回默认 true；
-//   - 存在且解析为纯对象 → 仅盘上显式为布尔 false 时返 false，其余（缺失或非布尔）返默认 true；
-//   - 非 ENOENT 读失败或损坏 JSON → 不缓存本次异常，回退 lastGood ?? true（Fail-Closed 偏严）。
+//   - ENOENT → 重置签名缓存为 'missing' 且确立 lastGood = false，返回默认 false；
+//   - 存在且解析为纯对象 → 仅盘上显式为严格布尔 true 时返 true，其余（缺失/false/非布尔）返默认 false；
+//   - 非 ENOENT 读失败或损坏 JSON → 不缓存本次异常，回退 lastGood ?? true（起步即损坏时 Fail-Closed 偏严）。
+export const SUBAGENT_SPAWN_APPROVAL_DEFAULT = false;
 const subagentApprovalChangedHooks = new Set();
 export function registerSubagentApprovalChangedHook(fn) {
   if (typeof fn !== 'function') return () => {};
@@ -118,14 +119,14 @@ export function setSessionSyncPermissionBridge(bridge) {
   sessionSyncPermBridge = bridge && typeof bridge === 'object' ? bridge : null;
 }
 let subagentApprovalCache = null; // { sig, value }
-let subagentApprovalLastGood = null; // 最近一次成功读取或写入的值，null 表示尚未成功读过（Fail-Closed 回退 true）
+let subagentApprovalLastGood = null; // 最近一次成功读取或写入的值，null 表示尚未成功读过（起步即损坏时 Fail-Closed 回退 true）
 export function readSubagentSpawnApprovalSync() {
   try {
     const st = statSync(PREFS_PATH, { throwIfNoEntry: false });
     if (!st) {
-      subagentApprovalLastGood = true;
-      subagentApprovalCache = { sig: 'missing', value: true };
-      return true;
+      subagentApprovalLastGood = SUBAGENT_SPAWN_APPROVAL_DEFAULT;
+      subagentApprovalCache = { sig: 'missing', value: SUBAGENT_SPAWN_APPROVAL_DEFAULT };
+      return SUBAGENT_SPAWN_APPROVAL_DEFAULT;
     }
     const sig = `${st.mtimeMs}:${st.size}:${st.ino}`;
     if (subagentApprovalCache?.sig === sig) return subagentApprovalCache.value;
@@ -135,15 +136,15 @@ export function readSubagentSpawnApprovalSync() {
       subagentApprovalCache = null;
       return subagentApprovalLastGood ?? true;
     }
-    const value = parsed.subagentSpawnApproval !== false;
+    const value = parsed.subagentSpawnApproval === true;
     subagentApprovalLastGood = value;
     subagentApprovalCache = { sig, value };
     return value;
   } catch (e) {
     if (e?.code === 'ENOENT') {
-      subagentApprovalLastGood = true;
-      subagentApprovalCache = { sig: 'missing', value: true };
-      return true;
+      subagentApprovalLastGood = SUBAGENT_SPAWN_APPROVAL_DEFAULT;
+      subagentApprovalCache = { sig: 'missing', value: SUBAGENT_SPAWN_APPROVAL_DEFAULT };
+      return SUBAGENT_SPAWN_APPROVAL_DEFAULT;
     }
     subagentApprovalCache = null;
     return subagentApprovalLastGood ?? true;
@@ -639,7 +640,7 @@ router.put('/prefs/disable-response-compression', async (req, res) => {
   res.json({ ok: true, enabled });
 });
 
-// r344:「派子代理前先询问我」全局总开关（默认开启 true）。
+// r344 / r358:「派子代理前先询问我」全局总开关（默认关闭 false）。
 // 写入后同步更新 lastGood 并清缓存，无条件触发变更钩子（清空各会话纯内存免询问态并推进代数）与 WS 广播。
 router.get('/prefs/subagent-spawn-approval', (_req, res) => {
   setNoStoreHeaders(res);

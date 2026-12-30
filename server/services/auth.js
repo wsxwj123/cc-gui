@@ -483,6 +483,7 @@ export function getTunnelHostname() {
 const LOCAL_SOCKET_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
 const CF_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cf-visitor', 'cf-ipcountry'];
+const PROXY_FORWARD_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip'];
 
 export function isLoopbackSocket(req) {
   return LOCAL_SOCKET_ADDRS.has(req?.socket?.remoteAddress || '');
@@ -496,12 +497,27 @@ export function hasCfMarkerHeaders(req) {
   return false;
 }
 
+export function hasProxyForwardHeaders(req) {
+  const headers = req?.headers || {};
+  for (const h of PROXY_FORWARD_HEADERS) {
+    const v = headers[h];
+    if (typeof v === 'string' && v.trim().length > 0) return true;
+    if (Array.isArray(v) && v.some((x) => typeof x === 'string' && x.trim().length > 0)) return true;
+  }
+  return false;
+}
+
 export function isLocalReq(req) {
   if (!isLoopbackSocket(req)) return false;
   if (hasCfMarkerHeaders(req)) return false;
   const host = requestHostname(req);
   if (host && !LOCAL_HOSTNAMES.has(host)) return false;
   return true;
+}
+
+/** 严格本机直连判定：除满足 isLocalReq 外，亦拒绝任何反向代理转发头（X-Forwarded-For / Forwarded / X-Real-IP）。 */
+export function isDirectLocalReq(req) {
+  return isLocalReq(req) && !hasProxyForwardHeaders(req);
 }
 
 // 共存优先序：托管隧道运行且 Host 命中活跃托管域名时，严格优先执行动态托管规则。
