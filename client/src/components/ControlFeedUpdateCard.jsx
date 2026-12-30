@@ -92,7 +92,7 @@ export function ControlFeedAnnouncementBanner({
             className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
           >
             <span>查看详情</span>
-            <ExternalLink size={12} className="shrink-0" />
+            <ExternalLink size={13} className="shrink-0" />
           </button>
         </div>
       )}
@@ -177,7 +177,7 @@ export function ControlFeedUpdateCard({
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-error/40 text-error hover:bg-error/10 text-[length:var(--fs-meta)] leading-[1.2] transition-colors"
               >
                 <span>查看发布说明</span>
-                <ExternalLink size={12} className="shrink-0" />
+                <ExternalLink size={13} className="shrink-0" />
               </button>
             )}
           </div>
@@ -287,7 +287,7 @@ export function ControlFeedUpdateCard({
               className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
             >
               <span>查看发布说明</span>
-              <ExternalLink size={12} className="shrink-0" />
+              <ExternalLink size={13} className="shrink-0" />
             </button>
           )}
           {!merged.canPublicOneClick && (
@@ -351,7 +351,7 @@ export function ControlFeedUpdateCard({
               className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
             >
               <span>查看说明</span>
-              <ExternalLink size={12} className="shrink-0" />
+              <ExternalLink size={13} className="shrink-0" />
             </button>
           )}
           <button
@@ -429,7 +429,7 @@ export function ControlFeedReleaseBadgeBlock({ merged, isRestricted = true }) {
           className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
         >
           <span>查看推送发布说明</span>
-          <ExternalLink size={12} className="shrink-0" />
+          <ExternalLink size={13} className="shrink-0" />
         </button>
       )}
     </div>

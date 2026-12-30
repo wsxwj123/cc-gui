@@ -654,7 +654,7 @@ export function SideBranchControlBar({
     >
       <div className="px-3 py-1.5 flex items-center gap-2 flex-wrap">
       <span className="inline-flex items-center gap-1 font-medium text-accent shrink-0">
-        {isCreating ? <Loader2 size={12} className="animate-spin" /> : <GitBranch size={12} />}
+        {isCreating ? <Loader2 size={13} className="animate-spin" /> : <GitBranch size={13} />}
         <span>{isDraft ? '支线草稿' : '支线会话'}</span>
       </span>
 
@@ -675,7 +675,7 @@ export function SideBranchControlBar({
             : 'border-canvas-deep bg-canvas text-ink-soft hover:text-ink'
         }`}
       >
-        {toolsLocked ? <Lock size={11} className="shrink-0" /> : <Wrench size={11} className="shrink-0" />}
+        {toolsLocked ? <Lock size={13} className="shrink-0" /> : <Wrench size={13} className="shrink-0" />}
         <span>{effectiveNoTools ? '仅对话（零工具）' : '完整工具'}</span>
       </button>
 
@@ -694,7 +694,7 @@ export function SideBranchControlBar({
             : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
         }`}
       >
-        {effectiveNotify ? <Check size={11} className="shrink-0" /> : <BellOff size={11} className="shrink-0" />}
+        {effectiveNotify ? <Check size={13} className="shrink-0" /> : <BellOff size={13} className="shrink-0" />}
         <span>完成后通知主会话</span>
       </button>
 
@@ -716,7 +716,7 @@ export function SideBranchControlBar({
           className="h-5 px-1.5 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 shrink-0 transition-colors"
           title="打开设置中的「跨会话消息」总开关"
         >
-          <Settings size={10} />
+          <Settings size={13} />
           <span>前往设置</span>
         </button>
       )}
@@ -730,7 +730,7 @@ export function SideBranchControlBar({
             title="取消创建支线会话并中止请求"
             className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
           >
-            <X size={11} />
+            <X size={13} />
             <span>取消</span>
           </button>
         )}
@@ -742,7 +742,7 @@ export function SideBranchControlBar({
             title="取消当前摘要生成并终止后台摘要进程"
             className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
           >
-            <X size={11} />
+            <X size={13} />
             <span>取消</span>
           </button>
         )}
@@ -757,7 +757,7 @@ export function SideBranchControlBar({
               : '由一次性零工具模型总结本支线核心结论，填入主会话输入框（不自动发送、不写盘）'}
             className="h-6 px-2.5 rounded-md border border-accent/40 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-50 text-[length:var(--fs-meta)] leading-[1.2] font-medium inline-flex items-center gap-1 transition-colors"
           >
-            {summarizing ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
+            {summarizing ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
             <span>{summarizing ? '正在生成摘要…' : '总结带回主输入框'}</span>
           </button>
         )}
@@ -770,7 +770,7 @@ export function SideBranchControlBar({
             title="将此支线升格为独立主会话（解除父子关联、保留历史、不自动提权）"
             className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-soft hover:text-ink hover:bg-canvas-warm disabled:opacity-50 text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
           >
-            {promoting ? <Loader2 size={11} className="animate-spin" /> : <ExternalLink size={11} />}
+            {promoting ? <Loader2 size={13} className="animate-spin" /> : <ExternalLink size={13} />}
             <span>升格为独立主会话</span>
           </button>
         )}
@@ -783,7 +783,7 @@ export function SideBranchControlBar({
             aria-label="关闭分屏"
             className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
           >
-            <X size={11} />
+            <X size={13} />
             <span>关闭分屏</span>
           </button>
         )}
@@ -821,7 +821,7 @@ export function SideBranchInheritAnchorBar({
       data-inherited-expanded={expanded ? '1' : '0'}
       className="px-3 py-1 border-t border-canvas-deep/50 bg-canvas-warm/40 flex items-center gap-2 text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted"
     >
-      <GitBranch size={12} className="text-accent shrink-0" />
+      <GitBranch size={13} className="text-accent shrink-0" />
       <span className="truncate flex-1 min-w-0" title={label}>{label}</span>
       {!isDraft && typeof onToggleExpand === 'function' && (
         <button
@@ -832,8 +832,8 @@ export function SideBranchInheritAnchorBar({
           className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-ink-soft hover:text-ink hover:bg-canvas-warm disabled:opacity-50 inline-flex items-center gap-1 shrink-0 transition-colors"
         >
           {expanding
-            ? <Loader2 size={11} className="animate-spin" />
-            : (expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />)}
+            ? <Loader2 size={13} className="animate-spin" />
+            : (expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />)}
           <span>{expanding ? '加载中…' : (expanded ? '收起继承历史' : '展开继承历史')}</span>
         </button>
       )}
@@ -846,7 +846,7 @@ export function SideBranchInheritAnchorBar({
           title="在所属主会话中定位并高亮来源轮次"
           className="h-6 px-2 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-50 inline-flex items-center gap-1 shrink-0 transition-colors"
         >
-          {locating ? <Loader2 size={11} className="animate-spin" /> : <MapPin size={11} />}
+          {locating ? <Loader2 size={13} className="animate-spin" /> : <MapPin size={13} />}
           <span>定位来源</span>
         </button>
       )}

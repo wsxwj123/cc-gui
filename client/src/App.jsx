@@ -17486,14 +17486,14 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               ) : isDraftSideBranch ? (
                 <div data-testid="side-branch-draft-empty" className="flex flex-col items-center gap-1.5 text-ink-muted">
                   <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink-soft">新支线会话（未保存草稿）</span>
-                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-faint">发送首条消息时才会正式创建并保存；直接关闭不会留下空记录</span>
+                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-faint">发送首条消息时才会正式创建并保存；直接关闭不会留下空记录</span>
                 </div>
               ) : isInheritFoldActive ? (
                 <div data-testid="side-branch-folded-empty" className="flex flex-col items-center gap-1.5 text-ink-muted">
                   <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
                     已折叠来自主会话的 {activeInheritanceSummary?.inheritedTurnCount > 0 ? `${activeInheritanceSummary.inheritedTurnCount} 轮` : `${activeInheritanceSummary?.inheritedItemCount || 0} 条`}继承历史
                   </span>
-                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-faint">在下方发送消息开始支线对话，或点击上方「展开继承历史」查看上下文</span>
+                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-faint">在下方发送消息开始支线对话，或点击上方「展开继承历史」查看上下文</span>
                 </div>
               ) : selectedSession?.draft ? '开始你的第一条消息 ↓'
                 : (historyLoad?.failed === 'forbidden' && historyLoad.sessionId === selectedSession?.sessionId) ? (

@@ -198,7 +198,7 @@ export function SessionProviderSelector({
         {isBound && <span className="shrink-0 opacity-75">服务商·</span>}
         <span className="truncate">{displayLabel}</span>
         {unavailable && <span className="shrink-0 text-[length:var(--fs-meta)]">·失效</span>}
-        <ChevronDown size={12} className="shrink-0 opacity-70" />
+        <ChevronDown size={13} className="shrink-0 opacity-70" />
       </button>
 
       <AnchoredPopover

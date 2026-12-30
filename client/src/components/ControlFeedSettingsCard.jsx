@@ -325,7 +325,7 @@ export function ControlFeedSettingsCard() {
                 data-testid="control-feed-pubkey-badge"
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cg-tone-ok text-[length:var(--fs-meta)] leading-[1.2] font-body"
               >
-                <ShieldCheck size={12} className="shrink-0" />
+                <ShieldCheck size={13} className="shrink-0" />
                 <span>已启用签名校验</span>
               </span>
             )}
@@ -394,7 +394,7 @@ export function ControlFeedSettingsCard() {
               onClick={handleRefresh}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] text-ink-soft hover:text-ink disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
-              <RefreshCw size={12} className={refreshing ? 'animate-spin shrink-0' : 'shrink-0'} />
+              <RefreshCw size={13} className={refreshing ? 'animate-spin shrink-0' : 'shrink-0'} />
               <span>{refreshing ? '刷新中…' : '立即刷新'}</span>
             </button>
           </div>

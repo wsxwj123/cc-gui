@@ -421,7 +421,7 @@ export default function ForkChoiceModal({
                     mode === 'in-place' ? 'border-accent bg-accent text-on-accent' : 'border-ink-faint'
                   }`}
                 >
-                  {mode === 'in-place' && <Check size={11} />}
+                  {mode === 'in-place' && <Check size={13} />}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink">
@@ -462,7 +462,7 @@ export default function ForkChoiceModal({
                     mode === 'worktree' && canWorktree ? 'border-accent bg-accent text-on-accent' : 'border-ink-faint'
                   }`}
                 >
-                  {mode === 'worktree' && canWorktree && <Check size={11} />}
+                  {mode === 'worktree' && canWorktree && <Check size={13} />}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink">

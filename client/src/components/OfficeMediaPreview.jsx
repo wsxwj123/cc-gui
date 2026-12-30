@@ -111,7 +111,7 @@ function ErrorFallbackCard({ filePath, fileName, title, reason, onRetry, onOpenD
             title="打开所在路径"
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[0.75rem] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep disabled:opacity-40 transition-colors"
           >
-            <FolderOpen size={11} />
+            <FolderOpen size={13} />
             <span>打开所在路径</span>
           </button>
         )}

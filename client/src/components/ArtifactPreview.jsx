@@ -1854,7 +1854,7 @@ export function ArtifactPreview({
             aria-label="打开所在路径"
             className="flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors disabled:opacity-50"
           >
-            <FolderOpen size={11} />
+            <FolderOpen size={13} />
             <span>打开所在路径</span>
           </button>
         )}
@@ -2263,7 +2263,7 @@ export function ArtifactDock() {
             aria-label="打开所在路径"
             className="flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors whitespace-nowrap disabled:opacity-50"
           >
-            <FolderOpen size={11} />
+            <FolderOpen size={13} />
             <span>打开所在路径</span>
           </button>
         )}

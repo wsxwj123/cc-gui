@@ -2848,14 +2848,14 @@ export function ArtifactsPanel() {
                                 <span className="font-mono text-ink truncate" title={change.file}>
                                   {change.file}
                                 </span>
-                                <span className="shrink-0 font-mono text-[length:var(--fs-meta)] text-ink-muted">
+                                <span className="shrink-0 font-mono text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-muted">
                                   {change.tool || 'Edit'}
                                 </span>
                               </div>
                               {change.diff ? (
                                 <DiffViewer diff={change.diff} maxHeight="max-h-none" />
                               ) : (
-                                <div className="px-3 py-2 text-[length:var(--fs-meta)] text-ink-faint font-body">
+                                <div className="px-3 py-2 text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-faint font-body">
                                   无文本差异内容
                                 </div>
                               )}
@@ -3078,7 +3078,7 @@ export function ArtifactsPanel() {
                     className="h-6 bg-canvas text-ink font-body shrink-0 min-w-[92px]"
                   />
                   <span className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body">
-                    <MessageSquare size={12} className="shrink-0 text-ink-faint" />
+                    <MessageSquare size={13} className="shrink-0 text-ink-faint" />
                     <span>
                       本产物 {currentArtifactCommentCount} 条 · 会话共 {totalSessionCommentCount} 条未提交
                     </span>

@@ -367,7 +367,7 @@ function SubsessionProposalSingleCard({
           </span>
           {proposal.worktreeBranch && (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink-muted font-mono text-[length:var(--fs-meta)] leading-[1.2] shrink-0">
-              <GitBranch size={12} />
+              <GitBranch size={13} />
               <span>{proposal.worktreeBranch}</span>
             </span>
           )}
@@ -383,7 +383,7 @@ function SubsessionProposalSingleCard({
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep/60 text-ink text-[length:var(--fs-meta)] leading-[1.2] disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                 title={proposal.childDeleted ? '子会话已删除' : '打开子会话'}
               >
-                <ExternalLink size={12} />
+                <ExternalLink size={13} />
                 <span>打开</span>
               </button>
               <button
@@ -393,7 +393,7 @@ function SubsessionProposalSingleCard({
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep/60 text-ink text-[length:var(--fs-meta)] leading-[1.2] disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                 title={proposal.childDeleted ? '子会话已删除' : '在分屏打开子会话'}
               >
-                <Columns2 size={12} />
+                <Columns2 size={13} />
                 <span>分屏</span>
               </button>
               {proposal.handoffText && (
@@ -403,7 +403,7 @@ function SubsessionProposalSingleCard({
                   className="inline-flex items-center gap-1 px-2 py-1 rounded border border-accent/40 bg-accent/10 hover:bg-accent/20 text-accent text-[length:var(--fs-meta)] leading-[1.2] transition-colors"
                   title="将隔离交接摘要填入母会话输入框（不自动发送）"
                 >
-                  <CornerLeftUp size={12} />
+                  <CornerLeftUp size={13} />
                   <span>带回母输入框</span>
                 </button>
               )}
@@ -438,7 +438,7 @@ function SubsessionProposalSingleCard({
             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep/60 text-ink text-[length:var(--fs-meta)] leading-[1.2] disabled:opacity-45 disabled:cursor-not-allowed transition-colors shrink-0"
             title={proposal.promptTruncated ? '正文已超过 24 小时并截断，无法重新填入' : '将指令重新填入母会话输入框'}
           >
-            <CornerLeftUp size={12} />
+            <CornerLeftUp size={13} />
             <span>重新填入</span>
           </button>
         )}
@@ -500,13 +500,13 @@ function SubsessionProposalSingleCard({
               }`}
               title="子会话生效权限档位"
             >
-              {nonReadOnlyPerm && <AlertTriangle size={12} className="shrink-0" />}
+              {nonReadOnlyPerm && <AlertTriangle size={13} className="shrink-0" />}
               <span>权限: {proposal.effectivePermissionMode}</span>
             </span>
           )}
           {proposal.useWorktree && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-canvas border border-canvas-deep text-ink-soft text-[length:var(--fs-meta)] leading-[1.2]">
-              <GitBranch size={12} />
+              <GitBranch size={13} />
               <span>独立 Worktree</span>
             </span>
           )}
@@ -517,7 +517,7 @@ function SubsessionProposalSingleCard({
       {editing && !isReadOnlyCard ? (
         <div className="space-y-2.5 pt-1 border-t border-canvas-deep/60">
           <div>
-            <label className="block text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-muted mb-1">
+            <label className="block text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-muted mb-1">
               子会话标题
             </label>
             <input
@@ -540,7 +540,7 @@ function SubsessionProposalSingleCard({
             />
           </div>
           <div>
-            <label className="block text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-muted mb-1">
+            <label className="block text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-muted mb-1">
               首轮指令正文（{countUnicodeCodePoints(editPrompt)} 码点）
             </label>
             <textarea
@@ -564,7 +564,7 @@ function SubsessionProposalSingleCard({
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <div>
-              <span className="block text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-muted mb-1">上下文</span>
+              <span className="block text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-muted mb-1">上下文</span>
               <UiSelect
                 size="sm"
                 aria-label="子会话上下文模式"
@@ -577,7 +577,7 @@ function SubsessionProposalSingleCard({
               />
             </div>
             <div>
-              <span className="block text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-muted mb-1">权限档位</span>
+              <span className="block text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-muted mb-1">权限档位</span>
               <UiSelect
                 size="sm"
                 aria-label="子会话权限档位"
@@ -587,7 +587,7 @@ function SubsessionProposalSingleCard({
               />
             </div>
             <div>
-              <span className="block text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-muted mb-1">思考强度</span>
+              <span className="block text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-muted mb-1">思考强度</span>
               <UiSelect
                 size="sm"
                 aria-label="子会话思考强度"
@@ -598,7 +598,7 @@ function SubsessionProposalSingleCard({
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <label className="inline-flex items-center gap-1.5 text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-soft cursor-pointer select-none">
+            <label className="inline-flex items-center gap-1.5 text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-soft cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={editWorktree}
@@ -635,15 +635,15 @@ function SubsessionProposalSingleCard({
           )}
           <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-canvas-deep/50 opacity-50">
             <button type="button" disabled className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-accent/60 text-white text-[length:var(--fs-meta)] leading-[1.2] cursor-not-allowed">
-              <Play size={12} />
+              <Play size={13} />
               <span>后台启动</span>
             </button>
             <button type="button" disabled className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas text-ink-muted text-[length:var(--fs-meta)] leading-[1.2] cursor-not-allowed">
-              <CornerLeftUp size={12} />
+              <CornerLeftUp size={13} />
               <span>在此处理</span>
             </button>
             <button type="button" disabled className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas text-ink-muted text-[length:var(--fs-meta)] leading-[1.2] cursor-not-allowed ml-auto">
-              <X size={12} />
+              <X size={13} />
               <span>忽略</span>
             </button>
           </div>
@@ -667,7 +667,7 @@ function SubsessionProposalSingleCard({
                   onClick={() => setPromptExpanded((v) => !v)}
                   className="inline-flex items-center gap-0.5 text-accent hover:underline"
                 >
-                  {promptExpanded ? <><ChevronUp size={12} /><span>收起全文</span></> : <><ChevronDown size={12} /><span>查看全文</span></>}
+                  {promptExpanded ? <><ChevronUp size={13} /><span>收起全文</span></> : <><ChevronDown size={13} /><span>查看全文</span></>}
                 </button>
               )}
             </div>
@@ -746,7 +746,7 @@ function SubsessionProposalSingleCard({
                 }}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/40 bg-canvas text-ink text-[length:var(--fs-meta)] leading-[1.2] shrink-0"
               >
-                <RefreshCw size={12} />
+                <RefreshCw size={13} />
                 <span>刷新</span>
               </button>
             </div>
@@ -882,7 +882,7 @@ function BatchStartConfirmDialog({ proposals, onClose, onConfirmAll, running }) 
                     {p.useWorktree ? '独立 Worktree' : '同工作区'}
                   </span>
                 </div>
-                <div className={`font-mono text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-soft whitespace-pre-wrap break-words ${
+                <div className={`font-mono text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-soft whitespace-pre-wrap break-words ${
                   !expanded && over ? 'line-clamp-2' : ''
                 }`}>
                   {p.prompt}
@@ -893,7 +893,7 @@ function BatchStartConfirmDialog({ proposals, onClose, onConfirmAll, running }) 
                     onClick={() => toggleExpand(p.id)}
                     className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent hover:underline"
                   >
-                    {expanded ? <><ChevronUp size={12} /><span>收起正文</span></> : <><ChevronDown size={12} /><span>展开审阅完整正文</span></>}
+                    {expanded ? <><ChevronUp size={13} /><span>收起正文</span></> : <><ChevronDown size={13} /><span>展开审阅完整正文</span></>}
                   </button>
                 )}
               </div>
@@ -1040,7 +1040,7 @@ export function SubsessionProposalGroup({ parentSessionId, proposals, label = nu
               onClick={handleOpenBatchDialog}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-accent/15 hover:bg-accent/25 text-accent text-[length:var(--fs-meta)] leading-[1.2] font-medium disabled:opacity-50 transition-colors"
             >
-              <Play size={12} />
+              <Play size={13} />
               <span>全部启动（{pendingList.length}）</span>
             </button>
           )}
@@ -1050,7 +1050,7 @@ export function SubsessionProposalGroup({ parentSessionId, proposals, label = nu
       {batchReport && (
         <div
           data-testid="subsession-batch-report"
-          className="rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-soft"
+          className="rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-soft"
         >
           <span>批量启动完成：成功 {batchReport.okCount} 条</span>
           {batchReport.failures.length > 0 && (
