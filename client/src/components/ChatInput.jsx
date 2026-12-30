@@ -3,6 +3,7 @@ import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, Cl
 import { basenameFromPath } from '../utils/worktreePrefs.js';
 import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
+import { canAcceptSuggestionOnTab, canDismissSuggestionOnEsc } from '../utils/composerSuggestion.js';
 import { useXsEnabled, useXsInbox } from '../utils/xsession.js';
 import { visiblePlanItems } from '../utils/plan.js';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
@@ -1238,6 +1239,49 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
     // @ 引用面板:上下选、Enter 选中、Tab 切文件/会话、Esc 关(实现在 hooks/useAtRef.js)。
     if (at.keyDown(e)) return;
 
+    // r363 M1: 空输入框存在预测建议时，单次 Tab 接纳填入末尾（不自动发送），Esc 忽略关闭胶囊（恢复常规 Tab 焦点切换）。
+    if (canAcceptSuggestionOnTab({
+      e,
+      text,
+      suggestion,
+      isStreaming,
+      rcLocked,
+      disabled,
+      showCommands,
+      atOpen: at.open,
+      historyCursor,
+    })) {
+      e.preventDefault();
+      setText(suggestion);
+      onDismissSuggestion?.();
+      later(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = suggestion.length;
+          try { el.setSelectionRange(len, len); } catch {}
+        }
+      }, 0);
+      return;
+    }
+    if (canDismissSuggestionOnEsc({
+      e,
+      text,
+      suggestion,
+      isStreaming,
+      rcLocked,
+      disabled,
+      showCommands,
+      atOpen: at.open,
+      editingResend,
+    })) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.nativeEvent?.stopImmediatePropagation?.();
+      onDismissSuggestion?.();
+      return;
+    }
+
     // 编辑重发态下按 Esc:取消本次编辑重发,清空输入并通知上层撤销待回滚(历史
     // 尚未被破坏,所以纯属"反悔",不会丢任何消息)。
     if (e.key === 'Escape' && editingResend) {
@@ -1587,6 +1631,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
             >
               <Sparkles size={14} className="text-accent shrink-0" />
               <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body truncate">{suggestion}</span>
+              <kbd aria-hidden="true" className="shrink-0 px-1 py-px rounded border border-accent/25 bg-canvas/80 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint">Tab</kbd>
             </button>
             <button
               onClick={() => {

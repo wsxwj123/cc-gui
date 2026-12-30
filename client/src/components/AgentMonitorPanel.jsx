@@ -2,6 +2,7 @@ import React, { useContext, useEffect, useMemo, useState, useRef } from 'react';
 import { Bot, Columns2, GitBranch, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle, Activity } from './Icon.jsx';
 import RequestTraceSection from './RequestTraceSection.jsx';
 import { useStore } from '../stores/sessionStore.js';
+import { formatTaskProgressUsage, sanitizeProgressText } from '../utils/streamProgress.js';
 import { BG_TASK_TERMINAL_STATUSES } from '../utils/bgTaskState.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { WorkflowCard } from './tools/WorkflowCard.jsx';
@@ -548,8 +549,10 @@ function AgentCard({ agent }) {
             </span>
           </div>
         </div>
-        {agent.description && (
-          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body truncate pl-5">{agent.description}</div>
+        {(sanitizeProgressText(agent.progressSummary, 120) || agent.description) && (
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body truncate pl-5">
+            {sanitizeProgressText(agent.progressSummary, 120) || agent.description}
+          </div>
         )}
         <div className="flex items-center gap-3 mt-1.5 pl-5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono">
           {agent.startedAt && (
@@ -558,7 +561,9 @@ function AgentCard({ agent }) {
               {fmtElapsed((terminal ? (agent.finishedAt || now) : now) - agent.startedAt)}
             </span>
           )}
-          {tools.length > 0 && <span>{tools.length} 工具</span>}
+          {formatTaskProgressUsage(agent.progressUsage)
+            ? <span data-testid="agent-progress-usage" className="tabular-nums">{formatTaskProgressUsage(agent.progressUsage)}</span>
+            : (tools.length > 0 && <span>{tools.length} 工具</span>)}
         </div>
       </button>
       {expanded && hasDetail && (

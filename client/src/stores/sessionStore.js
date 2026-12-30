@@ -68,6 +68,64 @@ import {
 export { bumpCanvasRecomposeGen, isLatestCanvasRecomposeGen, clearCanvasRecomposeGen };
 
 export const EMPTY_CONTEXT_CHIPS = Object.freeze([]);
+export const EMPTY_SDK_SESSION_STATE = Object.freeze({});
+const LAST_WS_SEQ_MAX = 256;
+const lastWsSeqBySid = new Map(); // normalized sessionIdLower -> latest monotonic wsSeq
+
+function normSidKey(sid) {
+  return typeof sid === 'string' ? sid.trim().toLowerCase() : '';
+}
+
+function hasPendingDelete(set, sid) {
+  if (!(set instanceof Set) || set.size === 0 || typeof sid !== 'string' || !sid) return false;
+  if (set.has(sid)) return true;
+  const low = normSidKey(sid);
+  if (!low) return false;
+  for (const item of set) {
+    if (normSidKey(item) === low) return true;
+  }
+  return false;
+}
+
+function findMatchingKey(obj, lowKey) {
+  if (!obj || typeof obj !== 'object' || !lowKey) return null;
+  if (Object.prototype.hasOwnProperty.call(obj, lowKey)) return lowKey;
+  for (const k of Object.keys(obj)) {
+    if (normSidKey(k) === lowKey) return k;
+  }
+  return null;
+}
+
+function deleteMatchingKeys(obj, lowKey) {
+  let deleted = false;
+  for (const k of Object.keys(obj)) {
+    if (normSidKey(k) === lowKey) {
+      delete obj[k];
+      deleted = true;
+    }
+  }
+  return deleted;
+}
+
+function getWsSeqForSid(sid) {
+  const low = normSidKey(sid);
+  return low ? (lastWsSeqBySid.get(low) || 0) : 0;
+}
+
+function rememberWsSeq(sid, seq) {
+  const low = normSidKey(sid);
+  if (!low) return;
+  if (lastWsSeqBySid.has(low)) lastWsSeqBySid.delete(low);
+  lastWsSeqBySid.set(low, seq);
+  if (lastWsSeqBySid.size > LAST_WS_SEQ_MAX) {
+    const oldest = lastWsSeqBySid.keys().next().value;
+    if (oldest !== undefined) lastWsSeqBySid.delete(oldest);
+  }
+}
+
+export function _resetSdkStateSeqForTest() {
+  lastWsSeqBySid.clear();
+}
 const pendingCanvasRecomposes = new Map(); // key -> Set<Promise>
 
 export function registerPendingCanvasRecompose(key, promise) {
@@ -96,6 +154,7 @@ export async function waitForPendingCanvasRecompose(key) {
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
 import { createStreamCommit } from '../utils/streamCommit.js';
 import { freeInputHistoryAndRetry } from '../utils/inputHistory.js';
+import { isRecentlyDeleted } from '../utils/recentlyDeletedSessions.js';
 import {
   HISTORY_LOADED_MAX,
   HISTORY_PAGE_SIZE,
@@ -2544,6 +2603,158 @@ export const useStore = create((set, get) => ({
   // (只有返回原 state 才不通知),于是空闲时每 1.5 秒把所有选择器白跑一遍、整库订阅的组件整体重渲染。
   runningSessionIds: new Set(),
   runningCwds: new Set(),
+  // r363 M2: SDK 会话状态（仅存非 idle: running / requires_action）+ 单调 wsSeq 防重连对账倒灌与 idle 复活。
+  wsSeq: 0,
+  sdkSessionStateBySid: {},
+  sdkIdleExplicitBySid: {},
+  isSessionPendingDelete: (sid) => hasPendingDelete(get().pendingDeleteSessions, sid),
+  clearExplicitIdleForSession: (sessionId) => set((s) => {
+    const low = normSidKey(sessionId);
+    if (!low) return s;
+    if (hasPendingDelete(s.pendingDeleteSessions, sessionId) || isRecentlyDeleted(sessionId)) return s;
+    const matchKey = findMatchingKey(s.sdkIdleExplicitBySid, low);
+    if (!matchKey) return s;
+    const nextSeq = (s.wsSeq || 0) + 1;
+    rememberWsSeq(low, nextSeq);
+    const nextIdle = { ...s.sdkIdleExplicitBySid };
+    deleteMatchingKeys(nextIdle, low);
+    return {
+      wsSeq: nextSeq,
+      sdkIdleExplicitBySid: nextIdle,
+    };
+  }),
+  applyWsSessionState: ({ sessionId, state, projectHash = null } = {}) => set((s) => {
+    const low = normSidKey(sessionId);
+    if (!low) return s;
+    if (state !== 'idle' && state !== 'running' && state !== 'requires_action') return s;
+    const nextSeq = (s.wsSeq || 0) + 1;
+    rememberWsSeq(low, nextSeq);
+    if (state === 'idle') {
+      const hadState = findMatchingKey(s.sdkSessionStateBySid, low) !== null;
+      const nextStates = hadState ? { ...s.sdkSessionStateBySid } : s.sdkSessionStateBySid;
+      if (hadState) deleteMatchingKeys(nextStates, low);
+      const existingIdleKey = findMatchingKey(s.sdkIdleExplicitBySid, low);
+      const sameIdle = existingIdleKey !== null && s.sdkIdleExplicitBySid[existingIdleKey] === true;
+      const nextIdle = sameIdle ? s.sdkIdleExplicitBySid : { ...s.sdkIdleExplicitBySid };
+      if (!sameIdle) {
+        deleteMatchingKeys(nextIdle, low);
+        nextIdle[sessionId] = true;
+      }
+      return {
+        wsSeq: nextSeq,
+        ...(hadState ? { sdkSessionStateBySid: nextStates } : {}),
+        ...(nextIdle !== s.sdkIdleExplicitBySid ? { sdkIdleExplicitBySid: nextIdle } : {}),
+      };
+    }
+    const curKey = findMatchingKey(s.sdkSessionStateBySid, low);
+    const cur = curKey ? s.sdkSessionStateBySid[curKey] : null;
+    const nextHash = (typeof projectHash === 'string' && projectHash) ? projectHash : (cur?.projectHash || null);
+    const sameState = Boolean(cur && curKey === sessionId && cur.state === state && cur.projectHash === nextHash);
+    const nextStates = sameState ? s.sdkSessionStateBySid : { ...s.sdkSessionStateBySid };
+    if (!sameState) {
+      deleteMatchingKeys(nextStates, low);
+      nextStates[sessionId] = { state, projectHash: nextHash };
+    }
+    const hadIdle = findMatchingKey(s.sdkIdleExplicitBySid, low) !== null;
+    const nextIdle = hadIdle ? { ...s.sdkIdleExplicitBySid } : s.sdkIdleExplicitBySid;
+    if (hadIdle) deleteMatchingKeys(nextIdle, low);
+    return {
+      wsSeq: nextSeq,
+      ...(sameState ? {} : { sdkSessionStateBySid: nextStates }),
+      ...(hadIdle ? { sdkIdleExplicitBySid: nextIdle } : {}),
+    };
+  }),
+  reconcileSdkSessionStates: (activeList, reqSeq = 0) => set((s) => {
+    const seqThreshold = Number.isFinite(reqSeq) ? reqSeq : 0;
+    const liveFromServer = new Map(); // low -> { sessionId, state, projectHash }
+    const liveProcessLows = new Set(); // stoppable && status not idle/done/error
+    const activeRunningLows = new Set(); // liveProcessLows && sdkSessionState !== 'idle'
+    for (const a of Array.isArray(activeList) ? activeList : []) {
+      if (!a || a.kind !== 'chat-process' || a.stoppable !== true || !a.sessionId) continue;
+      const sid = a.sessionId;
+      const low = normSidKey(sid);
+      if (!low) continue;
+      if (hasPendingDelete(s.pendingDeleteSessions, sid) || isRecentlyDeleted(sid)) continue;
+      const isFinishedOrIdle = a.status === 'idle' || a.status === 'done' || a.status === 'error';
+      if (isFinishedOrIdle) continue;
+      liveProcessLows.add(low);
+      if (a.sdkSessionState !== 'idle') {
+        activeRunningLows.add(low);
+      }
+      if (a.sdkSessionState === 'running' || a.sdkSessionState === 'requires_action') {
+        liveFromServer.set(low, {
+          sessionId: sid,
+          state: a.sdkSessionState,
+          projectHash: typeof a.projectHash === 'string' && a.projectHash ? a.projectHash : null,
+        });
+      }
+    }
+    const nextStates = { ...s.sdkSessionStateBySid };
+    let statesChanged = false;
+    for (const sid of Object.keys(nextStates)) {
+      const low = normSidKey(sid);
+      if (liveFromServer.has(low)) continue;
+      if (getWsSeqForSid(low) > seqThreshold) continue;
+      delete nextStates[sid];
+      statesChanged = true;
+    }
+    for (const [low, info] of liveFromServer.entries()) {
+      if (getWsSeqForSid(low) > seqThreshold) continue;
+      const curKey = findMatchingKey(nextStates, low);
+      const cur = curKey ? nextStates[curKey] : null;
+      const nextHash = info.projectHash || cur?.projectHash || null;
+      if (!cur || curKey !== info.sessionId || cur.state !== info.state || cur.projectHash !== nextHash) {
+        if (curKey && curKey !== info.sessionId) delete nextStates[curKey];
+        nextStates[info.sessionId] = { state: info.state, projectHash: nextHash };
+        statesChanged = true;
+      }
+    }
+    // 清理已退出/转空闲或已进入新一轮运行(sdkSessionState !== 'idle')进程的陈旧 sdkIdleExplicitBySid：
+    // 仅在 reqSeq >= lastWsSeqBySid 且会话不在删除/最近删除保护窗口内时执行，严守 B11 防旧回包复活。
+    let idleChanged = false;
+    const nextIdle = { ...s.sdkIdleExplicitBySid };
+    for (const sid of Object.keys(nextIdle)) {
+      const low = normSidKey(sid);
+      if (!low) { delete nextIdle[sid]; idleChanged = true; continue; }
+      if (hasPendingDelete(s.pendingDeleteSessions, sid) || isRecentlyDeleted(sid)) continue;
+      if (getWsSeqForSid(low) > seqThreshold) continue;
+      if (!liveProcessLows.has(low) || activeRunningLows.has(low)) {
+        delete nextIdle[sid];
+        idleChanged = true;
+      }
+    }
+    if (!statesChanged && !idleChanged) return s;
+    return {
+      ...(statesChanged ? { sdkSessionStateBySid: nextStates } : {}),
+      ...(idleChanged ? { sdkIdleExplicitBySid: nextIdle } : {}),
+    };
+  }),
+  clearSdkSessionStateForIds: (sessionIds) => set((s) => {
+    const ids = (Array.isArray(sessionIds) ? sessionIds : [sessionIds]).filter((x) => typeof x === 'string' && x);
+    if (ids.length === 0) return s;
+    const nextSeq = (s.wsSeq || 0) + 1;
+    let statesChanged = false;
+    let idleChanged = false;
+    const nextStates = { ...s.sdkSessionStateBySid };
+    const nextIdle = { ...s.sdkIdleExplicitBySid };
+    for (const sid of ids) {
+      const low = normSidKey(sid);
+      if (!low) continue;
+      rememberWsSeq(low, nextSeq);
+      if (deleteMatchingKeys(nextStates, low)) statesChanged = true;
+      const existingIdleKey = findMatchingKey(nextIdle, low);
+      if (existingIdleKey !== sid || nextIdle[sid] !== true) {
+        deleteMatchingKeys(nextIdle, low);
+        nextIdle[sid] = true;
+        idleChanged = true;
+      }
+    }
+    return {
+      wsSeq: nextSeq,
+      ...(statesChanged ? { sdkSessionStateBySid: nextStates } : {}),
+      ...(idleChanged ? { sdkIdleExplicitBySid: nextIdle } : {}),
+    };
+  }),
   setRunningStatus: (ids, cwds) => set((s) => {
     const sameIds = s.runningSessionIds.size === ids.size && [...ids].every((x) => s.runningSessionIds.has(x));
     const sameCwds = s.runningCwds.size === cwds.size && [...cwds].every((x) => s.runningCwds.has(x));
@@ -2579,10 +2790,18 @@ export const useStore = create((set, get) => ({
   }),
   unmarkSessionDeleting: (keys) => set((s) => {
     const list = (Array.isArray(keys) ? keys : [keys]).filter((k) => typeof k === 'string' && k);
-    if (!list.some((k) => s.pendingDeleteSessions.has(k))) return s;
-    const next = new Set(s.pendingDeleteSessions);
-    for (const k of list) next.delete(k);
-    return { pendingDeleteSessions: next };
+    if (!list.length) return s;
+    const lowSet = new Set(list.map((k) => normSidKey(k)).filter(Boolean));
+    let removed = false;
+    const next = new Set();
+    for (const item of s.pendingDeleteSessions) {
+      if (list.includes(item) || lowSet.has(normSidKey(item))) {
+        removed = true;
+      } else {
+        next.add(item);
+      }
+    }
+    return removed ? { pendingDeleteSessions: next } : s;
   }),
 
   // r26-B1:孤儿 draft 队列 { [queueKey]: { projectHash, items[] } }。
@@ -6134,6 +6353,11 @@ export const useStore = create((set, get) => ({
     const forceReload = opts.forceReload === true;
     const exitAnchor = opts.exitAnchor === true;
     if (!sessionId || get().paneSessions[tab]?.sessionId !== sessionId) return false;
+    if (hasPendingDelete(get().pendingDeleteSessions, sessionId) || isRecentlyDeleted(sessionId)) return false;
+    // r168:侧栏点击已拉一次、会话面板「切过来就加载」再拉一次 = 每次切换必有一条被作废的
+    // 请求,后端工作量翻倍。opts.skipIfInFlight(只给切换那一刻用):本窗格本会话已有一条
+    // 仍有效的刷新在路上就不再重复发。回合结束对账等刷新必须拿新数据,不传这个选项。
+    // (上面已确认窗格停在本会话,窗格上仍有效的那条刷新必然就是本会话的。)
     if (opts.skipIfInFlight && hasLiveHistoryRefresh(get(), tab)) return false;
 
     const stInit = get();
@@ -6375,6 +6599,7 @@ export const useStore = create((set, get) => ({
     const paging = st.historyPagingByTab?.[tab] || null;
     if (!paging || paging.sessionId !== sessionId || paging.loading || paging.capped || !paging.hasMore) return false;
     if (st.paneSessions[tab]?.sessionId !== sessionId) return false;
+    if (hasPendingDelete(st.pendingDeleteSessions, sessionId) || isRecentlyDeleted(sessionId)) return false;
     const cursor = Number.isInteger(paging.beforeCursor) ? paging.beforeCursor : null;
     if (cursor === null || cursor <= 0) return false;
 

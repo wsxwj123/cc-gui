@@ -86,6 +86,13 @@ export const sideRewindRunningCount = () => sideRunning;
 // r268 (R228-3): 按小写 sessionId 追踪在跑的续接进程终止句柄，删会话前可主动中止并等它们完全退出。
 const activeSideRewinds = new Map(); // sessionId(小写) -> Set<(reason: string) => Promise<void>>
 
+/** r363 M2: 查询指定会话是否存在正在运行的续接进程。 */
+export function hasActiveSideRewindsForSession(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return false;
+  const set = activeSideRewinds.get(sessionId.toLowerCase());
+  return Boolean(set && set.size > 0);
+}
+
 /** 中止指定会话下全部正在运行的续接进程，并等待它们退出。 */
 export async function abortSideRewindsForSession(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId) return;

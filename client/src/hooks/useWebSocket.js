@@ -11,6 +11,7 @@ import { handleXsWsEvent } from '../utils/xsession.js';
 import { useAutomationStore } from '../stores/automationStore.js';
 import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 import { completionTracker } from '../utils/sessionDots.js';
+import { isRecentlyDeleted } from '../utils/sessionDelete.js';
 
 // r194:回合完成浮条。会话名与侧栏同一口径:会话对象按编号到已加载的会话列表里找(所在工作区那一组优先,
 // 见 utils/sessionTitle.js 的 findLoadedSession)。原来只在当前选中工作区的旧槽 st.sessions 里找,
@@ -19,6 +20,19 @@ import { completionTracker } from '../utils/sessionDots.js';
 // 限时等它回来再找;仍找不到才退回偏好。等待期间不推浮条;等完重新判断是不是正在看的会话(正在看就不推)。
 const TOAST_LIST_WAIT_MS = 3000;
 const sbRefreshTimers = new Map();
+let pendingSdkMetaTimer = null;
+
+// r363 M2: 首连/重连或纯 WS 缺元数据时拉取 /api/agents/active 对账，调用前冻结 wsSeq 防止晚到 HTTP 倒灌或复活 idle。
+async function fetchAndReconcileSdkSessionStates() {
+  const reqSeq = useStore.getState().wsSeq || 0;
+  try {
+    const r = await fetch('/api/agents/active', { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json().catch(() => null);
+    if (!d || !Array.isArray(d.agents)) return;
+    useStore.getState().reconcileSdkSessionStates?.(d.agents, reqSeq);
+  } catch { /* 下次重连或心跳再对账 */ }
+}
 function waitAtMost(promise, ms) {
   let timer = null;
   return Promise.race([
@@ -367,6 +381,8 @@ export function useWebSocket() {
         void loadCuGrantTokenFromTauri();
         // 重连成功即补拉断线期间错过的权限卡(首连时列表通常为空,幂等无害)。
         refetchPendingPermissions();
+        // r363 M2: 首连与断线重连均立即拉取 /api/agents/active 并按调用前 wsSeq 对账 sdkSessionState。
+        void fetchAndReconcileSdkSessionStates();
         // r298: 首连与断线重连均异步水合联网歌词开关态至宿主模块私有通道，实现首载/刷新即同步双端短路。
         // 携带调用前 seq 防止晚回来的初始 GET 覆盖期间发生的本地切换或 WS 广播。
         const prefSeq = getMediaLyricsPrefSeq();
@@ -510,19 +526,19 @@ export function useWebSocket() {
               if (typeof data.path === 'string'
                   && (data.path.includes('/projects/') || data.path.includes('\\projects\\'))
                   && data.path.endsWith('.jsonl')) {
-                // r364: 任何会话文件（含 subagents/<agent>.jsonl）落盘变动同步将前端内存缓存对应会话与母会话标脏（跨平台按 [/\\] 切段）
                 const segs = data.path.split(/[/\\]/).filter(Boolean);
                 const baseName = segs[segs.length - 1] || '';
                 const changedSid = baseName.endsWith('.jsonl') ? baseName.slice(0, -'.jsonl'.length) : '';
                 const stWs = useStore.getState();
-                if (changedSid) stWs.markSessionHistoryDirty?.(changedSid);
                 const subIdx = segs.lastIndexOf('subagents');
-                if (subIdx >= 1) {
-                  const parentSid = segs[subIdx - 1];
-                  if (parentSid && parentSid !== 'projects') {
-                    stWs.markSessionHistoryDirty?.(parentSid);
-                  }
+                const parentSid = (subIdx >= 1 && segs[subIdx - 1] && segs[subIdx - 1] !== 'projects') ? segs[subIdx - 1] : '';
+                if ((changedSid && (stWs.isSessionPendingDelete?.(changedSid) || isRecentlyDeleted(changedSid)))
+                    || (parentSid && (stWs.isSessionPendingDelete?.(parentSid) || isRecentlyDeleted(parentSid)))) {
+                  break;
                 }
+                // r364: 任何会话文件（含 subagents/<agent>.jsonl）落盘变动同步将前端内存缓存对应会话与母会话标脏（跨平台按 [/\\] 切段）
+                if (changedSid) stWs.markSessionHistoryDirty?.(changedSid);
+                if (parentSid) stWs.markSessionHistoryDirty?.(parentSid);
                 window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: data.path } }));
               }
               break;
@@ -670,6 +686,41 @@ export function useWebSocket() {
               // r335: 公网加密隧道状态实时推送（仅本机客户端收到）。
               window.dispatchEvent(new CustomEvent('cgui:tunnel-status', { detail: data.status }));
               break;
+            case 'session-state': {
+              // r363 M2: SDK 会话实时状态推送（running / requires_action / idle），单调递增 wsSeq 防重连对账倒灌与 idle 复活。
+              const sid = typeof data.sessionId === 'string' ? data.sessionId : '';
+              const state = data.state;
+              const projectHash = typeof data.projectHash === 'string' && data.projectHash ? data.projectHash : null;
+              if (!sid || !['idle', 'running', 'requires_action'].includes(state)) break;
+              const st = useStore.getState();
+              if (state !== 'idle' && (st.isSessionPendingDelete?.(sid) || isRecentlyDeleted(sid))) break;
+              st.applyWsSessionState?.({ sessionId: sid, state, projectHash });
+              if (state !== 'idle') {
+                const loaded = findLoadedSession(useStore.getState(), sid, projectHash);
+                if (!loaded) {
+                  if (projectHash) {
+                    void useStore.getState().fetchSessionsForPanel?.(projectHash);
+                  } else {
+                    if (pendingSdkMetaTimer) clearTimeout(pendingSdkMetaTimer);
+                    pendingSdkMetaTimer = setTimeout(() => {
+                      pendingSdkMetaTimer = null;
+                      void fetchAndReconcileSdkSessionStates();
+                    }, 300);
+                  }
+                }
+              }
+              break;
+            }
+            case 'sessions-batch-changed':
+              // r363 M2: 批量归档/恢复/删除单次聚合变更通知，驱动受影响工作区静默刷新一次。
+              window.dispatchEvent(new CustomEvent('cgui:sessions-batch-changed', {
+                detail: {
+                  action: typeof data.action === 'string' ? data.action : '',
+                  projectHashes: Array.isArray(data.projectHashes) ? data.projectHashes : [],
+                  sessionIds: Array.isArray(data.sessionIds) ? data.sessionIds : [],
+                },
+              }));
+              break;
             case 'turn-complete': {
               // T2: 非聚焦会话回合完成 → 顶部悬浮提醒(标题+摘要,5s,点击跳转)。
               // 由服务端广播驱动 —— 切走会话时前端的 SSE fetch 已被切会话 effect
@@ -680,6 +731,8 @@ export function useWebSocket() {
               // r68:回合真结束 ⇒ 该会话的直播快照作废(历史已全量,再种回就是双份)。
               // 这条广播是唯一可靠信号:服务端在 result 时无条件发,不依赖本端有没有 SSE 在线。
               dropStreamSnapshot(sid);
+              // r363: 已永久删除或删除中的会话忽略晚到的回合完成广播，避免触发 404 拉取与误标未读
+              if (st.isSessionPendingDelete?.(sid) || isRecentlyDeleted(sid)) break;
               // CM-3:任何回合完成都刷新侧栏会话列表 —— 新会话的首个回合在此被广播到**所有**
               // 连接的客户端(手机/电脑),于是另一端无需"退出再进项目"就能看到新会话。
               // 原来只靠文件 watcher 轮询(2.5s、大目录易漏/滞后),跨设备常不刷新(用户报告)。
@@ -783,6 +836,10 @@ export function useWebSocket() {
       }
       for (const t of sbRefreshTimers.values()) clearTimeout(t);
       sbRefreshTimers.clear();
+      if (pendingSdkMetaTimer) {
+        clearTimeout(pendingSdkMetaTimer);
+        pendingSdkMetaTimer = null;
+      }
       if (wsRef.current) {
         if (activeWsForFocus === wsRef.current) {
           activeWsForFocus = null;

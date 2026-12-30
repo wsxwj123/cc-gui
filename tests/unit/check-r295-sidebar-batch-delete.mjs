@@ -37,24 +37,28 @@ const requireCjs = createRequire(import.meta.url);
 // ── 2. 源码守卫：UnifiedSidebar / App / MultiSelect 关键安全边界 ────────────
 {
   const sb = readFileSync(join(ROOT, 'client/src/components/UnifiedSidebar.jsx'), 'utf8');
-  assert.match(sb, /data-testid="sidebar-batch-delete-toggle"\s+disabled=\{ms\.busy\}/,
-    '顶部多选切换按钮在删除进行中必须 disabled={ms.busy}');
+  assert.match(sb, /data-testid="sidebar-batch-delete-toggle"\s+disabled=\{ms\.busy(?:\s*\|\|[^}]+)?\}/,
+    '顶部多选切换按钮在删除进行中必须含 ms.busy 禁用守卫');
   assert.match(sb, /disabled:opacity-40 disabled:cursor-not-allowed/,
     '顶部多选切换按钮带禁用态视觉反馈');
   assert.match(sb, /const exitBatchSelect = useCallback\(\(\) => \{\s*if \(ms\.busy\) return;/,
     'exitBatchSelect 入口有 if (ms.busy) return 硬守卫');
-  assert.match(sb, /st\.markSessionDeleting\?\.\(sid\);\s*try \{\s*completionTracker\.forget\(sid\);/,
-    'markSessionDeleting 后紧跟 try 包裹清理与删除逻辑，防止异常漏 unmark');
-  assert.match(sb, /\/api\/sessions\/\$\{encodeURIComponent\(sid\)\}\?projectHash=\$\{encodeURIComponent\(projectHash\)\}/,
-    'DELETE 路径对 sid 与 projectHash 均做 encodeURIComponent');
+  assert.match(sb, /useStore\.getState\(\)\.markSessionDeleting\?\.\(targetSids\);\s*try \{\s*const r = await fetch\('\/api\/sessions\/batch-delete',\s*\{\s*method:\s*'POST',/,
+    'r363 批量删除须在 markSessionDeleting 后紧跟 try 发起单次 POST /api/sessions/batch-delete');
+  assert.match(sb, /finally \{\s*useStore\.getState\(\)\.unmarkSessionDeleting\?\.\(targetSids\);/,
+    'r363 批量删除须在 finally 中释放 unmarkSessionDeleting');
+
+  const sd = readFileSync(join(ROOT, 'client/src/utils/sessionDelete.js'), 'utf8');
+  assert.match(sd, /\/api\/sessions\/\$\{encodeURIComponent\(rawSid\)\}\?projectHash=\$\{encodeURIComponent\(projectHash\)\}/,
+    '单条 DELETE 路径对 sessionId 与 projectHash 均做 encodeURIComponent');
 
   const app = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
   const siStart = app.indexOf('export const SessionItem = React.memo');
   const siEnd = app.indexOf('export const FORK_RUNNING_CONFIRM', siStart);
   const si = app.slice(siStart, siEnd);
-  assert.match(si, /useEffect\(\(\) => \{ if \(selMode\) setRenaming\(false\); \}, \[selMode\]\);/,
+  assert.match(si, /useEffect\(\(\) => \{\s*if \(selMode\)\s*(?:\{[\s\S]*?setRenaming\(false\);[\s\S]*?\}|setRenaming\(false\);)\s*\},\s*\[selMode\]\);/,
     '进入 selMode 时必须重置 renaming 状态');
-  assert.match(si, /<SelCheckbox checked=\{checked\} size=\{13\} decorative \/>/,
+  assert.match(si, /<SelCheckbox checked=\{checked\} size=\{1[34]\} decorative \/>/,
     'SessionItem 在 div[role="button"] 内必须用 decorative 模式渲染非交互 span');
 
   const ms = readFileSync(join(ROOT, 'client/src/components/MultiSelect.jsx'), 'utf8');

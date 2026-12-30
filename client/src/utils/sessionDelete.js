@@ -5,26 +5,24 @@
 // 3. 200 后执行全量本地收尾，并将占格窗格安全清出（回退父会话前检查父会话是否已在其他活跃分屏打开，避免双开冲突）。
 import { useStore } from '../stores/sessionStore.js';
 import { sessionHistoryCache } from './sessionHistoryCache.js';
+import { useStreamProgressStore } from '../stores/streamProgressStore.js';
 import { removeInputHistory } from './inputHistory.js';
 import { dropRetained } from './retainedCopies.js';
 import { completionTracker } from './sessionDots.js';
+import {
+  RECENTLY_DELETED_TTL_MS,
+  isRecentlyDeleted,
+  markSessionsRecentlyDeleted,
+  clearRecentlyDeletedForTest,
+} from './recentlyDeletedSessions.js';
 
-export const RECENTLY_DELETED_TTL_MS = 10_000;
+export { RECENTLY_DELETED_TTL_MS, isRecentlyDeleted, markSessionsRecentlyDeleted };
 
 const inFlightDeletes = new Map(); // sessionIdLower -> Promise<DeleteResult>
-const recentlyDeletedIds = new Map(); // sessionIdLower -> timestamp
 const pendingUndoCancellers = new Map(); // sessionIdLower -> () => void
 
 function normSid(sid) {
   return typeof sid === 'string' ? sid.trim().toLowerCase() : '';
-}
-
-function pruneExpiredRecentlyDeleted(now) {
-  for (const [k, ts] of recentlyDeletedIds.entries()) {
-    if (now - ts > RECENTLY_DELETED_TTL_MS) {
-      recentlyDeletedIds.delete(k);
-    }
-  }
 }
 
 export function registerPendingUndoCanceller(sessionId, cancelFn) {
@@ -46,14 +44,6 @@ export function cancelPendingUndo(sessionId) {
   pendingUndoCancellers.delete(key);
   try { fn(); } catch {}
   return true;
-}
-
-export function isRecentlyDeleted(sessionId, now = Date.now()) {
-  const key = normSid(sessionId);
-  if (!key) return false;
-  pruneExpiredRecentlyDeleted(now);
-  const ts = recentlyDeletedIds.get(key);
-  return typeof ts === 'number' && (now - ts) <= RECENTLY_DELETED_TTL_MS;
 }
 
 /**
@@ -139,9 +129,7 @@ export function deleteSessionPermanently(session, options = {}) {
       }
 
       // 200 成功后记入 10s 幂等集
-      const doneTs = nowFn();
-      pruneExpiredRecentlyDeleted(doneTs);
-      recentlyDeletedIds.set(key, doneTs);
+      markSessionsRecentlyDeleted(rawSid, nowFn());
 
       // 本地全量收尾清理
       const st = storeApi.getState?.();
@@ -203,6 +191,8 @@ export function deleteSessionPermanently(session, options = {}) {
       }
 
       const stAfterList = storeApi.getState?.();
+      try { useStreamProgressStore.getState?.().clearSessionProgress?.(rawSid); } catch {}
+      try { stAfterList?.clearSdkSessionStateForIds?.([rawSid]); } catch {}
       const updatedProjectSessions = stAfterList?.sessionsByProject?.[projectHash];
       if (Array.isArray(updatedProjectSessions)) {
         stAfterList?.syncProjectArchivedCount?.(projectHash, updatedProjectSessions);
@@ -269,6 +259,6 @@ export function deleteSessionPermanently(session, options = {}) {
 /** 测试辅助：清理模块级状态 */
 export function _resetSessionDeleteStateForTest() {
   inFlightDeletes.clear();
-  recentlyDeletedIds.clear();
+  clearRecentlyDeletedForTest();
   pendingUndoCancellers.clear();
 }

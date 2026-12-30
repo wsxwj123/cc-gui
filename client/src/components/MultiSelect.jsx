@@ -75,7 +75,22 @@ export function SelModeToggle({ selMode, onToggle, size = 13, className = '' }) 
 // allIds(可选):当前可见列表全部可选 id → 显示「全选」;已全选时变「取消全选」。
 // 已全选判定用逐项包含而非数量比较:选中集可能残留已切走的过滤视图或折叠工作区里的 id,
 // 点击全选/取消全选对当前可见列表做并集/差集,并在计数旁提示隐藏已选条数。
-export function BatchBar({ count, busy, onDelete, onExit, noun = '项', allIds, onSetAll, selectedSet }) {
+export function BatchBar({
+  count,
+  busy,
+  onDelete,
+  onExit,
+  noun = '项',
+  allIds,
+  onSetAll,
+  selectedSet,
+  onArchive = null,
+  archiveLabel = '归档所选',
+  archiveDisabled = false,
+  deleteDisabled = false,
+  busyLabel = '删除中…',
+  busyTarget = 'delete',
+}) {
   const hasVisibleList = Array.isArray(allIds);
   const visibleIds = hasVisibleList ? allIds : [];
   const allSelected = visibleIds.length > 0 &&
@@ -88,19 +103,37 @@ export function BatchBar({ count, busy, onDelete, onExit, noun = '项', allIds, 
   };
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 bg-canvas-warm border-b border-canvas-deep shrink-0">
-      <span className="text-[0.75rem] font-body text-ink flex-1 min-w-[110px]">
+      <span className="text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink flex-1 min-w-[110px]">
         {hiddenCount > 0 ? `已选 ${count} ${noun}（含 ${hiddenCount} 隐藏）` : `已选 ${count} ${noun}(点条目勾选)`}
       </span>
       {visibleIds.length > 0 && onSetAll && (
         <button type="button" onClick={onToggleAll} disabled={busy}
-          className="text-[0.75rem] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40 shrink-0 whitespace-nowrap">
+          className="text-[length:var(--fs-meta)] leading-[1.2] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40 shrink-0 whitespace-nowrap">
           {allSelected ? '取消全选' : `全选(${visibleIds.length})`}
         </button>
       )}
-      <button type="button" onClick={onDelete} disabled={!count || busy}
-        className="text-[0.75rem] px-2 py-0.5 rounded bg-red-600 text-white disabled:opacity-40 hover:bg-red-700 shrink-0 whitespace-nowrap">{busy ? '删除中…' : '删除所选'}</button>
+      {typeof onArchive === 'function' && (
+        <button
+          type="button"
+          data-testid="sidebar-batch-archive-btn"
+          onClick={onArchive}
+          disabled={!count || busy || archiveDisabled}
+          className="text-[length:var(--fs-meta)] leading-[1.2] px-2 py-0.5 rounded border border-accent/40 bg-accent/10 text-accent hover:bg-accent/20 disabled:opacity-40 disabled:cursor-not-allowed shrink-0 whitespace-nowrap"
+        >
+          {busy && busyTarget === 'archive' ? busyLabel : archiveLabel}
+        </button>
+      )}
+      <button
+        type="button"
+        data-testid="sidebar-batch-delete-btn"
+        onClick={onDelete}
+        disabled={!count || busy || deleteDisabled}
+        className="text-[length:var(--fs-meta)] leading-[1.2] px-2 py-0.5 rounded bg-red-600 text-white disabled:opacity-40 disabled:cursor-not-allowed hover:bg-red-700 shrink-0 whitespace-nowrap"
+      >
+        {busy && busyTarget !== 'archive' ? busyLabel : '删除所选'}
+      </button>
       <button type="button" onClick={onExit} disabled={busy}
-        className="text-[0.75rem] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40 shrink-0 whitespace-nowrap">取消</button>
+        className="text-[length:var(--fs-meta)] leading-[1.2] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40 shrink-0 whitespace-nowrap">取消</button>
     </div>
   );
 }

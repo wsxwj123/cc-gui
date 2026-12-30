@@ -41,6 +41,8 @@ import {
 } from '../utils/streamStatus.js';
 import { isLiveLineHostedByGroup, liveLabelFromBlocks } from '../utils/liveStatus.js';
 import { LiveStatusLine } from './LiveStatusLine.jsx';
+import { useStreamProgressStore, EMPTY_TOOL_SUMMARIES } from '../stores/streamProgressStore.js';
+import { resolveWorkGroupSummary, formatTaskProgressUsage, sanitizeProgressText } from '../utils/streamProgress.js';
 import { Linkify } from '../utils/linkify.jsx';
 import ErrorPlainText from './ErrorPlainText.jsx';
 import { errorTextIndexes, markErrorTextBlocks } from '../utils/apiErrorActions.js';
@@ -623,6 +625,13 @@ function WorkGroup({ groupKey = '', items, expanded, onToggle, onRetryTool, move
   const groupSummary = useMemo(() => summarizeWorkGroup(items), [items]);
   const hosting = !!liveLabel;
   const ownerSid = useContext(TaskOwnerContext);
+  const turnSummaryCtx = useContext(TurnSummaryContext);
+  const summarySid = turnSummaryCtx?.sessionId || ownerSid || null;
+  const liveToolSummaries = useStreamProgressStore((s) => (summarySid ? (s.toolSummariesBySid[summarySid] || EMPTY_TOOL_SUMMARIES) : EMPTY_TOOL_SUMMARIES));
+  const naturalSummary = useMemo(
+    () => resolveWorkGroupSummary(items, liveToolSummaries, turnSummaryCtx?.historyToolSummaries || null),
+    [items, liveToolSummaries, turnSummaryCtx?.historyToolSummaries],
+  );
   const fgTasks = useStore((s) => s.fgTasks);
   const moveTarget = expanded ? null : foregroundMoveTarget(items, fgTasks, ownerSid, movedIds);
   const showDiffStat = !hosting && (groupSummary.additions > 0 || groupSummary.deletions > 0);
@@ -643,12 +652,12 @@ function WorkGroup({ groupKey = '', items, expanded, onToggle, onRetryTool, move
         >
           {hosting
             ? (liveExtra
-              ? <><LiveStatusLine label={liveLabel} startedAt={startedAt} className="min-w-0" />{liveExtra}<span className="flex-1" /></>
-              : <LiveStatusLine label={liveLabel} startedAt={startedAt} className="flex-1" />)
+              ? <><LiveStatusLine label={liveLabel} startedAt={startedAt} sessionId={summarySid} className="min-w-0" />{liveExtra}<span className="flex-1" /></>
+              : <LiveStatusLine label={liveLabel} startedAt={startedAt} sessionId={summarySid} className="flex-1" />)
             : (
               <>
                 <span className="min-w-0 flex-1 overflow-hidden whitespace-nowrap cgui-fold-summary-fade text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body">
-                  {groupSummary.text}
+                  {naturalSummary || groupSummary.text}
                 </span>
                 {showDiffStat && (
                   <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[length:var(--fs-meta)] leading-[1.2] tabular-nums">
@@ -751,6 +760,8 @@ export const LiveHostContext = React.createContext(null);
 export const TurnStateSessionContext = React.createContext(null);
 // r352 M1: 旁路传递当前回合展开态桥接上下文（不改 CoworkBlocks 既有 props 签名）
 export const WorkGroupExpandMetaContext = React.createContext({ bucketKey: null, turnUuid: null });
+// r363 M1: 旁路传递当前回合会话标识与历史 toolSummaries（保持 CoworkBlocks 既有导出签名零改动）
+export const TurnSummaryContext = React.createContext({ sessionId: null, historyToolSummaries: null });
 
 // ─── CoworkBlocks:母会话 + 子代理共用的有序 blocks 渲染(单一渲染路径)──
 // 非聊天模式 → cowork 分组折叠(WorkGroup);聊天模式 → 维持现状(思考小折叠 +
@@ -783,6 +794,20 @@ export function CoworkBlocks({
   const toolIds = list.filter((b) => b && b.type === 'tool_use' && b.toolCall && b.toolCall.id).map((b) => b.toolCall.id);
   const movedKey = useStore((s) => movedIdsKey(s.bgTasks, toolIds, ownerSid));
   const movedIds = useMemo(() => new Set(movedKey ? movedKey.split(',') : []), [movedKey]);
+  const reattachHostPre = !!liveHost?.reattach;
+  const hostModePre = !!liveHost && (isLive || reattachHostPre);
+  let pendingToolId = null;
+  if (hostModePre && !chatMode) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const b = list[i];
+      if (b?.type === 'tool_use' && b.toolCall && !b.toolCall.result && b.toolCall.id) {
+        pendingToolId = b.toolCall.id;
+        break;
+      }
+    }
+  }
+  const pendingAgentSummary = useStore((s) => (pendingToolId ? (s.activeAgents[pendingToolId]?.progressSummary || '') : ''));
+  const pendingAgentUsage = useStore((s) => (pendingToolId ? (s.activeAgents[pendingToolId]?.progressUsage || null) : null));
 
   // r349 M6: 纯聊天模式彻底精简 —— 仅保留纯净正文（Markdown）与报错原文，
   // 隐藏全部思考折叠、工具调用、子代理、技能、工作流与旧折叠条（必答阻断态由 ChatInput 条件渲染强制放行）。
@@ -813,9 +838,20 @@ export function CoworkBlocks({
   // 头行按唯一判定承载实时状态行;没有该 context 的回合仍是活跃组默认展开。
   const hostMode = !!liveHost && hostLive;
   // 宿主值带 label(r186 重接:词取自重新接上的流,与原来底部那行同源)时用它,否则按本组 blocks 取词。
-  const hostLabel = hostMode && isLiveLineHostedByGroup({
+  const baseHostLabel = hostMode && isLiveLineHostedByGroup({
     blocks: list, stopping: !!liveHost.stopping, compacting: !!liveHost.compacting, chatMode,
   }) ? (liveHost.label || liveLabelFromBlocks({ blocks: list, stopping: !!liveHost.stopping, compacting: !!liveHost.compacting })) : null;
+  const hostLabel = (() => {
+    if (!baseHostLabel || baseHostLabel.phase !== 'tool') return baseHostLabel;
+    const cleanProg = sanitizeProgressText(pendingAgentSummary, 120);
+    const usageText = formatTaskProgressUsage(pendingAgentUsage);
+    if (!cleanProg && !usageText) return baseHostLabel;
+    return {
+      ...baseHostLabel,
+      ...(cleanProg ? { verb: '', object: cleanProg } : {}),
+      ...(usageText ? { usageText } : {}),
+    };
+  })();
   // 条带(§3.1/D.1):原 div.space-y-2 变成条带根,每个段包一层带 data-strip-item 的 div
   // (便于测试数数目)。r159 起没有摘要行、整轮恒展开;段序 = groupCoworkBlocks 的输出序,一个不重排。
   // 摘要只用来写根上的 data-strip-* 属性;优先用上层注入的**整轮**数值。
@@ -1245,6 +1281,12 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     () => extractTurnTouchedFiles(turn, cwd),
     [turn, cwd],
   );
+  // r363 M1: 旁路传递会话归属与历史 toolSummaries，避免改 CoworkBlocks props 签名
+  const turnSummarySid = turn.sessionId || turn.ownerKey || effMediaSessionId || null;
+  const turnSummaryValue = useMemo(
+    () => ({ sessionId: turnSummarySid, historyToolSummaries: turn?.toolSummaries || null }),
+    [turnSummarySid, turn?.toolSummaries],
+  );
 
   return (
     // 本回合的会话归属(session-reader 给每条历史 turn 打的 record.sessionId)供给
@@ -1252,6 +1294,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     // 就会取到源会话正在跑的 agent(显示运行中 + 停错会话)。流式的本地 turn 没有
     // sessionId 字段 → null → 完全走原逻辑。
     <TaskOwnerContext.Provider value={turn.sessionId || null}>
+    <TurnSummaryContext.Provider value={turnSummaryValue}>
     <SubagentCostContext.Provider value={subagentCostValue}>
     <WorkGroupExpandMetaContext.Provider value={expandMetaValue}>
     <TurnFileRefsContext.Provider value={turnTouchedFiles}>
@@ -1517,6 +1560,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     </TurnFileRefsContext.Provider>
     </WorkGroupExpandMetaContext.Provider>
     </SubagentCostContext.Provider>
+    </TurnSummaryContext.Provider>
     </TaskOwnerContext.Provider>
   );
 }
