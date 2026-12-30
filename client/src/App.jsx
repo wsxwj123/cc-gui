@@ -3894,12 +3894,11 @@ function HomeState({ tabIndex = 0 }) {
         return;
       }
       const stNow = useStore.getState();
-      const isReadonlyTunnel = stNow.remoteAccessProfile === 'readonly-approve';
-      const isRestrictedNow = !stNow.remoteAuth?.resolved || stNow.remoteAuth?.isLocal !== true;
-      if ((detail.requireEditable || fillUploadFiles) && (isReadonlyTunnel || isRestrictedNow)) {
+      const writeBlocked = !stNow.remoteAuth?.resolved || stNow.remoteAccessProfile === 'readonly-approve';
+      if ((detail.requireEditable || fillUploadFiles) && writeBlocked) {
         detail.onHandled?.({
           ok: false,
-          reason: isReadonlyTunnel ? 'readonly-tunnel' : 'restricted',
+          reason: stNow.remoteAccessProfile === 'readonly-approve' ? 'readonly' : 'auth-unresolved',
         });
         return;
       }

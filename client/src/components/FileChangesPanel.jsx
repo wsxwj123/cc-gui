@@ -584,11 +584,11 @@ export function FileChangesPanel({ sessionId, projectHash }) {
 
   useEffect(() => { fetchChanges(); }, [sessionId, projectHash]);
 
-  // r349 M6 / r355: 监听回复末尾审查条 cgui:changes-focus，按绝对路径 → 相对路径 → 文件名三级精确降级展开同文件全部修改（仅首条触发滚动）
+  // r349 M6 / r355: 监听回复末尾审查条 cgui:changes-focus，按绝对路径 → 相对路径 → 文件名三级精确降级展开同文件全部修改（仅界面最顶一条触发滚动）
   const applyPendingFocus = useCallback((target, list) => {
     if (!target || !Array.isArray(list)) return;
     if (target.sessionId && sessionId && target.sessionId !== sessionId) return;
-    const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '').toLowerCase();
     const targetFp = norm(target.filePath);
     const targetRel = norm(target.relPath);
     const targetName = String(target.fileName || '').trim().toLowerCase();
@@ -615,14 +615,16 @@ export function FileChangesPanel({ sessionId, projectHash }) {
       setFocusNotice(`未能匹配到「${target.fileName || target.relPath || target.filePath || '目标文件'}」的逐行 Diff（可能已被删除或无可比对快照）`);
       return;
     }
+    const topHit = groupByTurn(hits)[0]?.items?.[0] || hits[0];
+    const topScrollKey = reviewKey(topHit);
     setFocusExpandMap((prev) => {
       const next = { ...prev };
-      hits.forEach((h, idx) => {
+      for (const h of hits) {
         const key = reviewKey(h);
         const prevEntry = prev[key];
         const prevSeq = typeof prevEntry === 'number' ? prevEntry : (prevEntry?.seq || 0);
-        next[key] = { seq: prevSeq + 1, scroll: idx === 0 };
-      });
+        next[key] = { seq: prevSeq + 1, scroll: key === topScrollKey };
+      }
       return next;
     });
     const anyDiff = hits.some((h) => Boolean(h.diff));

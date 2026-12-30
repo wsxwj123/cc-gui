@@ -727,11 +727,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         detail.onHandled?.({ ok: false, reason: 'draft-hydrating' });
         return;
       }
-      const isReadonlyTunnel = useStore.getState().remoteAccessProfile === 'readonly-approve';
-      if ((detail.requireEditable || fillUploadFiles) && (coveredBySubagent || disabled || rcLocked || isReadonlyTunnel)) {
+      const stNow = useStore.getState();
+      const writeBlocked = !stNow.remoteAuth?.resolved || stNow.remoteAccessProfile === 'readonly-approve';
+      if ((detail.requireEditable || fillUploadFiles) && (coveredBySubagent || disabled || rcLocked || writeBlocked)) {
         detail.onHandled?.({
           ok: false,
-          reason: coveredBySubagent ? 'covered-by-subagent' : (isReadonlyTunnel ? 'readonly-tunnel' : 'not-editable'),
+          reason: coveredBySubagent
+            ? 'covered-by-subagent'
+            : (stNow.remoteAccessProfile === 'readonly-approve' ? 'readonly' : (!stNow.remoteAuth?.resolved ? 'auth-unresolved' : 'not-editable')),
         });
         return;
       }

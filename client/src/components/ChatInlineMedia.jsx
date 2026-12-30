@@ -95,10 +95,11 @@ function isCrossOriginUrl(src) {
 }
 
 async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRemote = false }) {
-  const st = useStore.getState();
-  const targetKey = focusedComposerKey(st);
-  if (!targetKey) return;
-  const dispatchQuoteFill = (payload) => {
+  const dispatchQuoteFill = (payload, targetKey) => {
+    if (!targetKey) {
+      showChatLinkNotice('当前输入框已锁定或不可编辑，无法引用', 'warn');
+      return;
+    }
     let handledRes = null;
     window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
       detail: {
@@ -115,6 +116,8 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
     }
   };
   if (path) {
+    const targetKey = focusedComposerKey(useStore.getState());
+    if (!targetKey) return;
     const label = safeMediaBasename(path) || name || '图片';
     dispatchQuoteFill({
       chips: [{
@@ -124,10 +127,13 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
         label,
       }],
       appendChips: true,
-    });
+    }, targetKey);
     return;
   }
-  if (!src) return;
+  if (!src) {
+    showChatLinkNotice('当前图片暂不支持直接引用到输入框', 'warn');
+    return;
+  }
   let file = null;
   if (src.startsWith('data:')) {
     file = dataUrlToFile(src, name || (isSvg ? 'image.svg' : 'image.png'));
@@ -146,9 +152,12 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
       }
     } catch {}
   }
-  if (file) {
-    dispatchQuoteFill({ uploadFiles: [file] });
+  if (!file) {
+    showChatLinkNotice('当前图片暂不支持直接引用到输入框', 'warn');
+    return;
   }
+  const latestTargetKey = focusedComposerKey(useStore.getState());
+  dispatchQuoteFill({ uploadFiles: [file] }, latestTargetKey);
 }
 
 // ── r352 M14: 工作区外 P1–P3 确定性媒体安全兜底卡（仅安全只读 reveal/复制路径；公网受限父层纵深脱敏仅传 basename） ──

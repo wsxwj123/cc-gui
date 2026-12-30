@@ -69,13 +69,15 @@ check('R355-02: pickDailyPoetry 同自然日确定性一致、连续 4 天 >= 3 
   assert.match(barSrc, /visibilitychange/, '回到前台须监听 visibilitychange 立即校准自然日');
 });
 
-check('R355-03: 侧栏悬停操作组实底对齐全部命名主题/皮肤/glass-classic 且具左侧渐隐遮罩', () => {
+check('R355-03: 侧栏悬停/焦点操作组实底与 .cgui-cds-soft 行底色对齐（零 glass-classic/skin 错覆写）且具左侧渐隐遮罩', () => {
   const css = read('client/src/index.css');
   assert.match(css, /--cgui-sidebar-hover-solid:\s*color-mix\(in srgb,\s*var\(--color-ink\)\s*5\.5%,\s*var\(--color-canvas-warm\)\);/, '命名主题悬停实底须以 var(--color-canvas-warm) 为混色基准');
   assert.equal(/--cgui-sidebar-hover-solid:[^;]*--cgui-rail-bg/.test(css), false, '不得用 --cgui-rail-bg 混出与侧栏底色不齐的色块补丁');
+  assert.match(css, /\.sidebar-item\.cgui-cds-soft:not\(\.active\):focus-within\s*\{[\s\S]*?background-color:\s*var\(--cgui-sidebar-hover\)/, '桌面 focus-within 非选中行须与 hover 同底色防菜单移出鼠标色差');
   assert.match(css, /\.sidebar-item\s+\[data-cgui="session-actions"\]\s*\{[\s\S]*?background-color:\s*var\(--cgui-session-act-bg\)/, '操作组须设置实底背景');
-  assert.match(css, /:root\[data-cgui-theme\^="glass-classic"\]\s+\.sidebar-item:not\(\.active\):hover\s+\[data-cgui="session-actions"\]/, 'glass-classic 非选中 hover 须对齐 --color-canvas-warm 实底');
-  assert.match(css, /:root\[data-cgui-skin\]\s+\.sidebar-item\.active\s+\[data-cgui="session-actions"\]/, '自定义皮肤选中态操作组须具不透明实底');
+  assert.match(css, /\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*\{\s*--cgui-session-act-bg:\s*var\(--cgui-sidebar-active\);\s*\}/, '选中态操作组须统一对齐 --cgui-sidebar-active');
+  assert.equal(/:root\[data-cgui-theme\^="glass-classic"\]\s+\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*[,{]/.test(css), false, '不得对 glass-classic 选中态做与 .cgui-cds-soft 冲突的独立覆写');
+  assert.equal(/:root\[data-cgui-skin\]\s+\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*[,{]/.test(css), false, '不得对自定义皮肤选中态做与 .cgui-cds-soft 冲突的独立覆写');
   assert.match(css, /\.sidebar-item\s+\[data-cgui="session-actions"\]::before\s*\{[\s\S]*?linear-gradient/, '操作组左侧须含渐隐遮罩');
 });
 
@@ -84,17 +86,19 @@ check('R355-04: 可批注 Diff 行 .tc-dl.tc-dl-annotatable 使用 3 列网格�
   assert.match(css, /\.tc-dl\.tc-dl-annotatable\s*\{\s*grid-template-columns:\s*auto\s+18px\s+1fr\s*;\s*\}/, '缺少 3 列网格定义');
 });
 
-check('R355-05: FileChangesPanel 按绝对路径→相对路径→文件名三级精确降级且仅首条命中触发滚动', () => {
+check('R355-05: FileChangesPanel 剥除前导 ./、按三级路径精确降级且按界面倒序仅最顶一条触发滚动', () => {
   const src = read('client/src/components/FileChangesPanel.jsx');
   const fnBlock = src.slice(src.indexOf('const applyPendingFocus'), src.indexOf("window.addEventListener('cgui:changes-focus'"));
+  assert.match(fnBlock, /replace\(\/\^\(\?:\\\.\\\/\)\+\/,\s*''\)/, 'norm 须剥除前导 ./');
   assert.match(fnBlock, /if\s*\(targetFp\)\s*\{\s*hits\s*=\s*fileItems\.filter\(/, '第 1 级须按绝对路径 targetFp 精确匹配');
   assert.match(fnBlock, /if\s*\(hits\.length === 0 && targetRel\)/, '第 2 级须按相对路径 targetRel 降级');
   assert.match(fnBlock, /if\s*\(hits\.length === 0 && targetName\)/, '第 3 级须按文件名 targetName 兜底');
-  assert.match(fnBlock, /scroll:\s*idx === 0/, '同文件多条命中仅首条触发 scrollIntoView');
+  assert.match(fnBlock, /groupByTurn\(hits\)\[0\]\?\.items\?\.\[0\]/, '跨多回合须按 groupByTurn 倒序选界面最顶一条滚动');
+  assert.match(fnBlock, /scroll:\s*key === topScrollKey/, '同文件多条命中仅最顶一条触发 scrollIntoView');
   assert.match(src, /if\s*\(forceExpandScroll\)\s*\{\s*try\s*\{\s*itemRef\.current\?\.scrollIntoView/, 'ChangeItem 须按 forceExpandScroll 控制是否滚动');
 });
 
-check('R355-06: ArtifactPreview 页内锚点垫片单行注入、遵守减动效、raw 回退且绝不放宽沙箱/CSP', () => {
+check('R355-06: ArtifactPreview 页内锚点垫片单行注入、遵守减动效、优先 <a name> 与 raw 回退且绝不放宽沙箱/CSP', () => {
   const src = read('client/src/components/ArtifactPreview.jsx');
   const m = src.match(/const ANCHOR_NAV_SHIM = `([^`]+)`;/);
   assert.ok(m, '缺少 ANCHOR_NAV_SHIM');
@@ -102,7 +106,7 @@ check('R355-06: ArtifactPreview 页内锚点垫片单行注入、遵守减动效
   assert.match(m[1], /prefers-reduced-motion:\s*reduce/, '须尊重 prefers-reduced-motion');
   assert.match(m[1], /behavior:isReduced\(\)\?'auto':'smooth'/, '减动效模式下 scrollIntoView 须使用 auto');
   assert.match(m[1], /getElementById\(id\)\|\|\(id!==raw\?document\.getElementById\(raw\):null\)/, 'decoded 未命中时须回退 getElementById(raw)');
-  assert.match(m[1], /getElementsByName/, '须支持 document.getElementsByName');
+  assert.match(m[1], /findByName[\s\S]*getElementsByName[\s\S]*tagName[\s\S]*===\s*'A'/, 'getElementsByName 回退须优先匹配 tagName === A');
   assert.equal(/querySelector/.test(m[1]), false, '禁止拼 querySelector');
   assert.match(src, /STORAGE_SHIM \+ ERROR_COLLECTOR \+ ANCHOR_NAV_SHIM \+ code/, 'withShim 与 withStrictDrawerShim 须注入 ANCHOR_NAV_SHIM');
   assert.match(src, /STORAGE_SHIM \+ ERROR_COLLECTOR \+ ANCHOR_NAV_SHIM \+ pickerScript/, 'HTML picker 路径也须注入 ANCHOR_NAV_SHIM');
@@ -119,24 +123,28 @@ check('R355-07: ShowChatAvatarToggle 左侧补齐 14px 前置 User 图标', () =
   assert.match(block, /<User\s+size=\{14\}/, 'ShowChatAvatarToggle 须在左侧渲染 <User size={14} />');
 });
 
-check('R355-08: composer-fill 强制 targetKey/只读/rcLocked 门禁，ChatInlineMedia 双路径按 onHandled 回执提示', () => {
+check('R355-08: HomeState 与 ChatInput 统一 Fail-Closed/readonly 门禁，ChatInlineMedia 异步后重读焦点且失败提示', () => {
   const chatInput = read('client/src/components/ChatInput.jsx');
   const app = read('client/src/App.jsx');
   const inlineMedia = read('client/src/components/ChatInlineMedia.jsx');
 
   assert.match(chatInput, /if \(!t && !fillAttach && !fillChips && !fillUploadFiles\) return;/, 'ChatInput onFill 早退须放行 uploadFiles');
   assert.match(chatInput, /if \(fillUploadFiles && !targetKey\)/, 'ChatInput onFill 须强制 uploadFiles 携带 targetKey 防广播');
-  assert.match(chatInput, /if \(\(detail\.requireEditable \|\| fillUploadFiles\) && \(coveredBySubagent \|\| disabled \|\| rcLocked \|\| isReadonlyTunnel\)\)/, 'ChatInput onFill 须拦截 locked/只读态');
+  assert.match(chatInput, /const writeBlocked = !stNow\.remoteAuth\?\.resolved \|\| stNow\.remoteAccessProfile === 'readonly-approve';/, 'ChatInput 须统一 Fail-Closed/readonly-approve 门禁口径');
+  assert.match(chatInput, /if \(\(detail\.requireEditable \|\| fillUploadFiles\) && \(coveredBySubagent \|\| disabled \|\| rcLocked \|\| writeBlocked\)\)/, 'ChatInput onFill 须拦截 locked/只读/未落定态');
 
-  const homeFill = app.slice(app.indexOf("if (fillUploadFiles && !detail.targetKey)"), app.indexOf("window.addEventListener('cgui:composer-fill', onFill)"));
-  assert.match(homeFill, /readonly-approve/, 'HomeState onFill 须拦截 readonly-approve');
-  assert.match(homeFill, /isRestrictedNow/, 'HomeState onFill 须拦截受限只读态');
+  const homeFill = app.slice(app.indexOf('if (fillUploadFiles && !detail.targetKey)'), app.indexOf("window.addEventListener('cgui:composer-fill', onFill)"));
+  assert.match(homeFill, /const writeBlocked = !stNow\.remoteAuth\?\.resolved \|\| stNow\.remoteAccessProfile === 'readonly-approve';/, 'HomeState 须与 ChatInput 使用一致的 Fail-Closed/readonly-approve 门禁口径');
+  assert.equal(/isLocal !== true/.test(homeFill), false, 'HomeState onFill 不得误杀公网可写档（lan-parity/standard）');
+  assert.match(homeFill, /reason:\s*stNow\.remoteAccessProfile === 'readonly-approve' \? 'readonly' : 'auth-unresolved'/, 'HomeState onFill 须回执 readonly / auth-unresolved');
   assert.match(homeFill, /uploadHomeAttachment\(f\)/, 'HomeState onFill 须调用 uploadHomeAttachment');
 
   const quoteBlock = inlineMedia.slice(inlineMedia.indexOf('async function quoteMediaToActiveComposer'), inlineMedia.indexOf('function OutOfWorkspaceMediaCard'));
   assert.match(quoteBlock, /requireEditable:\s*true/, 'quoteMediaToActiveComposer 须附带 requireEditable: true');
   assert.match(quoteBlock, /onHandled:\s*\(res\)/, 'quoteMediaToActiveComposer 须经 onHandled 回执判断结果');
   assert.match(quoteBlock, /当前输入框已锁定或不可编辑，无法引用/, '引用失败须给出告警提示');
+  assert.match(quoteBlock, /当前图片暂不支持直接引用到输入框/, '转 File 失败时须提示不静默');
+  assert.match(quoteBlock, /const latestTargetKey = focusedComposerKey\(useStore\.getState\(\)\);/, 'fetch 完成后须重读最新 focusedComposerKey 防切窗漂移');
 });
 
 check('R355-09/10/11: 分屏均分、同会话刷新保专开标记、分屏打开跳过子代理格、缩屏防越界', () => {
@@ -179,6 +187,8 @@ check('R355-12/13/14: 单行思考键盘直通、双层向上抽屉滚动可拖+
   const scrollBlock = css.match(/\.cgui-upward-drawer-scroll\s*\{[^}]+\}/)?.[0] || '';
   assert.match(scrollBlock, /overflow-y:\s*auto\s*;/, '内层滚动层须承载 overflow-y: auto');
   assert.match(scrollBlock, /pointer-events:\s*auto\s*;/, '内层滚动层须 pointer-events: auto 确保滚条可拖拽');
+  const scrollChildBlock = css.match(/\.cgui-upward-drawer-scroll\s*>\s*\*\s*\{[^}]+\}/)?.[0] || '';
+  assert.match(scrollChildBlock, /flex-shrink:\s*0\s*;/, '多抽屉卡片同展须带 flex-shrink: 0 防止压扁不滚');
   assert.match(css, /@media\s*\(max-width:\s*767px\)\s*\{[\s\S]*?\.cgui-upward-drawer-stack\s*\{[\s\S]*?left:\s*-10px\s*;[\s\S]*?right:\s*-10px\s*;/, '移动端须收拢负边距至 -10px 对齐 .chat-input-shell');
   assert.equal(/cgui-upward-drawer-stack \$\{hasAnyDrawerContent/.test(ci), false, 'ChatInput 不得保留失效的动态 pointer-events-none 切换');
 

@@ -2584,7 +2584,11 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   display: none;
 }
 @media (min-width: 768px) {
-  /* r355: 侧栏会话行悬停操作组 100% 不透明实底 + 左侧渐隐过渡遮罩，彻底遮住超长标题零重影 */
+  /* r355: 侧栏会话行悬停/焦点操作组 100% 不透明实底 + 左侧渐隐过渡遮罩，与 .cgui-cds-soft 行本体实底严格对齐 */
+  .sidebar-item.cgui-cds-soft:not(.active):focus-within {
+    background-color: var(--cgui-sidebar-hover);
+    color: var(--color-ink);
+  }
   .sidebar-item [data-cgui="session-actions"] {
     --cgui-session-act-bg: var(--color-canvas-warm);
     background-color: var(--cgui-session-act-bg);
@@ -2596,14 +2600,6 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   }
   .sidebar-item.active [data-cgui="session-actions"] {
     --cgui-session-act-bg: var(--cgui-sidebar-active);
-  }
-  :root[data-cgui-theme^="glass-classic"] .sidebar-item:not(.active):hover [data-cgui="session-actions"],
-  :root[data-cgui-theme^="glass-classic"] .sidebar-item:not(.active):focus-within [data-cgui="session-actions"] {
-    --cgui-session-act-bg: var(--color-canvas-warm);
-  }
-  :root[data-cgui-theme^="glass-classic"] .sidebar-item.active [data-cgui="session-actions"],
-  :root[data-cgui-skin] .sidebar-item.active [data-cgui="session-actions"] {
-    --cgui-session-act-bg: color-mix(in srgb, var(--color-accent) 12%, var(--color-canvas-warm));
   }
   .sidebar-item [data-cgui="session-actions"]::before {
     content: '';
@@ -4672,6 +4668,7 @@ html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
 }
 /* r352 M7 / r355: 输入框上方全部向上面板双层纯实色垫底（物理隔绝任何透明皮肤透字，彻底禁 backdrop-filter）+ 缓冲区内轻投影不裁角 */
 .cgui-upward-drawer-scroll > * {
+  flex-shrink: 0;
   pointer-events: auto;
   isolation: isolate;
   background-color: var(--cgui-surface-opaque-base);
