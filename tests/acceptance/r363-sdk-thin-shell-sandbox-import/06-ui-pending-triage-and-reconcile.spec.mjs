@@ -8,6 +8,7 @@ import {
   waitFor,
 } from './helpers/harness.mjs';
 import {
+  allowExpectedConsoleError,
   bootApp,
   ensureFrontendBuilt,
   ensureProjectCollapsed,
@@ -251,6 +252,9 @@ test('T15 [B11] 进程异常崩溃自动清除「待处理」幽灵项与 WebSoc
     await route.fulfill({ status: realRes.status(), headers, body: bodyText });
   };
   await page.route('**/api/agents/active', routeHandler1);
+
+  // 主动在传输层切断 /ws 触发 WebKit 原生断连报错属预期行为，仅精确放行本机 /ws 断连日志
+  allowExpectedConsoleError(page, /WebSocket connection to ['"]?ws:\/\/127\.0\.0\.1:\d+\/ws['"]? failed/i);
 
   // 在传输层真实断开浏览器 /ws，触发前端重连并自动发起 /api/agents/active 对账
   expect(proxy.dropWsConnections(), '须成功断开当前活跃的前端 /ws 连接').toBeGreaterThanOrEqual(1);
