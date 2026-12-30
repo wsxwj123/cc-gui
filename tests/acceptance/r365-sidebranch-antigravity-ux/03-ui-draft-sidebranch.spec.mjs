@@ -13,6 +13,7 @@ import {
   openSessionRow,
   openSessionActionMenu,
   openSessionMonitorDrawer,
+  expandSideBranchesInSidebar,
   composerInput,
   readLocalStorageSnapshot,
   stopAllActiveChats,
@@ -80,9 +81,17 @@ test('R365-T12 延迟落盘空草稿入口（侧栏菜单/监控抽屉/回复底
 
   // 2) 检查浏览器持久化存储不落盘任何草稿窗格/草稿输入/草稿分屏比例
   const lsAfterOpen = await readLocalStorageSnapshot(page);
-  const lsSerialized = JSON.stringify(lsAfterOpen);
-  expect(lsSerialized, 'localStorage 不得持久化未保存草稿支线标识').not.toMatch(/draft.*branch|side[-_]?branch[-_]?draft/i);
-  expect(lsSerialized, 'localStorage 不得将草稿窗格引用原父会话当作已保存会话').not.toContain(`"draftSessionId"`);
+  const draftMarkerRe = /sb-draft-|sideBranchDraft|side[-_]?branch[-_]?draft|"draftSessionId"/i;
+  if (lsAfterOpen['cgui-pane-count'] !== undefined && lsAfterOpen['cgui-pane-count'] !== null) {
+    expect(String(lsAfterOpen['cgui-pane-count']), 'cgui-pane-count 不得包含未保存草稿窗格').toBe('1');
+  }
+  if (lsAfterOpen['cgui-pane-sessions'] !== undefined && lsAfterOpen['cgui-pane-sessions'] !== null) {
+    expect(String(lsAfterOpen['cgui-pane-sessions']), 'cgui-pane-sessions 不得包含草稿支线标识').not.toMatch(draftMarkerRe);
+  }
+  for (const [key, val] of Object.entries(lsAfterOpen)) {
+    expect(key, `localStorage 键名「${key}」不得包含草稿支线标识`).not.toMatch(draftMarkerRe);
+    expect(String(val ?? ''), `localStorage 键「${key}」值不得包含草稿支线标识`).not.toMatch(draftMarkerRe);
+  }
 
   // 3) 刷新页面后不白屏、不残留空白草稿分屏
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -103,6 +112,8 @@ test('R365-T12 延迟落盘空草稿入口（侧栏菜单/监控抽屉/回复底
   // 5) 监控抽屉「新建支线」与回复底栏「从此开支线」均不产生磁盘写盘
   const pane0 = page.locator('[data-testid="pane"]').first();
   await pane0.click({ position: { x: 40, y: 40 } });
+  await parentRow.click();
+  await expect(pane0.getByText('T12_SECOND_REPLY').first(), '重开母会话后正文须可见').toBeVisible({ timeout: 10_000 });
   const { drawer } = await openSessionMonitorDrawer(pane0);
   const monGroup = drawer.locator('[data-testid="session-monitor-group-side-branches"]').first();
   if ((await monGroup.getAttribute('aria-expanded')) !== 'true') await monGroup.click();
@@ -288,6 +299,20 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
   try {
     const [cname, cval] = std.cookie.split('=');
     await page.context().addCookies([{ name: cname, value: cval, domain: '127.0.0.1', path: '/' }]);
+    await page.route('**/api/auth-status*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          isLocal: false,
+          viaTunnel: true,
+          required: true,
+          authed: true,
+          accessProfile: 'standard',
+        }),
+      });
+    });
     await page.route('**/api/health', async (route) => {
       const resp = await route.fetch();
       const json = await resp.json().catch(() => ({}));
@@ -309,38 +334,62 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
     await expect(toolsToggle, 'standard 模式下草稿须默认启用并锁定零工具按钮').toBeVisible({ timeout: 8_000 });
     await expect(toolsToggle, 'standard 模式下零工具开关须处于禁用锁定态').toBeDisabled();
   } finally {
+    await page.unroute('**/api/auth-status*').catch(() => {});
+    await page.unroute('**/api/health').catch(() => {});
     await srv.api('POST', '/api/tunnel/emergency-stop').catch(() => {});
   }
 
   // 2) 本机满 6 窗格全忙对照：提交 /side <问题> 拒绝静默覆盖并弹中文提示
-  await page.unroute('**/api/health');
   const sixBranches = [parent.sid];
   for (let i = 1; i <= 5; i += 1) {
     const b = await srv.api('POST', '/api/side-branches', { parentSessionId: parent.sid, projectHash: ws.hash, title: `T16忙支线${i}` });
     sixBranches.push(b.json.sessionId);
   }
   await bootApp(page, { baseURL: srv.base });
-  await openSessionRow(page, 'T16受限主会话', { workspaceName: ws.name, waitText: 'T16答' });
+  const parentRow = await openSessionRow(page, 'T16受限主会话', { workspaceName: ws.name, waitText: 'T16答' });
 
-  // 通过 UI 扩至 6 窗格并启动占用
+  // 通过 UI 扩至 6 窗格，并将 5 条新建支线分别加载到 pane 1–5
   const splitBtn = page.locator('[data-testid="pane-count"]').first();
   await splitBtn.click();
   await page.locator('[data-testid="pane-count-6"]').first().click();
-  await expect(page.locator('[data-testid="pane"]')).toHaveCount(6, { timeout: 10_000 });
-  for (const sid of sixBranches) {
-    await srv.api('POST', '/api/chat', {
-      sessionId: sid,
-      cwd: ws.cwd,
-      prompt: `T16占位 R345_SCRIPT:t16_busy_${run}`,
-      permissionMode: 'default',
-    });
+  const panes = page.locator('[data-testid="pane"]');
+  await expect(panes).toHaveCount(6, { timeout: 10_000 });
+
+  const sbGroup = await expandSideBranchesInSidebar(page, parentRow);
+  for (let i = 1; i <= 5; i += 1) {
+    await panes.nth(i).click({ position: { x: 25, y: 25 } });
+    const sbRow = sbGroup.locator('[data-testid="sidebar-side-branch-row"]').filter({ hasText: `T16忙支线${i}` }).first();
+    await expect(sbRow, `侧栏须显示 T16忙支线${i}`).toBeVisible({ timeout: 8_000 });
+    await sbRow.click();
+    await expect(panes.nth(i).locator('[data-cgui="composer"]').first(), `pane ${i} 须已加载 T16忙支线${i}`).toBeVisible({ timeout: 8_000 });
   }
-  await waitFor(() => srv.readCliLogs().filter((l) => l.kind === 'turn_start').length >= 6, 15_000);
-  await composerInput(page.locator('[data-testid="pane"]').first()).fill(`/side 第7个被拒问题_${run}`);
-  await composerInput(page.locator('[data-testid="pane"]').first()).press('Enter');
-  await expect(
-    page.getByText(/6|窗格|已满|关闭空余|无法新开/).first(),
-    '满 6 窗格全忙提交 /side 须拒绝覆盖并弹中文提示',
-  ).toBeVisible({ timeout: 8_000 });
-  srv.touchCtl(busyFlag);
+
+  try {
+    const turnsBefore = srv.readCliLogs().filter((l) => l.kind === 'turn_start').length;
+    for (const sid of sixBranches) {
+      await srv.api('POST', '/api/chat', {
+        sessionId: sid,
+        cwd: ws.cwd,
+        prompt: `T16占位 R345_SCRIPT:t16_busy_${run}`,
+        permissionMode: 'default',
+      });
+    }
+    await waitFor(() => srv.readCliLogs().filter((l) => l.kind === 'turn_start').length >= turnsBefore + 6, 15_000);
+
+    await panes.first().click({ position: { x: 25, y: 25 } });
+    const rejectedPrompt = `第7个被拒问题_${run}`;
+    await composerInput(panes.first()).fill(`/side ${rejectedPrompt}`);
+    await composerInput(panes.first()).press('Enter');
+    await expect(
+      page.getByText(/6|窗格|已满|关闭空余|无法新开/).first(),
+      '满 6 窗格全忙提交 /side 须拒绝覆盖并弹中文提示',
+    ).toBeVisible({ timeout: 8_000 });
+    await expect(panes, '满 6 窗格全忙时窗格数量须保持为 6').toHaveCount(6);
+    await expect(panes.first(), 'pane 0 原会话须保留').toContainText('T16答');
+    for (let i = 1; i <= 5; i += 1) {
+      await expect(panes.nth(i), `pane ${i} 不得被第 7 个 /side 覆盖`).not.toContainText(rejectedPrompt);
+    }
+  } finally {
+    srv.touchCtl(busyFlag);
+  }
 });

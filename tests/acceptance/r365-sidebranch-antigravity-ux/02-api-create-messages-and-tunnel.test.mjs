@@ -174,7 +174,7 @@ test('R365-T08 GET /api/sessions/:sessionId/messages 返回 inherited、forkedFr
   assert.ok(withForkedFrom.length >= 1, '继承消息须附带指向母会话源 UUID 的 forkedFromUuid');
 
   // 4) 由多条底层记录聚合而成的助手回合消息带 coveredUuids；单条用户消息严格省略
-  const mergedAssistant = messages.find((m) => m?.role === 'assistant' && Array.isArray(m.coveredUuids) && m.coveredUuids.length >= 2);
+  const mergedAssistant = messages.find((m) => m?.type === 'turn' && Array.isArray(m.coveredUuids) && m.coveredUuids.length >= 2);
   assert.ok(mergedAssistant, '多条记录聚合的助手回合须附带 coveredUuids 数组（>=2 项）');
   assert.equal('coveredUuids' in ownUserMsg, false, '单条记录构成的消息须严格省略 coveredUuids');
 
