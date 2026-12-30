@@ -182,7 +182,7 @@ describe('r369 Write 覆写已有文件真实增删 Diff（P1-DIFF-WRITE-01）',
     assert.ok(ch.diff.includes('const timeout = 5000;'));
   });
 
-  test('T02 [新行为] Write 覆写无 originalFile 时回查原生 file-history-snapshot 备份文件算出真实增删 Diff，并拒绝软链备份', async () => {
+  test('T02 [新行为] Write 覆写无 originalFile 时回查原生 file-history-snapshot 备份文件算出真实增删 Diff，并拒绝文件与目录软链备份', async () => {
     const sid = newUuid();
     const fileB = path.join(wsDir, 'notes.txt');
     const fileEvil = path.join(wsDir, 'symlink-target.txt');
@@ -194,24 +194,33 @@ describe('r369 Write 覆写已有文件真实增删 Diff（P1-DIFF-WRITE-01）',
     const backupName = '0123456789abcdef@v1';
     const evilBackupName = 'fedcba9876543210@v1';
     fs.writeFileSync(path.join(fhDir, backupName), 'line-old-1\nkeep-line\nline-old-3\n', 'utf8');
-    fs.symlinkSync(secretFile, path.join(fhDir, evilBackupName));
+
+    let fileSymlinkCreated = false;
+    const evilBackupPath = path.join(fhDir, evilBackupName);
+    try {
+      fs.symlinkSync(secretFile, evilBackupPath);
+      assert.ok(fs.lstatSync(evilBackupPath).isSymbolicLink(), '文件软链夹具应为符号链接');
+      fileSymlinkCreated = true;
+    } catch (err) {
+      // Windows 非管理员 / 未开启开发者模式默认无文件级符号链接权限，跳过文件软链子断言，由下方目录 junction 断言继续覆盖门禁
+      if (!(process.platform === 'win32' && err?.code === 'EPERM')) {
+        throw err;
+      }
+    }
 
     const u1 = newUuid();
     const a1 = newUuid();
     const tr1 = newUuid();
-    const a2 = newUuid();
-    const tr2 = newUuid();
-
-    writeJsonl(sid, [
+    const trackedFileBackups = {
+      'notes.txt': { backupFileName: backupName, version: 1, realParentDir: wsDir },
+    };
+    const records = [
       {
         type: 'file-history-snapshot',
         messageId: u1,
         snapshot: {
           messageId: u1,
-          trackedFileBackups: {
-            'notes.txt': { backupFileName: backupName, version: 1, realParentDir: wsDir },
-            'symlink-target.txt': { backupFileName: evilBackupName, version: 1, realParentDir: wsDir },
-          },
+          trackedFileBackups,
         },
       },
       { type: 'user', uuid: u1, sessionId: sid, cwd: wsDir, timestamp: '2026-12-30T10:01:00.000Z', message: { role: 'user', content: '改写两个文件' } },
@@ -224,19 +233,29 @@ describe('r369 Write 覆写已有文件真实增删 Diff（P1-DIFF-WRITE-01）',
         toolUseResult: { type: 'update', filePath: fileB, originalFile: null },
         message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_w_snap', content: 'Updated' }] },
       },
-      {
-        type: 'assistant', uuid: a2, parentUuid: tr1, sessionId: sid, cwd: wsDir, timestamp: '2026-12-30T10:01:04.000Z',
-        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_w_evil', name: 'Write', input: { file_path: fileEvil, content: 'safe-new\n' } }] },
-      },
-      {
-        type: 'user', uuid: tr2, parentUuid: a2, sessionId: sid, cwd: wsDir, timestamp: '2026-12-30T10:01:05.000Z',
-        toolUseResult: { type: 'update', filePath: fileEvil, originalFile: null },
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_w_evil', content: 'Updated' }] },
-      },
-    ]);
+    ];
+
+    if (fileSymlinkCreated) {
+      const a2 = newUuid();
+      const tr2 = newUuid();
+      trackedFileBackups['symlink-target.txt'] = { backupFileName: evilBackupName, version: 1, realParentDir: wsDir };
+      records.push(
+        {
+          type: 'assistant', uuid: a2, parentUuid: tr1, sessionId: sid, cwd: wsDir, timestamp: '2026-12-30T10:01:04.000Z',
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_w_evil', name: 'Write', input: { file_path: fileEvil, content: 'safe-new\n' } }] },
+        },
+        {
+          type: 'user', uuid: tr2, parentUuid: a2, sessionId: sid, cwd: wsDir, timestamp: '2026-12-30T10:01:05.000Z',
+          toolUseResult: { type: 'update', filePath: fileEvil, originalFile: null },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_w_evil', content: 'Updated' }] },
+        },
+      );
+    }
+
+    writeJsonl(sid, records);
 
     const changes = await fetchChanges(sid);
-    assert.equal(changes.length, 2);
+    assert.equal(changes.length, fileSymlinkCreated ? 2 : 1);
     const snapChange = changes.find((c) => c.file === fileB);
     assert.ok(snapChange, '应找到 notes.txt 变更');
     assert.equal(snapChange.deletions, 2, `备份回查应算出 2 行删除，实际 ${snapChange.deletions}, diff=\n${snapChange.diff}`);
@@ -245,9 +264,69 @@ describe('r369 Write 覆写已有文件真实增删 Diff（P1-DIFF-WRITE-01）',
     assert.match(snapChange.diff, /^\+line-new-1$/m);
     assert.match(snapChange.diff, /^ keep-line$/m);
 
-    const evilChange = changes.find((c) => c.file === fileEvil);
-    assert.ok(evilChange, '应找到 symlink-target.txt 变更');
-    assert.doesNotMatch(evilChange.diff, /TOP_SECRET_SHOULD_NOT_LEAK/, '严禁读取软链备份泄露外部文件内容');
+    if (fileSymlinkCreated) {
+      const evilChange = changes.find((c) => c.file === fileEvil);
+      assert.ok(evilChange, '应找到 symlink-target.txt 变更');
+      assert.doesNotMatch(evilChange.diff, /TOP_SECRET_SHOULD_NOT_LEAK/, '严禁读取软链备份泄露外部文件内容');
+      assert.equal(evilChange.deletions, 0, `文件软链拒读后应退回全绿新增 diff（deletions=0），实际 ${evilChange.deletions}, diff=\n${evilChange.diff}`);
+      assert.match(evilChange.diff, /^\+safe-new$/m);
+      assert.doesNotMatch(evilChange.diff, /^-(?!--)/m, `文件软链拒读后 diff 不应包含删除行，实际 diff=\n${evilChange.diff}`);
+    }
+
+    // 目录级软链 / Windows junction 指向外部备份目录的拒读断言（Windows 非管理员真机同样可执行）
+    const linkedSid = newUuid();
+    const fileDirLinked = path.join(wsDir, 'dir-symlink-target.txt');
+    const externalDir = path.join(runDir, 'external-history-dir');
+    fs.mkdirSync(externalDir, { recursive: true });
+    const dirBackupName = '1122334455667788@v1';
+    fs.writeFileSync(path.join(externalDir, dirBackupName), 'DIR_SYMLINK_SECRET_SHOULD_NOT_LEAK\n', 'utf8');
+
+    const linkedSessionHistoryDir = path.join(home, '.claude', 'file-history', linkedSid);
+    fs.symlinkSync(externalDir, linkedSessionHistoryDir, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.ok(fs.lstatSync(linkedSessionHistoryDir).isSymbolicLink(), '目录软链/junction 夹具应为符号链接');
+    assert.equal(
+      fs.readFileSync(path.join(linkedSessionHistoryDir, dirBackupName), 'utf8'),
+      'DIR_SYMLINK_SECRET_SHOULD_NOT_LEAK\n',
+      '目录软链/junction 在文件系统层应指向外部秘密备份文件',
+    );
+
+    const du1 = newUuid();
+    const da1 = newUuid();
+    const dtr1 = newUuid();
+    writeJsonl(linkedSid, [
+      {
+        type: 'file-history-snapshot',
+        messageId: du1,
+        snapshot: {
+          messageId: du1,
+          trackedFileBackups: {
+            'dir-symlink-target.txt': { backupFileName: dirBackupName, version: 1, realParentDir: wsDir },
+          },
+        },
+      },
+      { type: 'user', uuid: du1, sessionId: linkedSid, cwd: wsDir, timestamp: '2026-12-30T10:01:10.000Z', message: { role: 'user', content: '改写目录软链备份对应的文件' } },
+      {
+        type: 'assistant', uuid: da1, parentUuid: du1, sessionId: linkedSid, cwd: wsDir, timestamp: '2026-12-30T10:01:12.000Z',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_w_dir_evil', name: 'Write', input: { file_path: fileDirLinked, content: 'safe-dir-line-1\nsafe-dir-line-2' } }] },
+      },
+      {
+        type: 'user', uuid: dtr1, parentUuid: da1, sessionId: linkedSid, cwd: wsDir, timestamp: '2026-12-30T10:01:13.000Z',
+        toolUseResult: { type: 'update', filePath: fileDirLinked, originalFile: null },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_w_dir_evil', content: 'Updated' }] },
+      },
+    ]);
+
+    const dirChanges = await fetchChanges(linkedSid);
+    assert.equal(dirChanges.length, 1);
+    const dirEvilChange = dirChanges[0];
+    assert.equal(dirEvilChange.file, fileDirLinked);
+    assert.equal(dirEvilChange.type, 'write');
+    assert.doesNotMatch(dirEvilChange.diff, /DIR_SYMLINK_SECRET_SHOULD_NOT_LEAK/, '严禁沿目录软链/junction 读取外部备份目录泄露文件内容');
+    assert.equal(dirEvilChange.deletions, 0, `目录软链/junction 拒读后应退回全绿新增 diff（deletions=0），实际 ${dirEvilChange.deletions}, diff=\n${dirEvilChange.diff}`);
+    assert.equal(dirEvilChange.additions, 2, `目录软链/junction 拒读后应退回全绿新增 diff（additions=2），实际 ${dirEvilChange.additions}, diff=\n${dirEvilChange.diff}`);
+    assert.match(dirEvilChange.diff, /^\+safe-dir-line-1$/m);
+    assert.match(dirEvilChange.diff, /^\+safe-dir-line-2$/m);
+    assert.doesNotMatch(dirEvilChange.diff, /^-(?!--)/m, `目录软链/junction 拒读后 diff 不应包含删除行，实际 diff=\n${dirEvilChange.diff}`);
   });
 
   test('T03 [新行为] 同会话连续两次 Write 同文件且第二次无 originalFile 与备份时，对比上次 Write 内容算出真实增删 Diff', async () => {
