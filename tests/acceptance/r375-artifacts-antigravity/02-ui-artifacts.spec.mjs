@@ -8,6 +8,10 @@ import {
   startIsolatedServer,
   startTunnelEdgeProxy,
 } from './helpers/harness.mjs';
+import {
+  readUiSelectValue,
+  selectUiOption,
+} from '../ui-select-helper.mjs';
 
 const test = base.extend({
   page: async ({ page }, use) => {
@@ -185,7 +189,7 @@ test('T16 [§3/A02] artifact-review-bar 状态切换持久化、空评论禁用�
     await expect(submitBtn, '无未提交评论时提交按钮必须禁用').toBeDisabled();
 
     // 切换审阅状态为 changes_requested 并刷新验证持久化
-    await statusSel.selectOption('changes_requested');
+    await selectUiOption(page, statusSel, 'changes_requested');
     await expect.poll(async () => {
       const r = await srv.api('GET', `/api/sessions/${sess.sid}/artifacts?projectHash=${encodeURIComponent(sess.hash)}`);
       return r.json?.artifacts?.find((a) => a.id === docArt.id)?.reviewState;
@@ -204,7 +208,7 @@ test('T16 [§3/A02] artifact-review-bar 状态切换持久化、空评论禁用�
     await openSeededSession(page, srv.base, sess);
     const panel2 = await openArtifactsPanel(page);
     await panel2.getByTestId('artifact-list').getByText('bar-doc.md').first().click();
-    await expect(panel2.getByTestId('artifact-review-status-select')).toHaveValue('changes_requested', { timeout: 10_000 });
+    await expect.poll(() => readUiSelectValue(panel2.getByTestId('artifact-review-status-select')), { timeout: 10_000 }).toBe('changes_requested');
     await expect(panel2.getByTestId('artifact-review-bar')).toContainText('2');
     const submitBtn2 = panel2.getByTestId('artifact-review-submit-comments');
     await expect(submitBtn2).toBeEnabled();
@@ -287,6 +291,13 @@ test('T18 [§3/A04] 计划审查卡挂起时点击在产物面板批注并带回
     await openSeededSession(page, srv.base, sess);
     const input = page.locator('textarea[data-cgui="composer-input"], [data-cgui="composer"] textarea').first();
     await expect(input).toBeVisible({ timeout: 10_000 });
+
+    // 先切换至 plan（计划模式），确保 ExitPlanMode 触发计划审查卡
+    const modeSelector = page.getByTestId('permission-mode-selector').first();
+    await expect(modeSelector, '权限模式切换器须可见').toBeVisible({ timeout: 8_000 });
+    await modeSelector.click();
+    await page.locator('[role="option"][data-mode="plan"]').first().click();
+
     await input.fill('请输出执行计划 R349_SCRIPT:r375-plan-review');
     await input.press('Enter');
 
@@ -298,7 +309,8 @@ test('T18 [§3/A04] 计划审查卡挂起时点击在产物面板批注并带回
     await expect(openBtn, '计划审查卡须含 plan-review-open-artifacts-btn').toBeVisible({ timeout: 10_000 });
     await openBtn.click();
 
-    const panel = await openArtifactsPanel(page);
+    const panel = page.getByTestId('artifacts-panel');
+    await expect(panel, '点击 plan-review-open-artifacts-btn 后产物面板应展开可见').toBeVisible({ timeout: 15_000 });
     await expect(panel.getByTestId('artifact-review-bar')).toBeVisible({ timeout: 10_000 });
 
     // 获取该会话计划产物 ID 并写入 1 条评论

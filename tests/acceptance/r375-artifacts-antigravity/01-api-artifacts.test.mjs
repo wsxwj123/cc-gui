@@ -25,7 +25,7 @@ import {
 
 function makeValidComment(artifactId, overrides = {}) {
   return {
-    id: overrides.id || uniq('cmt-'),
+    id: overrides.id ?? uniq('cmt-'),
     artifactId,
     comment: overrides.comment ?? '需要补充边界校验说明',
     ...(overrides.selectedText !== undefined ? { selectedText: overrides.selectedText } : { selectedText: '关键段落摘录' }),
