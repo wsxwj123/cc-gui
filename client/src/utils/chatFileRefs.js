@@ -46,7 +46,7 @@ function hasForbiddenSchemePrefix(str) {
   return scheme === 'mailto' || FORBIDDEN_URI_SCHEMES.has(scheme);
 }
 const PURE_NUMBER_OR_VERSION_RE = /^v?\d+(?:\.\d+)*$/i;
-const DOT_ONLY_RE = /^\.{1,2}\/?$/;
+const DOT_ONLY_RE = /^\.{1,2}[\\/]?$/;
 const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
 const RAW_ENCODED_SEP_RE = /%2f|%5c/i;
 const CJK_PUNCT_SET = new Set([
@@ -217,7 +217,7 @@ export function hasValidPathBrackets(pathStr) {
   if (!pathStr.includes('(') && !pathStr.includes(')') && !pathStr.includes('[') && !pathStr.includes(']')) {
     return true;
   }
-  const segs = pathStr.split('/');
+  const segs = pathStr.split(/[\\/]/);
   for (let sIdx = 0; sIdx < segs.length; sIdx += 1) {
     const seg = segs[sIdx];
     const stack = [];
@@ -295,7 +295,7 @@ function trieInsert(root, key, value) {
 }
 
 /**
- * 从 `text[start]` 开始在 Trie 中查找所有最长命中长度（支持可选前导 `./` 跳过）。
+ * 从 `text[start]` 开始在 Trie 中查找所有最长命中长度（支持可选前导 `./` 或 `.\` 跳过）。
  * 返回最长命中的 `{ endOffset, key }` 或 null。
  */
 function trieMatchLongest(root, text, start) {
@@ -1266,7 +1266,7 @@ export function scanBareFileRefs(text, {
     // 7. Trie 最长前缀匹配（本轮触达 Trie + 完整/含空格路径 Trie + 唯一短名 Trie）
     if (!isPathWordPrevBlocker(prevCh)) {
       let trieStart = i;
-      if (text[i] === '.' && text[i + 1] === '/') trieStart = i + 2;
+      if (text[i] === '.' && (text[i + 1] === '/' || text[i + 1] === '\\')) trieStart = i + 2;
 
       const hits = [];
       if (touchedTries) {
@@ -1294,15 +1294,16 @@ export function scanBareFileRefs(text, {
         // 仅当紧随其后不是字母/数字/`_`/`-`/`/`/`\`/`.`（防截断更长路径词）时采用 Trie 边界
         if (!isPathContinuationChar(afterCh)) {
           let candEnd = scanOptionalLineSuffix(text, bestTrieHit.endOffset);
-          // 命令行结构前瞻（如 `./test.sh a.ts:5` 虽 `./test.sh` 在索引里，后跟空格 ASCII 参数也必须整体拒）
+          // 命令行结构前瞻（如 `./test.sh a.ts:5` / `.\scripts\run.bat src\App.jsx` 虽脚本在索引里，后跟空格 ASCII 参数也必须整体拒）
           let isCommandShape = false;
-          if (text[i] === '.' && text[i + 1] === '/' && candEnd < len && text[candEnd] === ' ') {
+          if (text[i] === '.' && (text[i + 1] === '/' || text[i + 1] === '\\') && candEnd < len && text[candEnd] === ' ') {
             const argStart = candEnd + 1;
             if (argStart < len && !isHardStopChar(text[argStart]) && !isCjkCode(text.charCodeAt(argStart)) && text[argStart] !== ' ') {
               const argEnd = scanNoSpacePathToken(text, argStart, { stopOnCjk: true, maxEnd: i + MAX_CANDIDATE_LEN + 2 });
               if (argEnd > argStart) {
                 const fullCmd = text.slice(i, argEnd);
-                const fullInIndex = indexEntry?.relPathExactMap?.has(fullCmd.replace(/^\.\//, ''));
+                const fullRel = fullCmd.replace(/\\/g, '/').replace(/^\.\//, '');
+                const fullInIndex = Boolean(lookupExactRelPath(indexEntry, fullRel, winFold));
                 if (!fullInIndex) {
                   candEnd = argEnd;
                   isCommandShape = true;
@@ -1349,8 +1350,8 @@ export function scanBareFileRefs(text, {
       const looksSlashOrDot = tokenStr.includes('/') || tokenStr.includes('\\') || tokenStr.includes('.') || tokenStr.includes(':');
       let isCommandShape = false;
 
-      // 命令结构前瞻：`./script.ext <ascii-arg>`（如 `./test.sh a.ts:5`）
-      if (tokenStr.startsWith('./') && hasValidFileExt(tokenStr) && candEnd < len && text[candEnd] === ' ') {
+      // 命令结构前瞻：`./script.ext <ascii-arg>` / `.\script.ext <ascii-arg>`（如 `./test.sh a.ts:5`）
+      if ((tokenStr.startsWith('./') || tokenStr.startsWith('.\\')) && hasValidFileExt(tokenStr) && candEnd < len && text[candEnd] === ' ') {
         const argStart = candEnd + 1;
         if (argStart < len && !isHardStopChar(text[argStart]) && !isCjkCode(text.charCodeAt(argStart)) && text[argStart] !== ' ') {
           const argEnd = scanNoSpacePathToken(text, argStart, { stopOnCjk: true, maxEnd: i + MAX_CANDIDATE_LEN + 2 });
@@ -1374,7 +1375,7 @@ export function scanBareFileRefs(text, {
         const isBackslashPath = tokenStr.startsWith('\\')
           || (WIN_DRIVE_ABS_RE.test(tokenStr) && tokenStr.includes('\\'))
           || (isEscapingRel && tokenStr.includes('\\'));
-        const tokenRelNoDot = tokenStr.replace(/^\.\//, '').replace(/\\/g, '/');
+        const tokenRelNoDot = tokenStr.replace(/\\/g, '/').replace(/^\.\//, '');
         const tokenSlashIdx = tokenRelNoDot.lastIndexOf('/');
         const tokenLower = tokenRelNoDot.toLowerCase();
         const tokenBaseLower = tokenSlashIdx >= 0 ? tokenLower.slice(tokenSlashIdx + 1) : tokenLower;
