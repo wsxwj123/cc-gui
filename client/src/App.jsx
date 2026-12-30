@@ -128,7 +128,7 @@ import { SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchCon
 // r345: /side <首句> 创建支线并打开目标窗格后，新窗格挂载时自动发送首句的瞬态映射（sidLower -> prompt）。
 const pendingSideBranchInitialPrompt = new Map();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
-import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, tailHistoryIndex, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
+import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, tailHistoryIndex, visibleTailBlocks, materializeRetainedTail, lastPromptTs } from './utils/reattachTail.js';
 import {
   hasRenderedLiveWorkGroup,
   collectInspectableLiveItems,
@@ -11934,18 +11934,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       let tailRetained = false;
       if (tailLive && tailEnd?.aborted && getLocalSession()?.sessionId === finalizeSid && isCurrentTurn()
         && !tailReadBack(tailEnd, getLocalMessages()) && retainKindOf({ aborted: true, killed: turnAborted, endedClean })) {
-        const keepBlocks = visibleTailBlocks(tailEnd, null, getLocalMessages()).map((b) => ({ type: b.type, content: b.content }));
-        if (keepBlocks.length) {
-          const keepText = keepBlocks.filter((b) => b.type === 'text').map((b) => b.content).join('');
-          const keepThinking = keepBlocks.filter((b) => b.type === 'thinking').map((b) => b.content).join('');
+        const retainedTail = materializeRetainedTail(tailEnd, null, getLocalMessages(), { turnAborted: true });
+        if (retainedTail.blocks.length) {
           retainStreamCopy('stop', {
             uuid: 'chat-stopped-' + Date.now(), type: 'turn',
             ownerKey: streamSid || sessionQueueKey,
             timestamp: new Date().toISOString(), model: streamingModel,
-            text: keepText ? [keepText] : [],
-            thinking: keepThinking ? [keepThinking] : [],
-            toolCalls: [],
-            blocks: keepBlocks,
+            text: retainedTail.text,
+            thinking: retainedTail.thinking,
+            toolCalls: retainedTail.toolCalls,
+            blocks: retainedTail.blocks,
             usage: null,
             interrupted: true,
           }, {

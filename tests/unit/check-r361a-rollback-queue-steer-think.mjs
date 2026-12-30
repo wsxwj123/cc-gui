@@ -1290,6 +1290,61 @@ await check('R5 终审收口回归：sessionReset 迁至 rbKey 后按 rbKey 清�
   }
 });
 
+await check('R6 终审收口回归：无快照重接中止留存适配 tool_use（纯工具与混合块零脏块、finalize 收口）与 tailFlusher unref', async () => {
+  const hist = [{ type: 'user', uuid: 'u-r6', text: 'go' }];
+
+  // 1) 纯未回执 tool_use 块中止留存：生成规范 tool_use 块 + 收口中断终态，无 content: undefined 空壳
+  const pureBlocks = [{ type: 'tool_use', toolCall: { id: 'tc-pure-1', name: 'Bash', input: { command: 'echo hi' } } }];
+  const tailPure = tailMod.tailMarkEnded(tailMod.makeReattachTail('s-r6-pure'), pureBlocks, hist, true, false);
+  const resPure = tailMod.materializeRetainedTail(tailPure, null, hist, { turnAborted: true });
+  assert.deepEqual(resPure.text, []);
+  assert.deepEqual(resPure.thinking, []);
+  assert.equal(resPure.blocks.length, 1);
+  assert.equal(resPure.toolCalls.length, 1);
+  assert.equal(resPure.blocks[0].type, 'tool_use');
+  assert.equal('content' in resPure.blocks[0], false, 'tool_use 块绝不能携带 content: undefined');
+  assert.equal(resPure.blocks[0].toolCall.id, 'tc-pure-1');
+  assert.equal(resPure.blocks[0].toolCall.category, 'call');
+  assert.deepEqual(resPure.blocks[0].toolCall.result, { content: '', isError: false, synthetic: true, interrupted: true });
+  assert.equal(resPure.toolCalls[0], resPure.blocks[0].toolCall);
+
+  // 2) thinking + 已回执 tool_use + 未回执 tool_use + Task + text 混合块：顺序与语义完全保真
+  const doneRes = { content: 'ok', isError: false };
+  const mixBlocks = [
+    { type: 'thinking', content: '先思考一下' },
+    { type: 'tool_use', toolCall: { id: 'tc-done', name: 'Read', input: { file_path: 'a.js' }, result: doneRes } },
+    { type: 'tool_use', toolCall: { id: 'tc-pend', name: 'Bash', input: { command: 'sleep 10' } } },
+    { type: 'tool_use', toolCall: { id: 'tc-task', name: 'Task', input: { description: 'sub' } } },
+    { type: 'text', content: '阶段输出' },
+  ];
+  const tailMix = tailMod.tailMarkEnded(tailMod.makeReattachTail('s-r6-mix'), mixBlocks, hist, true, false);
+  const resMix = tailMod.materializeRetainedTail(tailMix, null, hist, { turnAborted: true });
+  assert.deepEqual(resMix.blocks.map((b) => b.type), ['thinking', 'tool_use', 'tool_use', 'tool_use', 'text']);
+  assert.deepEqual(resMix.thinking, ['先思考一下']);
+  assert.deepEqual(resMix.text, ['阶段输出']);
+  assert.equal(resMix.toolCalls.length, 3);
+  for (const b of resMix.blocks) {
+    if (b.type === 'tool_use') assert.equal('content' in b, false);
+  }
+  assert.deepEqual(resMix.toolCalls[0].result, doneRes, '已有回执的工具不被覆写');
+  assert.equal(resMix.toolCalls[1].result?.interrupted, true, '未回执普通工具补合成中断终态');
+  assert.equal(resMix.toolCalls[2].result, undefined, 'Task 工具按原规则不补 result');
+
+  // 3) 源码守卫 + createSseTailFlusher 调用 timer.unref()
+  const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /const retainedTail = materializeRetainedTail\(tailEnd, null, getLocalMessages\(\), \{ turnAborted: true \}\);\s*if \(retainedTail\.blocks\.length\) \{[\s\S]{0,420}toolCalls: retainedTail\.toolCalls,\s*blocks: retainedTail\.blocks,/);
+  const chatMod = await import('../../server/routes/chat.js');
+  let unrefCalls = 0;
+  const flusher = chatMod.createSseTailFlusher(() => true, {
+    delaysMs: [10, 20],
+    setTimer: () => ({ unref() { unrefCalls += 1; } }),
+    clearTimer: () => {},
+  });
+  flusher.onDataWritten();
+  assert.equal(unrefCalls, 2, 'createSseTailFlusher 应为每个挂起的定时器调用 unref()');
+  flusher.cancel();
+});
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
 if (failed.length) process.exit(1);

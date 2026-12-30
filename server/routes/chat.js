@@ -8587,6 +8587,7 @@ export function createSseTailFlusher(writeComment, {
         try { ok = writeComment() !== false; } catch { ok = false; }
         if (!ok) cancel();
       }, delay);
+      id?.unref?.();
       timers.add(id);
     }
   };

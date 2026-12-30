@@ -14,6 +14,7 @@
 //     或收尾的重读已经结束(settled),整条尾巴退场。
 // 退场在渲染期计算(visibleTailBlocks),历史换上新内容与尾巴消失在同一帧。
 import { isInterruptMarker } from './localNotice.js';
+import { finalizePendingToolCalls } from './toolResult.js';
 
 const fpOf = (s) => String(s || '').replace(/\s+/g, '');
 
@@ -193,4 +194,42 @@ export function visibleTailBlocks(tail, liveBlocks, messages) {
     out.push({ orderIdx: i, type: b.type, content: b.content });
   }
   return out;
+}
+
+/**
+ * r361a:把 visibleTailBlocks 规范收口为留存副本(retainStreamCopy)载荷。
+ * 对未回执 tool_use 经 finalizePendingToolCalls 补合成中断终态(Task/Agent 按原规则不补 result),
+ * 同步输出 blocks / toolCalls / text / thinking,杜绝 { type: 'tool_use', content: undefined } 空壳脏块。
+ */
+export function materializeRetainedTail(tail, liveBlocks, messages, { turnAborted = true } = {}) {
+  const vis = visibleTailBlocks(tail, liveBlocks, messages);
+  if (!vis.length) return { blocks: [], toolCalls: [], text: [], thinking: [] };
+  const blocks = [];
+  const toolCalls = [];
+  const textParts = [];
+  const thinkingParts = [];
+  for (const b of vis) {
+    if (!b) continue;
+    if (b.type === 'tool_use') {
+      if (!b.toolCall || typeof b.toolCall.name !== 'string' || !b.toolCall.name) continue;
+      const [fin] = finalizePendingToolCalls([b.toolCall], turnAborted);
+      if (!fin) continue;
+      toolCalls.push(fin);
+      blocks.push({ type: 'tool_use', toolCall: fin });
+    } else if (b.type === 'text' && b.content) {
+      textParts.push(b.content);
+      blocks.push({ type: 'text', content: b.content });
+    } else if (b.type === 'thinking' && b.content) {
+      thinkingParts.push(b.content);
+      blocks.push({ type: 'thinking', content: b.content });
+    }
+  }
+  const textStr = textParts.join('');
+  const thinkingStr = thinkingParts.join('');
+  return {
+    blocks,
+    toolCalls,
+    text: textStr ? [textStr] : [],
+    thinking: thinkingStr ? [thinkingStr] : [],
+  };
 }
