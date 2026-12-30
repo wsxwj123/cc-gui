@@ -1,23 +1,96 @@
 import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { broadcast } from '../broadcast.js';
-import { isLocalReq } from '../services/auth.js';
+import { isDirectLocalReq } from '../services/auth.js';
 import { checkPermissionRespondScopeBody, checkSubagentReadonlyReasonScope, shouldClampPlanExitToDefault } from '../services/local-only-gate.js';
 import { isNarrowConfirmCommand, normalizeSubagentModelChoice, sanitizeSubagentDisplayText } from '../utils/perm-shared.js';
-import { getAutoDenialSessionGen, normalizeSessionKey } from '../services/auto-denial.js';
+import {
+  getAutoDenialSessionGen,
+  normalizeSessionKey,
+  revokeAllAutoDenialState,
+  revokeAutoAllowByDenialId,
+} from '../services/auto-denial.js';
 
 const router = Router();
+
+// r358: 独立三池配额，彻底隔离外部挂起连接、非阻塞事后拦截卡与主会话阻塞授权卡，杜绝自我饿死 DoS。
+export const MAX_EXTERNAL_PERMISSION_REQUESTS = 64;
+export const MAX_AUTO_DENIALS_PER_SESSION = 16;
+export const MAX_AUTO_DENIALS_GLOBAL = 64;
+export const MAX_INTERNAL_BLOCKING_PERMISSIONS = 256;
 
 /**
  * In-memory registry of pending permission requests.
  * 两类 slot 共用一张表,区别只在"怎么把决定送回去":
  *   - res-backed     { request, res }      旧 hook bridge 走 HTTP,挂起 res 直到 respond
  *   - resolve-backed { request, resolve }  SDK canUseTool 进程内 await 一个 Promise
- * respond / dropPendingForSession / TTL 三处都两类都处理。
+ * respond / dropPendingForSession / dropAllPending 均统一处理全部类型。
  */
 const pending = new Map();
 // r316: 同会话事后拦截卡 allow 异步处理互斥集合，防止并发双写配置或双续跑。
 const resolvingAutoDenialSessions = new Set();
+
+// r358: 阻塞授权卡人工结算/切档重裁通知钩子（由 chat.js 顶层注册，用于刷新静默看门狗完整窗口）。
+const permissionSettledHooks = new Set();
+export function registerPermissionSettledHook(fn) {
+  if (typeof fn !== 'function') return () => {};
+  permissionSettledHooks.add(fn);
+  return () => { permissionSettledHooks.delete(fn); };
+}
+function notifyPermissionSettled(info) {
+  for (const fn of [...permissionSettledHooks]) {
+    try { fn(info); } catch {}
+  }
+}
+
+function countExternalPending() {
+  let n = 0;
+  for (const slot of pending.values()) {
+    if (slot && !slot.settled && slot.res) n += 1;
+  }
+  return n;
+}
+
+function countInternalBlockingPending() {
+  let n = 0;
+  for (const slot of pending.values()) {
+    if (!slot || slot.settled) continue;
+    if (slot.res) continue;
+    if (slot.request?.kind === 'auto_denial') continue;
+    n += 1;
+  }
+  return n;
+}
+
+function countAutoDenials(sidKey = null) {
+  let n = 0;
+  for (const slot of pending.values()) {
+    if (!slot || slot.settled) continue;
+    if (slot.request?.kind !== 'auto_denial') continue;
+    if (sidKey !== null && normalizeSessionKey(slot.request?.sessionId) !== sidKey) continue;
+    n += 1;
+  }
+  return n;
+}
+
+function evictOldestAutoDenial(predicate) {
+  for (const [id, slot] of pending.entries()) {
+    if (!slot || slot.settled) continue;
+    if (slot.request?.kind !== 'auto_denial') continue;
+    if (slot.resolving === true) continue;
+    if (typeof predicate === 'function' && !predicate(slot)) continue;
+    pending.delete(id);
+    const denialId = slot.denialId || slot.request?.denialId || null;
+    if (denialId && slot.request?.sessionId) {
+      try { revokeAutoAllowByDenialId(slot.request.sessionId, denialId); } catch {}
+    }
+    if (settle(slot, { decision: 'superseded', reason: '事后拦截卡已达上限，已淘汰最旧记录' })) {
+      broadcast({ type: 'permission:resolved', id, decision: 'superseded' });
+    }
+    return true;
+  }
+  return false;
+}
 
 /**
  * r26-H1:respond 一次性 nonce(防仿冒授权)。
@@ -50,6 +123,11 @@ function mintNonce() {
 function settle(slot, payload) {
   if (slot.settled) return false;
   slot.settled = true;
+  if (typeof slot.cleanup === 'function') {
+    const fn = slot.cleanup;
+    slot.cleanup = null;
+    try { fn(); } catch {}
+  }
   if (slot.res) { try { slot.res.json(payload); } catch {} }
   else if (slot.resolve) { try { slot.resolve(payload); } catch {} }
   return true;
@@ -67,6 +145,13 @@ function settle(slot, payload) {
  * 因此天然不会被那些路径误判。
  */
 function requestCard(fields, { signal, translate }) {
+  if (signal?.aborted) {
+    return Promise.resolve(translate({ decision: 'deny', reason: '请求已被发起方取消' }));
+  }
+  if (countInternalBlockingPending() >= MAX_INTERNAL_BLOCKING_PERMISSIONS) {
+    console.warn(`[permissions] 进程内阻塞权限池已达上限(${MAX_INTERNAL_BLOCKING_PERMISSIONS})，Fail-Closed 拒绝新请求(${fields?.kind || 'card'})`);
+    return Promise.resolve(translate({ decision: 'deny', reason: '挂起授权请求已达上限，请先处理现有卡片' }));
+  }
   return new Promise((resolve) => {
     const id = randomUUID();
     const request = { id, createdAt: Date.now(), ...fields };
@@ -164,6 +249,10 @@ export function requestPermission({
   if (signal?.aborted) {
     return Promise.resolve({ decision: 'deny', reason: '请求已被发起方取消' });
   }
+  if (countInternalBlockingPending() >= MAX_INTERNAL_BLOCKING_PERMISSIONS) {
+    console.warn(`[permissions] 进程内阻塞权限池已达上限(${MAX_INTERNAL_BLOCKING_PERMISSIONS})，Fail-Closed 拒绝新请求(${toolName || 'unknown'})`);
+    return Promise.resolve({ decision: 'deny', reason: '挂起授权请求已达上限，请先处理现有卡片' });
+  }
   return new Promise((resolve) => {
     const id = randomUUID();
     const effectiveNoAlways = noAlways === true || forcedConfirm === true || suppressAlwaysAllowRule === true || autoModeUnchecked === true;
@@ -212,7 +301,7 @@ export function requestPermission({
       const slot = pending.get(id);
       if (!slot) return;
       pending.delete(id);
-      if (settle(slot, { decision: 'timeout', reason: '请求已被发起方取消' })) {
+      if (settle(slot, { decision: 'deny', reason: '请求已被发起方取消' })) {
         broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
       }
     };
@@ -247,6 +336,23 @@ export function requestAutoDenialCard(
   },
   { onRespond } = {},
 ) {
+  // r358: 池 2 独立配额（单会话 16 / 全局 64），空/非法 sessionId 不计入单会话池、直接计入全局池；
+  // 先按单会话 FIFO 淘汰本会话最旧非 resolving 卡（绝不误删他会话），再按全局 FIFO 淘汰最旧非 resolving 卡。
+  const sidKey = normalizeSessionKey(sessionId);
+  if (sidKey) {
+    while (countAutoDenials(sidKey) >= MAX_AUTO_DENIALS_PER_SESSION) {
+      if (!evictOldestAutoDenial((s) => normalizeSessionKey(s.request?.sessionId) === sidKey)) {
+        console.warn(`[permissions] 会话 ${sidKey.slice(0, 8)} 的 auto_denial 卡全部处于处理中且达上限(${MAX_AUTO_DENIALS_PER_SESSION})，丢弃新卡`);
+        return { id: null, request: null, dropped: true };
+      }
+    }
+  }
+  while (countAutoDenials(null) >= MAX_AUTO_DENIALS_GLOBAL) {
+    if (!evictOldestAutoDenial(null)) {
+      console.warn(`[permissions] 全局 auto_denial 卡全部处于处理中且达上限(${MAX_AUTO_DENIALS_GLOBAL})，丢弃新卡`);
+      return { id: null, request: null, dropped: true };
+    }
+  }
   const id = randomUUID();
   const isNoAlways = noAlways === true || suppressAlwaysAllowRule === true;
   const cleanRules = !isNoAlways && Array.isArray(alwaysRules)
@@ -302,52 +408,35 @@ export function pendingUserCardCount(sessionId) {
   return countPendingForSession(pending, sessionId);
 }
 
-// Safety-net sweep: a held request whose socket never fires 'close' (CLI wedged
-// without exiting) would otherwise pin its entry — and its held HTTP socket —
-// forever. Drop anything older than 15 min. Normal requests resolve in seconds.
-// 例外:AskUserQuestion(提问卡)/ExitPlanMode(计划确认卡)是"等人回来做决定"的
-// 卡片,永不超时(用户明确要求:等到点提交为止)。挂着只是进程内 Promise,无 socket
-// 泄漏;所属进程结束时 dropPendingForSession 会清,不会永久悬挂。
-const NO_TTL_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
-const PENDING_TTL_MS = 15 * 60 * 1000;
-const AUTO_DENIAL_TTL_MS = 30 * 60 * 1000;
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, slot] of pending.entries()) {
-    // r316: 事后显式拦截卡（auto_denial）设 30 分钟独立 TTL，防止未点卡片长期滞留内存。
-    if (slot.request.kind === 'auto_denial') {
-      if (!slot.resolving && now - slot.request.createdAt > AUTO_DENIAL_TTL_MS) {
-        pending.delete(id);
-        broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
-      }
-      continue;
-    }
-    // 其余 kind 卡(elicitation/dialog)同属「等人回来做决定」:撤单权在上游(MCP 服务器 /
-    // CLI park deadline),经 signal 到达,本地不再叠一层 15 分钟。subagent_spawn 显式纳入 15 分钟 TTL。
-    if ((slot.request.kind && slot.request.kind !== 'subagent_spawn') || NO_TTL_TOOLS.has(slot.request.toolName)) continue;
-    if (now - slot.request.createdAt > PENDING_TTL_MS) {
-      pending.delete(id);
-      settle(slot, { decision: 'deny', reason: '权限请求超时（15 分钟未响应）' });
-      broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
-    }
-  }
-}, 60 * 1000).unref();
-
 /**
  * POST /api/permissions/request   (called by the hook bridge)
  * Body: { toolName, toolInput, sessionId, cwd, hookEvent, bgAgent?, toolUseID? }
  * Response (held open): { decision: 'allow'|'deny', reason? }
  *
- * Server holds the HTTP response until the user clicks Allow/Deny in the
- * client, OR until the matching CLI process exits (cleanup).
+ * r358: 服务端彻底无本地超时，长挂起响应仅在用户裁决、会话停止/删除、切档重裁、客户端断连或停服时释放。
  */
 router.post('/permissions/request', (req, res) => {
   // 安全:此端点只给本机 hook bridge 用(走 loopback)。拒绝非本机来源,否则已认证的
   // 局域网客户端/同机恶意进程可伪造任意 toolName/toolInput 的授权弹窗诱导用户点"允许"
   // (opus 审计 P2)。hook 永远命中 127.0.0.1,本限制不影响正常流程。
-  if (!isLocalReq(req)) {
-    return res.status(403).json({ error: 'permission requests must originate locally' });
+  if (!isDirectLocalReq(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: 'permission requests must originate locally' });
   }
+  req.setTimeout(0);
+  res.setTimeout(0);
+  try { req.socket?.setKeepAlive?.(true, 30_000); } catch {}
+  const isDisconnected = () => Boolean(
+    res.closed || res.destroyed || res.writableEnded || (req.socket ? req.socket.destroyed : false),
+  );
+  if (isDisconnected()) return;
+  if (countExternalPending() >= MAX_EXTERNAL_PERMISSION_REQUESTS) {
+    return res.status(429).json({
+      ok: false,
+      code: 'PENDING_LIMIT_EXCEEDED',
+      error: '外部挂起授权请求过多，请先处理现有卡片后再试',
+    });
+  }
+
   const id = randomUUID();
   const toolName = req.body?.toolName || 'unknown';
   const toolInput = req.body?.toolInput || {};
@@ -376,24 +465,41 @@ router.post('/permissions/request', (req, res) => {
     ...(req.body?.bgAgent === true ? { bgAgent: true } : {}),
   };
 
-  const nonce = mintNonce();
-  pending.set(id, { request, nonce, res });
-
-  // Push to all clients so the GUI can render a popup.
-  broadcast({ type: 'permission:request', request: { ...request, nonce } });
-
-  // If client disconnects before resolving (e.g. server restarted, response
-  // socket died), drop the entry so the map doesn't leak.
-  res.on('close', () => {
+  const onClose = () => {
+    try { res.off('close', onClose); } catch {}
+    if (res.writableEnded) return;
     const slot = pending.get(id);
     if (slot) {
       // 删除与置 settled 合并为原子段(单线程内不交出控制权):respond 若随后
-      // 到达,settle 见 settled 直接 noop,不会 timeout 之后又补一条 allow。
+      // 到达,settle 见 settled 直接 noop,不会双播 resolved。
       pending.delete(id);
+      slot.cleanup = null;
       slot.settled = true;
       broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
     }
-  });
+  };
+
+  res.on('close', onClose);
+  if (isDisconnected()) {
+    try { res.off('close', onClose); } catch {}
+    return;
+  }
+
+  const nonce = mintNonce();
+  const cleanup = () => { try { res.off('close', onClose); } catch {} };
+  const slot = { request, nonce, res, cleanup };
+  try {
+    pending.set(id, slot);
+    // Push to all clients so the GUI can render a popup.
+    broadcast({ type: 'permission:request', request: { ...request, nonce } });
+    if (isDisconnected() && pending.get(id) === slot) {
+      onClose();
+    }
+  } catch (err) {
+    cleanup();
+    if (pending.get(id) === slot) pending.delete(id);
+    throw err;
+  }
 });
 
 /**
@@ -466,6 +572,7 @@ router.post('/permissions/respond/:id', async (req, res) => {
         byUser: true,
       })) {
         broadcast({ type: 'permission:resolved', id, decision: 'allow' });
+        notifyPermissionSettled({ id, sessionId: slot.request.sessionId, decision: 'allow', kind: 'subagent_spawn', source: 'user' });
       }
       if (wantBypass) {
         const rawSid = typeof slot.request.sessionId === 'string' ? slot.request.sessionId.trim() : '';
@@ -491,6 +598,7 @@ router.post('/permissions/respond/:id', async (req, res) => {
               byUser: true,
             })) {
               broadcast({ type: 'permission:resolved', id: otherId, decision: 'allow' });
+              notifyPermissionSettled({ id: otherId, sessionId: otherSlot.request.sessionId, decision: 'allow', kind: 'subagent_spawn', source: 'user' });
             }
           }
         }
@@ -505,6 +613,7 @@ router.post('/permissions/respond/:id', async (req, res) => {
     pending.delete(id);
     if (settle(slot, { decision: 'deny', ...(cleanReason ? { reason: cleanReason } : {}), byUser: true })) {
       broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+      notifyPermissionSettled({ id, sessionId: slot.request.sessionId, decision: 'deny', kind: 'subagent_spawn', source: 'user' });
     }
     return res.json({ ok: true });
   }
@@ -581,6 +690,7 @@ router.post('/permissions/respond/:id', async (req, res) => {
   // settle 返回 false = res close 抢先广播过 timeout:不再补播 allow,保持单一终态。
   if (settle(slot, { decision, reason, updatedInput, always, authorizeDir, content, byUser: true, clampPlanExitToDefault })) {
     broadcast({ type: 'permission:resolved', id, decision });
+    notifyPermissionSettled({ id, sessionId: slot.request.sessionId, decision, kind: slot.request.kind || 'permission', source: 'user' });
   }
   res.json({ ok: true });
 });
@@ -635,6 +745,7 @@ export function resolvePendingForSession(sessionId, decide, { allowedProcIds = n
       ...(verdict.authorizeDir ? { authorizeDir: verdict.authorizeDir } : {}),
     })) {
       broadcast({ type: 'permission:resolved', id, decision });
+      notifyPermissionSettled({ id, sessionId: slot.request.sessionId, decision, kind: slot.request.kind || 'permission', source: 'mode_switch' });
     }
   }
 }
@@ -715,6 +826,22 @@ export function dropAllAutoDenials(reason = '服务商已切换') {
       broadcast({ type: 'permission:resolved', id, decision: 'deny' });
     }
   }
+  return dropped;
+}
+
+/** r358: 停服统一释放全部未决授权卡片（含挂起 HTTP 响应与 Promise）及全部自动模式事后拦截状态，逐条容错。 */
+export function dropAllPending(reason = '服务正在关闭') {
+  let dropped = 0;
+  for (const [id, slot] of [...pending.entries()]) {
+    try {
+      pending.delete(id);
+      dropped += 1;
+      if (settle(slot, { decision: 'deny', reason })) {
+        broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+      }
+    } catch {}
+  }
+  try { revokeAllAutoDenialState(); } catch {}
   return dropped;
 }
 

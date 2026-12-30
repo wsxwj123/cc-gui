@@ -37,6 +37,10 @@ import {
 } from '../utils/safe-path.js';
 import { aggregateTurnMetrics } from './turn-metrics.js';
 import { loadTurnMetrics } from './turn-metrics-store.js';
+import {
+  hydrateSessionMediaFromRecords,
+  registerSessionFileLocator,
+} from './session-media-registry.js';
 
 // r345: 依赖反转注册器（由 services/side-branches.js 顶层注入），避免 session-reader.js → side-branches.js → prefs.js/chat.js 循环导入。
 let sideBranchPresenceChecker = null;
@@ -743,8 +747,7 @@ export async function findSessionFile(sessionId, { projectHash, strictProjectHas
   }
   return null;
 }
-
-// 项目目录名(projectHash)的格式:与 WF_SAFE_ID 保持同一白名单字符集(排除纯点名防上跳,兼容含 `.` / `_` 的项目目录名)。
+registerSessionFileLocator(findSessionFile);
 const PROJECT_DIR_NAME_RE = /^(?!\.+$)[A-Za-z0-9._-]+$/;
 
 /**
@@ -2287,6 +2290,12 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   onProgress?.({ step: 'sidecar', bytes: bytesRead });
   const records = dedupReplayedRecords(rawRecords);
   const shownRecords = shownRawRecords === rawRecords ? records : dedupReplayedRecords(shownRawRecords);
+  // r361b: 分页切片前消费全量 records 预热本会话单文件媒体授权表（仅更新当前文件水位，不误标子代理文件已扫）。
+  hydrateSessionMediaFromRecords(loc.parentSessionId || sessionId, records, {
+    filePath,
+    fileStat,
+    isSubagent: Boolean(loc.parentSessionId),
+  });
   // L4/R07: 加载附件 sidecar,在 user 消息 push 时注入 attachments/displayText
   // (身份索引 messageId 优先,旧 textHash 兜底)。
   const attachmentsSidecar = await readAttachmentsSidecar(sessionId);

@@ -6,30 +6,83 @@
 //   DELETE /api/computer-use/session-grants/:sessionId/:itemId 撤销「只这个会话」授权
 // 同时导出 installComputerUseAccess():装配 cu-access 的令牌校验/运行时/权限档来源,并注册会话生命周期钩子。
 import { Router } from 'express';
+import { isDirectLocalReq } from '../services/auth.js';
 import { grantTokenMatches, isTauriHost } from '../computer-use/grant-token.js';
 import { GRANT_FORBIDDEN_MESSAGE } from '../computer-use/cu-common.js';
 import {
   verifyAccessToken, accessTokenRevoked, getRuntimeManager, setSessionGrantsProvider,
 } from '../computer-use/cu-session.js';
 import { registerSessionRuntimeHooks, getActiveChatProcesses } from './chat.js';
-import { ACCESS_ERRORS, CuAccessError, configureCuAccessRuntime, getCuAccessService } from '../computer-use/cu-access.js';
+import { ACCESS_ERRORS, CuAccessError, configureCuAccessRuntime, getCuAccessService, normalizeCuSessionKey } from '../computer-use/cu-access.js';
 
 const router = Router();
-const recentModes = new Map(); // sessionId → 最近一次看到的权限档(turnStart / modeChange)
+const recentModes = new Map(); // sidKey → 最近一次看到的权限档(turnStart / modeChange)
 
 function resolveSessionMode(sessionId) {
-  if (typeof sessionId !== 'string' || !sessionId) return 'default';
+  const sidKey = normalizeCuSessionKey(sessionId);
+  if (!sidKey) return 'default';
   let list = [];
   try { list = getActiveChatProcesses(); } catch { list = []; }
-  const mine = (Array.isArray(list) ? list : []).filter((p) => p && p.sessionId === sessionId && typeof p.guiMode === 'string' && p.guiMode);
+  const mine = (Array.isArray(list) ? list : []).filter((p) => p && normalizeCuSessionKey(p.sessionId) === sidKey && typeof p.guiMode === 'string' && p.guiMode);
   if (mine.length) {
     const usable = mine.filter((p) => p.usable === true);
     const pool = usable.length ? usable : mine;
     const pick = pool[pool.length - 1];
     if (pick && pick.guiMode) return pick.guiMode;
   }
-  const cached = recentModes.get(sessionId);
+  const cached = recentModes.get(sidKey);
   return typeof cached === 'string' && cached ? cached : 'default';
+}
+
+export function hasOtherLiveSlotForSession(sessionId, excludeProcId = null, listProcesses = getActiveChatProcesses) {
+  const sidKey = normalizeCuSessionKey(sessionId);
+  if (!sidKey) return false;
+  let list = [];
+  try { list = listProcesses(); } catch { list = []; }
+  if (!Array.isArray(list)) return false;
+  return list.some((p) => (
+    p
+    && normalizeCuSessionKey(p.sessionId) === sidKey
+    && (excludeProcId == null || p.pid !== excludeProcId)
+    && p.pumpEnded !== true
+    && p.exitCode === null
+  ));
+}
+
+export function createCuAccessLifecycleHooks({
+  listProcesses = getActiveChatProcesses,
+  getService = getCuAccessService,
+  modesMap = recentModes,
+} = {}) {
+  return {
+    turnStart(info) {
+      if (info?.tag?.automationRunId) return;
+      const sidKey = normalizeCuSessionKey(info?.sessionId);
+      if (sidKey && typeof info.params?.guiMode === 'string' && info.params.guiMode) {
+        modesMap.set(sidKey, info.params.guiMode);
+      }
+    },
+    modeChange({ sessionId, mode } = {}) {
+      const sidKey = normalizeCuSessionKey(sessionId);
+      if (sidKey && typeof mode === 'string' && mode) modesMap.set(sidKey, mode);
+    },
+    turnEnd(info) {
+      if (info?.tag?.automationRunId) return;
+      if (info && (info.outcome === 'stopped' || info.outcome === 'failed') && typeof info.sessionId === 'string' && info.sessionId) {
+        if (hasOtherLiveSlotForSession(info.sessionId, info.pid ?? info.runId ?? null, listProcesses)) return;
+        try { getService().handleTurnStopped(info.sessionId); } catch { /* ignore */ }
+      }
+    },
+    processEnded(info) {
+      if (!info || typeof info.sessionId !== 'string' || !info.sessionId) return;
+      if (info.reason === 'exit' || info.reason === 'aborted' || info.reason === 'start_failed') {
+        if (hasOtherLiveSlotForSession(info.sessionId, info.procId ?? null, listProcesses)) return;
+        try { getService().handleSessionEnded(info.sessionId); } catch { /* ignore */ }
+        const sidKey = normalizeCuSessionKey(info.sessionId);
+        if (sidKey) modesMap.delete(sidKey);
+      }
+    },
+  };
 }
 
 let hooksInstalled = false;
@@ -47,30 +100,7 @@ export function installComputerUseAccess() {
   setSessionGrantsProvider((sessionId) => getCuAccessService().getSessionGrantSummary(sessionId));
   if (hooksInstalled) return;
   hooksInstalled = true;
-  registerSessionRuntimeHooks({
-    turnStart(info) {
-      if (info?.tag?.automationRunId) return;
-      if (info && typeof info.sessionId === 'string' && info.sessionId && typeof info.params?.guiMode === 'string' && info.params.guiMode) {
-        recentModes.set(info.sessionId, info.params.guiMode);
-      }
-    },
-    modeChange({ sessionId, mode } = {}) {
-      if (typeof sessionId === 'string' && sessionId && typeof mode === 'string' && mode) recentModes.set(sessionId, mode);
-    },
-    turnEnd(info) {
-      if (info?.tag?.automationRunId) return;
-      if (info && info.outcome === 'stopped' && typeof info.sessionId === 'string' && info.sessionId) {
-        try { getCuAccessService().handleTurnStopped(info.sessionId); } catch { /* ignore */ }
-      }
-    },
-    processEnded(info) {
-      if (!info || typeof info.sessionId !== 'string' || !info.sessionId) return;
-      if (info.reason === 'exit' || info.reason === 'aborted' || info.reason === 'start_failed') {
-        try { getCuAccessService().handleSessionEnded(info.sessionId); } catch { /* ignore */ }
-        recentModes.delete(info.sessionId);
-      }
-    },
-  });
+  registerSessionRuntimeHooks(createCuAccessLifecycleHooks());
 }
 
 function sendError(res, e) {
@@ -82,13 +112,39 @@ function sendError(res, e) {
 }
 
 router.post('/computer-use/access/request', async (req, res) => {
+  if (!isDirectLocalReq(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '电脑操控授权请求仅限本机调用。' });
+  }
+  req.setTimeout(0);
+  res.setTimeout(0);
+  try { req.socket?.setKeepAlive?.(true, 30_000); } catch {}
+  const isDisconnected = () => Boolean(
+    res.closed || res.destroyed || res.writableEnded || (req.socket ? req.socket.destroyed : false),
+  );
+  if (isDisconnected()) return;
+  const ac = new AbortController();
+  const onClose = () => {
+    if (res.writableEnded) return;
+    ac.abort();
+  };
+  res.on('close', onClose);
+  if (isDisconnected()) {
+    res.off('close', onClose);
+    return;
+  }
   const header = req.headers['x-cgui-cu-access'];
   const token = typeof header === 'string' ? header : '';
   try {
-    const out = await getCuAccessService().handleRequest({ token, body: req.body });
+    const out = await getCuAccessService().handleRequest({ token, body: req.body, signal: ac.signal });
+    res.off('close', onClose);
+    if (isDisconnected()) return;
     res.json(out);
   } catch (e) {
+    res.off('close', onClose);
+    if (isDisconnected()) return;
     sendError(res, e);
+  } finally {
+    res.off('close', onClose);
   }
 });
 

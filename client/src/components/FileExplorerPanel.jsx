@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Folder, FolderOpen, File, RefreshCw, AlertCircle, ChevronRight, ChevronDown, FileSpreadsheet, FileText, Image as ImageIcon, ExternalLink, Film, Music, Pencil, Save, Undo2, Redo2, X, Check, Trash2, AtSign, MoreVertical, ListChecks, Square, CheckSquare, Eye, EyeOff, ClipboardCopy, Loader2 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
@@ -33,7 +33,7 @@ import {
   SelectionCommentZone,
 } from './InlineCommentLayer.jsx';
 
-const OfficeMediaPreview = lazy(() => import('./OfficeMediaPreview.jsx'));
+import OfficeMediaPreview from './OfficeMediaPreview.jsx';
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico']);
 const ARTIFACT_PREVIEW_LANG = Object.freeze(Object.assign(Object.create(null), {
@@ -399,10 +399,11 @@ export function FileExplorerPanel() {
     setForceCodeView(Boolean(forceCode));
     const mediaScope = entry.mediaScope === 'inline' ? 'inline' : null;
     const inlineWithin = mediaScope === 'inline' ? (entry.inlineWithin || '') : '';
+    const inlineSessionId = mediaScope === 'inline' ? (entry.inlineSessionId || '') : '';
     const outsideWorkspace = mediaScope === 'inline' ? Boolean(entry.outsideWorkspace) : false;
     const fileExtLower = ext(entry.name || entry.path);
 
-    // r330 / r343: 办公文档与音视频，以及 inline-media 跨根图片，直接进入只读媒体预览并跳过 /api/files/read 文本探测
+    // r330 / r343 / r361b: 办公文档与音视频，以及 inline-media 跨根图片，直接进入只读媒体预览并跳过 /api/files/read 文本探测
     const kind = officeMediaKind(entry.name || entry.path);
     if (kind) {
       setPreview({
@@ -414,6 +415,7 @@ export function FileExplorerPanel() {
         officeMediaKind: kind,
         mediaScope,
         inlineWithin,
+        inlineSessionId,
         outsideWorkspace,
       });
       return;
@@ -427,13 +429,14 @@ export function FileExplorerPanel() {
         loading: false,
         mediaScope,
         inlineWithin,
+        inlineSessionId,
         outsideWorkspace,
       });
       return;
     }
     // 复用单次预检已拉回的正文（零二次 GET /api/files/read 往返，消除跨步请求尾巴与闪烁）
     if (prefetched && typeof prefetched === 'object' && typeof prefetched.path === 'string') {
-      setPreview({ ...prefetched, name: entry.name, loading: false, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
+      setPreview({ ...prefetched, name: entry.name, loading: false, mediaScope: null, inlineWithin: '', inlineSessionId: '', outsideWorkspace: false });
       return;
     }
     // 若同一文件已在预览区无错加载完成且 mediaScope 未变，直接切行号/模式，不闪烁重载
@@ -442,19 +445,20 @@ export function FileExplorerPanel() {
       cur && !cur.loading && !cur.error
       && normalizeFsPathCompare(cur.path) === normalizeFsPathCompare(entry.path)
       && (cur.mediaScope || null) === mediaScope
+      && (cur.inlineSessionId || '') === inlineSessionId
     ) {
       return;
     }
-    setPreview({ path: entry.path, loading: true, name: entry.name, size: entry.size, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
+    setPreview({ path: entry.path, loading: true, name: entry.name, size: entry.size, mediaScope: null, inlineWithin: '', inlineSessionId: '', outsideWorkspace: false });
     try {
       const r = await fetch(`/api/files/read?path=${encodeURIComponent(entry.path)}`, { signal });
       const d = await r.json();
       if (signal?.aborted) return;
       if (!r.ok) throw new Error(d.error || `${r.status}`);
-      setPreview({ ...d, name: entry.name, loading: false, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
+      setPreview({ ...d, name: entry.name, loading: false, mediaScope: null, inlineWithin: '', inlineSessionId: '', outsideWorkspace: false });
     } catch (e) {
       if (e?.name === 'AbortError' || signal?.aborted) return;
-      setPreview({ path: entry.path, name: entry.name, loading: false, error: e.message, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
+      setPreview({ path: entry.path, name: entry.name, loading: false, error: e.message, mediaScope: null, inlineWithin: '', inlineSessionId: '', outsideWorkspace: false });
     }
   }, []);
 
@@ -480,13 +484,14 @@ export function FileExplorerPanel() {
     const requestedRoot = typeof req.projectPath === 'string' ? req.projectPath.trim() : '';
     const isInlineMediaScope = req.mediaScope === 'inline';
     const inlineWithin = isInlineMediaScope ? (req.inlineWithin || requestedRoot || rootPath) : '';
+    const inlineSessionId = isInlineMediaScope && typeof req.inlineSessionId === 'string' ? req.inlineSessionId.trim() : '';
 
     // 锁定态下绝不切至他项目根
     if (isLocked && requestedRoot && rootPath && normalizeFsPathCompare(requestedRoot) !== normalizeFsPathCompare(rootPath)) {
       return;
     }
 
-    // r343: 工作区外生图保存目录 / 上传附件目录的 inline 媒体预览：不破坏当前工作区目录树根，直接打开预览
+    // r343 / r361b: 工作区外生图保存目录 / 上传附件目录 / 临时目录 / 本会话产出图的 inline 媒体预览：不破坏当前工作区目录树根，直接打开预览
     if (isInlineMediaScope && req.outsideWorkspace) {
       await openFile({
         path: targetPath,
@@ -494,6 +499,7 @@ export function FileExplorerPanel() {
         size: 0,
         mediaScope: 'inline',
         inlineWithin,
+        inlineSessionId,
         outsideWorkspace: true,
       }, { signal: ac.signal });
       return;
@@ -523,6 +529,7 @@ export function FileExplorerPanel() {
         size: 0,
         mediaScope: isInlineMediaScope ? 'inline' : null,
         inlineWithin,
+        inlineSessionId,
         outsideWorkspace: isInlineMediaScope,
       }, {
         signal: ac.signal,
@@ -541,6 +548,7 @@ export function FileExplorerPanel() {
         size: 0,
         mediaScope: isInlineMediaScope ? 'inline' : null,
         inlineWithin,
+        inlineSessionId,
         outsideWorkspace: isInlineMediaScope,
       }, {
         signal: ac.signal,
@@ -613,7 +621,7 @@ export function FileExplorerPanel() {
     const finalHighlight = nextHighlight ? { ...nextHighlight, path: targetEntry.path } : null;
     await openFile(
       isInlineMediaScope
-        ? { ...targetEntry, mediaScope: 'inline', inlineWithin, outsideWorkspace: false }
+        ? { ...targetEntry, mediaScope: 'inline', inlineWithin, inlineSessionId, outsideWorkspace: false }
         : targetEntry,
       {
         signal: ac.signal,
@@ -1170,11 +1178,21 @@ function PreviewBody({
   const isOfficeMedia = Boolean(kind);
   const isPdf = e === 'pdf'; // WKWebView/WebView2 原生渲 PDF,直接 iframe 塞 raw 字节即可
   const isMedia = isImage || isVideo || isAudio || isPdf || isOffice;
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const allowInlineSessionId = Boolean(remoteAuth?.resolved && remoteAuth?.isLocal === true);
   const isInlineMedia = preview.mediaScope === 'inline';
   const isOutsideInlineMedia = isInlineMedia && Boolean(preview.outsideWorkspace);
   const inlineMediaUrl = useMemo(
-    () => (isInlineMedia && preview.path ? buildInlineMediaUrl(preview.path, preview.inlineWithin || rootPath) : ''),
-    [isInlineMedia, preview.path, preview.inlineWithin, rootPath],
+    () => (
+      isInlineMedia && preview.path
+        ? buildInlineMediaUrl(
+          preview.path,
+          preview.inlineWithin || rootPath,
+          allowInlineSessionId ? (preview.inlineSessionId || '') : '',
+        )
+        : ''
+    ),
+    [isInlineMedia, preview.path, preview.inlineWithin, preview.inlineSessionId, rootPath, allowInlineSessionId],
   );
   // Truncated files can't be edited — saving would write back only the first
   // 256KB and silently destroy the tail.
@@ -1490,23 +1508,14 @@ function PreviewBody({
             onAnnotateOpenChange={setImageAnnotateOpen}
           />
         ) : isOfficeMedia ? (
-          <Suspense
-            fallback={(
-              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body">
-                <Loader2 size={14} className="animate-spin" />
-                <span>正在加载预览模块…</span>
-              </div>
-            )}
-          >
-            <OfficeMediaPreview
-              key={`${preview.path}:${inlineMediaUrl}`}
-              path={preview.path}
-              name={preview.name}
-              kind={kind}
-              srcOverride={inlineMediaUrl || undefined}
-              onOpenDefaultApp={() => openWithDefaultApp(preview.path)}
-            />
-          </Suspense>
+          <OfficeMediaPreview
+            key={`${preview.path}:${inlineMediaUrl}`}
+            path={preview.path}
+            name={preview.name}
+            kind={kind}
+            srcOverride={inlineMediaUrl || undefined}
+            onOpenDefaultApp={() => openWithDefaultApp(preview.path)}
+          />
         ) : isPdf ? (
           <iframe
             src={rawUrl(preview.path)}

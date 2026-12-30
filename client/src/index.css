@@ -5017,6 +5017,33 @@ html[data-home-motion="reduced"] .cgui-poetry-line {
   }
 }
 
+/* ── r361b: WorkGroup 折叠头行行末缩略条容器查询（宽 >= 640px 显 3 张 / 窄 < 640px 显 1 张，互斥双 +{N} 零重复读屏） ── */
+.cgui-wg-head-scope {
+  container-name: wg-head;
+  container-type: inline-size;
+  width: 100%;
+}
+.cgui-wg-head-scope .cgui-wg-thumb-wide-only {
+  display: none;
+}
+.cgui-wg-head-scope .cgui-wg-overflow-wide {
+  display: none;
+}
+.cgui-wg-head-scope .cgui-wg-overflow-narrow {
+  display: inline-flex;
+}
+@container wg-head (min-width: 640px) {
+  .cgui-wg-head-scope .cgui-wg-thumb-wide-only {
+    display: inline-flex;
+  }
+  .cgui-wg-head-scope .cgui-wg-overflow-wide {
+    display: inline-flex;
+  }
+  .cgui-wg-head-scope .cgui-wg-overflow-narrow {
+    display: none;
+  }
+}
+
 /* ── r354 M3: 消息底栏 Mobile-first 四段无缝容器查询（unlayered 高优先级，数学覆盖 [0,260) ∪ [260,320) ∪ [320,580) ∪ [580,+∞)） ── */
 .cgui-turn-footer-scope {
   container-name: turn-footer;

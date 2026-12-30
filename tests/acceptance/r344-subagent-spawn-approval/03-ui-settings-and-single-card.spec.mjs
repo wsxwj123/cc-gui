@@ -25,13 +25,13 @@ test.beforeAll(() => {
   assertDistBuilt();
 });
 
-test('T01 [B1·开关默认与读写] 全新环境默认开启、保存失败提示、点击关闭与重新开启持久化及多标签页实时同步', async ({ page, context }) => {
+test('T01 [B1·开关默认与读写] 全新环境默认关闭、保存失败提示、点击开启与重新关闭持久化及多标签页实时同步', async ({ page, context }) => {
   const inst = await createIsolatedServer('ui-t01', { omitPrefsFile: true });
   try {
-    // 1) 全新环境 HTTP GET 契约
+    // 1) 全新环境 HTTP GET 契约 (r358 默认关闭)
     const g0 = await inst.api('GET', '/api/prefs/subagent-spawn-approval');
     expect(g0.status).toBe(200);
-    expect(g0.body).toEqual({ enabled: true });
+    expect(g0.body).toEqual({ enabled: false });
     expect(String(g0.headers['cache-control'] || '')).toMatch(/no-store/i);
     expect(String(g0.headers.pragma || '')).toMatch(/no-cache/i);
 
@@ -41,7 +41,7 @@ test('T01 [B1·开关默认与读写] 全新环境默认开启、保存失败提
     const toggle1 = sec1.getByTestId('subagent-spawn-approval-toggle');
     await expect(toggle1).toBeVisible();
     await expect(toggle1).toHaveAttribute('role', 'switch');
-    await expect(toggle1).toHaveAttribute('aria-checked', 'true');
+    await expect(toggle1).toHaveAttribute('aria-checked', 'false');
     expect(await sec1.innerText()).toMatch(/派子代理前先询问我/);
 
     const page2 = await context.newPage();
@@ -49,9 +49,9 @@ test('T01 [B1·开关默认与读写] 全新环境默认开启、保存失败提
       await prepareApp(page2, inst.baseURL);
       const sec2 = await openSettingsSessionTab(page2);
       const toggle2 = sec2.getByTestId('subagent-spawn-approval-toggle');
-      await expect(toggle2).toHaveAttribute('aria-checked', 'true');
+      await expect(toggle2).toHaveAttribute('aria-checked', 'false');
 
-      // 3) 模拟一次保存失败，验证 subagent-spawn-approval-error 行内提示展示且状态回滚保持 true
+      // 3) 模拟一次保存失败，验证 subagent-spawn-approval-error 行内提示展示且状态回滚保持 false
       let failedOnce = false;
       await page.route('**/api/prefs/subagent-spawn-approval', (route) => {
         if (route.request().method() === 'PUT' && !failedOnce) {
@@ -66,44 +66,44 @@ test('T01 [B1·开关默认与读写] 全新环境默认开启、保存失败提
       });
       await toggle1.click();
       await expect(sec1.getByTestId('subagent-spawn-approval-error')).toBeVisible({ timeout: 8_000 });
-      await expect(toggle1).toHaveAttribute('aria-checked', 'true');
+      await expect(toggle1).toHaveAttribute('aria-checked', 'false');
 
-      // 4) 真实点击关闭：发 PUT { enabled: false } 返回 200，标签页 2 实时同步关闭，刷新双页均保持关闭
-      const putOffP = page.waitForResponse((r) =>
-        r.url().includes('/api/prefs/subagent-spawn-approval') && r.request().method() === 'PUT',
-      );
-      await toggle1.click();
-      const putOff = await putOffP;
-      expect(putOff.status()).toBe(200);
-      expect(await putOff.json()).toEqual({ ok: true, enabled: false });
-
-      await expect(toggle1).toHaveAttribute('aria-checked', 'false', { timeout: 8_000 });
-      await expect(toggle2, '另一标签页应通过 WS 实时同步为关闭').toHaveAttribute('aria-checked', 'false', { timeout: 10_000 });
-
-      await page.reload({ waitUntil: 'domcontentloaded' });
-      const sec1AfterOff = await openSettingsSessionTab(page);
-      await expect(sec1AfterOff.getByTestId('subagent-spawn-approval-toggle')).toHaveAttribute('aria-checked', 'false');
-
-      await page2.reload({ waitUntil: 'domcontentloaded' });
-      const sec2AfterOff = await openSettingsSessionTab(page2);
-      await expect(sec2AfterOff.getByTestId('subagent-spawn-approval-toggle')).toHaveAttribute('aria-checked', 'false');
-
-      // 5) 再次点击开启：发 PUT { enabled: true } 返回 200，多标签页与刷新均同步为开启
+      // 4) 真实点击开启：发 PUT { enabled: true } 返回 200，标签页 2 实时同步开启，刷新双页均保持开启
       const putOnP = page.waitForResponse((r) =>
         r.url().includes('/api/prefs/subagent-spawn-approval') && r.request().method() === 'PUT',
       );
-      await sec1AfterOff.getByTestId('subagent-spawn-approval-toggle').click();
+      await toggle1.click();
       const putOn = await putOnP;
       expect(putOn.status()).toBe(200);
       expect(await putOn.json()).toEqual({ ok: true, enabled: true });
 
-      await expect(sec1AfterOff.getByTestId('subagent-spawn-approval-toggle')).toHaveAttribute('aria-checked', 'true', { timeout: 8_000 });
-      await expect(sec2AfterOff.getByTestId('subagent-spawn-approval-toggle'), '重新开启后另一标签页实时同步').toHaveAttribute('aria-checked', 'true', { timeout: 10_000 });
+      await expect(toggle1).toHaveAttribute('aria-checked', 'true', { timeout: 8_000 });
+      await expect(toggle2, '另一标签页应通过 WS 实时同步为开启').toHaveAttribute('aria-checked', 'true', { timeout: 10_000 });
 
       await page.reload({ waitUntil: 'domcontentloaded' });
       const sec1AfterOn = await openSettingsSessionTab(page);
       await expect(sec1AfterOn.getByTestId('subagent-spawn-approval-toggle')).toHaveAttribute('aria-checked', 'true');
-      expect((await inst.api('GET', '/api/prefs/subagent-spawn-approval')).body).toEqual({ enabled: true });
+
+      await page2.reload({ waitUntil: 'domcontentloaded' });
+      const sec2AfterOn = await openSettingsSessionTab(page2);
+      await expect(sec2AfterOn.getByTestId('subagent-spawn-approval-toggle')).toHaveAttribute('aria-checked', 'true');
+
+      // 5) 再次点击关闭：发 PUT { enabled: false } 返回 200，多标签页与刷新均同步为关闭
+      const putOffP = page.waitForResponse((r) =>
+        r.url().includes('/api/prefs/subagent-spawn-approval') && r.request().method() === 'PUT',
+      );
+      await sec1AfterOn.getByTestId('subagent-spawn-approval-toggle').click();
+      const putOff = await putOffP;
+      expect(putOff.status()).toBe(200);
+      expect(await putOff.json()).toEqual({ ok: true, enabled: false });
+
+      await expect(sec1AfterOn.getByTestId('subagent-spawn-approval-toggle')).toHaveAttribute('aria-checked', 'false', { timeout: 8_000 });
+      await expect(sec2AfterOn.getByTestId('subagent-spawn-approval-toggle'), '重新关闭后另一标签页实时同步').toHaveAttribute('aria-checked', 'false', { timeout: 10_000 });
+
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      const sec1AfterOff = await openSettingsSessionTab(page);
+      await expect(sec1AfterOff.getByTestId('subagent-spawn-approval-toggle')).toHaveAttribute('aria-checked', 'false');
+      expect((await inst.api('GET', '/api/prefs/subagent-spawn-approval')).body).toEqual({ enabled: false });
     } finally {
       await page2.close();
     }
@@ -114,7 +114,7 @@ test('T01 [B1·开关默认与读写] 全新环境默认开启、保存失败提
 
 test('T05 [B5·卡片信息、默认形态、嵌套标识与超长指令展开] 显式标签、默认后台标签、嵌套子代理标签及 >32768 字符截断展示与 toolInput 去重', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t05');
+  const inst = await createIsolatedServer('ui-t05', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sid = crypto.randomUUID();
     const title = `R344_T05_${uniq()}`;
@@ -248,7 +248,7 @@ test('T05 [B5·卡片信息、默认形态、嵌套标识与超长指令展开] 
 
 test('T06 [B6·批准原样派出] 单卡点击批准按钮与非输入框焦点按 Enter 均撤卡并按原指定模型执行回传主会话', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t06');
+  const inst = await createIsolatedServer('ui-t06', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sid = crypto.randomUUID();
     const title = `R344_T06_${uniq()}`;
@@ -324,7 +324,7 @@ test('T06 [B6·批准原样派出] 单卡点击批准按钮与非输入框焦点
 test('T07 [B7·卡上切换模型档位] AI 请求 haiku 改选 opus 批准，接口传 subagentModel:"opus" 且第三方 tier 映射上游模型切为 Opus 映射模型', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
   const upstream = await startMockUpstream();
-  const inst = await createIsolatedServer('ui-t07');
+  const inst = await createIsolatedServer('ui-t07', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     // 配置带 tierModels 映射的第三方 Anthropic 服务商并切换
     const created = await inst.api('POST', '/api/custom-providers', {
@@ -410,6 +410,7 @@ test('T08 [B8·改为跟随默认] 主会话模型为 A，AI 请求 haiku 在下
   const upstream = await startMockUpstream();
   const mainModelA = 'claude-opus-4-6';
   const inst = await createIsolatedServer('ui-t08', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
     initialSettings: { model: mainModelA, env: {} },
     cliConfig: { upstreamBaseURL: upstream.baseURL },
   });
@@ -476,6 +477,7 @@ test('T09 [B9·fork 模型锁定与 API 契约] fork 卡片下拉禁用并显示
   const upstream = await startMockUpstream();
   const mainModel = 'claude-sonnet-4-6';
   const inst = await createIsolatedServer('ui-t09', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
     initialSettings: { model: mainModel, env: {} },
     cliConfig: { upstreamBaseURL: upstream.baseURL },
   });
@@ -537,7 +539,7 @@ test('T09 [B9·fork 模型锁定与 API 契约] fork 卡片下拉禁用并显示
 
 test('T10 [B10·拒绝并附修改意见、IME 防误触与空意见归一] 组字 Enter 不提交、Esc 收起、快捷键/按钮带意见拒绝与纯空白归一无空尾部', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t10');
+  const inst = await createIsolatedServer('ui-t10', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sid = crypto.randomUUID();
     const title = `R344_T10_${uniq()}`;

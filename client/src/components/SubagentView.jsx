@@ -5,6 +5,7 @@ import { TopbarSessionSlotContext } from '../utils/topbarSlot.js';
 import { useStore, resolvePermissionModeFor } from '../stores/sessionStore.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { MessageList } from './MessageList.jsx';
+import { MediaSessionIdContext, SubagentStreamKeyContext } from './ChatInlineMedia.jsx';
 import { TurnStateSessionContext } from './TurnBubble.jsx';
 import { TodoPanel } from './TodoPanel.jsx';
 import { rebuildTodosFromTaskCalls } from '../utils/todos.js';
@@ -499,11 +500,17 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
           data-chat-scroll
           className="h-full overflow-y-auto"
         >
-          {/* r244:与主会话同一个消息列表组件。data-chat-scroll 让长回复底部的复制按钮按本滚动容器判定(与主会话同一判据)。 */}
+          {/* r244 / r361b:与主会话同一个消息列表组件。data-chat-scroll 让长回复底部的复制按钮按本滚动容器判定(与主会话同一判据)；
+              MediaSessionIdContext 注入母会话标准 UUID（服务端子代理产出归属母会话 UUID），SubagentStreamKeyContext 注入稳定子代理流键。 */}
           <TurnStateSessionContext.Provider value={ownSessionKey}>
+          <MediaSessionIdContext.Provider value={effParentSid || null}>
+          <SubagentStreamKeyContext.Provider value={ownSessionKey || ''}>
             <MessageList messages={displayMessages} liveHostUuid={liveTurn ? 'streaming' : null} liveHostValue={liveHostValue}
+              liveActiveUuid={liveTurn ? 'streaming' : null}
               // r244d:用量行只显示 token 与命中率、不显示金额(金额只在任务卡上);不传工具级重做回调,「重做此工具」不画。
               hideCost />
+          </SubagentStreamKeyContext.Provider>
+          </MediaSessionIdContext.Provider>
           </TurnStateSessionContext.Provider>
           {/* #2 底部状态行:与主会话同一个 LiveStatusLine(r154),状态词由该子代理自己的流式状态推出 ——
               最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认;排版与主会话底部流式行相同(对齐气泡正文列)。
