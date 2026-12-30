@@ -107,9 +107,9 @@ test('T20 [B20] 居中悬浮 1020×680 设置中心（6 组 18 项含「关于�
   expect(await page.locator('[data-testid="right-panel-shell"], [data-cgui="right-panel"]').count(), '设置打开期 ⌘1/⌘J 严禁暗切底层右画布').toBe(rightPanelBefore);
   await expect(page.getByTestId('pane')).toHaveCount(1);
 
-  // 4) r352 契约：全部 6 大分组 17 项（「MCP」与「插件与技能」合并为「扩展」）逐一点开零白屏报错
+  // 4) r362 契约：全部 6 大分组 18 项（集成组含「扩展」「浏览器」「电脑操控」「自动化与远程」）逐一点开零白屏报错
   const allTabs = panel.locator('[data-testid^="settings-tab-"]');
-  await expect(allTabs, '设置中心左侧须精确为 6 组 17 项').toHaveCount(17, { timeout: 8_000 });
+  await expect(allTabs, '设置中心左侧须精确为 6 组 18 项').toHaveCount(18, { timeout: 8_000 });
   for (const label of ALL_17_SETTINGS_LABELS) {
     const tabBtn = allTabs.filter({ hasText: new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`) }).first();
     await expect(tabBtn, `设置中心须展示分类「${label}」`).toBeVisible({ timeout: 6_000 });

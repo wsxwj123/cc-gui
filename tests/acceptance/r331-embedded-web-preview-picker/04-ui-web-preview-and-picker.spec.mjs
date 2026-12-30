@@ -389,15 +389,38 @@ test('T18 [§3.2] SPA 路由同步、历史栈后退/前进不重复压栈、四
   await fwdBtn.click();
   await expect(input).toHaveValue(/\/settings#profile/, { timeout: 8_000 });
 
-  // 4. 「浏览器打开」按钮对合法已加载地址可用
-  const openExtBtn = panel.getByRole('button', { name: /浏览器打开|外部打开/ })
-    .or(panel.getByRole('link', { name: /浏览器打开|外部打开/ }))
-    .first();
-  await expect(openExtBtn).toBeVisible();
+  const openMoreIfNeeded = async (locatorInPanel, locatorInMenu) => {
+    if (await locatorInPanel.isVisible().catch(() => false)) return locatorInPanel;
+    const moreBtn = panel.locator('[data-testid="browser-more-menu-btn"]').first();
+    await expect(moreBtn, '须提供 ⋯ 溢出菜单按钮 browser-more-menu-btn').toBeVisible({ timeout: 6_000 });
+    await moreBtn.click();
+    const menu = page.locator('[data-testid="browser-more-menu"]').first();
+    await expect(menu).toBeVisible({ timeout: 6_000 });
+    return locatorInMenu(menu);
+  };
 
-  // 5. 四档视口切换：自适应 / 桌面 1280 / 平板 / 手机，面板无多余横向溢出
-  for (const label of [/桌面\s*1280|1280/, /平板|768/, /手机|375/, /自适应/]) {
-    const vpBtn = panel.getByRole('button', { name: label }).first();
+  // 4. 「浏览器打开」按钮对合法已加载地址可用（r362 收纳进 ⋯ 溢出菜单）
+  const openExtBtn = await openMoreIfNeeded(
+    panel.getByRole('button', { name: /浏览器打开|外部打开|系统.*浏览器/ })
+      .or(panel.getByRole('link', { name: /浏览器打开|外部打开/ })).first(),
+    (menu) => menu.locator('button, a, [role="menuitem"]').filter({ hasText: /浏览器打开|外部打开|系统默认浏览器/ }).first(),
+  );
+  await expect(openExtBtn).toBeVisible();
+  if (await page.locator('[data-testid="browser-more-menu"]').first().isVisible().catch(() => false)) {
+    await page.keyboard.press('Escape');
+  }
+
+  // 5. 四档视口切换：自适应 / 桌面 1280 / 平板 / 手机，面板无多余横向溢出（r362 收纳进 ⋯ 溢出菜单）
+  for (const [testId, label] of [
+    ['browser-viewport-desktop', /桌面\s*1280|1280/],
+    ['browser-viewport-tablet', /平板|768/],
+    ['browser-viewport-mobile', /手机|375/],
+    ['browser-viewport-auto', /自适应/],
+  ]) {
+    const vpBtn = await openMoreIfNeeded(
+      panel.locator(`[data-testid="${testId}"]`).or(panel.getByRole('button', { name: label })).first(),
+      (menu) => menu.locator(`[data-testid="${testId}"]`).or(menu.getByRole('button', { name: label })).first(),
+    );
     await expect(vpBtn, `须提供视口档位按钮 ${label}`).toBeVisible();
     await vpBtn.click();
     await page.waitForTimeout(150);
@@ -405,8 +428,11 @@ test('T18 [§3.2] SPA 路由同步、历史栈后退/前进不重复压栈、四
     expect(overflow, `切换至视口 ${label} 后预览面板不得产生横向溢出`).toBeLessThanOrEqual(2);
   }
 
-  // 6. 点击「重置」销毁代理并回到空态
-  const resetBtn = panel.getByRole('button', { name: /重置/ }).first();
+  // 6. 点击「重置」销毁代理并回到空态（r362 收纳进 ⋯ 溢出菜单）
+  const resetBtn = await openMoreIfNeeded(
+    panel.getByRole('button', { name: /重置/ }).first(),
+    (menu) => menu.locator('[data-testid="mb-close-btn"]').or(menu.locator('button, [role="menuitem"]').filter({ hasText: /重置|关闭/ })).first(),
+  );
   await expect(resetBtn).toBeVisible();
   await resetBtn.click();
   await expect.poll(async () => (await srv.api('GET', '/api/web-preview/status')).json.active, { timeout: 8_000 }).toBe(false);

@@ -141,9 +141,9 @@ test('T12 [B15 / B16 / B17 / B18] 设置 6 组 17 项「扩展」三合一与旧
 
   const panel = await openSettingsModal(page);
 
-  // 1) 左侧导航精确 17 项，不存在独立的旧「MCP」与「插件与技能」两项，合并为唯一「扩展」分类
+  // 1) 左侧导航精确 18 项（r362 新增独立「浏览器」），不存在独立的旧「MCP」与「插件与技能」两项
   const navTabs = panel.locator('[data-testid^="settings-tab-"]');
-  await expect(navTabs, '设置中心左侧分类总数须为 6 组 17 项').toHaveCount(17, { timeout: 8_000 });
+  await expect(navTabs, '设置中心左侧分类总数须为 6 组 18 项').toHaveCount(18, { timeout: 8_000 });
   const navTexts = (await navTabs.allInnerTexts()).map((t) => t.trim());
   expect(navTexts, '设置导航严禁再保留独立的「插件与技能」项').not.toContain('插件与技能');
   expect(navTexts, '设置导航严禁再保留独立的「MCP」顶层项').not.toContain('MCP');

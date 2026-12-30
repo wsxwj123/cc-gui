@@ -5,19 +5,20 @@ const WEBKIT_NAV_ABORT_NOISE = /due to access control checks/i;
 
 export const MOD_KEY = process.platform === 'darwin' ? 'Meta' : 'Control';
 
-// r352 合并「MCP」与「插件与技能」为单一「扩展」分类，居中设置中心收敛为 6 组 17 项
-export const ALL_17_SETTINGS_LABELS = [
+// r362 居中设置中心 6 组 18 项（集成组新增独立「浏览器」，位于「扩展」与「电脑操控」之间）
+export const ALL_18_SETTINGS_LABELS = [
   '常规', '外观', '通知', '快捷键',
   'Provider', '用量', '会话与记忆', '自定义 Agent',
-  '扩展', '电脑操控', '自动化与远程',
+  '扩展', '浏览器', '电脑操控', '自动化与远程',
   '权限', 'Hooks 与 Git', '环境与进程',
   '数据与归档', '项目配置',
   '关于',
 ];
+export const ALL_17_SETTINGS_LABELS = ALL_18_SETTINGS_LABELS;
 export const ALL_18_SETTINGS_TABS = [
   'general', 'appearance', 'notifications', 'shortcuts',
   'provider', 'usage', 'memory', 'agents',
-  'extensions', 'computer', 'automations',
+  'extensions', 'browser', 'computer', 'automations',
   'permissions', 'hooks_git', 'runtime',
   'data', 'projects',
   'about',
