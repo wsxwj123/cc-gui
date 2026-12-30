@@ -23,14 +23,11 @@ router.post('/pick-directory', async (req, res) => {
   }
   // Windows — PowerShell + .NET WinForms FolderBrowserDialog.
   if (platform() === 'win32') {
-    const promptText = String(req.body?.prompt || '选择工作区目录');
-    const startDirRaw = (req.body?.startDir && typeof req.body.startDir === 'string')
+    const promptText = String(req.body?.prompt || '选择工作区目录').replace(/[\r\n\0]+/g, ' ');
+    const startDirRaw = ((req.body?.startDir && typeof req.body.startDir === 'string')
       ? req.body.startDir
-      : `${homedir()}\\Desktop`;
-    // PowerShell single-quoted strings don't interpolate $vars; the only
-    // escape is doubling embedded single quotes. Drop newlines too so a
-    // crafted prompt can't break out of the literal.
-    const escPS = (s) => s.replace(/[\r\n]+/g, ' ').replace(/'/g, "''");
+      : `${homedir()}\\Desktop`).replace(/[\r\n\0]+/g, '');
+    // 通过子进程环境变量传参，脚本内仅读取 $env:CGUI_PICKER_*，彻底杜绝 PowerShell 5.1 Unicode 弯引号单引号逃逸。
     const script = [
       // UTF-8 stdout so Chinese paths survive the round-trip (Windows
       // PowerShell 5's default is the system code page → garbled CJK).
@@ -45,8 +42,8 @@ router.post('/pick-directory', async (req, res) => {
       "$owner.Opacity = 0",
       "[void]$owner.Show(); [void]$owner.Activate()",
       "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog",
-      `$dlg.Description = '${escPS(promptText)}'`,
-      `$dlg.SelectedPath = '${escPS(startDirRaw)}'`,
+      "$dlg.Description = $env:CGUI_PICKER_PROMPT",
+      "$dlg.SelectedPath = $env:CGUI_PICKER_START_DIR",
       "$dlg.ShowNewFolderButton = $true",
       "$r = $dlg.ShowDialog($owner)",
       "$owner.Close()",
@@ -58,7 +55,16 @@ router.post('/pick-directory', async (req, res) => {
       // hasn't been initialized as STA".
       const { stdout } = await execFileP(powershellExePath(process.env), [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Sta', '-Command', script,
-      ], { timeout: 120000, encoding: 'utf8', windowsHide: true });
+      ], {
+        timeout: 120000,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          CGUI_PICKER_PROMPT: promptText,
+          CGUI_PICKER_START_DIR: startDirRaw,
+        },
+      });
       const dir = stdout.trim();
       if (!dir) return res.json({ path: null });  // user cancelled
       res.json({ path: dir });

@@ -463,6 +463,8 @@ export function resolveBundledRuntimeInfo({
   };
 }
 
+const MAX_UNIX_NPM_WRAPPER_BYTES = 64 * 1024;
+
 /** r360: 校验非 Windows 随包 bin/npm、bin/npx 是否为完好实体 #!/bin/sh 包装脚本（非软链、非解引用残骸）。 */
 export function isValidUnixNpmWrapper(filePath, {
   toolName = null,
@@ -470,7 +472,7 @@ export function isValidUnixNpmWrapper(filePath, {
   readFileFn = fs.readFileSync,
 } = {}) {
   const lst = lstatSafe(filePath, lstatFn);
-  if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0) return false;
+  if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0 || lst.size > MAX_UNIX_NPM_WRAPPER_BYTES) return false;
   if ((lst.mode & 0o111) === 0) return false;
   let head = '';
   try {

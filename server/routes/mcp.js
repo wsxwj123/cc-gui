@@ -62,7 +62,7 @@ const STDIO_STDERR_CAP_BYTES = 64 * 1024;
 const STDIO_STDOUT_CAP_BYTES = 1024 * 1024;
 const CTRL_NL_NUL_RE = /[\r\n\0]/;
 const WIN_CMD_DANGEROUS_CHAR_RE = /[&|<>^%"!\r\n\0]/;
-const WIN_ABS_PATH_RE = /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/;
+const WIN_DRIVE_ABS_PATH_RE = /^[A-Za-z]:[\\/]/;
 const OLD_BUNDLED_NODE_RE = /[\\/](?:bundled-runtime|runtime)[\\/]bin[\\/]node\.exe$/i;
 const OLD_BUNDLED_NPM_CLI_RE = /[\\/]node_modules[\\/]npm[\\/]bin[\\/](npx|npm)-cli\.js$/i;
 const OLD_BUNDLED_UV_RE = /[\\/](?:bundled-runtime|runtime)[\\/]bin[\\/](uvx|uv)\.exe$/i;
@@ -184,10 +184,10 @@ export async function resolveWinNativeCommand(command, args = [], {
   if (bareNpmMatch) {
     npmTool = bareNpmMatch[1].toLowerCase();
   } else if (
-    WIN_ABS_PATH_RE.test(cmd)
+    WIN_DRIVE_ABS_PATH_RE.test(cmd)
     && (OLD_BUNDLED_NODE_RE.test(cmd) || /[\\/]node\.exe$/i.test(cmd))
     && rawArgs.length > 0
-    && WIN_ABS_PATH_RE.test(rawArgs[0])
+    && WIN_DRIVE_ABS_PATH_RE.test(rawArgs[0])
     && OLD_BUNDLED_NPM_CLI_RE.test(rawArgs[0])
     && (!exists(cmd) || !exists(rawArgs[0]))
   ) {
@@ -248,7 +248,7 @@ export async function resolveWinNativeCommand(command, args = [], {
   const bareUvMatch = cmd.match(/^(uvx|uv)(?:\.exe)?$/i);
   if (bareUvMatch) {
     uvTool = bareUvMatch[1].toLowerCase();
-  } else if (WIN_ABS_PATH_RE.test(cmd) && OLD_BUNDLED_UV_RE.test(cmd) && !exists(cmd)) {
+  } else if (WIN_DRIVE_ABS_PATH_RE.test(cmd) && OLD_BUNDLED_UV_RE.test(cmd) && !exists(cmd)) {
     uvTool = cmd.match(OLD_BUNDLED_UV_RE)[1].toLowerCase();
     uvWasStaleBundled = true;
   }
@@ -298,7 +298,7 @@ export async function resolveWinNativeCommand(command, args = [], {
   }
 
   // 3. 识别裸 node（非旧 npx-cli.js 封装）或失效旧随包绝对路径 node.exe
-  if (/^node(?:\.exe)?$/i.test(cmd) || (WIN_ABS_PATH_RE.test(cmd) && OLD_BUNDLED_NODE_RE.test(cmd) && !exists(cmd))) {
+  if (/^node(?:\.exe)?$/i.test(cmd) || (WIN_DRIVE_ABS_PATH_RE.test(cmd) && OLD_BUNDLED_NODE_RE.test(cmd) && !exists(cmd))) {
     const bundledNode = resolveBundledToolFn('node', { platform: 'win32', env });
     if (bundledNode?.path) {
       return {
@@ -426,7 +426,7 @@ async function resolveMcpCommandWin(command, env = process.env) {
     const bundled = resolveBundledTool(command.toLowerCase(), { env });
     if (bundled) return { file: bundled.path, viaCmd: false, viaCandidates: false, source: 'bundled' };
   }
-  const key = `${command}\0${String(env?.PATH ?? env?.Path ?? '')}`;
+  const key = `${command}\0${String(getEnvCI(env, 'PATH') || '')}`;
   const cached = _winCmdCache.get(key);
   if (cached !== undefined) return cached; // null 是合法缓存值("确实找不到"),与未缓存区分
   let out = null;
@@ -2096,7 +2096,10 @@ router.get('/mcp/:name/ping', async (req, res) => {
       ? req.query.scope
       : null;
     const { cfg } = await readMcpEntryAcrossScopes(name, preferredScope);
-    const cfgSecrets = collectMcpSecrets({ raw: cfg });
+    const cfgSecrets = [
+      ...collectMcpSecrets({ raw: cfg }),
+      ...extractProxySecrets([cfg?.url]),
+    ];
     outerSecrets.push(...cfgSecrets);
     const cfgIsHttp = Boolean(cfg && (cfg.type === 'http' || cfg.type === 'sse' || (!cfg.command && cfg.url)));
     const isStdioKnown = Boolean(cfg && !cfgIsHttp && cfg.command);
@@ -2450,6 +2453,7 @@ router.post('/mcp/:name/login', async (req, res) => {
   if (isTunnelRestrictedRead(req)) {
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
   }
+  const secrets = [...extractProxySecretsFromEnv(process.env)];
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -2458,7 +2462,7 @@ router.post('/mcp/:name/login', async (req, res) => {
       mergeExtraEnv: false,
       forceRefreshProxy: Boolean(req.body?.forceRefreshProxy),
     });
-    const secrets = [...net.proxySecrets, ...extractProxySecretsFromEnv(process.env)];
+    secrets.push(...net.proxySecrets);
     await runClaude(['mcp', 'login', name], {
       timeout: 180000,
       env: net.env,
@@ -2470,7 +2474,6 @@ router.post('/mcp/:name/login', async (req, res) => {
     if (err.killed) {
       return res.status(504).json({ error: '等待浏览器授权超时(3 分钟)。若已完成授权,点「刷新」查看状态;否则重新点登录。' });
     }
-    const secrets = extractProxySecretsFromEnv(process.env);
     const rawMsg = (err.stderr?.toString() || err.message || '').trim() || '登录失败';
     res.status(err?.status || 500).json({ error: redactSecretValues(rawMsg, secrets) });
   }
@@ -2617,6 +2620,7 @@ router.put('/mcp/:name/disable', async (req, res) => {
   if (isTunnelRestrictedRead(req)) {
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
   }
+  const secrets = [...extractProxySecretsFromEnv(process.env)];
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -2656,6 +2660,11 @@ router.put('/mcp/:name/disable', async (req, res) => {
         config.env = (raw.env && typeof raw.env === 'object' && !Array.isArray(raw.env)) ? { ...raw.env } : {};
       }
     }
+    secrets.push(
+      ...collectMcpSecrets({ env: config.env, headers: config.headers, raw: config.raw }),
+      ...extractProxySecretsFromEnv(config.env, config.raw?.env),
+      ...extractProxySecrets([config.url, config.raw?.url]),
+    );
 
     // r145 F2:disabled 表读不出(非法 JSON / 无权限)→ 409 拒写:当 {} 写回会冲掉此前所有禁用项,
     // 也不能往下 remove(条目没记上,配置就永久丢了)。读-改-写紧贴,中间不夹长耗时的 await。
@@ -2664,12 +2673,14 @@ router.put('/mcp/:name/disable', async (req, res) => {
     disabled[name] = config;
     await writeDisabled(disabled);
 
-    await runClaude(['mcp', 'remove', name]);
+    const net = await buildMcpNetworkEnv({ baseEnv: process.env, mergeExtraEnv: false });
+    secrets.push(...net.proxySecrets);
+    await runClaude(['mcp', 'remove', name], { env: net.env, redactSecrets: secrets });
     invalidateMcpCache();
     res.json({ ok: true, name, enabled: false });
   } catch (err) {
     if (isConfigGuardError(err)) return sendConfigGuardError(res, err);
-    res.status(500).json({ error: err.message });
+    res.status(err?.status || 500).json({ error: redactSecretValues(err?.message || '停用失败', secrets) });
   }
 });
 
@@ -2799,7 +2810,8 @@ export async function normalizeMcpFormInput(body, droppedHeaderKeys = [], { requ
 
   // 步骤 4：Windows 原生 PE 归一（node.exe + npx-cli.js / uvx.exe）及 cmd.exe 回退元字符拦截
   if (platform === 'win32') {
-    const winNorm = await normalizeWinStdioCommand(command, args, { platform: 'win32' });
+    const mergedWinEnv = { ...process.env, ...cleanEnv };
+    const winNorm = await normalizeWinStdioCommand(command, args, { platform: 'win32', env: mergedWinEnv });
     command = winNorm.command;
     args = winNorm.args;
   }
@@ -3110,6 +3122,10 @@ router.get('/mcp/:name/config', async (req, res) => {
         env: (rawCfg.env && typeof rawCfg.env === 'object' && !Array.isArray(rawCfg.env)) ? rawCfg.env : {},
         headers: isHttp && rawCfg.headers && typeof rawCfg.headers === 'object' && !Array.isArray(rawCfg.headers) ? rawCfg.headers : {},
       });
+    }
+    if (restricted) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(404).json({ error: 'Server not found' });
     }
     const details = await getServerDetails(name);
     if (!details) return res.status(404).json({ error: 'Server not found' });

@@ -428,8 +428,10 @@ export async function buildMcpNetworkEnv({
   let aliveHttps = getEnvCI(env, 'HTTPS_PROXY') || null;
   let aliveHttp = getEnvCI(env, 'HTTP_PROXY') || null;
   let aliveAll = getEnvCI(env, 'ALL_PROXY') || null;
+  const aliveNpmHttps = getEnvCI(env, 'npm_config_https_proxy') || null;
+  const aliveNpmHttp = getEnvCI(env, 'npm_config_proxy') || null;
   const needDetectHttp = isNodePkgRuntime
-    ? (!aliveHttps && !aliveHttp)
+    ? (!aliveHttps && !aliveHttp && !aliveNpmHttps && !aliveNpmHttp)
     : (!aliveHttps && !aliveHttp && !aliveAll);
 
   if (needDetectHttp && typeof detectProxy === 'function') {
@@ -452,7 +454,9 @@ export async function buildMcpNetworkEnv({
     }
   }
 
-  const activeHttpProxy = aliveHttps || aliveHttp || null;
+  const activeHttpProxy = isNodePkgRuntime
+    ? (aliveHttps || aliveHttp || aliveNpmHttps || aliveNpmHttp || null)
+    : (aliveHttps || aliveHttp || null);
   const activeProxy = isNodePkgRuntime ? activeHttpProxy : (activeHttpProxy || aliveAll || null);
   const hadLiveProxy = Boolean(activeProxy);
   const proxyUsed = activeProxy ? maskProxyUrl(activeProxy) : null;

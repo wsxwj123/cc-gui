@@ -504,6 +504,28 @@ await check('3.3 buildMcpNetworkEnv：死回环清理、SOCKS 剥离/npx 仅计 
   assert.equal(netNoScheme.env.NO_PROXY, mergeLoopbackNoProxy('corp.local'));
   assert.equal(netNoScheme.env.no_proxy, undefined, 'Windows 仅写单一规范大写 NO_PROXY 键');
 
+  // 场景 A3：npm_config_https_proxy / npm_config_proxy 在 npx/npm 场景须计入 activeHttpProxy 且不触发自动探测覆盖
+  let detectCalledForNpmProxy = false;
+  const netNpmProxy = await buildMcpNetworkEnv({
+    baseEnv: {
+      npm_config_https_proxy: 'http://npmuser:npmpass@127.0.0.1:7897',
+    },
+    command: 'npx',
+    args: ['-y', 'pkg'],
+    mirrorProfile: 'cn',
+    platform: 'win32',
+    detectProxy: async () => { detectCalledForNpmProxy = true; return 'http://127.0.0.1:7890'; },
+    probeHttp: async (_h, p) => p === 7897,
+    applyToolchain: () => {},
+    readFileFn: () => { throw new Error('ENOENT'); },
+  });
+  assert.equal(detectCalledForNpmProxy, false, '已有存活 npm_config_https_proxy 时不应冗余探测覆盖');
+  assert.equal(netNpmProxy.hadLiveProxy, true);
+  assert.equal(netNpmProxy.proxyUsed, 'http://***@127.0.0.1:7897');
+  assert.equal(netNpmProxy.canMirrorFallback, false);
+  assert.equal(netNpmProxy.mirrorApplied, false);
+  assert.equal(netNpmProxy.env.npm_config_registry, undefined);
+
   // 场景 B：uv 自定义 PyPI 私服（uv.toml via XDG_CONFIG_HOME，含注释行区分）→ 整体跳过 UV_DEFAULT_INDEX 与 UV_PYTHON_INSTALL_MIRROR
   const uvTomlCommentOnly = '# default-index = "https://corp.invalid/simple"\n';
   const uvTomlCorp = '# corp\n[[index]]\nurl = "https://pypi.corp.example/simple"\n';
@@ -646,6 +668,25 @@ await check('4.2 resolveWinNativeCommand & normalizeWinStdioCommand & assertSafe
     });
     assert.equal(rStale.command, bundledNpm.nodePath);
     assert.deepEqual(rStale.args, [bundledNpm.cliScript, '-y', 'pkg'], `失效旧路径应剥离旧 cli 零重复: ${oldNode}`);
+  }
+
+  // UNC 网络路径严禁触发旧随包自愈及主线程同步 existsSync（防 SMB 阻塞与 Net-NTLMv2 外泄）
+  const forbidExists = (p) => { throw new Error(`UNC 路径禁止调用 existsSync: ${p}`); };
+  const uncCases = [
+    ['\\\\evil.attacker\\share\\runtime\\bin\\node.exe', ['\\\\evil.attacker\\share\\node_modules\\npm\\bin\\npx-cli.js', '-y', 'pkg']],
+    ['\\\\evil.attacker\\share\\runtime\\bin\\uvx.exe', ['zotero-mcp']],
+    ['\\\\evil.attacker\\share\\runtime\\bin\\node.exe', ['server.js']],
+  ];
+  for (const [uncCmd, uncArgs] of uncCases) {
+    const rUnc = await resolveWinNativeCommand(uncCmd, uncArgs, {
+      platform: 'win32',
+      existsSync: forbidExists,
+      resolveBundledNpmCliScriptFn: () => bundledNpm,
+      resolveBundledToolFn: () => ({ path: 'C:\\NewApp\\vendor\\bundled-runtime\\bin\\uvx.exe' }),
+    });
+    assert.equal(rUnc.rewritten, false, `UNC 路径不得触发自愈改写: ${uncCmd}`);
+    assert.equal(rUnc.file, uncCmd);
+    assert.deepEqual(rUnc.args, uncArgs);
   }
 
   // 当旧路径实际存在时不得误触发改写
@@ -933,6 +974,8 @@ await check('5.2 spawnMcpCommand win32 全分支（原生直启 / viaCmd 拦截 
   const mcpSrc = fs.readFileSync(path.join(ROOT, 'server/routes/mcp.js'), 'utf8');
   const vcSrc = fs.readFileSync(path.join(ROOT, 'server/routes/version-check.js'), 'utf8');
   const pickerSrc = fs.readFileSync(path.join(ROOT, 'server/routes/picker.js'), 'utf8');
+  const ymlSrc = fs.readFileSync(path.join(ROOT, '.github/workflows/tauri.yml'), 'utf8');
+  const prepSrc = fs.readFileSync(path.join(ROOT, 'scripts/prepare-bundled-runtime.mjs'), 'utf8');
   assert.match(mcpSrc, /execFileP\('where', \[command\], \{ timeout: 5000, env, windowsHide: true \}\)/, 'mcp.js where 须传 env 与 windowsHide: true');
   assert.match(vcSrc, /run\('reg', \['query',[^\n]+windowsHide:\s*true/, 'version-check.js reg query 须 windowsHide: true');
   assert.match(vcSrc, /execFileP\(bin, \['--version'\], \{ timeout: 5000, windowsHide: true \}\)/, 'version-check.js detectUv 须 windowsHide: true');
@@ -940,6 +983,40 @@ await check('5.2 spawnMcpCommand win32 全分支（原生直启 / viaCmd 拦截 
   assert.match(pickerSrc, /'-ExecutionPolicy', 'Bypass'/, 'picker.js Windows 须传 -ExecutionPolicy Bypass');
   assert.match(pickerSrc, /\[Console\]::OutputEncoding = \$OutputEncoding = \[System\.Text\.Encoding\]::UTF8/, 'picker.js Windows 须设 UTF8 输出编码');
   assert.match(pickerSrc, /windowsHide:\s*true/, 'picker.js Windows 须传 windowsHide: true');
+  assert.match(pickerSrc, /\$dlg\.Description = \$env:CGUI_PICKER_PROMPT/, 'picker.js Windows prompt 须经环境变量传参防弯引号逃逸');
+  assert.match(pickerSrc, /\$dlg\.SelectedPath = \$env:CGUI_PICKER_START_DIR/, 'picker.js Windows startDir 须经环境变量传参');
+  assert.ok(!pickerSrc.includes('escPS'), 'picker.js 不得再通过字符串拼接进 PowerShell 单引号');
+  assert.match(ymlSrc, /\$PSNativeCommandUseErrorActionPreference = \$true/, 'tauri.yml Windows pwsh 须启 native error preference');
+  assert.match(ymlSrc, /if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}/, 'tauri.yml Windows pwsh 须检查 LASTEXITCODE');
+  assert.match(prepSrc, /\^\[A-Za-z\]:\[\\\\\/\]/, 'prepare-bundled-runtime.mjs safeComSpec 须要求盘符绝对路径');
+
+  // 包装脚本超 64 KiB 时必须拒绝读取
+  assert.equal(
+    isValidUnixNpmWrapper('/fake/bin/npx', {
+      toolName: 'npx',
+      lstatFn: () => ({ isSymbolicLink: () => false, isFile: () => true, size: 65 * 1024, mode: 0o755 }),
+      readFileFn: () => { throw new Error('超过 64 KiB 时禁止读取文件内容'); },
+    }),
+    false,
+  );
+
+  // R2 安全守卫：disable / ping / login 凭据脱敏 + GET /config 公网受限未命中本地直接 404（零 CLI 调用）
+  const disableBlock = mcpSrc.slice(mcpSrc.indexOf("router.put('/mcp/:name/disable'"), mcpSrc.indexOf('export async function normalizeMcpFormInput'));
+  assert.match(disableBlock, /const secrets = \[\.\.\.extractProxySecretsFromEnv\(process\.env\)\];/, 'disable 顶层须初始化 secrets');
+  assert.match(disableBlock, /collectMcpSecrets\(\{ env: config\.env, headers: config\.headers, raw: config\.raw \}\)/, 'disable 须收集配置凭据');
+  assert.match(disableBlock, /extractProxySecrets\(\[config\.url, config\.raw\?\.url\]\)/, 'disable 须收集 URL 凭据');
+  assert.match(disableBlock, /runClaude\(\['mcp', 'remove', name\], \{ env: net\.env, redactSecrets: secrets \}\)/, 'disable remove 须传 net.env 与 redactSecrets');
+  assert.match(disableBlock, /redactSecretValues\(err\?\.message \|\| '停用失败', secrets\)/, 'disable catch 须脱敏');
+
+  const pingBlock = mcpSrc.slice(mcpSrc.indexOf("router.get('/mcp/:name/ping'"), mcpSrc.indexOf("router.post('/mcp/:name/login'"));
+  assert.match(pingBlock, /extractProxySecrets\(\[cfg\?\.url\]\)/, 'ping cfgSecrets 须包含 cfg.url 凭据');
+
+  const loginBlock = mcpSrc.slice(mcpSrc.indexOf("router.post('/mcp/:name/login'"), mcpSrc.indexOf("router.post('/mcp/:name/logout'"));
+  assert.match(loginBlock, /const secrets = \[\.\.\.extractProxySecretsFromEnv\(process\.env\)\];\s*try\s*\{/, 'login secrets 须提升至 try 外供 catch 复用');
+  assert.match(loginBlock, /secrets\.push\(\.\.\.net\.proxySecrets\)/, 'login 须追加 net.proxySecrets 并在 catch 复用');
+
+  const getCfgBlock = mcpSrc.slice(mcpSrc.indexOf("router.get('/mcp/:name/config'"), mcpSrc.indexOf("router.put('/mcp/:name/autoapprove'"));
+  assert.match(getCfgBlock, /if \(restricted\) \{\s*res\.setHeader\('Cache-Control', 'no-store'\);\s*return res\.status\(404\)\.json\(\{ error: 'Server not found' \}\);\s*\}\s*const details = await getServerDetails\(name\);/, 'GET /config 受限态未命中本地配置时须直接 404 零 CLI 调用');
 
   // listToolsFromCfg 遇到 status=400 校验错须向上抛出而非吞为 200（借助非法命令参数在 win32 下验证源码分支存在）
   assert.match(mcpSrc, /if \(spawnIt instanceof Error\) \{\s*if \(spawnIt\.status === 400\) throw spawnIt;/, 'listToolsFromCfg 须向上抛 status=400');
@@ -983,16 +1060,34 @@ await check('5.3 端到端 HTTP GET /api/mcp/:name/ping 接管 CLI Not checked�
     // 空 scutil 避免读到宿主机系统代理
     fs.writeFileSync(path.join(fakeBin, 'scutil'), '#!/bin/sh\necho "<dictionary> {}"\n', { mode: 0o755 });
 
-    // 假 claude CLI：对任意 mcp get 固定返回 CLI 2.1.358 `Status: - Not checked`
+    // 假 claude CLI：对任意 mcp get 固定返回 CLI 2.1.358 `Status: - Not checked`；
+    // 对 mcp remove 刻意把带凭据的错误打到 stderr 并以退出码 1 失败，供验证 PUT /disable 凭据脱敏；
+    // 若被 GET /config 受限态误调用则写入哨兵文件以检出回归。
+    const cliSentinel = path.join(dir, 'cli-called.flag');
     const fakeClaude = path.join(fakeBin, 'claude');
     fs.writeFileSync(fakeClaude, `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2.1.358 (Claude Code)"; exit 0; fi
 if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then
+  if [ "$3" = "restricted-miss-srv" ]; then
+    echo "called" > "${cliSentinel}"
+  fi
+  if [ "$3" = "disable-secret-srv" ]; then
+    echo "disable-secret-srv:"
+    echo "  Scope: User config"
+    echo "  Type: http"
+    echo "  URL: https://toku:tokp9999@mcp.example.test/sse"
+    echo "  Status: ✔ Connected"
+    exit 0
+  fi
   echo "$3:"
   echo "  Scope: User config"
   echo "  Type: stdio"
   echo "  Status: - Not checked"
   exit 0
+fi
+if [ "$1" = "mcp" ] && [ "$2" = "remove" ] && [ "$3" = "disable-secret-srv" ]; then
+  echo "remove failed via https://toku:tokp9999@mcp.example.test/sse proxy=http://puser:ppass888@127.0.0.1:${proxyPort}" >&2
+  exit 1
 fi
 exit 0
 `, { mode: 0o755 });
@@ -1066,8 +1161,10 @@ net.Socket.prototype.connect = function patchedConnect(...args) {
   }
   return origConnect.apply(this, args);
 };
+import http from 'node:http';
 import express from ${JSON.stringify(path.join(ROOT, 'node_modules/express/index.js'))};
 import mcpRouter from ${JSON.stringify(path.join(ROOT, 'server/routes/mcp.js'))};
+import { setActiveManagedTunnel } from ${JSON.stringify(path.join(ROOT, 'server/services/auth.js'))};
 import { clearLocalProxyCache } from ${JSON.stringify(path.join(ROOT, 'server/routes/version-check.js'))};
 
 clearLocalProxyCache();
@@ -1086,7 +1183,28 @@ const server = app.listen(0, '127.0.0.1', async () => {
     const rMirror = await get('/api/mcp/mirror-srv/ping');
     const rUnknown = await get('/api/mcp/missing-cfg-srv/ping');
     const rErr = await get('/api/mcp/err-srv/ping');
-    process.stdout.write(JSON.stringify({ rOk, rMirror, rUnknown, rErr }));
+    // 公网受限态（托管隧道 standard 档 Host）访问不存在的 /config 须直接 404 且零 CLI 调用
+    setActiveManagedTunnel({ hostname: 'demo.trycloudflare.com', accessProfile: 'standard' });
+    const rRestrCfg = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        path: '/api/mcp/restricted-miss-srv/config',
+        method: 'GET',
+        headers: { Host: 'demo.trycloudflare.com', 'cf-ray': 'test-ray-1' },
+      }, (res) => {
+        let txt = '';
+        res.on('data', (c) => { txt += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(txt || '{}') }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    setActiveManagedTunnel(null);
+    // 本机 PUT /disable 失败时 stderr 中 URL 凭据与代理凭据均须脱敏
+    const rDisableRes = await fetch(base + '/api/mcp/disable-secret-srv/disable', { method: 'PUT' });
+    const rDisable = { status: rDisableRes.status, body: await rDisableRes.json() };
+    process.stdout.write(JSON.stringify({ rOk, rMirror, rUnknown, rErr, rRestrCfg, rDisable }));
   } finally {
     server.close(() => process.exit(0));
   }
@@ -1127,6 +1245,15 @@ const server = app.listen(0, '127.0.0.1', async () => {
     assert.equal(out.rErr.body.status, 'error');
     assert.equal(out.rErr.body.viaMirror, false);
     assert.match(out.rErr.body.stderr || '', /invalid argument --broken/);
+
+    // 5. 公网受限 GET /api/mcp/:name/config 未命中本地直接 404 且零 CLI 调用
+    assert.equal(out.rRestrCfg.status, 404);
+    assert.equal(fs.existsSync(cliSentinel), false, '受限态未命中本地配置时绝不得调用 CLI');
+
+    // 6. PUT /api/mcp/:name/disable 报错文本中的 URL 凭据必须脱敏
+    assert.equal(out.rDisable.status, 500);
+    assert.equal(String(out.rDisable.body?.error || '').includes('tokp9999'), false, 'disable 报错不得泄露 URL 凭据');
+    assert.match(String(out.rDisable.body?.error || ''), /\[REDACTED\]/);
   } finally {
     await closeServer(proxySrv);
     fs.rmSync(dir, { recursive: true, force: true });

@@ -1285,8 +1285,8 @@ export function validateUnixNpmWrapper(stageReal, relPath, fullPath, targetPlatf
   if (lst.isSymbolicLink()) {
     throw new FatalContractError(`非 Windows 随包入口禁止使用符号链，须为实体 #!/bin/sh 包装脚本: ${relPath}`);
   }
-  if (!lst.isFile() || lst.size <= 0) {
-    throw new FatalContractError(`受管 npm/npx 包装脚本必须是非空普通文件: ${relPath}`);
+  if (!lst.isFile() || lst.size <= 0 || lst.size > 64 * 1024) {
+    throw new FatalContractError(`受管 npm/npx 包装脚本必须为 <= 64 KiB 的非空普通文件: ${relPath}`);
   }
   if (process.platform !== 'win32' && (lst.mode & 0o111) === 0) {
     throw new FatalContractError(`受管 npm/npx 包装脚本缺少执行权限位: ${relPath}`);
@@ -1353,7 +1353,7 @@ export function runVerifySmokeTests(outReal, manifest) {
   const winSystemRoot = process.env.SystemRoot || 'C:\\Windows';
   const defaultCmdExe = path.win32.join(winSystemRoot, 'System32', 'cmd.exe');
   const rawComSpec = String(process.env.ComSpec || '').trim();
-  const safeComSpec = isWin && rawComSpec && /[\\/]cmd\.exe$/i.test(rawComSpec) && fs.existsSync(rawComSpec)
+  const safeComSpec = isWin && rawComSpec && /^[A-Za-z]:[\\/]/.test(rawComSpec) && /[\\/]cmd\.exe$/i.test(rawComSpec) && fs.existsSync(rawComSpec)
     ? rawComSpec
     : defaultCmdExe;
   const smokeEnv = isWin

@@ -134,10 +134,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           node scripts/prepare-bundled-runtime.mjs --verify-only --smoke --out-dir vendor/bundled-runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $releaseRt = 'src-tauri/target/release/_up_/vendor/bundled-runtime'
           if (Test-Path $releaseRt) {
             node scripts/prepare-bundled-runtime.mjs --verify-only --smoke --out-dir $releaseRt
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
       # macOS dmg 里塞一个「使用说明.txt」,与 app 并列。此前塞的是 .command 脚本,
