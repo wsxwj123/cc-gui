@@ -248,13 +248,19 @@ test('T11 [B11] 左侧栏父会话嵌套展示支线计数徽标、收起态状�
   const subRows = subGroup.locator('[data-testid="sidebar-subagent-row"]');
   await expect(subRows, '子智能体分组须列出 2 个子智能体且不与支线混淆').toHaveCount(2);
 
-  // 校验父会话操作菜单中的「新建支线会话」入口（[data-testid="session-actions-side-branch"]）可正常创建第 3 条支线
+  // 校验父会话操作菜单中的「新建支线会话」入口（[data-testid="session-actions-side-branch"]）先打开延迟落盘草稿支线分屏，不立即落盘计数；发首句后才创建并更新为 3
   const menu = await openSessionActionMenu(page, parentRow);
   const newSbItem = menu.locator('[data-testid="session-actions-side-branch"]').first();
   await expect(newSbItem, '父会话行操作菜单须包含 [data-testid="session-actions-side-branch"]').toBeVisible();
   await expect(newSbItem).toContainText('新建支线会话');
   await newSbItem.click();
-  await expect(badge, '通过菜单新建支线后计数徽标须更新为 3').toContainText('3', { timeout: 10_000 });
+  await expect(page.locator('[data-testid="pane"]'), '点击新建支线会话后须打开草稿支线分屏').toHaveCount(2, { timeout: 10_000 });
+  await expect(badge, '草稿支线未发首句前不得落盘或增加侧栏计数徽标').toContainText('2', { timeout: 3_000 });
+  const draftPane = page.locator('[data-testid="pane"]').last();
+  const draftInput = composerInput(draftPane);
+  await draftInput.fill('T11草稿首句落盘');
+  await draftInput.press('Enter');
+  await expect(badge, '草稿支线发送首句落盘后计数徽标须更新为 3').toContainText('3', { timeout: 12_000 });
 });
 
 test('T16 [B16] 支线独立重命名跨刷新一致、置顶直达，以及侧栏搜索与「运行中」筛选自动带出展开父会话高亮支线', async ({ page }) => {
