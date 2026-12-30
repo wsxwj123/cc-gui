@@ -234,6 +234,7 @@ export function createRehypeAnnotateBareFileRefs({
  */
 function BareFileRefNode(props) {
   const insideLink = useContext(InsideLinkContext);
+  const workspace = useChatWorkspace();
   const rawText = props['data-raw-text'] || '';
   const relPath = props['data-rel-path'] || '';
   const sStr = props['data-start-line'] || '';
@@ -250,7 +251,7 @@ function BareFileRefNode(props) {
   }, [streamTailUnclosed, rawText]);
 
   const isSettled = !streamTailUnclosed || settledRaw === rawText;
-  if (insideLink || !relPath || !isSettled) {
+  if (insideLink || workspace?.isRestricted !== false || !relPath || !isSettled) {
     return rawText;
   }
 

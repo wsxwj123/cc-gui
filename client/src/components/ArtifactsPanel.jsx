@@ -27,7 +27,7 @@ import {
 import { useStore } from '../stores/sessionStore.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
-import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
+import { ChatWorkspaceProvider } from './ChatLinkPopover.jsx';
 import { DiffViewer } from './DiffViewer.jsx';
 import { PreviewBody } from './ArtifactPreview.jsx';
 import {
@@ -2527,13 +2527,13 @@ export function ArtifactsPanel() {
                           onDeleteComment={inlineComments.deleteComment}
                           fillWarning={inlineComments.fillWarning}
                         >
-                          <ChatWorkspaceContext.Provider value={{ workspaceRoot: effectiveProjectPath, baseDir: fileDir }}>
+                          <ChatWorkspaceProvider workspaceRoot={effectiveProjectPath} baseDir={fileDir}>
                             <MarkdownRenderer
                               content={displayContent}
                               basePath={fileDir}
                               headingIdPrefix={headingIdPrefix}
                             />
-                          </ChatWorkspaceContext.Provider>
+                          </ChatWorkspaceProvider>
                         </SelectionCommentZone>
                       </div>
                     ) : activeArtifact.renderKind === 'text' ? (

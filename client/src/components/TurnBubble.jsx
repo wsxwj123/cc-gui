@@ -970,7 +970,7 @@ function UsageDisplay({ message, hideCost = false }) {
               {formattedCostText}
             </span>
             {cost && costUnknownNote(cost) && (
-              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost whitespace-nowrap" title="上面金额是已知小计，不含被判定为未知的那部分费用">
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted whitespace-nowrap" title="上面金额是已知小计，不含被判定为未知的那部分费用">
                 {costUnknownNote(cost)}
               </span>
             )}

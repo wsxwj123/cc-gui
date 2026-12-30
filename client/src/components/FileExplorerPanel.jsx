@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { Folder, FolderOpen, File, RefreshCw, AlertCircle, ChevronRight, ChevronDown, FileSpreadsheet, FileText, Image as ImageIcon, ExternalLink, Film, Music, Pencil, Save, Undo2, Redo2, X, Check, Trash2, AtSign, MoreVertical, ListChecks, Square, CheckSquare, Eye, EyeOff, ClipboardCopy, Loader2 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
-import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
+import { ChatWorkspaceProvider } from './ChatLinkPopover.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { ArtifactPreview } from './ArtifactPreview.jsx';
 import { ImageAnnotatablePreview } from './ImageAnnotatablePreview.jsx';
@@ -1306,9 +1306,9 @@ function PreviewBody({
     }
   }, [preview.path, value]);
 
-  const markdownCtxValue = useMemo(
-    () => ({ workspaceRoot: rootPath, baseDir: parentDirOfPath(preview?.path || '') }),
-    [rootPath, preview?.path],
+  const previewBaseDir = useMemo(
+    () => parentDirOfPath(preview?.path || ''),
+    [preview?.path],
   );
 
   // 读取中/失败态也给关闭入口(否则出错的预览只能靠点别的文件顶掉,关不掉)。
@@ -1533,7 +1533,7 @@ function PreviewBody({
             >
               {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):文件预览是只读面。 */}
               <GenuiActionProvider value={null}>
-                <ChatWorkspaceContext.Provider value={markdownCtxValue}>
+                <ChatWorkspaceProvider workspaceRoot={rootPath} baseDir={previewBaseDir}>
                   <MarkdownBlockCommentProvider
                     filePath={normalizeDisplayPath(preview.path, rootPath)}
                     displayName={preview.name}
@@ -1543,7 +1543,7 @@ function PreviewBody({
                   >
                     <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
                   </MarkdownBlockCommentProvider>
-                </ChatWorkspaceContext.Provider>
+                </ChatWorkspaceProvider>
               </GenuiActionProvider>
             </SelectionCommentZone>
           </div>

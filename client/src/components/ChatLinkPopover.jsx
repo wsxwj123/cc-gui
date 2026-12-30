@@ -322,13 +322,13 @@ const ANCHOR_SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
 /**
  * 禁止将任何协议形态 rawHref（如 `file://...`、`README.md:120`、`Makefile:12`、`C:/...`）
- * 直接写入 `<a href>`，避免浏览器/WebView 右键或拖拽将其解释为外部自定义协议；
+ * 或根相对绝对路径（`/Users/...`，防右键新标签页误发同源 GET）直接写入 `<a href>`；
  * 统一降级为安全本地占位 `#cgui-file`（点击事件始终走 handleLocalClick）。
  */
 function buildSafeLocalFileAnchorHref(rawHref) {
   if (typeof rawHref !== 'string') return '#cgui-file';
   const trimmed = rawHref.trim();
-  if (!trimmed || ANCHOR_SCHEME_PREFIX_RE.test(trimmed)) return '#cgui-file';
+  if (!trimmed || ANCHOR_SCHEME_PREFIX_RE.test(trimmed) || trimmed.startsWith('/')) return '#cgui-file';
   return trimmed;
 }
 

@@ -1059,8 +1059,9 @@ function indexHasConflictingRelPath(indexEntry, relPathNorm, ignoreCase) {
   return false;
 }
 
-const SPOOF_ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u2060]/g;
+const SPOOF_ZERO_WIDTH_RE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
 const SPOOF_HASH_LINE_SUFFIX_RE = /#(?:L\d+(?:-L?\d+)?|\d+-\d+)$/i;
+const SPOOF_COLON_LINE_SUFFIX_RE = /:L?\d+(?:[:-]L?\d*)*$/i;
 
 function stripSpoofInvisibleAndLineSuffix(labelPath) {
   if (typeof labelPath !== 'string') return '';
@@ -1068,11 +1069,11 @@ function stripSpoofInvisibleAndLineSuffix(labelPath) {
   if (!s) return '';
   // 先剥离末尾合法或非法 #L / #start-end 行号后缀（如 #L0、#L10-L5、#10-20）
   s = s.replace(SPOOF_HASH_LINE_SUFFIX_RE, '');
-  // 再剥离末尾合法或非法冒号行号后缀（如 :0、:10-5、:42，排除单字母盘符 C:）
+  // 再剥离末尾宽容冒号行号后缀（如 :L42、:42-L、:0、:10-5、:42，排除单字母盘符 C:）
   const lastSlash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
   const tail = s.slice(lastSlash + 1);
   if (!(lastSlash < 0 && /^[A-Za-z]:/.test(tail))) {
-    const colonIdx = tail.search(COLON_LINE_RANGE_RE);
+    const colonIdx = tail.search(SPOOF_COLON_LINE_SUFFIX_RE);
     if (colonIdx > 0) {
       s = s.slice(0, lastSlash + 1 + colonIdx);
     }

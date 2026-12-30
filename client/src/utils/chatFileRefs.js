@@ -1016,7 +1016,7 @@ function skipOverlongCandidate(text, start, currentPos) {
     }
     // 若在单空格停下，探查后方是否紧跟合法含空格/含斜杠文件尾段（如 ` notes.md`、` folder/notes.md`、` my folder/notes.md`）
     if (i < len && text[i] === ' ') {
-      const spacedEnd = probeSpacedTailEnd(text, i, { maxSegments: 6, maxAdvance: 256, allowSlash: true });
+      const spacedEnd = probeSpacedTailEnd(text, i, { maxSegments: 6, maxAdvance: MAX_CANDIDATE_LEN, allowSlash: true });
       if (spacedEnd > i) {
         i = spacedEnd;
         continue;
@@ -1322,16 +1322,42 @@ export function scanBareFileRefs(text, {
             isCommandShape = true;
           }
         }
-      } else if (candEnd < len && text[candEnd] === ' ' && !hasValidFileExt(tokenStr)) {
-        // 未收录含空格前瞻：前段无有效扩展名（如 `/ws/my`、`\\server\share\my`、`docs/v1.2`、`f0501`、`Screenshot`、工作区外含空格绝对路径 `/tmp/my ws2/a.ts`）
+      } else if (candEnd < len && text[candEnd] === ' ') {
+        // 未收录含空格前瞻（含 UNC/设备路径与 `../` 越界含空格路径整体吞并防二次点亮）
         const isAbsStart = tokenStr.startsWith('/') || tokenStr.startsWith('\\') || WIN_DRIVE_ABS_RE.test(tokenStr);
-        const spacedEnd = probeSpacedTailEnd(text, candEnd, { allowSlash: isAbsStart });
-        if (spacedEnd > candEnd) {
-          if (spacedEnd - i > MAX_CANDIDATE_LEN) {
-            i = skipOverlongCandidate(text, i, spacedEnd);
-            continue;
+        const isBackslashPath = tokenStr.startsWith('\\');
+        const isEscapingRel = !isAbsStart
+          && (tokenStr.startsWith('../') || tokenStr.startsWith('..\\') || tokenStr.includes('/..'))
+          && !normalizeRelativeLexicalPath(tokenStr).ok;
+        const maxAdvance = Math.max(0, MAX_CANDIDATE_LEN - (candEnd - i) + 2);
+        const tokenHasExt = hasValidFileExt(tokenStr);
+
+        if (!tokenHasExt) {
+          const spacedEnd = probeSpacedTailEnd(text, candEnd, {
+            allowSlash: isAbsStart || isEscapingRel,
+            maxAdvance,
+          });
+          if (spacedEnd > candEnd) {
+            if (spacedEnd - i > MAX_CANDIDATE_LEN) {
+              i = skipOverlongCandidate(text, i, spacedEnd);
+              continue;
+            }
+            candEnd = spacedEnd;
           }
-          candEnd = spacedEnd;
+        } else if (isBackslashPath) {
+          // 反斜杠开头的 UNC / 设备路径即使前段形似带扩展名（如 `\\server.local\my.share`、`\\?\C:\my.dir`），
+          // 仍探查后方是否紧跟带 `\` 的续接尾段并整体吞并；若后方仅是独立 POSIX 路径（如 `src/App.jsx` 不含 `\`）则不误吞
+          const spacedEnd = probeSpacedTailEnd(text, candEnd, {
+            allowSlash: true,
+            maxAdvance,
+          });
+          if (spacedEnd > candEnd && text.slice(candEnd, spacedEnd).includes('\\')) {
+            if (spacedEnd - i > MAX_CANDIDATE_LEN) {
+              i = skipOverlongCandidate(text, i, spacedEnd);
+              continue;
+            }
+            candEnd = spacedEnd;
+          }
         }
       }
 

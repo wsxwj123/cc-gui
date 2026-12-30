@@ -602,7 +602,7 @@ function UsageDisplay({ message }) {
               title={`${costSourceLabel(cost)}\n${costTitle(cost)}`}
             >{formattedCostText}</span>
             {costUnknownNote(cost) && (
-              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost whitespace-nowrap" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted whitespace-nowrap" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
             )}
           </>
         )}
