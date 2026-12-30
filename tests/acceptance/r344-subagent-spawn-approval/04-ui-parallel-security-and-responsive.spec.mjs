@@ -83,6 +83,7 @@ test('T13 [B13·显式 ask 规则双保险不可被免询问绕过（含交叉�
 
   // ③ 交叉场景：配置 permissions.ask: ["Agent(Explore)"]，先对 general-purpose 点「本会话不再询问」，随后同会话派 Explore 仍必须拦截弹卡且 allowSessionBypass === false
   const instCross = await createIsolatedServer('ui-t13-cross', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
     initialSettings: { model: 'claude-sonnet-4-6', permissions: { ask: ['Agent(Explore)'] }, env: {} },
   });
   try {
@@ -144,7 +145,7 @@ test('T13 [B13·显式 ask 规则双保险不可被免询问绕过（含交叉�
 
 test('T15 [B15·多并行分组独立调模型与布局滚动] 单轮 3 子代理固定顶底栏滚动、唯一底栏按钮、单独改模 #2 与附意见拒绝 #3 后一键全部批准', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t15');
+  const inst = await createIsolatedServer('ui-t15', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sid = crypto.randomUUID();
     const title = `R344_T15_${uniq()}`;
@@ -231,7 +232,7 @@ test('T15 [B15·多并行分组独立调模型与布局滚动] 单轮 3 子代�
 
 test('T16 [B16·多并行一键全部批准隔离与免询问改模失败回滚] 全部批准只批当前会话子代理不动 Bash 与分屏会话 B；改模失败中止免询问并展示行内错误', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t16');
+  const inst = await createIsolatedServer('ui-t16', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sidA = crypto.randomUUID();
     const sidB = crypto.randomUUID();
@@ -373,7 +374,7 @@ test('T16 [B16·多并行一键全部批准隔离与免询问改模失败回滚]
 
 test('T19 [B19·公网托管分级隔离（含 null 改模与意见注入）] standard/readonly-approve 全部越权返 403 TUNNEL_SCOPE_RESTRICTED，普通单次审批与其他卡不受影响，前端同步隐藏/禁用控件', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t19');
+  const inst = await createIsolatedServer('ui-t19', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   let edgeProxy = null;
   try {
     const pwd = await setStrongTunnelPassword(inst, 'R344!TunnelIso#2026');
@@ -555,7 +556,7 @@ test('T19 [B19·公网托管分级隔离（含 null 改模与意见注入）] st
 
 test('T20 [B20·切档不绕过、停止中断撤卡与刷新补拉] 挂起期间切 bypassPermissions 仍留卡、刷新页面经 pending 自动补回审批、停止中断毫秒级撤卡不留僵尸', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t20');
+  const inst = await createIsolatedServer('ui-t20', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sid = crypto.randomUUID();
     const title = `R344_T20_${uniq()}`;
@@ -620,7 +621,7 @@ test('T20 [B20·切档不绕过、停止中断撤卡与刷新补拉] 挂起期�
 
 test('T21 [B21·并行态键盘防误触与安全文本清洗] 2 并行子代理裸 Enter 不触发全部批准；XSS/ANSI/BiDi 文本纯文本渲染且剥除危险控制符', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t21');
+  const inst = await createIsolatedServer('ui-t21', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sid = crypto.randomUUID();
     const title = `R344_T21_${uniq()}`;
@@ -724,7 +725,7 @@ test('T21 [B21·并行态键盘防误触与安全文本清洗] 2 并行子代理
 
 test('T24 [B24·跨平台桌面、双分屏与移动端视口可用性] 桌面宽屏、双分屏与 375px 移动端下单卡及 3 并行卡零横向溢出、按钮与下拉完整可见可点且不遮挡底部操作', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  const inst = await createIsolatedServer('ui-t24');
+  const inst = await createIsolatedServer('ui-t24', { initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n` });
   try {
     const sid = crypto.randomUUID();
     const title = `R344_T24_${uniq()}`;

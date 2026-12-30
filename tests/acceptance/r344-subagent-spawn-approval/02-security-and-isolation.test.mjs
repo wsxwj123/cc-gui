@@ -15,7 +15,9 @@ import {
 } from './helpers/harness.mjs';
 
 test('T14 [B14·本会话不再询问纯内存与跨开关翻转/重启隔离] 免询问限单会话内存态，切会话/总开关翻转/重启后立即重新弹卡', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
-  let inst = await createIsolatedServer('t14');
+  let inst = await createIsolatedServer('t14', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
+  });
   let ws = await inst.openWs();
   const runDir = inst.runDir;
   let cleaned = false;
@@ -157,7 +159,9 @@ test('T14 [B14·本会话不再询问纯内存与跨开关翻转/重启隔离] �
 });
 
 test('T17 [B17·非法 decision / 模型值与特权字段屏蔽] 非法值返 400 留卡，伪造 updatedInput 与持久化字段一律彻底忽略', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
-  const inst = await createIsolatedServer('t17');
+  const inst = await createIsolatedServer('t17', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
+  });
   const ws = await inst.openWs();
   try {
     const settingsBefore = inst.readSettingsRaw();
@@ -258,7 +262,9 @@ test('T17 [B17·非法 decision / 模型值与特权字段屏蔽] 非法值返 4
 });
 
 test('T18 [B18·凭证、人工点击与并发幂等守卫] 缺错 nonce 返 403、缺 userConfirmed 返 409、并发双发单次结算不双派不双播', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
-  const inst = await createIsolatedServer('t18');
+  const inst = await createIsolatedServer('t18', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
+  });
   const ws = await inst.openWs();
   try {
     const sid = crypto.randomUUID();
@@ -437,17 +443,17 @@ test('T22 [B22·配置文件缺失、瞬时不可读、损坏 Fail-Closed 与修
       assert.equal(fs.readFileSync(inst.prefsPath, 'utf8'), keepPayload, '瞬时不可读放弃写入后原配置文件必须逐字节不变');
     }
 
-    // ④ 显式设为 false 后删除 prefs.json 恢复不存在状态 → GET 立即清空旧缓存并回退默认 enabled: true
-    const setFalseAgain = await inst.api('PUT', '/api/prefs/subagent-spawn-approval', { enabled: false });
-    assert.equal(setFalseAgain.status, 200);
-    assert.deepEqual((await inst.api('GET', '/api/prefs/subagent-spawn-approval')).body, { enabled: false });
+    // ④ 显式设为 true 后删除 prefs.json 恢复不存在状态 → GET 立即清空旧缓存并回退新默认 enabled: false (r358)
+    const setTrueAgain = await inst.api('PUT', '/api/prefs/subagent-spawn-approval', { enabled: true });
+    assert.equal(setTrueAgain.status, 200);
+    assert.deepEqual((await inst.api('GET', '/api/prefs/subagent-spawn-approval')).body, { enabled: true });
 
     fs.unlinkSync(inst.prefsPath);
     assert.equal(fs.existsSync(inst.prefsPath), false);
 
     const gDeleted = await inst.api('GET', '/api/prefs/subagent-spawn-approval');
     assert.equal(gDeleted.status, 200, gDeleted.text);
-    assert.deepEqual(gDeleted.body, { enabled: true }, '删除 prefs.json 后 GET 必须立即清旧缓存回退默认 enabled: true');
+    assert.deepEqual(gDeleted.body, { enabled: false }, 'r358: 删除 prefs.json 后 GET 必须立即清旧缓存回退新默认 enabled: false');
   } finally {
     if (!restoredPerm) {
       try { fs.chmodSync(inst.prefsPath, 0o644); } catch {}
@@ -458,7 +464,9 @@ test('T22 [B22·配置文件缺失、瞬时不可读、损坏 Fail-Closed 与修
 });
 
 test('T23 [B23·定时自动化与受控内部回合不弹窗] 开启开关下后台自动化任务与受控内部回合均绝不弹阻塞审批卡且不突破工具白名单', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
-  const inst = await createIsolatedServer('t23');
+  const inst = await createIsolatedServer('t23', {
+    initialPrefsRaw: `${JSON.stringify({ subagentSpawnApproval: true })}\n`,
+  });
   const ws = await inst.openWs();
   try {
     assert.deepEqual((await inst.api('GET', '/api/prefs/subagent-spawn-approval')).body, { enabled: true });
