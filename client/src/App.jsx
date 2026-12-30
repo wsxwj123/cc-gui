@@ -19167,45 +19167,78 @@ export default function App() {
   }, [appRemoteAuth, selectedProject, appProjects, appExpandedProjects]);
   useEffect(() => {
     let alive = true;
-    fetch('/api/auth-status', { cache: 'no-store' })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      })
-      .then((d) => {
-        if (!alive) return;
-        const info = {
-          isLocal: d?.isLocal === true,
-          viaTunnel: Boolean(d?.viaTunnel),
-          required: Boolean(d?.required),
-          accessProfile: d?.accessProfile || null,
-          resolved: true,
-        };
-        window.__cguiRemoteAuth = info;
-        syncWorkspaceIndexAuthState(info);
-        useStore.getState().setRemoteAuth(info);
-        if (info.isLocal) {
-          const st = useStore.getState();
-          const firstValid = (st.selectedProject?.path && st.selectedProject.exists !== false)
-            ? st.selectedProject.path
-            : (st.projects || []).find((p) => p?.path && p.exists !== false)?.path;
-          if (firstValid) void refreshWorkspaceFileIndex(firstValid);
-        }
-        setAuthLocked(!!(d?.required && !d?.authed));
-        if (!info.isLocal) {
+    let inFlight = false;
+    let reqSeq = 0;
+    let bootSkinReconciled = false;
+
+    const reconcileAuthStatus = ({ isBoot = false } = {}) => {
+      if (!alive) return;
+      if (!isBoot && inFlight) return;
+      inFlight = true;
+      const mySeq = ++reqSeq;
+      fetch('/api/auth-status', { cache: 'no-store' })
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then((d) => {
+          if (mySeq === reqSeq) inFlight = false;
+          if (!alive || mySeq !== reqSeq) return;
+          const info = {
+            isLocal: d?.isLocal === true,
+            viaTunnel: Boolean(d?.viaTunnel),
+            required: Boolean(d?.required),
+            accessProfile: d?.accessProfile || null,
+            resolved: true,
+          };
+          window.__cguiRemoteAuth = info;
+          syncWorkspaceIndexAuthState(info);
+          useStore.getState().setRemoteAuth(info);
+          if (info.isLocal) {
+            const st = useStore.getState();
+            const firstValid = (st.selectedProject?.path && st.selectedProject.exists !== false)
+              ? st.selectedProject.path
+              : (st.projects || []).find((p) => p?.path && p.exists !== false)?.path;
+            if (firstValid) void refreshWorkspaceFileIndex(firstValid);
+          }
+          setAuthLocked(!!(d?.required && !d?.authed));
+          if (!info.isLocal) {
+            disposeT2();
+          }
+          if (!bootSkinReconciled) {
+            bootSkinReconciled = true;
+            // r349 R2: 串行在 /api/auth-status 落定后再执行皮肤对账，杜绝远端访问抢跑加载 T2 脚本。
+            reconcileSkinOnBoot();
+          }
+        })
+        .catch(() => {
+          if (mySeq === reqSeq) inFlight = false;
+          if (!alive || mySeq !== reqSeq) return;
+          const fallback = { isLocal: false, viaTunnel: true, required: false, accessProfile: null, resolved: true };
+          window.__cguiRemoteAuth = fallback;
+          syncWorkspaceIndexAuthState(fallback);
+          useStore.getState().setRemoteAuth(fallback);
           disposeT2();
-        }
-        // r349 R2: 串行在 /api/auth-status 落定后再执行皮肤对账，杜绝远端访问抢跑加载 T2 脚本。
-        reconcileSkinOnBoot();
-      })
-      .catch(() => {
-        if (!alive) return;
-        const fallback = { isLocal: false, viaTunnel: true, required: false, accessProfile: null, resolved: true };
-        window.__cguiRemoteAuth = fallback;
-        useStore.getState().setRemoteAuth(fallback);
-        disposeT2();
-      });
-    return () => { alive = false; };
+        });
+    };
+
+    const onForegroundReconcile = () => {
+      if (document.visibilityState === 'hidden' || document.hidden) return;
+      reconcileAuthStatus({ isBoot: false });
+    };
+
+    reconcileAuthStatus({ isBoot: true });
+    window.addEventListener('focus', onForegroundReconcile);
+    window.addEventListener('pageshow', onForegroundReconcile);
+    window.addEventListener('online', onForegroundReconcile);
+    document.addEventListener('visibilitychange', onForegroundReconcile);
+    return () => {
+      alive = false;
+      window.removeEventListener('focus', onForegroundReconcile);
+      window.removeEventListener('pageshow', onForegroundReconcile);
+      window.removeEventListener('online', onForegroundReconcile);
+      document.removeEventListener('visibilitychange', onForegroundReconcile);
+    };
   }, []);
   useEffect(() => {
     const onRevoked = () => {
