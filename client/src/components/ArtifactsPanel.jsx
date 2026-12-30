@@ -16,12 +16,18 @@ import {
   Eye,
   FileDiff,
   FileText,
+  Film,
   FolderOpen,
   FolderTree,
+  Image,
   Layers,
+  ListChecks,
   Loader2,
+  MessageSquare,
   RefreshCw,
+  Send,
   Target,
+  Trash2,
   X,
 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
@@ -32,8 +38,14 @@ import { DiffViewer } from './DiffViewer.jsx';
 import { PreviewBody } from './ArtifactPreview.jsx';
 import { UiSelect } from './UiSelect.jsx';
 import {
+  ARTIFACT_REVIEW_STATE_OPTIONS,
+  PLAN_REVIEW_FILL_COMMENTS_EVENT,
+  detectPendingPlanReview,
   doesArtifactDockOwnCommentBar,
+  formatArtifactReviewCommentsForPrompt,
   inlineCommentSessionKey,
+  isArtifactWriteAllowedByAuth,
+  isTaskCommentOutdated,
   normalizeDisplayPath,
 } from '../utils/inlineComments.js';
 import {
@@ -98,9 +110,19 @@ const TOC_ACTIVATION_OFFSET = 24;
 
 const FILTER_TABS = Object.freeze([
   { id: 'all', label: '全部', testId: 'artifacts-filter-all' },
-  { id: 'document', label: '文档与计划', testId: 'artifacts-filter-document' },
+  { id: 'document', label: '计划与文档', testId: 'artifacts-filter-document' },
+  { id: 'changes', label: '代码变更', testId: 'artifacts-filter-changes' },
+  { id: 'media', label: '媒体', testId: 'artifacts-filter-media' },
   { id: 'preview', label: '交互预览', testId: 'artifacts-filter-preview' },
 ]);
+
+const REVIEW_STATE_BADGE_MAP = Object.freeze(Object.assign(Object.create(null), {
+  draft: '草稿',
+  in_review: '审阅中',
+  approved: '已通过',
+  changes_requested: '需修改',
+  resolved: '已解决',
+}));
 
 const OP_LABELS = Object.freeze(Object.assign(Object.create(null), {
   write: '写入',
@@ -240,6 +262,8 @@ function canPreviewRenderKind(renderKind) {
     || renderKind === 'jsx'
     || renderKind === 'tsx'
     || renderKind === 'text'
+    || renderKind === 'image'
+    || renderKind === 'video'
   );
 }
 
@@ -263,13 +287,19 @@ function defaultViewModeFor(artifact, versionMeta) {
 
 function matchesFilter(artifact, filterId) {
   if (!artifact) return false;
-  if (filterId === 'all') {
-    return artifact.category === 'document' || artifact.category === 'plan' || artifact.category === 'preview';
-  }
+  if (filterId === 'all') return true;
   if (filterId === 'document') {
+    if (artifact.artifactKind) return artifact.artifactKind === 'plan_doc';
     return artifact.category === 'document' || artifact.category === 'plan';
   }
+  if (filterId === 'changes') {
+    return artifact.artifactKind === 'code_diff';
+  }
+  if (filterId === 'media') {
+    return artifact.artifactKind === 'media';
+  }
   if (filterId === 'preview') {
+    if (artifact.artifactKind) return artifact.artifactKind === 'interactive_preview';
     return artifact.category === 'preview';
   }
   return true;
@@ -277,6 +307,11 @@ function matchesFilter(artifact, filterId) {
 
 function categoryIcon(artifact) {
   if (!artifact) return FileText;
+  if (artifact.artifactKind === 'media') {
+    return artifact.artifactSubtype === 'video' ? Film : Image;
+  }
+  if (artifact.artifactKind === 'code_diff') return FileDiff;
+  if (artifact.artifactSubtype === 'task') return ListChecks;
   if (artifact.category === 'plan' || artifact.sourceType === 'plan') return ClipboardList;
   if (artifact.category === 'preview') return Eye;
   return FileText;
@@ -407,11 +442,13 @@ function CodeLinesView({ code, ...commentProps }) {
 export function ArtifactsPanel() {
   const selectedSession = useStore((s) => s.selectedSession);
   const remoteAuth = useStore((s) => s.remoteAuth);
+  const pendingPermissions = useStore((s) => s.pendingPermissions);
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const paneMessages = useStore((s) => s.paneMessages);
   const paneMessagesSid = useStore((s) => s.paneMessagesSid);
   const { isLocked, lockedScope, effectiveSession } = usePanelScope();
+  const canMutateArtifacts = isArtifactWriteAllowedByAuth(remoteAuth);
 
   const rootRef = useRef(null);
   const lastLockedSessionRef = useRef({ scopeKey: '', session: null });
@@ -469,14 +506,31 @@ export function ArtifactsPanel() {
     focusedSession: (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || s.selectedSession || null,
   }));
 
+  const [serverArtifacts, setServerArtifacts] = useState([]);
+  const artifactMetaMap = useMemo(() => {
+    const m = new Map();
+    for (const a of serverArtifacts) {
+      if (a?.id) m.set(a.id, a);
+    }
+    return m;
+  }, [serverArtifacts]);
+
   const inlineComments = useInlineComments({
     scope: 'artifact',
     sessionId: effectiveSid,
+    projectHash: effectiveProjectHash,
     activeSession,
     isLocked,
     lockedProjectPath: artifactLockedProjectPath,
     lockedProjectHash: artifactLockedProjectHash,
+    readOnly: !canMutateArtifacts,
+    artifactMetaMap,
   });
+
+  const pendingPlanReview = useMemo(
+    () => detectPendingPlanReview(pendingPermissions, effectiveSid),
+    [pendingPermissions, effectiveSid],
+  );
 
   // 找到当前生效会话对应的窗格消息（严格校验归属 paneMessagesSid）
   const activePaneMessages = useMemo(() => {
@@ -519,12 +573,22 @@ export function ArtifactsPanel() {
   useEffect(() => () => abortAllRequests(), [abortAllRequests]);
 
   // ── 列表、筛选、选中与详情状态 ─────────────────────────────────────────
-  const [activeFilter, setActiveFilter] = useState('all'); // 'all' | 'document' | 'preview'
-  const [serverArtifacts, setServerArtifacts] = useState([]);
+  const [activeFilter, setActiveFilter] = useState('all'); // 'all' | 'document' | 'changes' | 'media' | 'preview'
   const [listTruncated, setListTruncated] = useState(false);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
+
+  // r375: 按需加载代码变更差异 + 审阅态提交与缓存清理反馈
+  const [fileChangesList, setFileChangesList] = useState([]);
+  const [fileChangesLoading, setFileChangesLoading] = useState(false);
+  const [fileChangesError, setFileChangesError] = useState(null);
+  const [fileChangesLoadedKey, setFileChangesLoadedKey] = useState('');
+  const [reviewSaving, setReviewSaving] = useState(false);
+  const [reviewNotice, setReviewNotice] = useState('');
+  const reviewNoticeTimerRef = useRef(null);
+  useEffect(() => () => clearTimeout(reviewNoticeTimerRef.current), []);
+  const [clearingStorage, setClearingStorage] = useState(false);
 
   const [selectedArtifactId, setSelectedArtifactId] = useState(null);
   const selectedArtifactIdRef = useRef(null);
@@ -676,6 +740,11 @@ export function ArtifactsPanel() {
     setListLoading(false);
     setListError(null);
     setListLoadedTag('');
+    setFileChangesList([]);
+    setFileChangesLoading(false);
+    setFileChangesError(null);
+    setFileChangesLoadedKey('');
+    setReviewNotice('');
     setSelectedArtifactId(null);
     setSelectedVersion(null);
     setViewMode('preview');
@@ -759,6 +828,9 @@ export function ArtifactsPanel() {
   // ── 拉取后端权威列表 ───────────────────────────────────────────────────
   useEffect(() => {
     if (!effectiveSid || !effectiveProjectHash) return undefined;
+    if (refreshNonce > 0) {
+      void inlineComments.reloadServerComments();
+    }
     const epoch = sessionEpochRef.current;
     const ctrl = createTrackedController();
     setListLoading(true);
@@ -968,9 +1040,15 @@ export function ArtifactsPanel() {
     [activeVersions, effectiveVersionNum],
   );
 
-  // ── 拉取单个版本详情（流式草稿直接取本地内容不请求后端） ─────────────────
+  // ── 拉取单个版本详情（流式草稿、代码变更摘要与媒体类不请求版本正文） ──────────
   useEffect(() => {
     if (!activeArtifact || !effectiveVersionNum) {
+      setVersionDetail(null);
+      setDetailLoading(false);
+      setDetailError(null);
+      return undefined;
+    }
+    if (activeArtifact.artifactKind === 'code_diff' || activeArtifact.artifactKind === 'media') {
       setVersionDetail(null);
       setDetailLoading(false);
       setDetailError(null);
@@ -1055,6 +1133,62 @@ export function ArtifactsPanel() {
     effectiveSid,
     effectiveProjectHash,
     refreshNonce,
+    createTrackedController,
+    releaseTrackedController,
+  ]);
+
+  // r375: 按需加载本会话代码变更差异（仅切至「代码变更」页签或选中 code_diff 产物时触发）
+  const shouldLoadFileChanges = Boolean(
+    effectiveSid
+    && effectiveProjectHash
+    && (activeFilter === 'changes' || activeArtifact?.artifactKind === 'code_diff'),
+  );
+  const targetChangesKey = `${sessionKey}::${refreshNonce}`;
+
+  useEffect(() => {
+    if (!shouldLoadFileChanges) return undefined;
+    if (fileChangesLoadedKey === targetChangesKey) return undefined;
+    const epoch = sessionEpochRef.current;
+    const ctrl = createTrackedController();
+    setFileChangesLoading(true);
+    setFileChangesError(null);
+
+    const url = `/api/sessions/${encodeURIComponent(effectiveSid)}/file-changes?projectHash=${encodeURIComponent(effectiveProjectHash)}`;
+    fetch(url, { signal: ctrl.signal })
+      .then(async (res) => {
+        const body = await res.json().catch(() => null);
+        if (epoch !== sessionEpochRef.current || ctrl.signal.aborted) return;
+        if (!res.ok) {
+          setFileChangesList([]);
+          setFileChangesError(body?.error || `加载代码变更失败 (${res.status})`);
+          return;
+        }
+        setFileChangesList(Array.isArray(body) ? body : []);
+        setFileChangesError(null);
+        setFileChangesLoadedKey(targetChangesKey);
+      })
+      .catch((err) => {
+        if (epoch !== sessionEpochRef.current || ctrl.signal.aborted || err?.name === 'AbortError') return;
+        setFileChangesList([]);
+        setFileChangesError(err?.message || '加载代码变更失败');
+      })
+      .finally(() => {
+        releaseTrackedController(ctrl);
+        if (epoch === sessionEpochRef.current && !ctrl.signal.aborted) {
+          setFileChangesLoading(false);
+        }
+      });
+
+    return () => {
+      ctrl.abort();
+      releaseTrackedController(ctrl);
+    };
+  }, [
+    shouldLoadFileChanges,
+    fileChangesLoadedKey,
+    targetChangesKey,
+    effectiveSid,
+    effectiveProjectHash,
     createTrackedController,
     releaseTrackedController,
   ]);
@@ -1646,11 +1780,93 @@ export function ArtifactsPanel() {
 
   const filePathOnDisk = activeArtifact?.sourceType === 'file'
     && (versionDetail?.existsOnDisk ?? activeArtifact.existsOnDisk)
-    && activeArtifact.filePath
+    && Boolean(activeArtifact.filePath)
     ? activeArtifact.filePath
     : null;
   // 盘面计划文件（~/.claude/plans/*.md|*.mdx）不开放「文件树」跳转，避免误编辑/删除原生计划文件
   const canOpenInFiles = Boolean(filePathOnDisk && activeArtifact?.category !== 'plan');
+
+  const flashReviewNotice = useCallback((msg) => {
+    setReviewNotice(msg);
+    clearTimeout(reviewNoticeTimerRef.current);
+    reviewNoticeTimerRef.current = setTimeout(() => setReviewNotice(''), 3000);
+  }, []);
+
+  const handleChangeReviewState = useCallback(async (nextState) => {
+    if (!canMutateArtifacts || !activeArtifact || activeArtifact.isDraft || !effectiveSid || !effectiveProjectHash || reviewSaving) {
+      return;
+    }
+    setReviewSaving(true);
+    try {
+      const url = `/api/sessions/${encodeURIComponent(effectiveSid)}/artifacts/${encodeURIComponent(activeArtifact.id)}/review?projectHash=${encodeURIComponent(effectiveProjectHash)}`;
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewState: nextState }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        flashReviewNotice(data?.error || `更新审阅状态失败 (${res.status})`);
+        return;
+      }
+      setServerArtifacts((prev) => prev.map((item) => (
+        item.id === activeArtifact.id ? { ...item, reviewState: data.reviewState } : item
+      )));
+      flashReviewNotice(`审阅状态已更新为「${REVIEW_STATE_BADGE_MAP[data.reviewState] || data.reviewState}」`);
+    } catch {
+      flashReviewNotice('更新审阅状态失败：网络异常');
+    } finally {
+      setReviewSaving(false);
+    }
+  }, [canMutateArtifacts, activeArtifact, effectiveSid, effectiveProjectHash, reviewSaving, flashReviewNotice]);
+
+  const handleClearMediaStorage = useCallback(async () => {
+    if (!canMutateArtifacts || !effectiveSid || !effectiveProjectHash || clearingStorage) return;
+    setClearingStorage(true);
+    try {
+      const url = `/api/sessions/${encodeURIComponent(effectiveSid)}/artifacts/storage?projectHash=${encodeURIComponent(effectiveProjectHash)}`;
+      const res = await fetch(url, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        flashReviewNotice(data?.error || `清理缓存媒体失败 (${res.status})`);
+        return;
+      }
+      const deletedCount = Number(data.deletedFiles || 0);
+      const freedLabel = formatByteLength(Number(data.freedBytes || 0)) || '0 B';
+      flashReviewNotice(`已清理 ${deletedCount} 个缓存媒体文件，释放 ${freedLabel}`);
+      setRefreshNonce((n) => n + 1);
+    } catch {
+      flashReviewNotice('清理缓存媒体失败：网络异常');
+    } finally {
+      setClearingStorage(false);
+    }
+  }, [canMutateArtifacts, effectiveSid, effectiveProjectHash, clearingStorage, flashReviewNotice]);
+
+  const handleSubmitReviewComments = useCallback(() => {
+    if (!canMutateArtifacts || inlineComments.comments.length === 0) return;
+    const text = formatArtifactReviewCommentsForPrompt(inlineComments.comments, { artifactMetaMap });
+    if (!text) return;
+
+    if (pendingPlanReview) {
+      let handled = false;
+      window.dispatchEvent(new CustomEvent(PLAN_REVIEW_FILL_COMMENTS_EVENT, {
+        detail: {
+          reqId: pendingPlanReview.id,
+          sessionId: effectiveSid,
+          text,
+          onHandled: () => { handled = true; },
+        },
+      }));
+      flashReviewNotice(handled ? '评论已带回计划审查卡修改意见框' : '已尝试带回计划审查卡');
+      return;
+    }
+
+    const res = inlineComments.dispatchComposerFill(text);
+    if (res?.ok) {
+      inlineComments.markSubmittedForAutoClear(res.targetKey);
+      flashReviewNotice('已回填至主输入框并聚焦，发送后自动清空草稿');
+    }
+  }, [canMutateArtifacts, inlineComments, artifactMetaMap, pendingPlanReview, effectiveSid, flashReviewNotice]);
 
   const {
     canReveal: canRevealArtifact,
@@ -1772,6 +1988,40 @@ export function ArtifactsPanel() {
     </nav>
   );
 
+  const activeServerArtifactIds = useMemo(
+    () => new Set(mergedArtifacts.map((a) => a.id)),
+    [mergedArtifacts],
+  );
+  const orphanArtifactIds = useMemo(() => {
+    const out = new Set();
+    for (const c of inlineComments.comments) {
+      if (c?.targetId && String(c.targetId).startsWith('media:') && !activeServerArtifactIds.has(c.targetId)) {
+        out.add(c.targetId);
+      }
+    }
+    return out;
+  }, [inlineComments.comments, activeServerArtifactIds]);
+
+  const outdatedCommentIds = useMemo(() => {
+    const out = new Set();
+    if (activeArtifact?.id === 'task:session' && displayContent) {
+      for (const c of inlineComments.comments) {
+        if (isTaskCommentOutdated(c, displayContent)) out.add(c.id);
+      }
+    }
+    return out;
+  }, [activeArtifact?.id, displayContent, inlineComments.comments]);
+
+  const currentArtifactCommentCount = useMemo(() => {
+    if (!activeArtifact?.id) return 0;
+    return inlineComments.comments.filter((c) => c?.targetId === activeArtifact.id).length;
+  }, [inlineComments.comments, activeArtifact?.id]);
+
+  const hasStoredMedia = useMemo(
+    () => serverArtifacts.some((a) => a?.artifactKind === 'media' && !a.filePath),
+    [serverArtifacts],
+  );
+
   // ── 渲染：无活跃会话 ────────────────────────────────────────────────────
   if (!effectiveSid || !effectiveProjectHash) {
     return (
@@ -1794,10 +2044,15 @@ export function ArtifactsPanel() {
     );
   }
 
-  const previewAllowed = Boolean(activeArtifact && canPreviewRenderKind(activeArtifact.renderKind) && !isPatchOnly);
+  const isMediaArtifact = activeArtifact?.artifactKind === 'media';
+  const isCodeDiffArtifact = activeArtifact?.artifactKind === 'code_diff';
+  const previewAllowed = Boolean(activeArtifact && canPreviewRenderKind(activeArtifact.renderKind) && !isPatchOnly && !isCodeDiffArtifact);
   const diffAllowed = Boolean(
     activeArtifact
     && !activeArtifact.isDraft
+    && !isMediaArtifact
+    && !isCodeDiffArtifact
+    && activeArtifact.artifactSubtype !== 'task'
     && (activeVersions.length >= 2 || versionDetail?.diffFromPrev || isPatchOnly),
   );
   const fileDir = activeArtifact?.filePath ? parentDirOfPath(activeArtifact.filePath) : effectiveProjectPath;
@@ -1806,6 +2061,8 @@ export function ArtifactsPanel() {
     : (activeArtifact?.title || '');
   const artifactCommentTargetId = activeArtifact?.id || artifactDisplayPath;
   const artifactCommentContentKey = `${artifactCommentTargetId}::v${effectiveVersionNum ?? ''}`;
+  const totalSessionCommentCount = inlineComments.comments.length;
+  const activeReviewState = activeArtifact?.reviewState || 'draft';
 
   return (
     <div
@@ -1842,6 +2099,19 @@ export function ArtifactsPanel() {
           })}
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {(activeFilter === 'media' || hasStoredMedia) && (
+            <button
+              type="button"
+              data-testid="artifact-storage-clear-btn"
+              disabled={!canMutateArtifacts || clearingStorage}
+              onClick={() => void handleClearMediaStorage()}
+              title={canMutateArtifacts ? '仅清理本会话缓存媒体文件，保留审阅状态与未提交评论' : '公网受限模式下不可清理缓存'}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-error hover:bg-error/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+            >
+              {clearingStorage ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+              <span>清理缓存</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="artifacts-open-local-preview-btn"
@@ -1998,6 +2268,30 @@ export function ArtifactsPanel() {
         </div>
       )}
 
+      {reviewNotice && (
+        <div
+          role="status"
+          className="shrink-0 px-3 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-accent bg-accent-subtle/60 border-b border-canvas-deep"
+        >
+          {reviewNotice}
+        </div>
+      )}
+
+      {filteredArtifacts.length === 0 && !dockOwnsCommentBar && totalSessionCommentCount > 0 && (
+        <InlineCommentSummaryBar
+          comments={inlineComments.comments}
+          onFillAll={handleSubmitReviewComments}
+          onClearAll={inlineComments.clearComments}
+          onDeleteComment={inlineComments.deleteComment}
+          filledFlash={inlineComments.filledFlash}
+          fillWarning={inlineComments.fillWarning || inlineComments.syncError}
+          readOnly={!canMutateArtifacts}
+          orphanArtifactIds={orphanArtifactIds}
+          outdatedCommentIds={outdatedCommentIds}
+          defaultExpanded={orphanArtifactIds.size > 0 || filteredArtifacts.length === 0}
+        />
+      )}
+
       {listError ? (
         <div className="flex-1 flex flex-col items-center justify-center px-6 text-center gap-2">
           <AlertTriangle size={18} className="text-error" />
@@ -2025,10 +2319,14 @@ export function ArtifactsPanel() {
               <Layers size={18} className="text-ink-faint" />
               <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
                 {activeFilter === 'document'
-                  ? '本会话暂无文档或实施计划'
-                  : activeFilter === 'preview'
-                    ? '本会话暂无 HTML / SVG / Mermaid / React 交互预览'
-                    : '本会话暂无文档、计划或交互预览产物'}
+                  ? '本会话暂无计划、任务清单或文档产物'
+                  : activeFilter === 'changes'
+                    ? '本会话暂无代码变更记录'
+                    : activeFilter === 'media'
+                      ? '本会话暂无截图或录屏媒体产物'
+                      : activeFilter === 'preview'
+                        ? '本会话暂无 HTML / SVG / Mermaid / React 交互预览'
+                        : '本会话暂无可展示的产物'}
               </div>
             </>
           )}
@@ -2072,12 +2370,28 @@ export function ArtifactsPanel() {
                         {item.title}
                       </span>
                       <span className="shrink-0 text-[length:var(--fs-meta)] leading-[1.2] font-mono px-1 py-px rounded bg-canvas-deep/60 text-ink-muted">
-                        {item.streaming ? '流式中' : `v${item.latestVersion || 1}`}
+                        {item.streaming
+                          ? '流式中'
+                          : item.artifactKind === 'code_diff'
+                            ? '差异'
+                            : item.artifactKind === 'media'
+                              ? (item.artifactSubtype === 'video' ? '视频' : '图片')
+                              : `v${item.latestVersion || 1}`}
                       </span>
                     </div>
-                    {item.subtitle && (
-                      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-faint truncate mt-0.5" title={item.filePath || item.subtitle}>
-                        {item.subtitle}
+                    {(item.subtitle || (item.reviewState && item.reviewState !== 'draft') || item.pendingCommentCount > 0) && (
+                      <div className="flex items-center gap-1.5 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint truncate mt-0.5" title={item.filePath || item.subtitle}>
+                        {item.subtitle && <span className="truncate">{item.subtitle}</span>}
+                        {item.reviewState && item.reviewState !== 'draft' && (
+                          <span className="shrink-0 px-1 py-px rounded bg-accent-subtle text-accent font-body">
+                            {REVIEW_STATE_BADGE_MAP[item.reviewState] || item.reviewState}
+                          </span>
+                        )}
+                        {item.pendingCommentCount > 0 && (
+                          <span className="shrink-0 px-1 py-px rounded bg-warning/15 text-warning font-mono">
+                            {item.pendingCommentCount}评
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -2149,7 +2463,8 @@ export function ArtifactsPanel() {
                     )}
                   </div>
 
-                  {/* 三态模式切换：预览 / 源码 / 对比 */}
+                  {/* 三态模式切换：预览 / 源码 / 对比（媒体与代码变更按需精简） */}
+                  {!isMediaArtifact && !isCodeDiffArtifact && (
                   <div className="flex items-center gap-0.5 rounded-md border border-canvas-deep bg-canvas p-0.5 shrink-0">
                     <button
                       type="button"
@@ -2193,6 +2508,7 @@ export function ArtifactsPanel() {
                       <span>对比</span>
                     </button>
                   </div>
+                  )}
                 </div>
 
                 {/* 第二行：动作按钮组（复制 / 导出 / 落盘文件联动 / 回合定位） */}
@@ -2203,9 +2519,10 @@ export function ArtifactsPanel() {
                         type="button"
                         data-testid="html-preview-annotate-toggle"
                         aria-pressed={htmlAnnotateEnabled}
+                        disabled={!canMutateArtifacts}
                         onClick={() => setHtmlAnnotateEnabled((v) => !v)}
-                        title={htmlAnnotateEnabled ? '退出标注元素（恢复页面正常点击）' : '开启标注元素（悬停高亮并点击添加评论）'}
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body transition-colors ${
+                        title={!canMutateArtifacts ? '公网受限模式下仅支持只读预览' : (htmlAnnotateEnabled ? '退出标注元素（恢复页面正常点击）' : '开启标注元素（悬停高亮并点击添加评论）')}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${
                           htmlAnnotateEnabled
                             ? 'bg-accent text-on-accent shadow-sm'
                             : 'text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep'
@@ -2216,28 +2533,32 @@ export function ArtifactsPanel() {
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      data-testid="artifact-action-copy"
-                      onClick={handleCopy}
-                      title="复制当前版本内容"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
-                    >
-                      {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
-                      <span>{copied ? '已复制' : '复制'}</span>
-                    </button>
+                    {!isMediaArtifact && !isCodeDiffArtifact && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="artifact-action-copy"
+                          onClick={handleCopy}
+                          title="复制当前版本内容"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
+                        >
+                          {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
+                          <span>{copied ? '已复制' : '复制'}</span>
+                        </button>
 
-                    <button
-                      type="button"
-                      data-testid="artifact-action-export"
-                      disabled={exporting || (!displayContent && !versionDetail?.diffFromPrev)}
-                      onClick={handleExport}
-                      title="导出保存当前版本"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors disabled:opacity-40"
-                    >
-                      {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                      <span>导出</span>
-                    </button>
+                        <button
+                          type="button"
+                          data-testid="artifact-action-export"
+                          disabled={!canMutateArtifacts || exporting || (!displayContent && !versionDetail?.diffFromPrev)}
+                          onClick={handleExport}
+                          title={canMutateArtifacts ? '导出保存当前版本' : '公网受限模式下禁止导出'}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                          <span>导出</span>
+                        </button>
+                      </>
+                    )}
 
                     {filePathOnDisk && (
                       <>
@@ -2371,16 +2692,56 @@ export function ArtifactsPanel() {
                 </div>
               )}
 
-              {/* r329b 攒批评论顶部汇总栏（HTML 停靠大图展开时由停靠面板展示，避免双份重复） */}
+              {/* r329b/r375 攒批评论顶部汇总栏（HTML 停靠大图展开时由停靠面板展示，避免双份重复） */}
               {!dockOwnsCommentBar && (
                 <InlineCommentSummaryBar
                   comments={inlineComments.comments}
-                  onFillAll={inlineComments.fillAllComments}
+                  onFillAll={handleSubmitReviewComments}
                   onClearAll={inlineComments.clearComments}
                   onDeleteComment={inlineComments.deleteComment}
                   filledFlash={inlineComments.filledFlash}
-                  fillWarning={inlineComments.fillWarning}
+                  fillWarning={inlineComments.fillWarning || inlineComments.syncError}
+                  readOnly={!canMutateArtifacts}
+                  orphanArtifactIds={orphanArtifactIds}
+                  outdatedCommentIds={outdatedCommentIds}
+                  defaultExpanded={orphanArtifactIds.size > 0}
                 />
+              )}
+
+              {/* r375 评论并发版本冲突 / 离线恢复提示栏（严禁静默覆写） */}
+              {inlineComments.conflict && (
+                <div
+                  role="alert"
+                  data-testid="artifact-comments-conflict-banner"
+                  className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-warning/15 border-b border-warning/30 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-warning"
+                >
+                  <span>评论已被其他窗口更新（版本 #{inlineComments.conflict.serverRevision}），请选择处理方式：</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={!canMutateArtifacts}
+                      onClick={() => void inlineComments.resolveConflictMerge()}
+                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[length:var(--fs-meta)] leading-[1.2] hover:opacity-90 disabled:opacity-40"
+                    >
+                      刷新合并
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMutateArtifacts}
+                      onClick={() => void inlineComments.resolveConflictOverwrite()}
+                      className="px-2 py-0.5 rounded border border-warning/40 text-warning text-[length:var(--fs-meta)] leading-[1.2] hover:bg-warning/10 disabled:opacity-40"
+                    >
+                      覆盖保存
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => inlineComments.resolveConflictDiscard()}
+                      className="px-2 py-0.5 rounded border border-canvas-deep text-ink-muted text-[length:var(--fs-meta)] leading-[1.2] hover:text-ink"
+                    >
+                      丢弃本地
+                    </button>
+                  </div>
+                </div>
               )}
 
               {/* 主阅读/预览区域（承载侧栏或顶部 TOC + artifact-body-scroll） */}
@@ -2461,7 +2822,75 @@ export function ArtifactsPanel() {
                         : 'overflow-y-auto px-4 py-3'
                     }`}
                   >
-                    {detailLoading && !versionDetail ? (
+                    {isCodeDiffArtifact ? (
+                      <div data-testid="artifact-code-diff-view" className="space-y-3">
+                        {fileChangesLoading ? (
+                          <div className="flex items-center justify-center gap-1.5 py-8 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
+                            <Loader2 size={14} className="animate-spin" />
+                            <span>正在按需加载代码变更差异…</span>
+                          </div>
+                        ) : fileChangesError ? (
+                          <div className="rounded-md border border-error/30 bg-error/10 px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body">
+                            {fileChangesError}
+                          </div>
+                        ) : fileChangesList.length === 0 ? (
+                          <div className="rounded-md border border-canvas-deep bg-canvas-warm/50 px-3.5 py-3 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
+                            本会话暂无可展示的代码变更差异。
+                          </div>
+                        ) : (
+                          fileChangesList.map((change, idx) => (
+                            <div
+                              key={change.id || `${change.file}-${idx}`}
+                              className="rounded-md border border-canvas-deep overflow-hidden bg-canvas"
+                            >
+                              <div className="px-3 py-1.5 bg-canvas-warm/60 border-b border-canvas-deep flex items-center justify-between gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)]">
+                                <span className="font-mono text-ink truncate" title={change.file}>
+                                  {change.file}
+                                </span>
+                                <span className="shrink-0 font-mono text-[length:var(--fs-meta)] text-ink-muted">
+                                  {change.tool || 'Edit'}
+                                </span>
+                              </div>
+                              {change.diff ? (
+                                <DiffViewer diff={change.diff} maxHeight="max-h-none" />
+                              ) : (
+                                <div className="px-3 py-2 text-[length:var(--fs-meta)] text-ink-faint font-body">
+                                  无文本差异内容
+                                </div>
+                              )}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    ) : isMediaArtifact ? (
+                      <div
+                        data-testid="artifact-media-preview"
+                        className="flex-1 min-h-0 flex flex-col items-center justify-center p-4 gap-3"
+                      >
+                        {activeArtifact.artifactSubtype === 'video' ? (
+                          <video
+                            key={activeArtifact.mediaUrl}
+                            data-testid="artifact-media-video"
+                            src={activeArtifact.mediaUrl}
+                            controls
+                            preload="metadata"
+                            className="max-w-full max-h-full rounded-md border border-canvas-deep bg-black"
+                          />
+                        ) : (
+                          <img
+                            key={activeArtifact.mediaUrl}
+                            data-testid="artifact-media-image"
+                            src={activeArtifact.mediaUrl}
+                            alt={activeArtifact.title}
+                            className="max-w-full max-h-full object-contain rounded-md border border-canvas-deep block"
+                          />
+                        )}
+                        <div className="text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint">
+                          {activeArtifact.title}
+                          {typeof activeArtifact.sizeBytes === 'number' ? ` · ${formatByteLength(activeArtifact.sizeBytes)}` : ''}
+                        </div>
+                      </div>
+                    ) : detailLoading && !versionDetail ? (
                       <div className="h-full flex items-center justify-center gap-1.5 py-8 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
                         <Loader2 size={14} className="animate-spin" />
                         <span>正在加载版本内容…</span>
@@ -2534,9 +2963,9 @@ export function ArtifactsPanel() {
                         sessionKey={inlineComments.sessionKey}
                         contentKey={artifactCommentContentKey}
                         comments={inlineComments.comments}
-                        onAddComment={inlineComments.addComment}
-                        onDirectFill={inlineComments.directFillComment}
-                        onDeleteComment={inlineComments.deleteComment}
+                        onAddComment={canMutateArtifacts ? inlineComments.addComment : null}
+                        onDirectFill={canMutateArtifacts ? inlineComments.directFillComment : null}
+                        onDeleteComment={canMutateArtifacts ? inlineComments.deleteComment : null}
                         fillWarning={inlineComments.fillWarning}
                       />
                     ) : activeArtifact.renderKind === 'markdown' ? (
@@ -2549,9 +2978,9 @@ export function ArtifactsPanel() {
                           sessionKey={inlineComments.sessionKey}
                           contentKey={artifactCommentContentKey}
                           comments={inlineComments.comments}
-                          onAddComment={inlineComments.addComment}
-                          onDirectFill={inlineComments.directFillComment}
-                          onDeleteComment={inlineComments.deleteComment}
+                          onAddComment={canMutateArtifacts ? inlineComments.addComment : null}
+                          onDirectFill={canMutateArtifacts ? inlineComments.directFillComment : null}
+                          onDeleteComment={canMutateArtifacts ? inlineComments.deleteComment : null}
                           fillWarning={inlineComments.fillWarning}
                         >
                           <ChatWorkspaceProvider workspaceRoot={effectiveProjectPath} baseDir={fileDir}>
@@ -2572,9 +3001,9 @@ export function ArtifactsPanel() {
                         sessionKey={inlineComments.sessionKey}
                         contentKey={artifactCommentContentKey}
                         comments={inlineComments.comments}
-                        onAddComment={inlineComments.addComment}
-                        onDirectFill={inlineComments.directFillComment}
-                        onDeleteComment={inlineComments.deleteComment}
+                        onAddComment={canMutateArtifacts ? inlineComments.addComment : null}
+                        onDirectFill={canMutateArtifacts ? inlineComments.directFillComment : null}
+                        onDeleteComment={canMutateArtifacts ? inlineComments.deleteComment : null}
                         fillWarning={inlineComments.fillWarning}
                       >
                         <pre className="whitespace-pre-wrap break-words font-body text-[length:var(--fs-ui)] leading-relaxed text-ink m-0">
@@ -2598,8 +3027,8 @@ export function ArtifactsPanel() {
                           strictDrawerSandbox={true}
                           isStreaming={Boolean(activeArtifact.streaming)}
                           onRequestCodeMode={() => handleSwitchMode('code')}
-                          annotateEnabled={activeArtifact.renderKind === 'html' ? htmlAnnotateEnabled : false}
-                          inlineComments={activeArtifact.renderKind === 'html' ? inlineComments : null}
+                          annotateEnabled={activeArtifact.renderKind === 'html' && canMutateArtifacts ? htmlAnnotateEnabled : false}
+                          inlineComments={activeArtifact.renderKind === 'html' && canMutateArtifacts ? inlineComments : null}
                           commentMeta={activeArtifact.renderKind === 'html' ? {
                             sourceType: 'artifact',
                             targetId: artifactCommentTargetId,
@@ -2618,14 +3047,56 @@ export function ArtifactsPanel() {
                         sessionKey={inlineComments.sessionKey}
                         contentKey={artifactCommentContentKey}
                         comments={inlineComments.comments}
-                        onAddComment={inlineComments.addComment}
-                        onDirectFill={inlineComments.directFillComment}
-                        onDeleteComment={inlineComments.deleteComment}
+                        onAddComment={canMutateArtifacts ? inlineComments.addComment : null}
+                        onDirectFill={canMutateArtifacts ? inlineComments.directFillComment : null}
+                        onDeleteComment={canMutateArtifacts ? inlineComments.deleteComment : null}
                         fillWarning={inlineComments.fillWarning}
                       />
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* r375 底部非阻塞审阅条：审阅状态切换 + 评论计数 + 两态回填提交 */}
+              <div
+                data-testid="artifact-review-bar"
+                className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40"
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body shrink-0">
+                    审阅状态
+                  </span>
+                  <UiSelect
+                    data-testid="artifact-review-status-select"
+                    aria-label="切换产物审阅状态"
+                    size="sm"
+                    value={activeReviewState}
+                    disabled={!canMutateArtifacts || reviewSaving || Boolean(activeArtifact.isDraft)}
+                    onChange={(nextVal) => void handleChangeReviewState(nextVal)}
+                    options={ARTIFACT_REVIEW_STATE_OPTIONS}
+                    className="h-6 bg-canvas text-ink font-body shrink-0 min-w-[92px]"
+                  />
+                  <span className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body">
+                    <MessageSquare size={12} className="shrink-0 text-ink-faint" />
+                    <span>
+                      本产物 {currentArtifactCommentCount} 条 · 会话共 {totalSessionCommentCount} 条未提交
+                    </span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="artifact-review-submit-comments"
+                  disabled={!canMutateArtifacts || totalSessionCommentCount === 0}
+                  onClick={handleSubmitReviewComments}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[1.2] font-body font-medium bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Send size={13} />
+                  <span>
+                    {pendingPlanReview
+                      ? `带回计划审查卡（${totalSessionCommentCount} 条评论）`
+                      : `继续执行并提交 ${totalSessionCommentCount} 条评论`}
+                  </span>
+                </button>
               </div>
             </div>
           )}

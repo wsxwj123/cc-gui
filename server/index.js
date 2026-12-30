@@ -78,7 +78,8 @@ import clientLogRoutes, {
 } from './routes/client-log.js';
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
 import automationsRoutes, { automationsBodyErrorHandler } from './routes/automations.js'; // r300 定时自动化任务
-import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.js'; // r303 会话专属 Artifacts 抽屉与安全导出
+import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.js'; // r303/r375 会话专属 Artifacts 聚合、审阅评论、媒体归档与安全导出
+import { startPeriodicArtifactCleanup } from './services/artifact-store.js';
 import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制面
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
 import webPreviewRoutes from './routes/web-preview.js'; // r331 本地网页预览控制路由
@@ -609,11 +610,41 @@ const chatJsonParser = express.json({
 });
 // r223 第二批第 19 条:排队交付、⚡ 并入与 /api/chat/steer 的正文最终同样整段交给命令行,与 POST /api/chat 共用这个上限(见 isQueueBodyPath)。
 // 第三批第 29 条:POST /api/chat 同样按归一后的路径认(/API/chat、/api/chat/ 也进它的处理函数,原先的精确比较让它们走了 25MB 解析器)。
+const ARTIFACT_MEDIA_POST_RE = /^\/api\/sessions\/[^/]+\/artifacts\/media$/i;
+const ARTIFACT_COMMENTS_PUT_RE = /^\/api\/sessions\/[^/]+\/artifacts\/comments$/i;
+const ARTIFACT_REVIEW_PUT_RE = /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/review$/i;
+
+function isArtifactRouteScopedJsonParserPath(req) {
+  const m = String(req?.method || '').toUpperCase();
+  if (m !== 'POST' && m !== 'PUT') return false;
+  const rawUrl = typeof req.originalUrl === 'string' ? req.originalUrl : (req.url || '');
+  const rawPathOnly = rawUrl.split('?')[0];
+  const candidates = [
+    req.normalizedPath || '',
+    req.literalPath || '',
+    (req.path || '').toLowerCase().replace(/\/+$/, ''),
+    rawPathOnly.toLowerCase().replace(/\/{2,}/g, '/').replace(/\/+$/, ''),
+  ].filter(Boolean);
+
+  if (m === 'POST') {
+    for (const c of candidates) {
+      if (ARTIFACT_MEDIA_POST_RE.test(c)) return true;
+    }
+    // 拦截对 media 关键段进行百分号编码（如 %6dedia）或编码分隔符尝试落回全局 25mb 解析器
+    if (/^\/api\/sessions\/[^/]+\/artifacts\/[^/]*%/i.test(rawPathOnly)) return true;
+    return false;
+  }
+  for (const c of candidates) {
+    if (ARTIFACT_COMMENTS_PUT_RE.test(c) || ARTIFACT_REVIEW_PUT_RE.test(c)) return true;
+  }
+  return false;
+}
+
 app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
   const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
-  // r335/r331/r331b/r362/r365/r371: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/*、/api/prefs/browser、/api/side-branches/* 及 DELETE /api/automations* 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
+  // r335/r331/r331b/r362/r365/r371/r375: 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
   if (
     matchesApiPrefix(req, '/api/tunnel')
     || matchesApiPrefix(req, '/api/remote-hosts')
@@ -622,6 +653,7 @@ app.use((req, res, next) => {
     || matchesApiPrefix(req, '/api/prefs/browser')
     || (req.method === 'DELETE' && matchesApiPrefix(req, '/api/automations'))
     || matchesApiPrefix(req, '/api/side-branches')
+    || isArtifactRouteScopedJsonParserPath(req)
   ) {
     return next();
   }
@@ -906,8 +938,9 @@ app.use('/api', xsessionBodyErrorHandler); // 必须在下方通用错误处理�
 app.use('/api', mediaBodyErrorHandler); // r298:把 /api/media/* 与 /api/prefs/media-lyrics 的 JSON 解析错误(含 null)补齐 no-store 与契约错误码
 app.use('/api', automationsRoutes); // r300 定时自动化任务与收件箱
 app.use('/api', automationsBodyErrorHandler); // 把 /api/automations* 已鉴权的 JSON 解析错误统一映射为 AUTO_INVALID_INPUT
-app.use('/api', artifactsRoutes); // r303 会话专属 Artifacts 聚合与安全导出
-app.use('/api', artifactsBodyErrorHandler); // 把 /api/artifacts/export 与 /api/files/reveal 的请求体错误映射到契约错误码
+app.use('/api', artifactsRoutes); // r303/r375 会话专属 Artifacts 聚合、审阅评论、媒体归档与安全导出
+app.use('/api', artifactsBodyErrorHandler); // 把产物与文件定位路由的请求体错误映射到契约错误码
+startPeriodicArtifactCleanup();
 app.use('/api', tunnelRoutes); // r335 加密公网隧道控制面（本机专属 + 路由级 16 KiB JSON 解析）
 app.use('/api', remoteHostsRoutes); // r335 远程主机 SSH 管理（本机专属 + 路由级 16 KiB JSON 解析）
 app.use('/api', webPreviewRoutes); // r331 本地网页预览控制路由（本机专属 + 路由级 8 KiB JSON 解析）

@@ -7,6 +7,7 @@ import { focusedComposerKey } from '../utils/steerQueue.js';
 import { basenameCrossPlatform } from '../utils/contextChips.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import {
+  CHAT_MESSAGE_SENT_EVENT,
   INLINE_COMMENTS_SYNC_EVENT,
   MAX_COMMENTABLE_CODE_LINES,
   MAX_INLINE_COMMENT_LEN,
@@ -14,11 +15,14 @@ import {
   formatCodeLineRangeLabel,
   formatInlineCommentsForPrompt,
   formatSingleInlineComment,
+  fromServerArtifactComment,
   inlineCommentSessionKey,
+  mergeServerAndLocalComments,
   normalizeCommentTargetKey,
   normalizeInlineComment,
   resolveInlineComposerTarget,
   sanitizeStoredInlineComments,
+  toServerArtifactComment,
 } from '../utils/inlineComments.js';
 
 const STORAGE_PREFIX = 'cgui-inline-comments:';
@@ -60,10 +64,13 @@ function saveStoredComments(storageKey, list, { broadcast = true } = {}) {
 export function useInlineComments({
   scope = 'file',
   sessionId = null,
+  projectHash = null,
   activeSession = null,
   isLocked = false,
   lockedProjectPath = '',
   lockedProjectHash = '',
+  readOnly = false,
+  artifactMetaMap = null,
 }) {
   const sessionKey = inlineCommentSessionKey({
     sessionId,
@@ -73,12 +80,24 @@ export function useInlineComments({
     lockedProjectHash,
   });
   const storageKey = `${STORAGE_PREFIX}${scope}:${sessionKey}`;
+  const serverSyncEnabled = Boolean(scope === 'artifact' && sessionId && projectHash);
 
   const [byStorageKey, setByStorageKey] = useState(() => {
     const init = Object.create(null);
     init[storageKey] = loadStoredComments(storageKey);
     return init;
   });
+
+  const [serverRevision, setServerRevision] = useState(0);
+  const serverRevisionRef = useRef(0);
+  serverRevisionRef.current = serverRevision;
+  const offlineDirtyRef = useRef(false);
+  const localBaseRevisionRef = useRef(0);
+  const submittedSessionRef = useRef(null);
+  const artifactMetaMapRef = useRef(artifactMetaMap);
+  artifactMetaMapRef.current = artifactMetaMap;
+  const [conflict, setConflict] = useState(null); // { serverRevision, serverComments, localComments } | null
+  const [syncError, setSyncError] = useState('');
 
   useEffect(() => {
     setByStorageKey((prev) => {
@@ -88,6 +107,129 @@ export function useInlineComments({
       return next;
     });
   }, [storageKey]);
+
+  const setListForKey = useCallback((nextList) => {
+    saveStoredComments(storageKey, nextList);
+    setByStorageKey((prev) => {
+      const nextMap = Object.assign(Object.create(null), prev);
+      nextMap[storageKey] = nextList;
+      return nextMap;
+    });
+  }, [storageKey]);
+
+  // 服务端评论持久化拉取（仅 scope === 'artifact' 且具备 sessionId + projectHash）
+  const reloadServerComments = useCallback(async ({ signal } = {}) => {
+    if (!serverSyncEnabled) return null;
+    try {
+      const url = `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/comments?projectHash=${encodeURIComponent(projectHash)}`;
+      const res = await fetch(url, { signal });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (!data?.ok) return null;
+      const rev = Number.isSafeInteger(data.revision) && data.revision >= 0 ? data.revision : 0;
+      const mapped = (Array.isArray(data.comments) ? data.comments : [])
+        .map((c) => fromServerArtifactComment(c, artifactMetaMapRef.current))
+        .filter(Boolean);
+
+      // 离线草稿恢复检测：本地有未同步修改且服务端 revision 已前进 → 弹窗/提示由用户选择合并/覆盖/丢弃，禁止静默覆写
+      if (offlineDirtyRef.current && rev !== localBaseRevisionRef.current) {
+        const localCurrent = loadStoredComments(storageKey);
+        setServerRevision(rev);
+        serverRevisionRef.current = rev;
+        setConflict({
+          serverRevision: rev,
+          serverComments: mapped,
+          localComments: localCurrent,
+        });
+        return { revision: rev, comments: mapped, conflict: true };
+      }
+
+      offlineDirtyRef.current = false;
+      localBaseRevisionRef.current = rev;
+      setServerRevision(rev);
+      serverRevisionRef.current = rev;
+      setConflict(null);
+      setSyncError('');
+      setListForKey(mapped);
+      return { revision: rev, comments: mapped, conflict: false };
+    } catch (err) {
+      if (err?.name === 'AbortError') return null;
+      return null;
+    }
+  }, [serverSyncEnabled, sessionId, projectHash, storageKey, setListForKey]);
+
+  useEffect(() => {
+    setConflict(null);
+    setSyncError('');
+    offlineDirtyRef.current = false;
+    submittedSessionRef.current = null;
+    if (!serverSyncEnabled) {
+      setServerRevision(0);
+      serverRevisionRef.current = 0;
+      localBaseRevisionRef.current = 0;
+      return undefined;
+    }
+    const ctrl = new AbortController();
+    void reloadServerComments({ signal: ctrl.signal });
+    return () => ctrl.abort();
+  }, [serverSyncEnabled, sessionId, projectHash, reloadServerComments]);
+
+  const persistToServer = useCallback(async (nextList, expectedRevOverride = null) => {
+    if (!serverSyncEnabled || readOnly) return { ok: true };
+    const expectedRevision = expectedRevOverride !== null ? expectedRevOverride : serverRevisionRef.current;
+    const serverPayload = nextList
+      .map((item) => toServerArtifactComment(item))
+      .filter(Boolean);
+    try {
+      const url = `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/comments?projectHash=${encodeURIComponent(projectHash)}`;
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ comments: serverPayload, expectedRevision }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 && data?.code === 'ARTIFACT_COMMENTS_CONFLICT') {
+        const latestRev = Number.isSafeInteger(data.revision) ? data.revision : expectedRevision;
+        setServerRevision(latestRev);
+        serverRevisionRef.current = latestRev;
+        // 同步拉取最新服务端评论用于展示合并/覆盖/丢弃选项
+        let serverComments = [];
+        try {
+          const rGet = await fetch(url);
+          const dGet = await rGet.json().catch(() => ({}));
+          if (rGet.ok && Array.isArray(dGet.comments)) {
+            serverComments = dGet.comments
+              .map((c) => fromServerArtifactComment(c, artifactMetaMapRef.current))
+              .filter(Boolean);
+          }
+        } catch {}
+        setConflict({
+          serverRevision: latestRev,
+          serverComments,
+          localComments: nextList,
+        });
+        setSyncError('评论列表已被其他窗口更新，请选择刷新合并、覆盖保存或丢弃本地修改');
+        return { ok: false, conflict: true, revision: latestRev };
+      }
+      if (!res.ok || !data?.ok) {
+        setSyncError(data?.error || `保存评论失败 (${res.status})`);
+        return { ok: false, error: data?.error };
+      }
+      const nextRev = Number.isSafeInteger(data.revision) ? data.revision : expectedRevision + 1;
+      offlineDirtyRef.current = false;
+      localBaseRevisionRef.current = nextRev;
+      setServerRevision(nextRev);
+      serverRevisionRef.current = nextRev;
+      setConflict(null);
+      setSyncError('');
+      return { ok: true, revision: nextRev };
+    } catch {
+      // 短暂离线：保留 sessionStorage 草稿并标记待恢复对账
+      offlineDirtyRef.current = true;
+      setSyncError('服务暂时不可用，评论已暂存至当前窗口草稿');
+      return { ok: false, offline: true };
+    }
+  }, [serverSyncEnabled, readOnly, sessionId, projectHash]);
 
   // 同页签实时队列同步：使来源面板、ArtifactDock 与全屏模态共享同一会话评论队列与 #N 徽标
   useEffect(() => {
@@ -162,29 +304,24 @@ export function useInlineComments({
     setFilledFlash(true);
     clearTimeout(filledTimerRef.current);
     filledTimerRef.current = setTimeout(() => setFilledFlash(false), 1500);
-    return { ok: true };
+    return { ok: true, targetKey: route.targetKey };
   }, [sessionId, activeSession, isLocked, lockedProjectPath, lockedProjectHash]);
 
   // 监听左侧芯片被删事件，反向清理关联行内评论
   useEffect(() => {
     const onChipRemoved = (e) => {
+      if (readOnly) return;
       const cid = e?.detail?.sourceCommentId;
       if (!cid) return;
-      setByStorageKey((prev) => {
-        const current = Object.prototype.hasOwnProperty.call(prev, storageKey)
-          ? prev[storageKey]
-          : loadStoredComments(storageKey);
-        if (!current.some((it) => it.id === cid)) return prev;
-        const nextList = current.filter((it) => it.id !== cid);
-        saveStoredComments(storageKey, nextList);
-        const nextMap = Object.assign(Object.create(null), prev);
-        nextMap[storageKey] = nextList;
-        return nextMap;
-      });
+      const current = loadStoredComments(storageKey);
+      if (!current.some((it) => it.id === cid)) return;
+      const nextList = current.filter((it) => it.id !== cid);
+      setListForKey(nextList);
+      if (serverSyncEnabled) void persistToServer(nextList);
     };
     window.addEventListener('cgui:context-chip-removed', onChipRemoved);
     return () => window.removeEventListener('cgui:context-chip-removed', onChipRemoved);
-  }, [storageKey]);
+  }, [storageKey, readOnly, serverSyncEnabled, setListForKey, persistToServer]);
 
   const resolveChipTargetKey = useCallback(() => {
     const state = useStore.getState();
@@ -205,6 +342,7 @@ export function useInlineComments({
   }, [sessionId, activeSession, isLocked, lockedProjectPath, lockedProjectHash]);
 
   const addComment = useCallback((payload) => {
+    if (readOnly) return false;
     const entry = normalizeInlineComment({
       ...payload,
       id: createCommentId(),
@@ -212,7 +350,6 @@ export function useInlineComments({
     });
     if (!entry) return false;
 
-    // r347: 同步作为结构化折叠芯片（code-comment / doc-comment）挂载至左侧输入框芯片轨道，不污染文本框
     const targetKey = resolveChipTargetKey();
     const isCodeComment = payload?.kind === 'code-comment'
       || (Number.isInteger(entry.startLine) && entry.startLine > 0 && !payload?.blockId && payload?.kind !== 'doc-comment');
@@ -236,70 +373,115 @@ export function useInlineComments({
       return false;
     }
 
-    setByStorageKey((prev) => {
-      const current = Object.prototype.hasOwnProperty.call(prev, storageKey)
-        ? prev[storageKey]
-        : loadStoredComments(storageKey);
-      const nextList = clampInlineComments([...current, entry]);
-      saveStoredComments(storageKey, nextList);
-      const nextMap = Object.assign(Object.create(null), prev);
-      nextMap[storageKey] = nextList;
-      return nextMap;
-    });
+    const current = Object.prototype.hasOwnProperty.call(byStorageKey, storageKey)
+      ? byStorageKey[storageKey]
+      : loadStoredComments(storageKey);
+    const nextList = clampInlineComments([...current, entry]);
+    setListForKey(nextList);
+    if (serverSyncEnabled) void persistToServer(nextList);
     return true;
-  }, [storageKey, resolveChipTargetKey]);
+  }, [readOnly, storageKey, byStorageKey, resolveChipTargetKey, setListForKey, serverSyncEnabled, persistToServer]);
 
   const deleteComment = useCallback((commentId) => {
-    if (!commentId) return;
-    setByStorageKey((prev) => {
-      const current = Object.prototype.hasOwnProperty.call(prev, storageKey)
-        ? prev[storageKey]
-        : loadStoredComments(storageKey);
-      const nextList = current.filter((item) => item.id !== commentId);
-      saveStoredComments(storageKey, nextList);
-      const nextMap = Object.assign(Object.create(null), prev);
-      nextMap[storageKey] = nextList;
-      return nextMap;
-    });
-    // 同步移除左侧对应芯片
+    if (readOnly || !commentId) return;
+    const current = Object.prototype.hasOwnProperty.call(byStorageKey, storageKey)
+      ? byStorageKey[storageKey]
+      : loadStoredComments(storageKey);
+    const nextList = current.filter((item) => item.id !== commentId);
+    setListForKey(nextList);
+    if (serverSyncEnabled) void persistToServer(nextList);
+
     const state = useStore.getState();
     const targetKey = resolveChipTargetKey();
     const list = state.draftContextChips?.[targetKey] || [];
     const hit = list.find((c) => c?.sourceCommentId === commentId);
     if (hit) state.removeDraftContextChip(targetKey, hit.id);
-  }, [storageKey, resolveChipTargetKey]);
+  }, [readOnly, storageKey, byStorageKey, resolveChipTargetKey, setListForKey, serverSyncEnabled, persistToServer]);
 
   const clearComments = useCallback(() => {
-    saveStoredComments(storageKey, []);
-    setByStorageKey((prev) => {
-      const nextMap = Object.assign(Object.create(null), prev);
-      nextMap[storageKey] = [];
-      return nextMap;
-    });
-  }, [storageKey]);
+    if (readOnly) return;
+    setListForKey([]);
+    if (serverSyncEnabled) void persistToServer([]);
+  }, [readOnly, setListForKey, serverSyncEnabled, persistToServer]);
+
+  // 监听主输入框真正发送成功回调后才清理已回填的评论草稿
+  useEffect(() => {
+    const onChatSent = (e) => {
+      const target = submittedSessionRef.current;
+      if (!target) return;
+      const d = e?.detail || {};
+      const matchSid = target.sessionId && d.sessionId && target.sessionId === d.sessionId;
+      const matchKey = target.targetKey && d.targetKey && target.targetKey === d.targetKey;
+      if (matchSid || matchKey) {
+        submittedSessionRef.current = null;
+        clearComments();
+      }
+    };
+    window.addEventListener(CHAT_MESSAGE_SENT_EVENT, onChatSent);
+    return () => window.removeEventListener(CHAT_MESSAGE_SENT_EVENT, onChatSent);
+  }, [clearComments]);
+
+  const markSubmittedForAutoClear = useCallback((targetKey) => {
+    submittedSessionRef.current = { sessionId: sessionId || null, targetKey: targetKey || null };
+  }, [sessionId]);
+
+  const resolveConflictMerge = useCallback(async () => {
+    if (!conflict) return;
+    const merged = mergeServerAndLocalComments(conflict.serverComments, conflict.localComments);
+    setListForKey(merged);
+    await persistToServer(merged, conflict.serverRevision);
+  }, [conflict, setListForKey, persistToServer]);
+
+  const resolveConflictOverwrite = useCallback(async () => {
+    if (!conflict) return;
+    setListForKey(conflict.localComments);
+    await persistToServer(conflict.localComments, conflict.serverRevision);
+  }, [conflict, setListForKey, persistToServer]);
+
+  const resolveConflictDiscard = useCallback(() => {
+    if (!conflict) return;
+    offlineDirtyRef.current = false;
+    localBaseRevisionRef.current = conflict.serverRevision;
+    setServerRevision(conflict.serverRevision);
+    serverRevisionRef.current = conflict.serverRevision;
+    setListForKey(conflict.serverComments);
+    setConflict(null);
+    setSyncError('');
+  }, [conflict, setListForKey]);
 
   const directFillComment = useCallback((payload) => {
+    if (readOnly) return { ok: false };
     const text = formatSingleInlineComment(payload);
     if (!text) return { ok: false };
     return dispatchComposerFill(text);
-  }, [dispatchComposerFill]);
+  }, [readOnly, dispatchComposerFill]);
 
   const fillAllComments = useCallback(() => {
+    if (readOnly) return { ok: false };
     const text = formatInlineCommentsForPrompt(comments);
     if (!text) return { ok: false };
     return dispatchComposerFill(text);
-  }, [comments, dispatchComposerFill]);
+  }, [readOnly, comments, dispatchComposerFill]);
 
   return {
     scope,
     storageKey,
     sessionKey,
     comments,
+    revision: serverRevision,
+    conflict,
+    syncError,
     addComment,
     deleteComment,
     clearComments,
     directFillComment,
     fillAllComments,
+    dispatchComposerFill,
+    markSubmittedForAutoClear,
+    reloadServerComments,
+    resolveConflictMerge,
+    resolveConflictOverwrite,
+    resolveConflictDiscard,
     filledFlash,
     fillWarning,
   };
@@ -447,7 +629,7 @@ export function InlineCommentComposer({
   );
 }
 
-function InlineCommentCard({ item, showTarget = false, onDelete }) {
+function InlineCommentCard({ item, showTarget = false, onDelete, isOrphanMedia = false, isOutdated = false }) {
   const quoteText = !item.startLine && item.snippet
     ? item.snippet.replace(/\s+/g, ' ').trim()
     : '';
@@ -469,6 +651,16 @@ function InlineCommentCard({ item, showTarget = false, onDelete }) {
           <span className="inline-block text-[0.75rem] font-mono px-1.5 py-px rounded bg-accent-subtle text-accent shrink-0">
             {item.lineLabel || '选段'}
           </span>
+          {isOrphanMedia && (
+            <span className="inline-block text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-px rounded bg-warning/15 text-warning shrink-0">
+              缓存已清理
+            </span>
+          )}
+          {isOutdated && (
+            <span className="inline-block text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-px rounded bg-warning/15 text-warning shrink-0">
+              原文已变更
+            </span>
+          )}
         </div>
         {quoteText && (
           <div className="text-[0.75rem] font-body text-ink-faint truncate" title={quoteText}>
@@ -504,14 +696,19 @@ export function InlineCommentSummaryBar({
   onDeleteComment,
   filledFlash = false,
   fillWarning = '',
+  readOnly = false,
+  orphanArtifactIds = null,
+  outdatedCommentIds = null,
+  defaultExpanded = false,
   className = '',
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(Boolean(defaultExpanded));
   const count = Array.isArray(comments) ? comments.length : 0;
 
   useEffect(() => {
     if (count === 0) setExpanded(false);
-  }, [count]);
+    else if (defaultExpanded) setExpanded(true);
+  }, [count, defaultExpanded]);
 
   if (count === 0) {
     if (!fillWarning) return null;
@@ -545,16 +742,18 @@ export function InlineCommentSummaryBar({
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           <button
             type="button"
+            disabled={readOnly}
             onClick={onFillAll}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
           >
             {filledFlash ? <Check size={10} /> : <Send size={10} />}
             {filledFlash ? '已回填' : '回填到输入框'}
           </button>
           <button
             type="button"
+            disabled={readOnly}
             onClick={onClearAll}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-error hover:bg-error/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
             title="清空当前会话全部评论"
           >
             <Trash2 size={10} />
@@ -570,7 +769,14 @@ export function InlineCommentSummaryBar({
       {expanded && (
         <div className="max-h-44 overflow-y-auto space-y-1 pt-1 border-t border-accent/15">
           {comments.map((item) => (
-            <InlineCommentCard key={item.id} item={item} showTarget onDelete={onDeleteComment} />
+            <InlineCommentCard
+              key={item.id}
+              item={item}
+              showTarget
+              onDelete={readOnly ? null : onDeleteComment}
+              isOrphanMedia={Boolean(orphanArtifactIds && orphanArtifactIds.has(item.targetId))}
+              isOutdated={Boolean(outdatedCommentIds && outdatedCommentIds.has(item.id))}
+            />
           ))}
         </div>
       )}

@@ -6,6 +6,10 @@ import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { isDangerousCommand, respondPermission, respondPermissionDetailed } from '../hooks/useWebSocket.js';
 import { isActivatableTarget, isEditableTarget } from '../utils/escAction.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
+import {
+  PLAN_REVIEW_FILL_COMMENTS_EVENT,
+  mergePlanRefineFeedback,
+} from '../utils/inlineComments.js';
 import { UiSelect } from './UiSelect.jsx';
 import { elicitFields, elicitMissing, buildElicitContent, initialElicitValues } from '../utils/elicitSchema.js';
 import {
@@ -217,6 +221,41 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
   const summary = (plan.split('\n').find((l) => l.trim()) || '').replace(/^#+\s*/, '').trim();
   const [feedback, setFeedback] = useState('');
   const [showRefine, setShowRefine] = useState(false);
+  const cardRef = useRef(null);
+  const textareaRef = useRef(null);
+
+  // r375: 接收产物面板「带回计划审查卡」评论回填事件，展开修改框、安全合并并聚焦滚动到位，不触发审批/拒绝。
+  useEffect(() => {
+    const onFillComments = (e) => {
+      const d = e?.detail;
+      if (!d || typeof d.text !== 'string' || !d.text.trim()) return;
+      if (d.reqId && d.reqId !== req.id) return;
+      if (!d.reqId && d.sessionId && req.sessionId && d.sessionId !== req.sessionId) return;
+      setCollapsed(false);
+      setShowRefine(true);
+      setFeedback((prev) => mergePlanRefineFeedback(prev, d.text));
+      d.onHandled?.({ ok: true, reqId: req.id });
+      requestAnimationFrame(() => {
+        cardRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+        textareaRef.current?.focus?.();
+      });
+    };
+    window.addEventListener(PLAN_REVIEW_FILL_COMMENTS_EVENT, onFillComments);
+    return () => window.removeEventListener(PLAN_REVIEW_FILL_COMMENTS_EVENT, onFillComments);
+  }, [req.id, req.sessionId]);
+
+  const handleOpenPlanInArtifacts = () => {
+    const detail = {
+      sessionId: req.sessionId || null,
+      artifactId: 'plan:session',
+      ts: Date.now(),
+    };
+    window.__cguiPendingArtifactSelect = detail;
+    window.dispatchEvent(new CustomEvent('cgui:open-panel', {
+      detail: { id: 'artifacts', panel: 'artifacts', forceOpen: true },
+    }));
+    window.dispatchEvent(new CustomEvent('cgui:artifacts-select', { detail }));
+  };
   useEffect(() => {
     // BK-1:同一会话可同时挂多个 PermissionPrompt(母会话 ChatInput + 子代理视图
     // SubagentView)。两个实例都绑 window keydown → 按一次键 respond 两次(Enter
@@ -247,7 +286,7 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
   return (
     // 审计批E1:卡壳 bg-white→bg-canvas、头带固定浅色 X-50/60→半透明 X-500/10 —— 深色
     // 主题下 text-ink 是浅色,压在固定浅底上不可读;半透明染色叠在主题 canvas 上明暗都成立。
-    <div data-cgui="permission-card" onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
+    <div ref={cardRef} data-cgui="permission-card" onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-blue-500/10">
         <div className="w-6 h-6 rounded-md cg-tone-info flex items-center justify-center shrink-0">
           <ClipboardList size={13} />
@@ -273,6 +312,7 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
       {showRefine && (
         <div className="px-4 py-2.5 border-t border-canvas-deep bg-amber-500/10 space-y-2">
           <textarea
+            ref={textareaRef}
             value={feedback}
             onChange={(e) => setFeedback(e.target.value)}
             onKeyDown={(e) => {
@@ -312,6 +352,13 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
       )}
       {!showRefine && (
         <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
+          <button
+            type="button"
+            data-testid="plan-review-open-artifacts-btn"
+            onClick={handleOpenPlanInArtifacts}
+            className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-accent hover:bg-accent-subtle transition-colors"
+            title="在右侧产物面板查看计划并进行行内批注"
+          >在产物面板批注</button>
           <button
             disabled={processing}
             onClick={() => setShowRefine(true)}

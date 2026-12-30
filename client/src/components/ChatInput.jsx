@@ -1121,6 +1121,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       onEnqueueFailure: (message) => { enqueueFailure = message; setAttachmentError(message); },
     });
     if (enqueueFailure || (committedBranchSession && sendResult === false)) return;
+    window.dispatchEvent(new CustomEvent('cgui:chat-sent', {
+      detail: {
+        sessionId: committedBranchSession?.sessionId || sessionId || null,
+        targetKey: permKey || null,
+      },
+    }));
     if (claimDraft?.sendable) useStore.getState().clearClaimDraft(paneId, claimDraft.claimId);
     const clearKey = committedBranchSession?.sessionId || attKey;
     if (hadContextChips && !claimMode) {

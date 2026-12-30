@@ -3,10 +3,17 @@
 // - 多产物（N >= 2）：默认单行折叠「已生成 N 个产物 >」，点击原地展开清单直达预览；
 // - 已进 r343 内联媒体画廊的工作区 .svg / 媒体已在上游按 normalizeWorkspaceRelPath 去重不重复出现。
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, Code2, FileText, Layers } from './Icon.jsx';
+import { ChevronDown, ChevronRight, Code2, FileText, Film, Image, Layers } from './Icon.jsx';
 
 function ArtifactKindIcon({ ext }) {
-  if (ext === '.html' || ext === '.htm' || ext === '.mmd' || ext === '.mermaid' || ext === '.svg') {
+  const e = String(ext || '').toLowerCase();
+  if (e === '.png' || e === '.jpg' || e === '.jpeg' || e === '.webp' || e === '.gif' || e === '.avif') {
+    return <Image size={14} className="text-ink-muted shrink-0" />;
+  }
+  if (e === '.mp4' || e === '.webm') {
+    return <Film size={14} className="text-ink-muted shrink-0" />;
+  }
+  if (e === '.html' || e === '.htm' || e === '.mmd' || e === '.mermaid' || e === '.svg') {
     return <Code2 size={14} className="text-ink-muted shrink-0" />;
   }
   return <FileText size={14} className="text-ink-muted shrink-0" />;

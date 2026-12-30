@@ -21,6 +21,7 @@ import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.
 import { detachChildrenOf, removeSideBranch } from '../services/side-branches.js';
 import { deleteRewindPoint } from '../services/rewind-points.js';
 import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
+import { deleteSessionArtifactStorage } from '../services/artifact-store.js';
 
 // Guard against path traversal: projectHash / sessionId arrive from request
 // bodies and queries, then get concatenated into fs paths. A crafted value
@@ -1132,6 +1133,9 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
     }
     await dropSessionCheckpoints(sid);
     await dropSessionBackups(projectsRoot(), projectHash, sid);
+    try { await deleteSessionArtifactStorage(projectHash, sid); } catch (e) {
+      console.warn(`[artifacts] 删除会话时清理产物目录失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
     if (!skipCacheInvalidate) invalidateArchivedSessionsCache();
     if (!skipBroadcast) broadcastSessionFileChange(file, 'unlink');
     return { ok: true, status: 200, body: { deleted: deletedJsonl } };
