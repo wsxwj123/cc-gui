@@ -1450,6 +1450,12 @@ function winSourceLabel(meta) {
   if (meta.source === 'linked') return `${byOrigin || '模型窗口'}·压缩联动同源`;
   return byOrigin || '后端解析';
 }
+function makeResolvedWindowKey(model, { sessionId = null, draftId = null } = {}) {
+  if (!model) return '';
+  if (sessionId) return `session:${sessionId}|${model}`;
+  if (draftId) return `draft:${draftId}|${model}`;
+  return model;
+}
 if (typeof window !== 'undefined') {
   const clearResolvedWindows = () => { resolvedWindowCache.clear(); resolvedWindowMeta.clear(); };
   window.addEventListener('cgui:provider-change', clearResolvedWindows);
@@ -1457,9 +1463,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('cgui:session-provider-changed', clearResolvedWindows);
 }
 function useResolvedWindow(model, { sessionId = null, draftId = null } = {}) {
-  const cacheKey = model
-    ? (sessionId ? `session:${sessionId}|${model}` : (draftId ? `draft:${draftId}|${model}` : model))
-    : '';
+  const cacheKey = makeResolvedWindowKey(model, { sessionId, draftId });
   const [win, setWin] = useState(() => (cacheKey && resolvedWindowCache.has(cacheKey) ? resolvedWindowCache.get(cacheKey) : undefined));
   // provider 切换计数:同名模型跨 provider(如两家都叫 gpt-5 且被 pin)时 model 字符串不变、
   // effect 不重跑 → 清缓存也拿不到新值(判官建议2)。epoch 入 deps 强制重取。
@@ -1475,22 +1479,26 @@ function useResolvedWindow(model, { sessionId = null, draftId = null } = {}) {
       window.removeEventListener('cgui:session-provider-changed', bump);
     };
   }, []);
-  // R8-6:CLI 自报窗口(result.modelUsage)落缓存后即时刷新正在显示的分母 —— 缓存命中
-  // 路径不再 refetch,没有这个监听的话新值要等 model 变化/重挂载才生效。
+  // R8-6 / r376 (R3-重要3): CLI 自报/联动窗口按会话隔离 cacheKey 刷新，严禁跨会话回落读裸 model 键。
   useEffect(() => {
     const onCliWin = (e) => {
-      const m = e?.detail?.model;
-      if (m && m === model) {
-        if (cacheKey && resolvedWindowCache.has(cacheKey)) setWin(resolvedWindowCache.get(cacheKey));
-        else if (resolvedWindowCache.has(model)) setWin(resolvedWindowCache.get(model));
+      const det = e?.detail;
+      if (!det || !cacheKey) return;
+      const matched = (typeof det.cacheKey === 'string' && det.cacheKey)
+        ? det.cacheKey === cacheKey
+        : (!sessionId && !draftId && det.model === model);
+      if (matched && resolvedWindowCache.has(cacheKey)) {
+        setWin(resolvedWindowCache.get(cacheKey));
       }
     };
     window.addEventListener('cgui:model-window-cli', onCliWin);
     return () => window.removeEventListener('cgui:model-window-cli', onCliWin);
-  }, [model, cacheKey]);
+  }, [model, cacheKey, sessionId, draftId]);
   useEffect(() => {
     if (!model || !cacheKey) { setWin(undefined); return; }
     if (resolvedWindowCache.has(cacheKey)) { setWin(resolvedWindowCache.get(cacheKey)); return; }
+    // cacheKey 切换且缓存未命中时立即清空上一会话残留分母
+    setWin(undefined);
     let dead = false;
     const qs = new URLSearchParams({ model });
     if (sessionId) qs.set('sessionId', sessionId);
@@ -1502,11 +1510,8 @@ function useResolvedWindow(model, { sessionId = null, draftId = null } = {}) {
           if (!dead) setWin(undefined);
           return;
         }
-        // r103:provider 解析值优先于 CLI 自报(CLI 对第三方恒 200K,见 resolvedWindowMeta
-        // 上方注释),但【解析为 null 时不清掉已有的 cli/linked 值】—— 官方模型后端恒返 null,
-        // 清掉就把准确的 CLI 自报值抹了。已有更高优先级来源(linked)也保持不动。
-        // r113:只送自己知道的那两槽,优先级与钳位整体由 reconcileBadgeWindow 重算。
-        const prevMeta = resolvedWindowMeta.get(cacheKey) || resolvedWindowMeta.get(model);
+        // r103 / r376 (R3-重要3): 仅读取本会话 cacheKey 对应元数据，杜绝跨会话串读裸 model 键。
+        const prevMeta = resolvedWindowMeta.get(cacheKey);
         const picked = reconcileBadgeWindow(prevMeta, {
           provider: Number.isFinite(d?.window) ? d.window : null,
           providerOrigin: d?.source ?? null,
@@ -9808,6 +9813,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 本次流真正归属的 sessionId:发起于真会话=闭包 sid;发起于 draft=init 事件里的新 sid。
     // result 后的标题兜底等"归属敏感"逻辑一律用它,绝不摸 getLocalSession()(用户可能已切走)。
     let streamSid = selectedSession?.sessionId || null;
+    const streamDraftId = selectedSession?.draft ? (selectedSession?.draftId || null) : null;
     const initialWorkBucketKey = streamSid || sessionQueueKey;
     clearLiveWorkGroupBucket(initialWorkBucketKey);
     // r146 R2:本流是否真的接上过服务端的流(attach 2xx)。POST 窗口里就切走的流(下面
@@ -10950,17 +10956,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 正在显示的分母(与 R8-6 同一事件,缓存命中路径不会 refetch)。
           if (event.type === 'system' && event.subtype === 'context_window'
               && Number.isFinite(event.linkedContextWindow) && event.linkedContextWindow > 0) {
+            const winScope = streamSid
+              ? { sessionId: streamSid, draftId: null }
+              : (streamDraftId ? { sessionId: null, draftId: streamDraftId } : { sessionId: null, draftId: null });
             for (const wk of new Set([event.model, turnModel].filter(Boolean))) {
-              // r113:显式设置的窗口必须经仲裁钳位(官方 200K 模型选 1M 时,直写会让整回合
-              // 显示 xx/1M,压缩横幅与 ≥80% 红线一并被压住)。只送 linked 三槽,重算交给纯函数。
-              const picked = reconcileBadgeWindow(resolvedWindowMeta.get(wk), {
+              const wkKey = makeResolvedWindowKey(wk, winScope);
+              // r113 / r376 (R3-重要3): 按会话隔离键写缓存并带 cacheKey 派发事件，绝不污染其他会话。
+              const picked = reconcileBadgeWindow(resolvedWindowMeta.get(wkKey), {
                 linked: event.linkedContextWindow,
                 linkedSource: event.linkedContextWindowSource ?? null,
                 linkedOrigin: event.linkedContextWindowOrigin ?? null,
               }, wk);
-              resolvedWindowCache.set(wk, picked.window);
-              resolvedWindowMeta.set(wk, picked);
-              try { window.dispatchEvent(new CustomEvent('cgui:model-window-cli', { detail: { model: wk } })); } catch {}
+              resolvedWindowCache.set(wkKey, picked.window);
+              resolvedWindowMeta.set(wkKey, picked);
+              try {
+                window.dispatchEvent(new CustomEvent('cgui:model-window-cli', {
+                  detail: { model: wk, cacheKey: wkKey, sessionId: winScope.sessionId, draftId: winScope.draftId },
+                }));
+              } catch {}
             }
           }
           if (event.type === 'system' && event.subtype === 'mode_mismatch') {
@@ -12141,16 +12154,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           if (event.type === 'result' && event.modelUsage) {
             const cliWin = pickCliContextWindow(event.modelUsage, turnModel);
             if (cliWin) {
+              const winScope = streamSid
+                ? { sessionId: streamSid, draftId: null }
+                : (streamDraftId ? { sessionId: null, draftId: streamDraftId } : { sessionId: null, draftId: null });
               for (const wk of new Set([cliWin.matchedModel, turnModel].filter(Boolean))) {
-                // r113:只送 cli 一槽,其余槽从 prevMeta 继承后整体重算 —— 顺序任意、重复
-                // 送达结果一致。linkedSource==='explicit' 时纯函数按 min(显式值, CLI 自报)
-                // 钳位:该场景下联动整个让位,CLI 仍按自己认的窗口算,显式值大于它是无效的。
-                const picked = reconcileBadgeWindow(resolvedWindowMeta.get(wk), { cli: cliWin.window }, wk);
-                // 写入仲裁结果(不是 cliWin.window):GUI 侧来源胜出时它就是原值,写回等价于
-                // 不动;explicit 钳位时新值必须真正落缓存,否则徽章还显示未钳的显式值。
-                resolvedWindowCache.set(wk, picked.window);
-                resolvedWindowMeta.set(wk, picked);
-                try { window.dispatchEvent(new CustomEvent('cgui:model-window-cli', { detail: { model: wk } })); } catch {}
+                const wkKey = makeResolvedWindowKey(wk, winScope);
+                // r113 / r376 (R3-重要3): 按会话隔离键写缓存并带 cacheKey 派发事件，绝不污染其他会话。
+                const picked = reconcileBadgeWindow(resolvedWindowMeta.get(wkKey), { cli: cliWin.window }, wk);
+                resolvedWindowCache.set(wkKey, picked.window);
+                resolvedWindowMeta.set(wkKey, picked);
+                try {
+                  window.dispatchEvent(new CustomEvent('cgui:model-window-cli', {
+                    detail: { model: wk, cacheKey: wkKey, sessionId: winScope.sessionId, draftId: winScope.draftId },
+                  }));
+                } catch {}
               }
             }
           }
@@ -16637,8 +16654,12 @@ ${statsScopeLabel}`;
   // 取值优先级逐字同链([1m] > resolvedWindow > /context 实测 > 按名推测)。
   // r103:后端解析那级不再笼统写"provider 配置 / CLI 自报",按缓存里记的实际来源
   // (手填 / 实抓 / 规则表 / 压缩联动 / CLI 自报)据实标注。
+  const winCacheKey = makeResolvedWindowKey(currentModel, {
+    sessionId: selectedSession?.draft ? null : (selectedSession?.sessionId || null),
+    draftId: selectedSession?.draft ? (selectedSession?.draftId || null) : null,
+  });
   const winSource = /\[1m\]/i.test(currentModel || '') ? `${winLabel}（[1m] 显式开关）`
-    : resolvedWindow ? `${winLabel}（${winSourceLabel(currentModel ? resolvedWindowMeta.get(currentModel) : null)}）`
+    : resolvedWindow ? `${winLabel}（${winSourceLabel(winCacheKey ? resolvedWindowMeta.get(winCacheKey) : null)}）`
     : measuredCtx?.windowTokens ? `${winLabel}（/context ${measuredCtx?.estimated ? '估算' : '实测'}缓存）`
     : `${winLabel}（按模型名内置推测）`;
   // r89 本轮缓存命中率:必须用【单次 API 调用】的 usage(effectiveUsage = ctxUsage/流式 usage,

@@ -966,13 +966,20 @@ export function registerIsolatedRoute({
   const FORBIDDEN_CUSTOM_HEADERS = new Set([
     'host',
     'authorization',
+    'proxy-authorization',
     'x-api-key',
     'x-goog-api-key',
     'content-length',
+    'content-type',
     'transfer-encoding',
     'connection',
+    'te',
+    'upgrade',
+    'keep-alive',
   ]);
-  const HEADER_CTRL_RE = /[\r\n\0]/;
+  // r376 (R3-建议B): 拦截全部 C0 控制字符与 DEL（保留合法 HTAB 0x09）
+  // eslint-disable-next-line no-control-regex
+  const HEADER_CTRL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
   const HEADER_NAME_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-z]+$/;
   const normCustomHeaders = {};
   if (customHeaders && typeof customHeaders === 'object' && !Array.isArray(customHeaders)) {

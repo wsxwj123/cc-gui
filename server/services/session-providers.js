@@ -1727,20 +1727,24 @@ export async function setSessionProviderBinding(sessionId, body) {
     // 二次复核忙碌态：防止锁外等待 DNS / IO 期间主会话冷启或旁路任务抢先进锁占位
     assertNotBusy();
 
-    return withStoreWriteLock(async () => {
+    // r376 (R3-建议C): 在全局 withStoreWriteLock 外预评估原绑定有效性（可能触发外部 sqlite3 查询），避免阻塞其它会话写盘
+    const preStore = await readSessionProvidersStore();
+    const preBucket = draft ? preStore.drafts : preStore.bindings;
+    const prePrev = Object.prototype.hasOwnProperty.call(preBucket, sessionId) ? preBucket[sessionId] : null;
+    let prePrevWasInvalid = false;
+    if (prePrev) {
+      const prevEval = await evaluateExistingBinding(keyBuf, prePrev);
+      prePrevWasInvalid = !prevEval.available;
+    }
+
+    const writeResult = await withStoreWriteLock(async () => {
       const store = await readSessionProvidersStore();
       const bucket = draft ? store.drafts : store.bindings;
       const prev = Object.prototype.hasOwnProperty.call(bucket, sessionId) ? bucket[sessionId] : null;
       const hasLive = !draft && slotBridge.hasLiveOrIdleSlot(sessionId);
       const wasInvalidated = !draft && invalidatedLiveSessions.has(sessionId);
       const hadPendingRebuild = !draft && pendingRebuildSessions.has(sessionId);
-
-      // 判定原绑定是否曾因服务商变更/删除处于失效态
-      let prevWasInvalid = false;
-      if (prev) {
-        const prevEval = await evaluateExistingBinding(keyBuf, prev);
-        prevWasInvalid = !prevEval.available;
-      }
+      const prevWasInvalid = Boolean(prev && prePrev && prev.configSnapshotHash === prePrev.configSnapshotHash && prePrevWasInvalid);
 
       if (providerId === null) {
         // 恢复跟随全局
@@ -1761,14 +1765,7 @@ export async function setSessionProviderBinding(sessionId, body) {
         if (!draft && hadPendingRebuild) {
           pendingRebuildSessions.delete(sessionId);
         }
-        const globalEff = await resolveGlobalEffectiveState(keyBuf);
-        return {
-          ok: true,
-          mode: 'global',
-          binding: null,
-          effective: formatEffectiveOut(globalEff),
-          rebuildsProcess,
-        };
+        return { kind: 'global', rebuildsProcess };
       }
 
       // 绑定或更新绑定
@@ -1822,20 +1819,33 @@ export async function setSessionProviderBinding(sessionId, body) {
         invalidatedLiveSessions.delete(sessionId);
       }
 
+      return { kind: 'session', nextRecord, rebuildsProcess };
+    });
+
+    if (writeResult.kind === 'global') {
+      const globalEff = await resolveGlobalEffectiveState(keyBuf);
       return {
         ok: true,
-        mode: 'session',
-        binding: formatBindingOut(nextRecord),
-        effective: formatEffectiveOut({
-          providerId: targetDescriptor.id,
-          name: targetDescriptor.name,
-          model: resolvedModel ?? targetDescriptor.defaultModel ?? targetDescriptor.models[0] ?? null,
-          providerFp: nextFp,
-          available: true,
-        }),
-        rebuildsProcess,
+        mode: 'global',
+        binding: null,
+        effective: formatEffectiveOut(globalEff),
+        rebuildsProcess: writeResult.rebuildsProcess,
       };
-    });
+    }
+
+    return {
+      ok: true,
+      mode: 'session',
+      binding: formatBindingOut(writeResult.nextRecord),
+      effective: formatEffectiveOut({
+        providerId: targetDescriptor.id,
+        name: targetDescriptor.name,
+        model: resolvedModel ?? targetDescriptor.defaultModel ?? targetDescriptor.models[0] ?? null,
+        providerFp: nextFp,
+        available: true,
+      }),
+      rebuildsProcess: writeResult.rebuildsProcess,
+    };
   });
 }
 
@@ -1968,6 +1978,8 @@ export async function resolveSessionRuntimeContext({ sessionId = null, draftId =
 
   const keyBuf = await loadOrCreateProviderFpKey();
   touchLru(isDraft ? draftsLru : bindingsLru, lookupKey);
+  // r376 (R3-重要1): 在所有异步读盘/WAL/DNS 之前提前采样 providerRevision，返回前复核闭合并发删改 TOCTOU 窗口
+  const expectedRevision = getProviderRevision(binding.providerId);
 
   // 对 cc-switch.db 来源，先做一次非阻塞 WAL stat 探测，若缺失或不可读立即失效
   if (binding.source === 'cc-switch') {
@@ -1997,9 +2009,16 @@ export async function resolveSessionRuntimeContext({ sessionId = null, draftId =
     }
   }
 
+  // r376 (R3-重要1): 异步读盘与 DNS 完成后复核 providerRevision，若期间服务商被删改立即吊销并拒绝
+  if (getProviderRevision(binding.providerId) !== expectedRevision) {
+    if (!evalRes.isOfficial && binding.providerId) {
+      revokeRoutesByProvider(binding.providerId);
+    }
+    throw new SessionProviderError(409, 'SESSION_PROVIDER_UNAVAILABLE', '服务商配置在校验期间已变更，请重新确认绑定');
+  }
+
   const desc = evalRes.descriptor;
   const effectiveModel = requestedModel || binding.model || desc?.defaultModel || desc?.models?.[0] || null;
-  const expectedRevision = getProviderRevision(binding.providerId);
 
   let upstreamForProxy = null;
   if (!evalRes.isOfficial && desc) {

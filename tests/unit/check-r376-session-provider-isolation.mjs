@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// r376-session-provider-isolation 全面白盒单测（覆盖封板设计方案 §7.2 全部 10 项必测维度 + R1/R2 双终审安全加固 10 项，共 20 项）。
+// r376-session-provider-isolation 全面白盒单测（覆盖封板设计方案 §7.2 全部 10 项必测维度 + R1/R2/R3 双终审安全加固 12 项，共 22 项）。
 // 严格隔离临时目录与 127.0.0.1:0 随机端口，绝不触碰宿主 ~/.claude-gui/、~/.claude/settings.json 与受保护端口。
 // Run: node tests/unit/check-r376-session-provider-isolation.mjs
 import assert from 'node:assert/strict';
@@ -88,7 +88,7 @@ function rawHttpRequest({ port, method = 'POST', rawPath, rawHeaders = [], body 
   });
 }
 
-console.log('r376-session-provider-isolation 白盒单测（§7.2 10 项 + R1/R2 安全加固 10 项，共 20 项）');
+console.log('r376-session-provider-isolation 白盒单测（§7.2 10 项 + R1/R2/R3 安全加固 12 项，共 22 项）');
 
 try {
   // ── 维度 1：零全局污染 & 29 键单源受控覆写层 ──────────────────────────────────
@@ -1276,6 +1276,139 @@ try {
     const appSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'App.jsx'), 'utf8');
     assert.match(appSrc, /function useResolvedWindow\(model, \{ sessionId = null, draftId = null \} = \{\}\)/, 'useResolvedWindow 须支持透传 sessionId/draftId');
     assert.match(appSrc, /cgui:session-provider-refresh/, 'useResolvedWindow 须监听 cgui:session-provider-refresh 刷新窗口缓存');
+  });
+
+  // ── 维度 21（R3-重要1 + 建议 A/B/C）：expectedRevision 提前采样复核、旁路 spawn 前提前收口与 C0/hop-by-hop 头过滤 ──
+  await check('21. [R3-重要1/建议A-C] expectedRevision 提前采样与 DNS 后复核、spawn 前吊销收口、C0/hop-by-hop 头过滤与锁外预评', async () => {
+    const spSrc = fs.readFileSync(path.join(ROOT, 'server', 'services', 'session-providers.js'), 'utf8');
+    const fnStart = spSrc.indexOf('export async function resolveSessionRuntimeContext');
+    const sampleIdx = spSrc.indexOf('const expectedRevision = getProviderRevision(binding.providerId);', fnStart);
+    const statCcIdx = spSrc.indexOf('const snap = await statCcSwitchDbSnapshot();', fnStart);
+    const evalIdx = spSrc.indexOf('const evalRes = await evaluateExistingBinding(keyBuf, binding);', fnStart);
+    const dnsIdx = spSrc.indexOf('const dnsRes = await verifyUpstreamDnsForBinding(evalRes.descriptor.urlInfo);', fnStart);
+    const recheckIdx = spSrc.indexOf('if (getProviderRevision(binding.providerId) !== expectedRevision)', fnStart);
+    assert.ok(sampleIdx > fnStart && sampleIdx < statCcIdx && statCcIdx < evalIdx, 'expectedRevision 须在异步 WAL/评估之前提前采样');
+    assert.ok(recheckIdx > dnsIdx, 'expectedRevision 须在异步 DNS 复核之后返回前二次核验');
+
+    // 行为测试：并发解析 cc-switch 绑定期间异步推进 providerRevision，须抛 409 SESSION_PROVIDER_UNAVAILABLE 并同步吊销旧路由
+    registry.resetProxyRouteRegistryForTest();
+    sessionProviders.resetSessionProvidersMemoryStateForTest();
+    const ccDir = path.join(TEST_HOME, '.cc-switch');
+    fs.mkdirSync(ccDir, { recursive: true });
+    const ccDbPath = path.join(ccDir, 'cc-switch.db');
+    const db = new DatabaseSync(ccDbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS providers (
+        id TEXT PRIMARY KEY,
+        app_type TEXT,
+        name TEXT,
+        category TEXT,
+        sort_index INTEGER DEFAULT 0,
+        settings_config TEXT,
+        is_current INTEGER DEFAULT 0
+      );
+      DELETE FROM providers;
+    `);
+    db.prepare('INSERT INTO providers (id, app_type, name, category, sort_index, settings_config, is_current) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('cc-r3-rev', 'claude', 'CC R3 Rev', 'third_party', 1, JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:19996', ANTHROPIC_AUTH_TOKEN: 'sk-cc-r3-rev-1', ANTHROPIC_MODEL: 'm-cc-r3' },
+      }), 0);
+    db.close();
+    sessionProviders.registerSessionSlotBridge({
+      isSessionBusy: () => false,
+      hasLiveOrIdleSlot: () => false,
+      closeIdleSlotsForSession: () => {},
+    });
+    const bindRes = await sessionProviders.setSessionProviderBinding('sid-r3-rev', { providerId: 'cc-r3-rev' });
+    assert.equal(bindRes.ok, true);
+    const rtBefore = registry.registerIsolatedRoute({
+      protocol: 'anthropic',
+      boundPort: 8789,
+      providerId: 'cc-r3-rev',
+      providerFp: bindRes.binding.providerFp,
+      upstream: { baseURL: 'http://127.0.0.1:19996', authToken: 'sk-cc-r3-rev-1' },
+      kind: 'session',
+      sessionId: 'sid-r3-rev',
+    });
+    assert.equal(rtBefore.ok, true);
+    // 清掉内存缓存以强制触发异步 sqlite3 子进程读取，期间同步推进 revision 模拟并发改密/删服务商
+    sessionProviders.resetSessionProvidersMemoryStateForTest();
+    const resolvePromise = sessionProviders.resolveSessionRuntimeContext({ sessionId: 'sid-r3-rev' });
+    // 紧接着推进 revision（在 sqlite3 子进程返回前执行）
+    setTimeout(() => { registry.bumpProviderRevision('cc-r3-rev'); }, 2);
+    await assert.rejects(
+      resolvePromise,
+      (e) => e?.status === 409 && e?.code === 'SESSION_PROVIDER_UNAVAILABLE',
+      '异步校验期间 providerRevision 变化须抛 409 SESSION_PROVIDER_UNAVAILABLE',
+    );
+    assert.equal(registry.getRouteById(rtBefore.routeId), null, 'revision 漂移拒绝时须同步吊销既有隔离路由');
+
+    // 建议-B: C0 控制字符（保留 HTAB 0x09）与 hop-by-hop / content-type 头拦截
+    const regB = registry.registerIsolatedRoute({
+      protocol: 'anthropic',
+      boundPort: 8789,
+      providerId: 'r3-hdr-b',
+      providerFp: 'fp-r3-b',
+      upstream: { baseURL: 'http://127.0.0.1:19997', authToken: 'sk-r3-b-secret' },
+      customHeaders: {
+        'Proxy-Authorization': 'Basic abc',
+        TE: 'trailers',
+        Upgrade: 'h2c',
+        'Keep-Alive': 'timeout=5',
+        'Content-Type': 'text/plain',
+        'X-Ctrl-C0': 'bad\x01val',
+        'X-Ctrl-VT': 'bad\x0bval',
+        'X-Ctrl-DEL': 'bad\x7fval',
+        'X-Valid-Tab': 'ok\twith-tab',
+      },
+      kind: 'session',
+      sessionId: 'sid-r3-hdr-b',
+    });
+    assert.equal(regB.ok, true);
+    assert.deepEqual(regB.entry.customHeaders, { 'x-valid-tab': 'ok\twith-tab' }, '须拦截 C0/DEL/hop-by-hop/content-type 并保留合法 HTAB');
+    registry.revokeRouteById(regB.routeId);
+
+    // 建议-A & 建议-C 静态校验
+    const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+    assert.match(chatSrc, /if \(btwRevoked \|\| btwSideEnv\.isRevoked\(\)\) \{/, '建议-A: /chat/btw spawn 前须检查吊销态提前返 409');
+    assert.match(chatSrc, /if \(ctxRevoked \|\| ctxSideEnv\.isRevoked\(\)\) \{/, '建议-A: /context spawn 前须检查吊销态提前返 409');
+    const writeLockStart = spSrc.indexOf('const writeResult = await withStoreWriteLock(async () => {');
+    const writeLockEnd = spSrc.indexOf('if (writeResult.kind === \'global\') {', writeLockStart);
+    assert.ok(writeLockStart > 0 && writeLockEnd > writeLockStart, '建议-C: setSessionProviderBinding 须将预评与全局态查询移出 withStoreWriteLock');
+    const writeLockBody = spSrc.slice(writeLockStart, writeLockEnd);
+    assert.doesNotMatch(writeLockBody, /evaluateExistingBinding\(/, '建议-C: withStoreWriteLock 内不得调用 evaluateExistingBinding');
+    assert.doesNotMatch(writeLockBody, /resolveGlobalEffectiveState\(/, '建议-C: withStoreWriteLock 内不得调用 resolveGlobalEffectiveState');
+  });
+
+  // ── 维度 22（R3-重要2 + R3-重要3）：compact-segment 异步杀进程树与前端窗口缓存严格按会话键隔离 ──
+  await check('22. [R3-重要2/重要3] compact-segment finish 改用 killTreeByPidAsync 且前端窗口缓存与 winSource 零跨会话裸键串读', async () => {
+    const histSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'session-history.js'), 'utf8');
+    const compactStart = histSrc.indexOf('async function generateSegmentSummary');
+    const compactEnd = histSrc.indexOf('// ── 预览', compactStart);
+    assert.ok(compactStart > 0 && compactEnd > compactStart);
+    const compactBody = histSrc.slice(compactStart, compactEnd);
+    assert.doesNotMatch(compactBody, /proc\.kill\(['"]SIGKILL['"]\)/, 'compact-segment 不得残留同步裸 proc.kill("SIGKILL")');
+    assert.ok((compactBody.match(/killTreeByPidAsync\(proc\.pid\)/g) || []).length >= 2, 'compact-segment onRevoked 与 finish 均须调用 killTreeByPidAsync(proc.pid)');
+
+    const appSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'App.jsx'), 'utf8');
+    assert.match(appSrc, /function makeResolvedWindowKey\(model, \{ sessionId = null, draftId = null \} = \{\}\)/, 'App.jsx 须统一经 makeResolvedWindowKey 构造会话隔离窗口键');
+    const hookStart = appSrc.indexOf('function useResolvedWindow(');
+    const hookEnd = appSrc.indexOf('// nativeContextWindow', hookStart);
+    assert.ok(hookStart > 0 && hookEnd > hookStart);
+    const hookBody = appSrc.slice(hookStart, hookEnd);
+    assert.doesNotMatch(hookBody, /resolvedWindowMeta\.get\(model\)/, 'useResolvedWindow 严禁回落串读裸 resolvedWindowMeta.get(model)');
+    assert.doesNotMatch(hookBody, /resolvedWindowCache\.has\(model\)/, 'useResolvedWindow 严禁回落串读裸 resolvedWindowCache.has(model)');
+    assert.match(hookBody, /det\.cacheKey === cacheKey/, 'cgui:model-window-cli 监听须按 cacheKey 精确匹配');
+    assert.match(hookBody, /setWin\(undefined\);/, 'cacheKey 切换且缓存未命中时须立即清空旧分母');
+
+    // system/context_window 与 result.modelUsage 均写 wkKey 并带 cacheKey 广播
+    assert.ok((appSrc.match(/const wkKey = makeResolvedWindowKey\(wk, winScope\);/g) || []).length >= 2, 'context_window 与 modelUsage 均须按 makeResolvedWindowKey 写缓存');
+    assert.ok((appSrc.match(/detail: \{ model: wk, cacheKey: wkKey,/g) || []).length >= 2, 'cgui:model-window-cli 事件须携带 cacheKey');
+
+    // winSource 须按本会话 winCacheKey 读取，不得裸读 resolvedWindowMeta.get(currentModel)
+    assert.match(appSrc, /const winCacheKey = makeResolvedWindowKey\(currentModel,/, 'winSource 须经 makeResolvedWindowKey 构造会话键');
+    assert.match(appSrc, /resolvedWindowMeta\.get\(winCacheKey\)/, 'winSource 须按 winCacheKey 读取元数据');
+    assert.doesNotMatch(appSrc, /winSourceLabel\(currentModel \? resolvedWindowMeta\.get\(currentModel\)/, 'winSource 严禁裸读 resolvedWindowMeta.get(currentModel)');
   });
 } finally {
   registry.resetProxyRouteRegistryForTest();

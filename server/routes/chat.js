@@ -11185,6 +11185,11 @@ router.post('/chat/btw', async (req, res) => {
       return res.status(lockBusy.status).json({ code: lockBusy.code, error: lockBusy.error });
     }
   }
+  if (btwRevoked || btwSideEnv.isRevoked()) {
+    releaseSendOpLock(btwLockReq);
+    await btwSideEnv.cleanup();
+    return res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+  }
   try {
     const btwFinalArgs = btwSideEnv.extraArgs.length ? [...args, ...btwSideEnv.extraArgs] : args;
     // r376: 旁路子进程隔离路由仅经 0o600 私有 --settings 文件传递，childEnv 零 /p/<capToken> 与 reqSecret
@@ -11670,6 +11675,10 @@ router.get('/context/:sessionId', async (req, res) => {
   }
   if (ctxSideEnv.extraArgs.length) args.push(...ctxSideEnv.extraArgs);
   if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
+  if (ctxRevoked || ctxSideEnv.isRevoked()) {
+    await ctxSideEnv.cleanup();
+    return res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+  }
   try {
     // r376: 慢路径子进程隔离路由仅经 0o600 私有 --settings 文件传递，childEnv 零 /p/<capToken> 与 reqSecret
     const ctxChildEnv = cleanChildEnv({ workspaceCwd: cwd });

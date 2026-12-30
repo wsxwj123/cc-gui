@@ -768,7 +768,11 @@ async function generateSegmentSummary(segment, model, sessionId = null) {
     const finish = () => {
       if (done) return; done = true;
       clearTimeout(timer);
-      try { proc.kill('SIGKILL'); } catch {}
+      if (Number.isSafeInteger(proc?.pid) && proc.pid > 0) {
+        void killTreeByPidAsync(proc.pid).catch(() => {});
+      } else {
+        try { proc?.kill?.('SIGTERM'); } catch {}
+      }
       cleanup();
       if (revoked || sideEnv.isRevoked()) {
         return resolve({ ok: false, status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
