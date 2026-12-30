@@ -58,7 +58,7 @@ function indexRecords(records) {
     segStart: 0,                 // 最后一段的起点:最后一条压缩边界的位置,没有时为 0(整份文件)
     posOf: new Map(),            // 归一化编号 → 第一条带编号记录的位置
     childrenOf: new Map(),       // 归一化 parentUuid → [子记录位置]
-    queuedPosOf: new Map(),      // 归一化并入附件 uuid / 并入编号 → 附件位置
+    queuedPositionsOf: new Map(),// 归一化并入附件 uuid / 并入编号 → [附件位置]（用于多宿主歧义校验）
     droppedHostsOf: new Map(),   // 归一化被丢弃提问编号 → [宿主记录位置]
     firstPromptPos: -1,          // 文件里第一条提问行的位置
   };
@@ -74,9 +74,10 @@ function indexRecords(records) {
       if (kids) kids.push(i); else idx.childrenOf.set(pk, [i]);
     }
     if (isQueuedAttachment(r)) {
-      for (const id of [r.uuid, foldIdOf(r)]) {
-        const k = normUuid(id);
-        if (k && !idx.queuedPosOf.has(k)) idx.queuedPosOf.set(k, i);
+      const uniq = new Set([r.uuid, foldIdOf(r)].map(normUuid).filter(Boolean));
+      for (const k of uniq) {
+        const arr = idx.queuedPositionsOf.get(k);
+        if (arr) arr.push(i); else idx.queuedPositionsOf.set(k, [i]);
       }
     }
     if (isDroppedHostRecord(r)) {
@@ -140,7 +141,7 @@ export function isBeforeLastSegment(records, uuid) {
   const k = normUuid(uuid);
   if (!k) return false;
   const idx = indexRecords(records);
-  const pos = idx.posOf.get(k) ?? idx.queuedPosOf.get(k);
+  const pos = idx.posOf.get(k) ?? idx.queuedPositionsOf.get(k)?.[0];
   return pos !== undefined && pos < idx.segStart;
 }
 
@@ -161,7 +162,7 @@ export function sdkBranchForeignTo(records, sdkMessages) {
   if (!Array.isArray(sdkMessages) || !sdkMessages.length) return false;
   const idx = indexRecords(records);
   const got = sdkUuidSet(sdkMessages);
-  for (const uuid of got) if (!idx.posOf.has(uuid) && !idx.queuedPosOf.has(uuid)) return true;
+  for (const uuid of got) if (!idx.posOf.has(uuid) && !idx.queuedPositionsOf.has(uuid)) return true;
   for (let i = idx.list.length - 1; i >= 0; i--) {
     if (isConversation(idx.list[i])) {
       const k = normUuid(idx.list[i].uuid);
@@ -413,7 +414,9 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
       }
     }
     if (!kind) {
-      const qPos = idx.queuedPosOf.get(anchorNorm);
+      const qPositions = idx.queuedPositionsOf.get(anchorNorm) || [];
+      if (qPositions.length > 1) return fail(ERR_AMBIGUOUS);
+      const qPos = qPositions.length === 1 ? qPositions[0] : undefined;
       const att = qPos !== undefined ? idx.list[qPos] : null;
       const attKey = att ? normUuid(att.uuid) : '';
       const foldKey = att ? normUuid(foldIdOf(att)) : '';
@@ -471,7 +474,7 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
       }
     }
     if (!kind) {
-      let pos = idx.posOf.get(anchorNorm) ?? idx.queuedPosOf.get(anchorNorm);
+      let pos = idx.posOf.get(anchorNorm) ?? idx.queuedPositionsOf.get(anchorNorm)?.[0];
       if (pos !== undefined) {
         const hitRec = idx.list[pos];
         if (hitRec && isQueuedAttachment(hitRec)) {
@@ -489,7 +492,7 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
         if (carriers.length === 1) {
           targetUuid = carriers[0].uuid;
           const ck = normUuid(targetUuid);
-          pos = ck ? (idx.posOf.get(ck) ?? idx.queuedPosOf.get(ck)) : undefined;
+          pos = ck ? (idx.posOf.get(ck) ?? idx.queuedPositionsOf.get(ck)?.[0]) : undefined;
         }
       }
       if (pos === undefined) kind = 'absent';

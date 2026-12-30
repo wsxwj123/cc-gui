@@ -9728,6 +9728,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               histFreshRef.current = { at: Date.now(), sig: null }; // 状态行的"上次更新"基准
             }
             clearSeenToolResultIds();
+            if (isCurrentTurn()) resetSteerAnchors();
             // r191:回放不完整 —— 累积到的正文可能中段少字、甚至把后一段的增量接到前一段上,不画尾巴(有没有快照都关)
             tailLive = false;
             setReattachTail((t) => (t && t.tok === tailToken ? null : t));
@@ -11334,6 +11335,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             for (const k of Object.keys(blocks)) delete blocks[k];
             setStreamingText(''); setStreamingThinking(''); setStreamingToolCalls([]); setStreamingBlocks([]);
             clearSeenToolResultIds();
+            if (isCurrentTurn()) resetSteerAnchors();
             resetStreamCommit();       // 同上:截断后不允许挂起帧把旧内容提交回来
             setReattachStream(true);   // 直播气泡退役:内容一律由历史(唯一来源)画
             setStreamHistCutoff(null); // 截断口径作废:历史是唯一展示来源
@@ -11994,6 +11996,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamHistCutoff(null);
         setReattachStream(false);
       }
+      if (isCurrentTurn()) resetSteerAnchors();
       // Background refresh of sidebar session list. `silent:true` means the
       // global loading flag is NOT toggled, so SessionDetail doesn't swap to
       // a loading screen and wipe out the user's scroll position.
@@ -12653,26 +12656,33 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 所以先按 steerId 拉一次历史找落盘孪生(形态 A 按 steerUuid 命中;形态 B 是真
   // user 行、uuid 就是 steerId),再走与普通人工消息完全同一条回退链路;CLI 还没
   // 写出记录时如实告知,不画一个点了什么都不发生的入口。
-  const resolveSteerAnchor = useCallback(async (steerId) => {
+  const resolveSteerAnchor = useCallback(async (steerId, expectedOwnerKey = null) => {
     const sel = getLocalSession();
+    const ownerKey = expectedOwnerKey || queueKeyFor(sel);
     if (!sel?.sessionId || !sel?.projectHash || !steerId) return null;
+    if (expectedOwnerKey && queueKeyFor(sel) !== expectedOwnerKey) return null;
     try { await fetchMessagesForTab(sel.sessionId, sel.projectHash, { silent: true }); } catch { return null; }
+    if (ownerKey && !paneStillOn(ownerKey)) return null;
     const want = String(steerId).toLowerCase();
     return getLocalMessages().find((m) => m?.type === 'user'
       && (String(m.uuid || '').toLowerCase() === want || String(m.steerUuid || '').toLowerCase() === want)) || null;
-  }, [fetchMessagesForTab, getLocalMessages, getLocalSession]);
+  }, [fetchMessagesForTab, getLocalMessages, getLocalSession, paneStillOn]);
 
   // r217(接口 3.2):读历史里已有它 → 照旧按落盘记录回退。还没有(还在命令行队列里)→ 同样按 ①–⑤ 回退这条气泡本身,锚点
   // 为并入编号(气泡的 uuid):预览为 absent,提交走「本来就不在」由账本撤回;命令行已开始处理时提交回 SESSION_CHANGED,
   // 重试器重新预览后按 fold 回退那一轮。成功后的善后(排队里这条并入条目去掉)在 handleRollback 里按 steered 做。
   const handleSteerRollback = useCallback(async (msg, opts) => {
-    const anchor = await resolveSteerAnchor(msg?.uuid);
+    const ownerKey = queueKeyFor(getLocalSession());
+    if (!ownerKey) return;
+    const anchor = await resolveSteerAnchor(msg?.uuid, ownerKey);
+    if (!paneStillOn(ownerKey)) return;
+    const nextOpts = { ...(opts || {}), expectedOwnerKey: ownerKey };
     if (!anchor) {
-      handleRollbackRef.current?.(msg, opts);
+      handleRollbackRef.current?.(msg, nextOpts);
       return;
     }
-    handleRollbackRef.current?.(anchor, opts);
-  }, [resolveSteerAnchor]);
+    handleRollbackRef.current?.(anchor, nextOpts);
+  }, [getLocalSession, paneStillOn, resolveSteerAnchor]);
 
   // 引导气泡的统一渲染:带"已并入"小标;回退先解析落盘锚点(见 handleSteerRollback),分叉不开。
   const renderSteerBubble = (item) => (
@@ -12870,9 +12880,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   //
   // Declared BEFORE the early returns below to keep hook order stable across
   // renders (React #310).
-  const handleRollback = useCallback(async (msg, { mode, resendText = null, softFiles = false } = {}) => {
+  const handleRollback = useCallback(async (msg, { mode, resendText = null, softFiles = false, expectedOwnerKey = null } = {}) => {
     const sel = getLocalSession();
+    if (expectedOwnerKey && !paneStillOn(expectedOwnerKey)) return;
     const proj = useStore.getState().selectedProject;
+    let effectiveMsg = msg;
     // r146 R3:回退 / 重发链路里有好几个等待点(文件预演与确认、还原文件、裁剪会话、拉历史、等停止落地),
     // 每个等待点之后先确认本窗格仍是发起回退的会话;中途切走 → 后续的窗格动作(停流、裁界面、
     // 写窗格历史、重发)一律放弃 —— 原来没有这道复查:A 裁剪后的历史以 B 的名义写进窗格,原文被
@@ -12894,7 +12906,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const pendingResend = () => {
       if (resendText && typeof resendText === 'object') return { prompt: resendText.prompt || '', meta: resendText.options?.meta || null };
       if (typeof resendText === 'string' && resendText) return { prompt: resendText, meta: null };
-      const p = resendPayloadForMessage(msg);
+      const p = resendPayloadForMessage(effectiveMsg);
       return { prompt: p?.prompt || '', meta: p?.meta || null };
     };
     // r146b/r146c:窗格切走、重发放弃时,把本来要重发的内容留给本会话,并留一条按实际结果措辞的提示。
@@ -12965,7 +12977,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r361a: 彻底消除跨 await 闭包陈旧（handleSteerRollback 刚拉回历史、文件预演弹窗或编辑重发期间消息刚落盘），
     // 所有索引、锚点、seenUuids/withdrawUuids 均按最新 getLocalMessages() / chatMessagesRef.current 动态重算。
     const normLow = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '');
-    let effectiveMsg = msg;
     const freshLists = () => ({
       curMsgs: getLocalMessages() || [],
       curChat: chatMessagesRef.current || [],
@@ -12983,10 +12994,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       || (m.steered === true && !(getLocalMessages() || []).some((h) => h === m));
     // 编辑后重发若目标仍是尚未落盘的在途并入气泡，先静默尝试解析最新落盘孪生。
     if (resendText && effectiveMsg?.steered === true && !freshLists().curMsgs.some((m) => isSameMessage(m, effectiveMsg))) {
-      const resolved = await resolveSteerAnchor(effectiveMsg.steerUuid || effectiveMsg.uuid);
+      const resolved = await resolveSteerAnchor(effectiveMsg.steerUuid || effectiveMsg.uuid, rbKey);
       if (!stillHere() || rollbackBusyFor(rollbackBusyRef.current, rbKey)) {
         const where = placeBackForOwner();
-        if (stillHere()) setProviderSwitchNotice({ text: [ROLLBACK_BUSY_NOTICE, where].filter(Boolean).join(''), ownerKey: rbKey });
+        if (stillHere()) {
+          setProviderSwitchNotice({ text: [ROLLBACK_BUSY_NOTICE, where].filter(Boolean).join(''), ownerKey: rbKey });
+        } else {
+          leaveSessionNotice(rbKey, ['回退过程中切换了会话：本次编辑重发未执行。', where].filter(Boolean).join(''));
+          window.dispatchEvent(new CustomEvent('cgui:session-notice', { detail: { key: rbKey } }));
+        }
         return;
       }
       if (resolved) {
@@ -13509,7 +13525,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 才回输入框等用户手改。两者区别仅在文件:'both' 已在上面还原文件(r228:命令行自己的备份),'message' 不动文件。
     // r63:重发用完整 outbound(msg.text,含 @path)+ 原 meta。守卫判 resendPrompt 而非剥附件
     // 后的 composerText —— 纯附件消息 displayText 为空,旧守卫会让整条消息裁掉后不重发。
-    const { prompt: resendPrompt, meta: resendMeta } = resendPayloadForMessage(msg);
+    const { prompt: resendPrompt, meta: resendMeta } = resendPayloadForMessage(effectiveMsg);
     if (resendPrompt && handleSendRef.current) {
       // r146c:等停止落地(≤4s)期间切走 → resendReplacing 放弃重发时调这个善后(一次性登记、一次性取走)。
       // r228:放弃重发时文件结果句随留言给出;发出时在发出那一刻显示。

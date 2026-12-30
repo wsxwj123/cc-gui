@@ -4895,7 +4895,8 @@ export const useStore = create((set, get) => ({
   // r217(接口 3.2):回退并入气泡成功后,按并入编号去掉这条并入条目(它已撤回或被丢弃,接下来按模式重发或回填)——
   // 不论此刻是「已并入」还是已被对账翻成待复核。正被认领(claimDraft)、后台排空在途的不动。返回去掉没有。
   dropRolledBackSteer: (sessionKey, steerId) => {
-    const want = typeof steerId === 'string' ? steerId.toLowerCase() : '';
+    const norm = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+    const want = norm(steerId);
     if (!want) return false;
     let removed = false;
     set((s) => {
@@ -4903,9 +4904,11 @@ export const useStore = create((set, get) => ({
       // r223:并入气泡改由已交付的 steering 条目画,并入编号是它的交付编号(当前编号或还没确认撤回的旧编号)。
       // 停回合撤回排队(回退带 cancelQueued)发出的 cancelled 推送可能先到、已把这条转回本地待发:按它交过的编号(formerDeliveryUuids)
       // 同样认出、同样丢掉,免得回退重发或回填之后它又被排空 / 交付器发一遍。只认本地待发的(再次交付过的不在这里移除)。
-      const index = list.findIndex((item) => (typeof item?.steerId === 'string' && item.steerId.toLowerCase() === want)
-        || (isDelivered(item) && (item.delivery.uuid === want || (Array.isArray(item.delivery.prev) && item.delivery.prev.includes(want))))
-        || (!isDelivered(item) && Array.isArray(item?.formerDeliveryUuids) && item.formerDeliveryUuids.includes(want)));
+      const index = list.findIndex((item) => (norm(item?.steerId) === want)
+        || (isDelivered(item) && (norm(item.delivery.uuid) === want
+          || (Array.isArray(item.delivery.prev) && item.delivery.prev.some((u) => norm(u) === want))))
+        || (!isDelivered(item) && Array.isArray(item?.formerDeliveryUuids)
+          && item.formerDeliveryUuids.some((u) => norm(u) === want)));
       if (index < 0 || list[index].claimDraft || list[index].steerState === 'bg-sending') return s;
       const nextQueue = { ...s.messageQueue, [sessionKey]: [...list.slice(0, index), ...list.slice(index + 1)] };
       if (!persistQueueSnapshot(nextQueue, true)) return s;
@@ -4953,6 +4956,8 @@ export const useStore = create((set, get) => ({
     // 注意：当服务端 settleAbsent 撤回目标并广播 cancelled 后，orderQueue 会将已取消的本地目标排到
     // 仍处于 delivered 态的后方排队项之后，因此不可单纯依赖数组下标 i > anchorIdx，而应以入队时刻 queuedAt 为主判据。
     const anchorItem = anchorIdx >= 0 ? snap[anchorIdx] : null;
+    const queueGroupOf = (it) => (isDelivered(it) ? (it.delivery.mode === 'now' ? 'now' : 'later') : 'local');
+    const anchorGroup = anchorItem ? queueGroupOf(anchorItem) : null;
     const hasAnchorQueuedAt = Number.isFinite(anchorItem?.queuedAt) && anchorItem.queuedAt > 0;
     const refTs = hasAnchorQueuedAt
       ? anchorItem.queuedAt
@@ -4964,15 +4969,18 @@ export const useStore = create((set, get) => ({
       if (!it || it.claimDraft || it.steerState === 'bg-sending') continue;
       if (anchorIdx >= 0 && i === anchorIdx) continue;
       if (anchorLow && itemHasAnyUuid(it, anchorSet)) continue;
-      // 同源 anchorItem.queuedAt 存在且双方均有有效时间戳时，仅按时间严格保序（同毫秒用下标 i > anchorIdx），
-      // 严禁跨组排序（orderQueue: [...now, ...later, ...local]）下让 i > anchorIdx 越过更早入队的前序消息；
-      // 跨源 anchorTs 按 >= 覆盖后序；仅在无法比较有效时间戳时才回退下标判据。
+      // 同源 anchorItem.queuedAt 与双方有效时间戳存在时按时间严格保序；同毫秒及缺 queuedAt 的下标保序严格限定在同一分组
+      // (orderQueue: [...now, ...later, ...local])，绝不跨组误伤前序；无时间戳离队(anchorIdx < 0 && refTs <= 0)绝不全清队列。
+      const sameGroup = anchorGroup !== null && queueGroupOf(it) === anchorGroup;
       const hasItemQueuedAt = Number.isFinite(it.queuedAt) && it.queuedAt > 0;
-      const inTailByOrder = (refTs > 0 && hasItemQueuedAt)
-        ? (hasAnchorQueuedAt
-          ? (it.queuedAt > refTs || (it.queuedAt === refTs && anchorIdx >= 0 && i > anchorIdx))
-          : it.queuedAt >= refTs)
-        : (anchorIdx >= 0 ? i > anchorIdx : !steerTarget);
+      let inTailByOrder = false;
+      if (refTs > 0 && hasItemQueuedAt) {
+        inTailByOrder = hasAnchorQueuedAt
+          ? (it.queuedAt > refTs || (it.queuedAt === refTs && sameGroup && anchorIdx >= 0 && i > anchorIdx))
+          : it.queuedAt >= refTs;
+      } else if (sameGroup && anchorIdx >= 0) {
+        inTailByOrder = i > anchorIdx;
+      }
       const inTail = itemHasAnyUuid(it, tailSet) || inTailByOrder;
       if (!inTail) continue;
       if (isDelivered(it)) {
@@ -4986,9 +4994,12 @@ export const useStore = create((set, get) => ({
     if (deliveredTargets.length > 0 && sessionId) {
       const validUuids = [];
       const seenUuid = new Set();
+      const withdrawGuardIds = new Set();
       for (const it of deliveredTargets) {
         for (const rawU of deliveryUuids(it)) {
+          if (typeof rawU === 'string' && rawU) withdrawGuardIds.add(rawU);
           const low = norm(rawU);
+          if (low) withdrawGuardIds.add(low);
           if (isMsgUuid(low) && !seenUuid.has(low)) {
             seenUuid.add(low);
             validUuids.push(low);
@@ -4998,18 +5009,29 @@ export const useStore = create((set, get) => ({
       const removedUuids = new Set();
       const startedUuids = new Set();
       const unknownUuids = new Set();
-      for (let i = 0; i < validUuids.length; i += QUEUE_UUIDS_MAX) {
-        const batch = validUuids.slice(i, i + QUEUE_UUIDS_MAX);
-        const res = await requestWithdraw({ sessionId, uuids: batch });
-        const body = withdrawResultOf(res);
-        if (!body) {
-          for (const u of batch) unknownUuids.add(u);
-          continue;
+      const addedGuardIds = [];
+      for (const id of withdrawGuardIds) {
+        if (!pageWithdrawing.has(id)) {
+          pageWithdrawing.add(id);
+          addedGuardIds.push(id);
         }
-        for (const u of (Array.isArray(body.beforeHandoff) ? body.beforeHandoff : [])) removedUuids.add(norm(u));
-        for (const u of (Array.isArray(body.cancelled) ? body.cancelled : [])) removedUuids.add(norm(u));
-        for (const u of (Array.isArray(body.started) ? body.started : [])) startedUuids.add(norm(u));
-        for (const u of (Array.isArray(body.unknown) ? body.unknown : [])) unknownUuids.add(norm(u));
+      }
+      try {
+        for (let i = 0; i < validUuids.length; i += QUEUE_UUIDS_MAX) {
+          const batch = validUuids.slice(i, i + QUEUE_UUIDS_MAX);
+          const res = await requestWithdraw({ sessionId, uuids: batch });
+          const body = withdrawResultOf(res);
+          if (!body) {
+            for (const u of batch) unknownUuids.add(u);
+            continue;
+          }
+          for (const u of (Array.isArray(body.beforeHandoff) ? body.beforeHandoff : [])) removedUuids.add(norm(u));
+          for (const u of (Array.isArray(body.cancelled) ? body.cancelled : [])) removedUuids.add(norm(u));
+          for (const u of (Array.isArray(body.started) ? body.started : [])) startedUuids.add(norm(u));
+          for (const u of (Array.isArray(body.unknown) ? body.unknown : [])) unknownUuids.add(norm(u));
+        }
+      } finally {
+        for (const id of addedGuardIds) pageWithdrawing.delete(id);
       }
       for (const it of deliveredTargets) {
         const uuids = deliveryUuids(it).map(norm).filter(isMsgUuid);
@@ -5033,9 +5055,10 @@ export const useStore = create((set, get) => ({
       let changed = false;
       const nextList = [];
       for (const it of list) {
-        if (!it || it.claimDraft || it.steerState === 'bg-sending') { nextList.push(it); continue; }
+        if (!it || it.claimDraft || it.steerState === 'bg-sending' || it.steerState === 'kept') { nextList.push(it); continue; }
         if (!isDelivered(it) && localRemoveIds.has(it.queueId)) { changed = true; continue; }
-        if (isDelivered(it) && removeDeliveredIds.has(it.queueId)) { changed = true; continue; }
+        // 即使在途期间被 WS 抢跑降级为 !isDelivered，已确认撤回的条目仍须彻底移除，防止释锁后排空重发。
+        if (removeDeliveredIds.has(it.queueId)) { changed = true; continue; }
         if (isDelivered(it) && reconcileDeliveredIds.has(it.queueId)) {
           if (it.delivery.state !== 'reconcile') {
             changed = true;

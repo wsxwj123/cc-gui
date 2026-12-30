@@ -995,6 +995,184 @@ await check('R2 源码守卫：resetSteerAnchors 覆盖 6 处清理、withdrawPe
   ma.__resetMessageWithdrawals();
 });
 
+console.log('[7. R3 安全审计返修回归：WS 抢跑撤回/pageWithdrawing/kept 保护、同毫秒跨组与无时间戳安全边界、多宿主歧义与跨会话回退守卫]');
+await check('cleanupRolledBackTailQueue: pageWithdrawing 挡住 WS cancelled 抢跑、即使外部降级也能彻底移除且 await 后保护 kept', async () => {
+  const t0 = 1_770_000_000_000;
+  const sk = `sess-r3-race-${rid().slice(0, 8)}`;
+  const uAnchor = rid();
+  const uTail = rid();
+  const uKept = rid();
+  let sawGuardInFlight = false;
+  let wsResultInFlight = null;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/chat/queue/withdraw')) {
+      // 1) 验证在途期间 pageWithdrawing 已登记，WS applyQueueLifecycle(cancelled) 被拦截不降级
+      sawGuardInFlight = useStore.getState().isPageWithdrawing(uTail);
+      wsResultInFlight = useStore.getState().applyQueueLifecycle({
+        sessionId: sk, uuid: uTail, state: 'cancelled',
+      });
+      // 2) 额外模拟外部极端情况：将 uTail 强行降级为 !isDelivered 且将 uKept 在 await 期间标为 kept
+      useStore.setState((s) => ({
+        messageQueue: {
+          ...s.messageQueue,
+          [sk]: (s.messageQueue[sk] || []).map((it) => {
+            if (it.queueId === 'qTail') {
+              const { delivery: _d, ...rest } = it;
+              return { ...rest, formerDeliveryUuids: [uTail] };
+            }
+            if (it.queueId === 'qKept') return { ...it, steerState: 'kept' };
+            return it;
+          }),
+        },
+      }));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, beforeHandoff: [], cancelled: [uTail, uKept], started: [], unknown: [] }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  try {
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk]: [
+          { queueId: 'qAnchor', text: 'Anchor', queuedAt: t0, formerDeliveryUuids: [uAnchor] },
+          { queueId: 'qTail', text: 'Tail', queuedAt: t0 + 100, delivery: { uuid: uTail, mode: 'later', state: 'queued', at: t0 + 100 } },
+          { queueId: 'qKept', text: 'KeptDuringAwait', queuedAt: t0 + 200, delivery: { uuid: uKept, mode: 'later', state: 'queued', at: t0 + 200 } },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk, {
+      anchorUuid: uAnchor, tailUuids: [], absentTarget: true, sessionId: sk, steerTarget: false, anchorTs: t0,
+    });
+    assert.equal(sawGuardInFlight, true, 'requestWithdraw 在途期间必须登记 pageWithdrawing');
+    assert.equal(wsResultInFlight?.action, 'ignored', 'pageWithdrawing 必须拦截在途 WS cancelled 抢跑降级');
+    assert.equal(useStore.getState().isPageWithdrawing(uTail), false, 'finally 必须释放 pageWithdrawing');
+    const remainIds = (useStore.getState().messageQueue[sk] || []).map((x) => x.queueId);
+    assert.deepEqual(remainIds, ['qAnchor', 'qKept'], '已降级的 qTail 须彻底移除，await 期间变为 kept 的 qKept 须保留');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await check('cleanupRolledBackTailQueue: 跨组同毫秒/缺 queuedAt 与无时间戳离队绝不误删无关条目', async () => {
+  const t0 = 1_780_000_000_000;
+  // 1) 同毫秒跨组 [S2(now, t0), Q1(later, t0), Q2(local, t0)]：回滚 S2 不得误删不同组的 Q1/Q2
+  const sk1 = `sess-r3-same-ms-${rid().slice(0, 8)}`;
+  const uS2 = rid(); const uQ1 = rid();
+  const origFetch = globalThis.fetch;
+  let withdrawHit = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/chat/queue/withdraw')) withdrawHit += 1;
+    return { ok: true, status: 200, json: async () => ({ ok: true, beforeHandoff: [], cancelled: [], started: [], unknown: [] }) };
+  };
+  try {
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk1]: [
+          { queueId: 'qS2', text: 'S2-now', queuedAt: t0, delivery: { uuid: uS2, mode: 'now', state: 'steering', at: t0 } },
+          { queueId: 'qQ1', text: 'Q1-later', queuedAt: t0, delivery: { uuid: uQ1, mode: 'later', state: 'queued', at: t0 } },
+          { queueId: 'qQ2', text: 'Q2-local', queuedAt: t0 },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk1, {
+      anchorUuid: uS2, tailUuids: [], absentTarget: true, sessionId: sk1, steerTarget: true, anchorTs: t0,
+    });
+    assert.deepEqual((useStore.getState().messageQueue[sk1] || []).map((x) => x.queueId), ['qS2', 'qQ1', 'qQ2']);
+    assert.equal(withdrawHit, 0);
+
+    // 2) 缺 queuedAt 跨组 [S2(now, t0), Q1(local, undefined)]：不得跨组按数组下标误删 Q1
+    const sk2 = `sess-r3-no-ts-${rid().slice(0, 8)}`;
+    const uS2b = rid();
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk2]: [
+          { queueId: 'qS2b', text: 'S2-now', queuedAt: t0, delivery: { uuid: uS2b, mode: 'now', state: 'steering', at: t0 } },
+          { queueId: 'qQ1b', text: 'Q1-local-no-ts' },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk2, {
+      anchorUuid: uS2b, tailUuids: [], absentTarget: true, sessionId: sk2, steerTarget: true, anchorTs: t0,
+    });
+    assert.deepEqual((useStore.getState().messageQueue[sk2] || []).map((x) => x.queueId), ['qS2b', 'qQ1b']);
+
+    // 3) 无时间戳离队（anchorIdx = -1, anchorTs = 0）：仅清显式 tailUuids，绝不全清无关本地项
+    const sk3 = `sess-r3-detached-${rid().slice(0, 8)}`;
+    const uExplicit = rid();
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk3]: [
+          { queueId: 'qKeep', text: 'unrelated-local', queuedAt: t0 },
+          { queueId: 'qExplicit', text: 'explicit-tail', queuedAt: t0 + 10, formerDeliveryUuids: [uExplicit] },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk3, {
+      anchorUuid: rid(), tailUuids: [uExplicit.toUpperCase()], absentTarget: true, sessionId: sk3, steerTarget: false, anchorTs: 0,
+    });
+    assert.deepEqual((useStore.getState().messageQueue[sk3] || []).map((x) => x.queueId), ['qKeep']);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await check('session-branch: 跨记录重复 queued_command source_uuid（含大小写变体）严格返回 409 SESSION_ANCHOR_AMBIGUOUS', () => {
+  const sid = rid();
+  const b = mkBuilders(sid);
+  const [u1, a1, attOld, attNew, sharedSrc, a2] = Array.from({ length: 6 }, rid);
+  const recs = [
+    b.user(u1, null, '主提问'),
+    b.asst(a1, u1, '回复1'),
+    b.queued(attOld, a1, sharedSrc.toUpperCase(), '旧分支或重复并入'),
+    b.queued(attNew, a1, sharedSrc.toLowerCase(), '当前分支并入'),
+    b.asst(a2, attNew, '回复2'),
+  ];
+  const sdk = crafted([
+    ['user', u1],
+    ['assistant', a1],
+    ['user', sharedSrc.toLowerCase(), { isQueuedCommand: true }],
+    ['assistant', a2],
+  ]);
+  const r = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: sharedSrc } });
+  assert.equal(r.ok, false);
+  assert.equal(r.status, 409);
+  assert.equal(r.code, 'SESSION_ANCHOR_AMBIGUOUS');
+});
+
+await check('R3 源码与行为守卫：handleSteerRollback 归属复查、early_overflow/stream_gap/finally 锚点复位、dropRolledBackSteer 大小写归一', () => {
+  const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /const handleSteerRollback = useCallback\(async \(msg, opts\) => \{\s*const ownerKey = queueKeyFor\(getLocalSession\(\)\);[\s\S]{0,200}const anchor = await resolveSteerAnchor\(msg\?\.uuid, ownerKey\);\s*if \(!paneStillOn\(ownerKey\)\) return;/);
+  assert.match(appSrc, /if \(expectedOwnerKey && !paneStillOn\(expectedOwnerKey\)\) return;/);
+  assert.match(appSrc, /if \(event\.type === 'early_overflow'\) \{[\s\S]{0,800}if \(isCurrentTurn\(\)\) resetSteerAnchors\(\);/);
+  assert.match(appSrc, /if \(event\.type === 'stream_gap'\) \{[\s\S]{0,500}if \(isCurrentTurn\(\)\) resetSteerAnchors\(\);/);
+  assert.match(appSrc, /if \(isCurrentTurn\(\)\) \{\s*setStreamHistCutoff\(null\);\s*setReattachStream\(false\);\s*\}\s*if \(isCurrentTurn\(\)\) resetSteerAnchors\(\);/);
+  assert.match(appSrc, /const \{ prompt: resendPrompt, meta: resendMeta \} = resendPayloadForMessage\(effectiveMsg\);/);
+
+  // 实跑 dropRolledBackSteer 对大写 delivery.uuid / prev / formerDeliveryUuids 的归一化匹配
+  const sk = `sess-r3-drop-${rid().slice(0, 8)}`;
+  const u1 = rid(); const u2 = rid(); const u3 = rid();
+  useStore.setState((s) => ({
+    messageQueue: {
+      ...s.messageQueue,
+      [sk]: [
+        { queueId: 'q1', text: 'a', delivery: { uuid: u1, prev: [u2], mode: 'now', state: 'steering', at: Date.now() } },
+        { queueId: 'q2', text: 'b', formerDeliveryUuids: [u3] },
+      ],
+    },
+  }));
+  assert.equal(useStore.getState().dropRolledBackSteer(sk, `  ${u2.toUpperCase()}  `), true);
+  assert.equal(useStore.getState().dropRolledBackSteer(sk, `  ${u3.toUpperCase()}  `), true);
+  assert.deepEqual(useStore.getState().messageQueue[sk], []);
+});
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
 if (failed.length) process.exit(1);
