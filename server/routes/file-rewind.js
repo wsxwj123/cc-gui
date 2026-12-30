@@ -27,6 +27,7 @@ import { rewindFilesOnLiveSlot, rewindProbeLaunch, LIVE_REWIND_TIMEOUT_MS } from
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import { safeId } from './sessions.js';
+import { cancelSessionPredict } from '../services/input-predict.js';
 
 const INVALID = 'SESSION_INVALID_INPUT';
 const DRY_RUN_ERROR = 'dryRun 必须是布尔值(true=只预演,false=还原)';
@@ -315,6 +316,9 @@ export function createFileRewindRouter(deps = {}) {
       if (state === 'unreadable') return sendOutcome(res, op, sessionId, rewindFailedHttp(READ_FAILED_REASON, false));
       const ctx = { sessionId, file, messageUuid: body.messageUuid, dryRun, expectedHash: dryRun ? null : body.expectedHash };
       const out = await d.withSessionOp(file, dryRun ? 'rewind-preview' : 'rewind-files', () => rewindFilesLocked(d, ctx));
+      if (!dryRun && out?.status === 200) {
+        try { cancelSessionPredict(sessionId); } catch {}
+      }
       return sendOutcome(res, op, sessionId, out);
     } catch (err) {
       logOp(op, typeof req.params?.sessionId === 'string' ? req.params.sessionId.toLowerCase() : req.params?.sessionId,'FILE_REWIND_FAILED', ` reason=server err=${errClass(err)}`);
@@ -362,6 +366,9 @@ export function createFileRewindRouter(deps = {}) {
       if (state === 'unreadable') return sendOutcome(res, op, sessionId, restoreFailedHttp(READ_FAILED_REASON));
       const ctx = { sessionId, file, messageUuid: body.messageUuid, target };
       const out = await d.withSessionOp(file, 'restore-file', () => restoreFileLocked(d, ctx));
+      if (out?.status === 200) {
+        try { cancelSessionPredict(sessionId); } catch {}
+      }
       return sendOutcome(res, op, sessionId, out);
     } catch (err) {
       logOp(op, typeof req.params?.sessionId === 'string' ? req.params.sessionId.toLowerCase() : req.params?.sessionId,'FILE_RESTORE_FAILED', ` reason=server err=${errClass(err)}`);

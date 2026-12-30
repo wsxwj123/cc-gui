@@ -1272,6 +1272,19 @@ app.use((err, req, res, next) => {
       return res.status(400).json({ ok: false, code: 'BUSY_SEND_MODE_INVALID', error: 'value 必须是 queue / steer 之一' });
     }
   }
+  if (matchesApiPrefix(req, '/api/prefs/input-predict')) {
+    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400)) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      if (!isAuthorized(req)) {
+        return res.status(401).json({ error: 'unauthorized', authRequired: true });
+      }
+      if (isTunnelRestrictedReq(req)) {
+        return res.status(403).json({ ok: false, code: 'TUNNEL_SCOPE_RESTRICTED', error: '当前公网访问模式禁止修改输入预测增强配置' });
+      }
+      return res.status(400).json({ ok: false, code: 'INPUT_PREDICT_INVALID', error: '请求体必须为合法 JSON 对象' });
+    }
+  }
   if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingReq(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
@@ -1573,6 +1586,7 @@ wss.on('connection', (ws, req) => {
     isLocal: authDetails.isLocal,
     isTunnel: authDetails.viaTunnel,
     isManagedTunnel: authDetails.isManagedTunnel,
+    isTunnelRestricted: isTunnelRestrictedReq(req),
     sid: authDetails.sid,
   };
   ws.__cguiCtx = wsCtx;

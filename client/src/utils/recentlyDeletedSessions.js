@@ -2,6 +2,7 @@
 // 供 sessionStore / sessionDelete / App / useWebSocket 共享，避免 ESM 静态循环导入。
 
 export const RECENTLY_DELETED_TTL_MS = 10_000;
+export const RECENTLY_DELETED_MAX = 512;
 
 const recentlyDeletedIds = new Map(); // sessionIdLower -> timestamp
 
@@ -32,8 +33,14 @@ export function markSessionsRecentlyDeleted(sessionIds, now = Date.now()) {
   for (const raw of list) {
     const key = normSid(raw);
     if (!key) continue;
+    recentlyDeletedIds.delete(key);
     recentlyDeletedIds.set(key, now);
     count += 1;
+  }
+  while (recentlyDeletedIds.size > RECENTLY_DELETED_MAX) {
+    const oldest = recentlyDeletedIds.keys().next().value;
+    if (oldest === undefined) break;
+    recentlyDeletedIds.delete(oldest);
   }
   return count;
 }

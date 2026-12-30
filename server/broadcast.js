@@ -27,6 +27,21 @@ export function broadcastLocalOnly(data) {
   }
 }
 
+/** 按连接是否公网受限分流广播（默认 Fail-Closed：仅显式标记 isTunnelRestricted === false 的连接发 fullData，其余均发脱敏 restrictedData）。 */
+export function broadcastScoped(fullData, restrictedData) {
+  const fullMsg = JSON.stringify(fullData);
+  const restrictedMsg = JSON.stringify(restrictedData);
+  for (const client of clients) {
+    if (client.readyState !== 1) continue;
+    const isRestricted = client.__cguiCtx?.isTunnelRestricted !== false;
+    try {
+      client.send(isRestricted ? restrictedMsg : fullMsg);
+    } catch {
+      if (client.readyState !== 1) clients.delete(client);
+    }
+  }
+}
+
 // 打包版 Tauri 后端禁用 chokidar watcher(CGUI_DISABLE_FILE_WATCHER=1)→ 改写 jsonl
 // 的端点自身不广播的话,其他客户端(手机/电脑多端)永远收不到"会话变了"的通知,停在
 // 旧画面。修法:写入点自己合成与原 watcher 同型的 file-change 广播(0ms,快于 watcher

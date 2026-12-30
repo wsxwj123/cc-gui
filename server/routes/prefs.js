@@ -4,7 +4,14 @@ import { readFileSync, statSync } from 'fs';
 import { join, dirname, basename } from 'path';
 import { homedir } from 'os';
 import { renameSession } from '@anthropic-ai/claude-agent-sdk';
-import { broadcast, broadcastLocalOnly, broadcastSessionFileChange } from '../broadcast.js';
+import { broadcast, broadcastLocalOnly, broadcastScoped, broadcastSessionFileChange } from '../broadcast.js';
+import {
+  cancelAllPredicts,
+  getInputPredictStatus,
+  isValidPredictModel,
+  normalizeInputPredictPrefs,
+} from '../services/input-predict.js';
+import { INPUT_PREDICT_TONES } from '../utils/input-predict-sanitize.js';
 import { hasCfMarkerHeaders, isDirectLocalReq } from '../services/auth.js';
 import { isPlainObject, parseSafeJson } from '../utils/managed-browser-guard.js';
 import {
@@ -1792,6 +1799,107 @@ router.put('/prefs/browser', requireBrowserPrefsLocalOnly, readStrictBrowserPref
     }
     return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存浏览器偏好失败，请重试' });
   }
+});
+
+// r372: 输入框 AI 活人预测增强偏好（GET/PUT /api/prefs/input-predict）
+// 全部响应带 Cache-Control: no-store；公网受限全档位 GET 脱敏 model/effectiveModel、PUT 双检返 403 TUNNEL_SCOPE_RESTRICTED。
+const INPUT_PREDICT_ALLOWED_KEYS = new Set(['enhanced', 'tone', 'model']);
+
+router.get('/prefs/input-predict', (_req, res) => {
+  setNoStoreHeaders(res);
+  const redacted = isTunnelRestrictedRead(_req);
+  return res.json(getInputPredictStatus({ redacted }));
+});
+
+router.put('/prefs/input-predict', async (req, res) => {
+  setNoStoreHeaders(res);
+  if (isTunnelRestrictedReq(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式禁止修改输入预测增强配置',
+    });
+  }
+  const ct = req.headers?.['content-type'];
+  if (!isBrowserPrefsJsonMediaType(ct)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INPUT_PREDICT_INVALID',
+      error: 'Content-Type 必须为 application/json',
+    });
+  }
+  const body = req.body;
+  if (!isPlainObject(body) || hasPrototypePollution(body)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INPUT_PREDICT_INVALID',
+      error: '请求体必须为非空纯 JSON 对象',
+    });
+  }
+  const keys = Object.keys(body);
+  if (keys.length === 0 || keys.some((k) => !INPUT_PREDICT_ALLOWED_KEYS.has(k))) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INPUT_PREDICT_INVALID',
+      error: '请求体须至少包含 enhanced / tone / model 之一且不允许未知字段',
+    });
+  }
+  if (Object.hasOwn(body, 'enhanced') && typeof body.enhanced !== 'boolean') {
+    return res.status(400).json({
+      ok: false,
+      code: 'INPUT_PREDICT_INVALID',
+      error: 'enhanced 必须为布尔值',
+    });
+  }
+  if (Object.hasOwn(body, 'tone') && (typeof body.tone !== 'string' || !INPUT_PREDICT_TONES.includes(body.tone))) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INPUT_PREDICT_INVALID',
+      error: 'tone 必须为 natural 或 concise',
+    });
+  }
+  if (Object.hasOwn(body, 'model') && !isValidPredictModel(body.model)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INPUT_PREDICT_INVALID',
+      error: 'model 须为空串或 1–128 位以字母数字开头且仅含 [A-Za-z0-9._:/@-] 的合法模型标识',
+    });
+  }
+
+  let savedNext = null;
+  let modelChanged = false;
+  try {
+    await updatePrefs((prefs) => {
+      const cur = normalizeInputPredictPrefs(prefs.inputPredict);
+      const next = {
+        enhanced: Object.hasOwn(body, 'enhanced') ? body.enhanced : cur.enhanced,
+        tone: Object.hasOwn(body, 'tone') ? body.tone : cur.tone,
+        model: Object.hasOwn(body, 'model') ? body.model : cur.model,
+      };
+      modelChanged = Object.hasOwn(body, 'model') && next.model !== cur.model;
+      prefs.inputPredict = next;
+      savedNext = next;
+    });
+  } catch {
+    return res.status(500).json({
+      ok: false,
+      code: 'STORAGE_WRITE_FAILED',
+      error: '保存失败，请重试',
+    });
+  }
+
+  try {
+    cancelAllPredicts({ resetCircuit: modelChanged, clearCache: true });
+  } catch {}
+
+  try {
+    broadcastScoped(
+      { type: 'input-predict-prefs', enhanced: savedNext.enhanced, tone: savedNext.tone, model: savedNext.model },
+      { type: 'input-predict-prefs', enhanced: savedNext.enhanced, tone: savedNext.tone, model: '' },
+    );
+  } catch {}
+
+  return res.json(getInputPredictStatus({ redacted: false, prefsOverride: savedNext }));
 });
 
 export default router;

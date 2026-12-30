@@ -215,6 +215,30 @@ export function getOpenAIKeyPool() {
   return upstream?.pool || null;
 }
 
+export function hasOpenAIUpstream() {
+  return Boolean(upstream && upstream.baseURL);
+}
+
+/** 只读非敏感上游元数据快照（零明文密钥），供旁路预测计算通道/模型列表/指纹。 */
+export function getOpenAIUpstreamMeta() {
+  if (!upstream || !upstream.baseURL) return null;
+  return {
+    baseURL: upstream.baseURL,
+    providerName: upstream.providerName || '',
+    model: upstream.model || '',
+    defaultModel: upstream.defaultModel || '',
+    models: Array.isArray(upstream.models) ? [...upstream.models] : [],
+  };
+}
+
+function stripInternalPurposeHeader(headers) {
+  if (!headers || typeof headers !== 'object') return headers;
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === 'x-cgui-purpose') delete headers[k];
+  }
+  return headers;
+}
+
 // 只读快照,仅供单测断言 setter 的 model/defaultModel 分离;产品路径不调用。
 export function getOpenAIUpstreamForTest() {
   return upstream ? { ...upstream, models: [...upstream.models], apiKeys: [...upstream.apiKeys] } : null;
@@ -717,13 +741,14 @@ const AUTH_PROBE_MAX_TOKENS = 8; // 与 settings.js PROBE_MAX_TOKENS 同值同�
 // 只在主请求已经网络失败后调用。返回 null = 探测失败或不是 401/403;
 // 否则 { status, contentType, body: Buffer(≤64KB) }。不记日志,吞掉所有错误。
 export async function probeUpstreamAuth(url, headers, model) {
+  const cleanHeaders = stripInternalPurposeHeader({ ...(headers || {}) });
   const payload = { ...(model ? { model } : {}), max_tokens: AUTH_PROBE_MAX_TOKENS, messages: [{ role: 'user', content: 'ping' }] };
   const ac = new AbortController();
   // 计时器覆盖"等响应头 + 读正文"全程:正文卡住也在 8 秒内收场(回 502,不回半截 401)。
   const timer = setTimeout(() => ac.abort(), AUTH_PROBE_TIMEOUT_MS);
   try {
     // redirect: 'manual':不跟随跳转,防 3xx 把带 Key 的探测引到别的主机。
-    const r = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal: ac.signal, redirect: 'manual' });
+    const r = await fetch(url, { method: 'POST', headers: cleanHeaders, body: JSON.stringify(payload), signal: ac.signal, redirect: 'manual' });
     // 非 401/403 取消未读正文,释放连接。
     if (r.status !== 401 && r.status !== 403) { await r.body?.cancel().catch(() => {}); return null; }
     const chunks = []; let total = 0;
@@ -2390,6 +2415,7 @@ async function handle(req, clientRes) {
       const headers = { 'Content-Type': 'application/json' };
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
       if (shouldDisableCompression()) headers['accept-encoding'] = 'identity';
+      stripInternalPurposeHeader(headers);
       return fetch(targetUrl, {
         method: 'POST',
         headers,

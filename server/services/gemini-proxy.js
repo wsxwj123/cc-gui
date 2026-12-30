@@ -322,7 +322,7 @@ function buildHeadersWithAuth(baseHeaders, authMode, apiKey) {
   const out = {};
   for (const [k, v] of Object.entries(baseHeaders || {})) {
     const kl = k.toLowerCase();
-    if (kl === 'x-goog-api-key' || kl === 'authorization') continue;
+    if (kl === 'x-goog-api-key' || kl === 'authorization' || kl === 'x-cgui-purpose') continue;
     out[k] = v;
   }
   if (apiKey) {
@@ -668,6 +668,22 @@ requestTraceStore.registerSecretProvider('gemini', () => {
 
 export function getGeminiKeyPool() {
   return upstream?.pool || null;
+}
+
+export function hasGeminiUpstream() {
+  return Boolean(upstream && upstream.baseURL);
+}
+
+/** 只读非敏感上游元数据快照（零明文密钥），供旁路预测计算通道/模型列表/指纹。 */
+export function getGeminiUpstreamMeta() {
+  if (!upstream || !upstream.baseURL) return null;
+  return {
+    baseURL: upstream.baseURL,
+    providerName: upstream.providerName || '',
+    model: upstream.model || '',
+    defaultModel: upstream.defaultModel || '',
+    models: Array.isArray(upstream.models) ? [...upstream.models] : [],
+  };
 }
 
 export function getGeminiUpstreamForTest() {

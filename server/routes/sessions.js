@@ -21,6 +21,7 @@ import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.
 import { detachChildrenOf, removeSideBranch } from '../services/side-branches.js';
 import { deleteRewindPoint } from '../services/rewind-points.js';
 import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
+import { cancelSessionPredict, markSessionDeletedForPredict } from '../services/input-predict.js';
 
 // Guard against path traversal: projectHash / sessionId arrive from request
 // bodies and queries, then get concatenated into fs paths. A crafted value
@@ -1011,6 +1012,7 @@ export async function archiveSingleSession(projectHash, sessionId, archived, {
   try {
     if (archived) {
       await writeFile(marker, String(Date.now()), 'utf-8');
+      try { cancelSessionPredict(sessionId); } catch {}
     } else {
       try { await unlink(marker); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
     }
@@ -1054,6 +1056,8 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
     return { ok: false, status: 500, code: 'DELETE_FAILED', body: { error: '无法删除会话文件' }, error: '无法删除会话文件' };
   }
   if (!skipProcessStop) await abortSideRewindsForSession(sid);
+  try { cancelSessionPredict(sid); } catch {}
+  try { markSessionDeletedForPredict(sid); } catch {}
   const runDelete = async () => {
     if (!skipProcessStop) {
       const ownCliPids = sessionCliPids(sid);

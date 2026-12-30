@@ -147,6 +147,30 @@ export function getAnthropicKeyPool() {
   return upstream?.pool || null;
 }
 
+export function hasAnthropicUpstream() {
+  return Boolean(upstream && upstream.baseURL);
+}
+
+/** 只读非敏感上游元数据快照（零明文密钥），供旁路预测计算通道/模型列表/指纹。 */
+export function getAnthropicUpstreamMeta() {
+  if (!upstream || !upstream.baseURL) return null;
+  return {
+    baseURL: upstream.baseURL,
+    providerName: upstream.providerName || '',
+    model: upstream.model || '',
+    defaultModel: upstream.defaultModel || '',
+    models: Array.isArray(upstream.models) ? [...upstream.models] : [],
+  };
+}
+
+function stripInternalPurposeHeader(headers) {
+  if (!headers || typeof headers !== 'object') return headers;
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === 'x-cgui-purpose') delete headers[k];
+  }
+  return headers;
+}
+
 export function getAnthropicProxyPort() {
   return boundPort;
 }
@@ -531,6 +555,7 @@ async function handle(req, clientRes) {
       if (readDisableResponseCompressionSync() || ctIncomingAe === 'identity') {
         ctHeaders['accept-encoding'] = 'identity';
       }
+      stripInternalPurposeHeader(ctHeaders);
       const r = await fetch(up.baseURL + req.url, {
         method: 'POST', headers: ctHeaders, body, signal: ac2.signal, redirect: 'manual',
       }).finally(() => clearTimeout(t2));
@@ -600,7 +625,7 @@ async function handle(req, clientRes) {
     if (req.headers['anthropic-beta']) h['anthropic-beta'] = req.headers['anthropic-beta'];
     if (req.headers['accept']) h['accept'] = req.headers['accept'];
     if (disableCompression) h['accept-encoding'] = 'identity';
-    return h;
+    return stripInternalPurposeHeader(h);
   };
 
   const url = up.baseURL + req.url;
@@ -755,6 +780,7 @@ async function handle(req, clientRes) {
           'anthropic-version': req.headers['anthropic-version'] || '2023-06-01',
         };
         if (disableCompression) probeHeaders['accept-encoding'] = 'identity';
+        stripInternalPurposeHeader(probeHeaders);
         const probe = await probeUpstreamAuth(up.baseURL + '/v1/messages', probeHeaders, model);
         if (probe) {
           const pText = probe.body.toString('utf8');
