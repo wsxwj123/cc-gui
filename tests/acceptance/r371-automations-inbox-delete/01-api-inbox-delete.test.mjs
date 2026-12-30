@@ -649,11 +649,11 @@ test('T09 [B08] force_clean 强清与安全边界（deleteBranch=0、未信任�
     assert.equal(fs.existsSync(rUnt.worktree.path), true);
 
     // ④ 目录已失且主仓未信任 → 不触 Git 仅删记录返 200 none
+    srv.trustWorkspace(wsUntrust.cwd);
     const tGoneUnt = await srv.createTask(wsUntrust.cwd, {
       executionEnv: 'worktree',
       prompt: '[[r300:wt-commit:goneunt.txt:GU1]] 已失未信任',
     });
-    srv.trustWorkspace(wsUntrust.cwd);
     const rGoneUnt = await srv.runToTerminal(tGoneUnt.id);
     const bGoneUnt = rGoneUnt.worktree.branch;
     fs.rmSync(rGoneUnt.worktree.path, { recursive: true, force: true });

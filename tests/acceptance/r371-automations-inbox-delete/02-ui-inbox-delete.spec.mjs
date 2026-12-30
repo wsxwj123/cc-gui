@@ -384,8 +384,8 @@ test('T22 [B16] 鉴权未解析态 Fail-Closed 与 lan-parity 正常展示删除
     const rArch = await srv.runToTerminal(task.id);
     await srv.api('PATCH', `/api/automations/runs/${rArch.id}`, { archived: true });
 
-    // ① 挂起 /api/auth/status 模拟鉴权未解析态 → Fail-Closed 全部隐藏
-    await page.route('**/api/auth/status*', () => { /* 保持挂起 */ });
+    // ① 挂起 /api/auth-status 模拟鉴权未解析态 → Fail-Closed 全部隐藏
+    await page.route('**/api/auth-status*', () => { /* 保持挂起 */ });
     const panelUnresolved = await openAutomationsPanel(page, srv.base);
     await panelUnresolved.getByTestId('automations-tab-inbox').click();
     await expect(panelUnresolved.locator('[data-testid^="run-delete-"]')).toHaveCount(0);
@@ -395,7 +395,7 @@ test('T22 [B16] 鉴权未解析态 Fail-Closed 与 lan-parity 正常展示删除
     await expect(panelUnresolved.locator('[data-testid^="task-delete-"]')).toHaveCount(0);
 
     // ② 解除挂起并通过 lan-parity 隧道访问 → 三类控件正常可见
-    await page.unroute('**/api/auth/status*');
+    await page.unroute('**/api/auth-status*');
     const lanTun = await srv.startTunnelAndLogin('lan-parity', 'r371-ui-lan', 'R371!UiSec#2026', '203.0.113.22');
     const edge = await startTunnelEdgeProxy(srv.port, lanTun.hostname, { cfIp: '203.0.113.22', cookie: lanTun.cookie });
     try {
