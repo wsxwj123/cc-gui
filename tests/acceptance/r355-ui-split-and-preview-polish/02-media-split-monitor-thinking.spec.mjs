@@ -86,7 +86,6 @@ test('T05 [R355-08] 内存回退内联图片与工作区内联图片点击「引
   await expect.poll(async () => quoteBtns.count(), { timeout: 10_000, message: '须同时渲染内存回退图与工作区图的引用按钮' }).toBeGreaterThanOrEqual(2);
 
   // 定位带有 anime_masthead.png 的内存回退图卡片并点击「引用到输入框」
-  const memCard = page.locator('[data-testid="inline-media-quote-btn"]').filter({ hasNot: page.locator('[disabled]') });
   const animeCard = page.locator('div, span').filter({ hasText: 'anime_masthead.png' }).filter({ has: page.getByTestId('inline-media-quote-btn') }).last();
   await expect(animeCard, '须渲染内存回退图卡片 anime_masthead.png').toBeVisible({ timeout: 10_000 });
   const memQuoteBtn = animeCard.getByTestId('inline-media-quote-btn').first();
@@ -98,16 +97,16 @@ test('T05 [R355-08] 内存回退内联图片与工作区内联图片点击「引
   await expect(attItems.first(), '点击内存回退图「引用到输入框」后输入框须真实挂出图片附件卡片').toBeVisible({ timeout: 10_000 });
   await expect(attItems.first(), '挂出的附件卡片应携带图片文件名').toContainText(/anime_masthead/i);
 
-  // 再点击工作区内联图（ws-card.png 所属卡片）的「引用到输入框」，确认上下文胶囊正常添加
+  // 再点击工作区内联图（ws-card.png 所属卡片）的「引用到输入框」，无条件断言上下文胶囊正常添加
   const wsCard = page.locator('div, span').filter({ hasText: 'ws-card.png' }).filter({ has: page.getByTestId('inline-media-quote-btn') }).last();
+  await expect(wsCard, '须渲染工作区图卡片 ws-card.png').toBeVisible({ timeout: 10_000 });
   const wsQuoteBtn = wsCard.getByTestId('inline-media-quote-btn').first();
-  if ((await wsQuoteBtn.isVisible().catch(() => false)) && (await wsQuoteBtn.isEnabled().catch(() => false)) && (await memCard.count()) >= 2) {
-    await wsQuoteBtn.click();
-    await expect(
-      page.locator('[data-testid="composer-context-chip"], [data-testid="attachment-item"]').nth(1),
-      '点击工作区图「引用到输入框」后输入框须新增上下文引用胶囊或附件',
-    ).toBeVisible({ timeout: 8_000 });
-  }
+  await expect(wsQuoteBtn, '工作区图「引用到输入框」按钮须可见且可用').toBeEnabled({ timeout: 8_000 });
+  await wsQuoteBtn.click();
+  await expect(
+    page.locator('[data-testid="composer-context-chip"], [data-testid="attachment-item"]').nth(1),
+    '点击工作区图「引用到输入框」后输入框须新增上下文引用胶囊或附件',
+  ).toBeVisible({ timeout: 8_000 });
 });
 
 test('T06 [R355-09 / R355-10 / R355-11] 分屏打开默认均分、关同工作区空闲分屏零误弹授权、子智能体分屏一键彻底关闭', async ({ page }) => {

@@ -42,6 +42,14 @@ while [ $# -gt 0 ]; do
       FILTER_PATTERN="$2"
       shift 2
       ;;
+    --filter=*)
+      FILTER_PATTERN="${1#--filter=}"
+      if [ -z "$FILTER_PATTERN" ]; then
+        echo "错误: --filter 缺少参数" >&2
+        exit 2
+      fi
+      shift
+      ;;
     *)
       EXTRA_ARGS+=("$1")
       shift
