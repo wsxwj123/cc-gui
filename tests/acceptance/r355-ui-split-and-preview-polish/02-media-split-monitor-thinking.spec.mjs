@@ -72,7 +72,7 @@ test('T05 [R355-08] 内存回退内联图片与工作区内联图片点击「引
             ],
           },
         ],
-        a: `图片已生成，磁盘副本位于 ![工作区图](${wsPngPath})。`,
+        a: `图片已生成，磁盘副本位于 ![工作区图](${wsPngPath.replace(/\\/g, '/')})。`,
       },
     ],
   });
@@ -366,13 +366,10 @@ test('T07 [R355-12 / R355-13 / R355-14] 时间线思考默认单行折叠、向�
     `点击思考块后须展开完整内容（折叠 ${collapsedMetrics.height.toFixed(1)}px -> 展开 ${expandedHeight.toFixed(1)}px）`,
   ).toBeGreaterThan(collapsedMetrics.height * 3);
 
-  // 再点收起（按钮或思考块）恢复单行
+  // 强制断言「收起」按钮可见并点击恢复单行
   const collapseBtn = page.getByRole('button', { name: '收起', exact: true }).first();
-  if (await collapseBtn.isVisible().catch(() => false)) {
-    await collapseBtn.click();
-  } else {
-    await thinkingEl.click();
-  }
+  await expect(collapseBtn, '展开思考块后须显示「收起」按钮').toBeVisible({ timeout: 6_000 });
+  await collapseBtn.click();
   await page.waitForTimeout(120);
   const reCollapsedHeight = await thinkingEl.evaluate((el) => el.getBoundingClientRect().height);
   expect(reCollapsedHeight, '再次收起后须恢复单行高度').toBeLessThanOrEqual(collapsedMetrics.lineHeight * 1.75);

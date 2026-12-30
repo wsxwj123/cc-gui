@@ -49,7 +49,8 @@ test.beforeAll(async () => {
   ].join('\n');
   fs.writeFileSync(path.join(ws.cwd, 'guide-anchor.html'), htmlContent, 'utf8');
 
-  // 准备 T03 使用的源码文件（保证工作区存在对应路径）
+  // 准备 T03 使用的源码文件及同名异目录文件（覆盖 R355-05 同文件全展 + 同名异目录防误展）
+  fs.mkdirSync(path.join(ws.cwd, 'alt'), { recursive: true });
   fs.writeFileSync(
     path.join(ws.cwd, 'src', 'app.js'),
     [
@@ -59,6 +60,11 @@ test.beforeAll(async () => {
       '}',
       '',
     ].join('\n'),
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(ws.cwd, 'alt', 'app.js'),
+    'export const altApp = "v2";\n',
     'utf8',
   );
 });
@@ -101,13 +107,12 @@ test('T01 [R355-01 / R355-02] 首页在顶栏下方严格垂直居中，古诗�
   // 兼容验证：点展 30 天用量热力图时，顶部徽标 Δy === 0.0px 零位移
   const emblemBefore = await measureBox(page.getByTestId('home-emblem').first(), 'home-emblem');
   const usageToggle = page.getByTestId('home-usage-toggle').first();
-  if (await usageToggle.isVisible().catch(() => false)) {
-    await usageToggle.click();
-    await page.waitForTimeout(150);
-    const emblemAfter = await measureBox(page.getByTestId('home-emblem').first(), 'home-emblem');
-    expect(Math.abs(emblemAfter.y - emblemBefore.y), '展开用量热力图时首页顶部徽标须零位移').toBeLessThanOrEqual(1.5);
-    await usageToggle.click();
-  }
+  await expect(usageToggle, '首页默认态须渲染 30 天用量热力图切换按钮').toBeVisible({ timeout: 8_000 });
+  await usageToggle.click();
+  await page.waitForTimeout(150);
+  const emblemAfter = await measureBox(page.getByTestId('home-emblem').first(), 'home-emblem');
+  expect(Math.abs(emblemAfter.y - emblemBefore.y), '展开用量热力图时首页顶部徽标须零位移').toBeLessThanOrEqual(1.5);
+  await usageToggle.click();
 
   // 2) R355-02：古诗词不随 14s 自动轮播，点击可手动换句且不连重
   const poetryBar = page.getByTestId('home-poetry-bar').first();
@@ -199,10 +204,9 @@ test('T02 [R355-03 / R355-07] 侧栏会话悬停操作组具备实底防重影�
     });
     expect(styleInfo.opacity, `${themeLabel}: 悬停态操作组 opacity 须为 1`).toBeGreaterThanOrEqual(0.99);
     const selfAlpha = parseRgba(styleInfo.bg).a;
-    const solidChildAlpha = Math.max(0, ...styleInfo.childBgs.map((b) => parseRgba(b).a));
     expect(
-      Math.max(selfAlpha, solidChildAlpha),
-      `${themeLabel}: 会话悬停操作组须具 100% 不透明实底背景防遮字重影（实测 bg="${styleInfo.bg}", childBgs=${JSON.stringify(styleInfo.childBgs)}）`,
+      selfAlpha,
+      `${themeLabel}: 会话悬停操作组容器自身须具 100% 不透明实底背景防遮字重影（实测 bg="${styleInfo.bg}"）`,
     ).toBeGreaterThanOrEqual(0.99);
   };
 
@@ -242,13 +246,14 @@ test('T02 [R355-03 / R355-07] 侧栏会话悬停操作组具备实底防重影�
   void sess;
 });
 
-test('T03 [R355-04 / R355-05] 点击回合更改文件卡展开同文件全部修改，可批注 Diff 行严格 3 列同行不折行', async ({ page }) => {
+test('T03 [R355-04 / R355-05] 点击回合更改文件卡展开同文件全部修改且不误展同名异目录，可批注 Diff 行严格 3 列同行不折行', async ({ page }) => {
   const targetFile = path.join(ws.cwd, 'src', 'app.js');
+  const siblingSameNameFile = path.join(ws.cwd, 'alt', 'app.js');
   const sess = srv.seedSession(ws, {
     title: 'T03同文件两次修改与Diff网格对齐',
     turns: [
       {
-        q: '请对 src/app.js 做两次修改',
+        q: '请对 src/app.js 做两次修改，另改一下 alt/app.js',
         tools: [
           {
             id: 'toolu_r355_edit_1',
@@ -270,6 +275,16 @@ test('T03 [R355-04 / R355-05] 点击回合更改文件卡展开同文件全部�
             },
             result: 'File edited successfully',
           },
+          {
+            id: 'toolu_r355_edit_alt',
+            name: 'Edit',
+            input: {
+              file_path: siblingSameNameFile,
+              old_string: 'export const altApp = "v1";',
+              new_string: 'export const altApp = "v2";',
+            },
+            result: 'File edited successfully',
+          },
         ],
         a: '已完成 src/app.js 的两处编辑。',
       },
@@ -279,14 +294,14 @@ test('T03 [R355-04 / R355-05] 点击回合更改文件卡展开同文件全部�
   await bootApp(page, srv.base, { cleanStorage: true });
   await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: '的两处编辑。' });
 
-  // 点击回复末尾更改汇总卡的「审查」按钮
+  // 点击回复末尾更改汇总卡的「审查」按钮（默认定位首文件 src/app.js）
   const bar = page.getByTestId('turn-changed-files-bar').first();
   await expect(bar, '回复末尾须展示更改汇总卡 turn-changed-files-bar').toBeVisible({ timeout: 10_000 });
   await bar.getByTestId('turn-changed-files-review-btn').first().click();
 
-  // R355-05：右侧审查面板须同时展开 src/app.js 的全部 2 条修改（2 个 .tc-diff 容器）
+  // R355-05：右侧审查面板须同时展开 src/app.js 的全部 2 条修改，且绝不误展同名异目录 alt/app.js
   const diffs = page.locator('.tc-diff');
-  await expect(diffs, '同一文件的 2 条修改须全部自动展开，而非仅展开第 1 条').toHaveCount(2, { timeout: 10_000 });
+  await expect(diffs, '同一文件 src/app.js 的 2 条修改须全部自动展开，且不得误展同名异目录 alt/app.js').toHaveCount(2, { timeout: 10_000 });
 
   // R355-04：可批注 Diff 行 (.tc-dl.tc-dl-annotatable) 须严格 3 列同行显示，代码正文绝不折到行号下方
   const annotatableRows = page.locator('.tc-dl.tc-dl-annotatable');
