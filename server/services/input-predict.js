@@ -17,10 +17,11 @@ import { isBlockedIp, isStrictlyInsideDir } from '../utils/plugin-git-url.js';
 import { hashProviderSecret, normalizeProviderBase } from '../utils/provider-env.js';
 import { parsePrefsJson } from '../utils/prefs-json.js';
 import { SESSION_UUID_RE, cliConfigDir as resolveCliConfigDir } from '../utils/safe-path.js';
+import { compileSecretMatcher } from '../utils/upstream-errors.js';
 import { isOfficialAnthropic, isClaudeModel } from './model-resolver.js';
-import { getProxyPort, hasOpenAIUpstream, getOpenAIUpstreamMeta } from './openai-proxy.js';
-import { getAnthropicProxyPort, hasAnthropicUpstream, getAnthropicUpstreamMeta } from './anthropic-proxy.js';
-import { getGeminiProxyPort, hasGeminiUpstream, getGeminiUpstreamMeta } from './gemini-proxy.js';
+import { getProxyPort, hasOpenAIUpstream, getOpenAIUpstreamMeta, getOpenAIKeyPool } from './openai-proxy.js';
+import { getAnthropicProxyPort, hasAnthropicUpstream, getAnthropicUpstreamMeta, getAnthropicKeyPool } from './anthropic-proxy.js';
+import { getGeminiProxyPort, hasGeminiUpstream, getGeminiUpstreamMeta, getGeminiKeyPool } from './gemini-proxy.js';
 import {
   INPUT_PREDICT_MODEL_RE,
   INPUT_PREDICT_TONES,
@@ -90,7 +91,37 @@ const inflightBySid = new Map();    // lowerSid -> { ac, globalGen, sessionGen, 
 const cooldownBySid = new Map();    // lowerSid -> lastAttemptAt
 const lruCache = new Map();         // cacheKey -> { suggestion, expiresAt }
 const circuitByFp = new Map();      // providerFp -> { failures, openUntil, halfOpenInflight }
+const recentlyDeletedBySid = new Map(); // lowerSid -> deletedAt (15s TTL, max 512)
 const activeTimers = new Set();
+const RECENTLY_DELETED_SERVER_TTL_MS = 15_000;
+const RECENTLY_DELETED_SERVER_MAX = 512;
+
+export function markSessionDeletedForPredict(sessionId, now = Date.now()) {
+  const low = normSid(sessionId);
+  if (!low) return;
+  for (const [k, ts] of recentlyDeletedBySid.entries()) {
+    if (now - ts > RECENTLY_DELETED_SERVER_TTL_MS) recentlyDeletedBySid.delete(k);
+  }
+  recentlyDeletedBySid.delete(low);
+  recentlyDeletedBySid.set(low, now);
+  while (recentlyDeletedBySid.size > RECENTLY_DELETED_SERVER_MAX) {
+    const oldest = recentlyDeletedBySid.keys().next().value;
+    if (oldest === undefined) break;
+    recentlyDeletedBySid.delete(oldest);
+  }
+}
+
+export function isSessionRecentlyDeletedForPredict(sessionId, now = Date.now()) {
+  const low = normSid(sessionId);
+  if (!low) return false;
+  const ts = recentlyDeletedBySid.get(low);
+  if (typeof ts !== 'number') return false;
+  if (now - ts > RECENTLY_DELETED_SERVER_TTL_MS) {
+    recentlyDeletedBySid.delete(low);
+    return false;
+  }
+  return true;
+}
 
 function trackTimer(timer) {
   timer?.unref?.();
@@ -151,13 +182,16 @@ export function readInputPredictPrefsSync() {
 
 export function resolveUserConfigDirDynamic(env = process.env, home = homedir()) {
   const resolved = resolveCliConfigDir(env, home);
-  if (resolved.unsafe) return join(home, '.claude');
+  // Fail-Closed：相对路径 CLAUDE_CONFIG_DIR（unsafe: true）直接视为不可读返回 null，绝不静默跨读 ~/.claude
+  if (resolved.unsafe) return null;
   return resolved.dir;
 }
 
 function readEffectiveSettingsEnvSync(env = process.env, home = homedir()) {
   try {
-    const settingsPath = join(resolveUserConfigDirDynamic(env, home), 'settings.json');
+    const cfgDir = resolveUserConfigDirDynamic(env, home);
+    if (!cfgDir) return {};
+    const settingsPath = join(cfgDir, 'settings.json');
     const raw = readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' && parsed.env && typeof parsed.env === 'object'
@@ -224,9 +258,12 @@ export function validateDirectHttpsBaseUrl(rawBaseUrl) {
   if (u.search || trimmed.includes('?')) return { ok: false, reason: 'query_forbidden' };
   if (u.hash || trimmed.includes('#')) return { ok: false, reason: 'fragment_forbidden' };
 
-  const bareHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!bareHost) return { ok: false, reason: 'empty_host' };
-  if (BLOCKED_DIRECT_HOSTS.has(bareHost) || BLOCKED_DIRECT_SUFFIXES.some((sfx) => bareHost.endsWith(sfx))) {
+  const rawBareHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!rawBareHost) return { ok: false, reason: 'empty_host' };
+  // M1: 严禁 FQDN 尾点（如 metadata.google.internal. / localhost. / foo.local.），并对剥尾点后的主机名复检黑名单
+  if (rawBareHost.endsWith('.')) return { ok: false, reason: 'trailing_dot_host' };
+  const bareHost = rawBareHost.replace(/\.+$/, '');
+  if (!bareHost || BLOCKED_DIRECT_HOSTS.has(bareHost) || BLOCKED_DIRECT_SUFFIXES.some((sfx) => bareHost.endsWith(sfx))) {
     return { ok: false, reason: 'blocked_host' };
   }
   const ipVer = net.isIP(bareHost);
@@ -244,7 +281,7 @@ export function validateDirectHttpsBaseUrl(rawBaseUrl) {
     baseUrl: normalizedBase,
     messagesUrl,
     hostname: bareHost,
-    isOfficial: isOfficialAnthropic(normalizedBase),
+    isOfficial: isOfficialAnthropic(`${u.protocol}//${bareHost}${u.port ? `:${u.port}` : ''}${cleanPath}`),
   };
 }
 
@@ -710,7 +747,10 @@ function extractPlainTextFromTranscriptRecord(obj) {
  * 5. 非 0 偏移读取时丢弃首行残缺片段。
  */
 export async function readTailDialogueSafe(sessionId, {
-  projectsRoot = join(resolveUserConfigDirDynamic(), 'projects'),
+  configDir = undefined,
+  projectsRoot = undefined,
+  processEnv = process.env,
+  home = undefined,
   projectHash = null,
   timeoutMs = TAIL_READ_TIMEOUT_MS,
   maxBytes = TAIL_READ_MAX_BYTES,
@@ -720,7 +760,21 @@ export async function readTailDialogueSafe(sessionId, {
     return [];
   }
   const sidLower = sessionId.trim().toLowerCase();
-  const rootDir = resolvePath(projectsRoot);
+  let resolvedConfigDir = null;
+  let rootDir = null;
+  if (typeof projectsRoot === 'string' && projectsRoot) {
+    rootDir = resolvePath(projectsRoot);
+    if (typeof configDir === 'string' && configDir) {
+      resolvedConfigDir = resolvePath(configDir);
+    }
+  } else {
+    const cfgDir = typeof configDir === 'string' && configDir
+      ? configDir
+      : resolveUserConfigDirDynamic(processEnv, home ?? homedir());
+    if (!cfgDir) return [];
+    resolvedConfigDir = resolvePath(cfgDir);
+    rootDir = join(resolvedConfigDir, 'projects');
+  }
   const ops = {
     lstat: fsOps?.lstat || lstat,
     readdir: fsOps?.readdir || readdir,
@@ -739,6 +793,16 @@ export async function readTailDialogueSafe(sessionId, {
   };
 
   const work = (async () => {
+    // 0. M6: 若存在配置根目录（~/.claude 或 CLAUDE_CONFIG_DIR），先校验配置根目录本身非软链
+    if (resolvedConfigDir) {
+      let cfgSt;
+      try {
+        cfgSt = await ops.lstat(resolvedConfigDir);
+      } catch {
+        return [];
+      }
+      if (timedOut || !cfgSt || cfgSt.isSymbolicLink() || !cfgSt.isDirectory()) return [];
+    }
     // 1. 校验根项目目录非软链
     let rootSt;
     try {
@@ -872,11 +936,12 @@ export function createPinnedPublicLookup(dnsLookupFn = dns.promises.lookup) {
     const opts = typeof options === 'function' ? {} : (options || {});
     const cb = typeof options === 'function' ? options : callback;
     const wantAll = Boolean(opts.all);
-    const bare = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const rawBare = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const bare = rawBare.replace(/\.+$/, '');
 
     Promise.resolve()
       .then(async () => {
-        if (!bare || BLOCKED_DIRECT_HOSTS.has(bare) || BLOCKED_DIRECT_SUFFIXES.some((sfx) => bare.endsWith(sfx))) {
+        if (!rawBare || rawBare.endsWith('.') || !bare || BLOCKED_DIRECT_HOSTS.has(bare) || BLOCKED_DIRECT_SUFFIXES.some((sfx) => bare.endsWith(sfx))) {
           const err = new Error('blocked_host');
           err.code = 'PREDICT_BLOCKED_HOST';
           throw err;
@@ -1010,9 +1075,10 @@ export function sendBoundedPredictRequest({
       ...headers,
     };
 
+    const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
     const reqOpts = {
       protocol: parsed.protocol,
-      hostname: parsed.hostname,
+      hostname: bareHost,
       port: parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80),
       path: parsed.pathname,
       method: 'POST',
@@ -1022,7 +1088,10 @@ export function sendBoundedPredictRequest({
 
     if (channel === 'direct') {
       reqOpts.lookup = createPinnedPublicLookup(dnsLookupFn);
-      reqOpts.servername = parsed.hostname;
+      // RFC 6066: 仅域名设置 TLS SNI，IPv4/IPv6 字面量直连不传非法 IP SNI
+      if (net.isIP(bareHost) === 0) {
+        reqOpts.servername = bareHost;
+      }
     }
 
     const transport = channel === 'direct' ? httpsModule : httpModule;
@@ -1115,6 +1184,39 @@ function isFastTripFailure(res) {
   return false;
 }
 
+function collectInternalChannelSecrets(channelInfo, deps = {}) {
+  const out = [];
+  if (Array.isArray(channelInfo?.secrets)) {
+    for (const s of channelInfo.secrets) {
+      if (typeof s === 'string' && s) out.push(s);
+    }
+  }
+  if (channelInfo?.channel === 'proxy') {
+    let pool = null;
+    if (deps.proxyKeyPool !== undefined) {
+      pool = deps.proxyKeyPool;
+    } else if (channelInfo.proxyKind === 'openai') {
+      pool = getOpenAIKeyPool();
+    } else if (channelInfo.proxyKind === 'anthropic') {
+      pool = getAnthropicKeyPool();
+    } else if (channelInfo.proxyKind === 'gemini') {
+      pool = getGeminiKeyPool();
+    }
+    const poolSecrets = pool?.getAllSecrets?.();
+    if (Array.isArray(poolSecrets)) {
+      for (const s of poolSecrets) {
+        if (typeof s === 'string' && s) out.push(s);
+      }
+    }
+  }
+  if (Array.isArray(deps.extraSecrets)) {
+    for (const s of deps.extraSecrets) {
+      if (typeof s === 'string' && s) out.push(s);
+    }
+  }
+  return out;
+}
+
 /**
  * 触发异步旁路输入预测（fire-and-forget，绝不抛出未捕获异常，绝不阻塞主对话）。
  */
@@ -1184,7 +1286,10 @@ export async function triggerInputPredict({
   let combined = Array.isArray(recentDialogue) ? recentDialogue : [];
   if (combined.length < 4) {
     const tail = await readTailDialogueSafe(sessionId, {
+      configDir: deps.configDir,
       projectsRoot: deps.projectsRoot,
+      processEnv: deps.processEnv,
+      home: deps.home,
       projectHash,
       timeoutMs: deps.tailTimeoutMs,
       fsOps: deps.fsOps,
@@ -1193,10 +1298,12 @@ export async function triggerInputPredict({
     combined = mergeDialogueWithDedup(tail, combined);
   }
 
-  const secrets = Array.isArray(channelInfo.secrets) ? channelInfo.secrets : [];
+  // M5: 通道①本地代理接入三路代理 Key 池全量密钥，与直连通道共用预编译 SecretMatcher 做精确脱敏与回显阻断
+  const rawSecrets = collectInternalChannelSecrets(channelInfo, deps);
+  const secretMatcher = rawSecrets.length > 0 ? compileSecretMatcher(rawSecrets) : [];
   const dialogue = sanitizeDialogueHistory(combined, {
     homeDir: deps.home || homedir(),
-    secrets,
+    secrets: secretMatcher,
   });
   if (dialogue.length === 0) {
     return { triggered: false, reason: 'empty_dialogue' };
@@ -1211,6 +1318,7 @@ export async function triggerInputPredict({
       ? deps.isSessionBusy(sessionId)
       : runtimeBridge.isSessionBusy(sessionId);
     if (busy) return false;
+    if (isSessionRecentlyDeletedForPredict(sessionId, nowFn())) return false;
     const deleted = typeof deps.isSessionDeleted === 'function'
       ? deps.isSessionDeleted(sessionId)
       : runtimeBridge.isSessionDeleted(sessionId);
@@ -1332,7 +1440,7 @@ export async function triggerInputPredict({
   recordCircuitSuccess(channelInfo.providerFp);
 
   const rawText = extractAssistantTextFromResponseJson(res.body);
-  const cleaned = sanitizePredictionOutput(rawText, { tone: prefs.tone, secrets });
+  const cleaned = sanitizePredictionOutput(rawText, { tone: prefs.tone, secrets: secretMatcher });
   if (!cleaned) {
     // 清洗为空或命中安全过滤：绝不写入 LRU 缓存
     return { triggered: false, reason: 'empty_after_sanitize' };
@@ -1379,6 +1487,7 @@ export function _resetInputPredictStateForTest() {
   cancelAllPredicts({ resetCircuit: true, clearCache: true });
   sessionCancelGen.clear();
   cooldownBySid.clear();
+  recentlyDeletedBySid.clear();
   for (const t of [...activeTimers]) clearTrackedTimer(t);
   activeTimers.clear();
   globalGen = 0;

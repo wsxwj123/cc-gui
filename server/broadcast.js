@@ -27,13 +27,13 @@ export function broadcastLocalOnly(data) {
   }
 }
 
-/** 按连接是否公网受限分流广播（全权限发 fullData，公网受限连接发脱敏 restrictedData）。 */
+/** 按连接是否公网受限分流广播（默认 Fail-Closed：仅显式标记 isTunnelRestricted === false 的连接发 fullData，其余均发脱敏 restrictedData）。 */
 export function broadcastScoped(fullData, restrictedData) {
   const fullMsg = JSON.stringify(fullData);
   const restrictedMsg = JSON.stringify(restrictedData);
   for (const client of clients) {
     if (client.readyState !== 1) continue;
-    const isRestricted = client.__cguiCtx?.isTunnelRestricted === true;
+    const isRestricted = client.__cguiCtx?.isTunnelRestricted !== false;
     try {
       client.send(isRestricted ? restrictedMsg : fullMsg);
     } catch {

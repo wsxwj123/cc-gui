@@ -2929,8 +2929,14 @@ function PromptSuggestionsToggle() {
   const [model, setModel] = useState('');
   const [modelDraft, setModelDraft] = useState('');
   const [runtime, setRuntime] = useState({ channel: 'native', effectiveModel: '', circuitOpen: false });
-  const [saving, setSaving] = useState(false);
   const [err, setErr] = useState('');
+  const saveQueueRef = useRef(Promise.resolve());
+  const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const applyServerSnapshot = (d, restrictedNow) => {
     if (!d || typeof d !== 'object') return;
@@ -2992,37 +2998,43 @@ function PromptSuggestionsToggle() {
     return () => window.removeEventListener('cgui:input-predict-prefs', onWsPrefs);
   }, [isRestricted]);
 
-  const savePatch = async (patch) => {
-    if (isRestricted || saving) return;
+  const savePatch = (patch) => {
+    if (isRestricted) return;
     setErr('');
-    setSaving(true);
-    try {
-      const res = await fetch('/api/prefs/input-predict', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setErr(data?.error || `保存失败 (HTTP ${res.status})`);
-        return;
+    const seq = ++saveSeqRef.current;
+    // 串行保存队列：避免模型输入框 onBlur 保存时阻塞或吞掉用户紧接着点击增强开关/风格下拉的操作
+    const run = saveQueueRef.current.then(async () => {
+      try {
+        const res = await fetch('/api/prefs/input-predict', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!mountedRef.current) return;
+        if (!res.ok) {
+          setErr(data?.error || `保存失败 (HTTP ${res.status})`);
+          return;
+        }
+        if (seq === saveSeqRef.current) {
+          applyServerSnapshot(data, false);
+        }
+      } catch {
+        if (mountedRef.current) setErr('保存失败，请重试');
       }
-      applyServerSnapshot(data, false);
-    } catch {
-      setErr('保存失败，请重试');
-    } finally {
-      setSaving(false);
-    }
+    });
+    saveQueueRef.current = run.catch(() => {});
   };
 
   const commitModel = () => {
-    if (isRestricted || saving) return;
+    if (isRestricted) return;
     const trimmed = modelDraft.trim();
     if (trimmed === model) {
       if (modelDraft !== trimmed) setModelDraft(trimmed);
       return;
     }
-    void savePatch({ model: trimmed });
+    setModelDraft(trimmed);
+    savePatch({ model: trimmed });
   };
 
   const channelLabel = INPUT_PREDICT_CHANNEL_LABELS[runtime.channel] || INPUT_PREDICT_CHANNEL_LABELS.unavailable;
@@ -3057,8 +3069,12 @@ function PromptSuggestionsToggle() {
             role="switch"
             aria-label="输入预测增强"
             aria-checked={enhanced ? 'true' : 'false'}
-            disabled={isRestricted || saving}
-            onClick={() => void savePatch({ enhanced: !enhanced })}
+            disabled={isRestricted}
+            onClick={() => {
+              const nextEnhanced = !enhanced;
+              setEnhanced(nextEnhanced);
+              savePatch({ enhanced: nextEnhanced });
+            }}
             className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
               enhanced ? 'bg-accent border-accent' : 'bg-canvas-warm border-canvas-deep'
             }`}
@@ -3081,9 +3097,12 @@ function PromptSuggestionsToggle() {
               ariaLabel="输入预测建议风格"
               value={tone}
               options={INPUT_PREDICT_TONE_OPTIONS}
-              disabled={isRestricted || saving}
+              disabled={isRestricted}
               onChange={(nextTone) => {
-                if (nextTone !== tone) void savePatch({ tone: nextTone });
+                if (nextTone !== tone) {
+                  setTone(nextTone);
+                  savePatch({ tone: nextTone });
+                }
               }}
               size="sm"
               className="w-full"
@@ -3099,7 +3118,7 @@ function PromptSuggestionsToggle() {
               type="text"
               data-testid="input-predict-model-input"
               value={isRestricted ? '' : modelDraft}
-              disabled={isRestricted || saving}
+              disabled={isRestricted}
               readOnly={isRestricted}
               placeholder="留空自动选择轻量模型"
               onChange={(e) => setModelDraft(e.target.value)}
@@ -3122,7 +3141,9 @@ function PromptSuggestionsToggle() {
             <span>当前模型：<span className="font-mono text-ink-muted">{runtime.effectiveModel}</span></span>
           )}
           {runtime.circuitOpen && (
-            <span className="text-amber-600">上游异常已暂时熔断，稍后自动试探或更换模型即可复位</span>
+            <span className="inline-flex items-center px-1.5 py-0.5 rounded border cg-tone-warn">
+              上游异常已暂时熔断，稍后自动试探或更换模型即可复位
+            </span>
           )}
         </div>
 

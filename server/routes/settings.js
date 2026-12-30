@@ -1301,6 +1301,9 @@ router.put('/settings-env', async (req, res) => {
       refreshSettingsEnvSecrets(data);
       return { status: 200, body: data };
     });
+    if (result.status === 200) {
+      try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
+    }
     res.status(result.status).json(result.body);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -2141,6 +2144,10 @@ router.put('/settings', async (req, res) => {
       };
     }
 
+    if (writeRes.status === 200) {
+      try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
+    }
+
     res.status(writeRes.status).json(writeRes.body);
   } catch (err) {
     if (err?.status === 409 && (err?.code === 'CONFIG_CORRUPT' || err?.code === 'CONFIG_UNREADABLE')) {
@@ -2464,8 +2471,6 @@ router.post('/provider/switch', (req, res) => serializeProviderOp(async () => {
         // r316: 切换 provider 后立即全局吊销未消费单次放行授权、未核销续跑票据并撤除挂起的事后拦截卡。
         try { revokeAllAutoDenialState(); } catch {}
         try { dropAllAutoDenials('服务商已切换'); } catch {}
-        // r372: 切换 provider 后立即中止在途旁路预测并复位熔断与缓存。
-        try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
         await broadcastAutoAuditStatus();
       }
       sendJson(held.body);
@@ -2473,6 +2478,40 @@ router.post('/provider/switch', (req, res) => serializeProviderOp(async () => {
   }
 }));
 async function handleProviderSwitch(req, res) {
+  let switchSucceeded = false;
+  const origStatus = typeof res.status === 'function' ? res.status.bind(res) : null;
+  const origJson = typeof res.json === 'function' ? res.json.bind(res) : null;
+  let capturedStatus = 200;
+  if (origStatus) {
+    res.status = (code) => {
+      capturedStatus = code;
+      return origStatus(code);
+    };
+  }
+  if (origJson) {
+    res.json = (body) => {
+      const code = Number.isInteger(res._status) && res._status > 0
+        ? res._status
+        : (Number.isInteger(res.statusCode) && res.statusCode > 0 ? res.statusCode : capturedStatus);
+      if (code >= 200 && code < 300 && body?.ok === true) {
+        switchSucceeded = true;
+      }
+      return origJson(body);
+    };
+  }
+  try {
+    return await handleProviderSwitchInner(req, res);
+  } finally {
+    if (origStatus) res.status = origStatus;
+    if (origJson) res.json = origJson;
+    if (switchSucceeded) {
+      // r372 M4: 统一在 handleProviderSwitch 收尾取消在途预测并复位熔断与缓存，
+      // 自动覆盖 POST /provider/switch 及 PUT /custom-providers/:id、PUT /provider-overrides/:id 经 rerunSwitchIfActive 的全部路径。
+      try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
+    }
+  }
+}
+async function handleProviderSwitchInner(req, res) {
   try {
     const { id, model } = req.body || {};
     if (!id || typeof id !== 'string') return res.status(400).json({ error: 'id required' });
@@ -3556,11 +3595,13 @@ router.delete('/custom-providers/:id', (req, res) => serializeProviderOp(async (
     customKeyPools.delete(req.params.id);
     notifyCustomProviderChanged(req.params.id);
     // r328: 若删除的是当前活跃代理 Provider，同步清空内存 upstream 与对应 active marker，防止已删密钥驻留内存
+    let hitActiveProxy = false;
     try {
       const oaActive = JSON.parse(await readFile(OPENAI_ACTIVE_PATH, 'utf-8'));
       if (oaActive?.providerId === req.params.id) {
         setOpenAIUpstream(null);
         await unlink(OPENAI_ACTIVE_PATH).catch(() => {});
+        hitActiveProxy = true;
       }
     } catch {}
     try {
@@ -3568,6 +3609,7 @@ router.delete('/custom-providers/:id', (req, res) => serializeProviderOp(async (
       if (anActive?.providerId === req.params.id) {
         setAnthropicUpstream(null);
         await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {});
+        hitActiveProxy = true;
       }
     } catch {}
     const deletedRec = list.find((p) => p.id === req.params.id);
@@ -3577,11 +3619,16 @@ router.delete('/custom-providers/:id', (req, res) => serializeProviderOp(async (
       if (gmActive?.providerId === req.params.id) {
         setGeminiUpstream(null);
         await unlink(GEMINI_ACTIVE_PATH).catch(() => {});
+        hitActiveProxy = true;
       }
     } catch {}
     // r78:顺手清掉它的头像文件(上传形态才有文件)。删了 provider 还留着图 = 目录只涨不减。
     await deleteAvatarFile(deletedRec?.avatar);
-    if ((await readActiveProviderId()) === req.params.id) await unlink(ACTIVE_PROVIDER_PATH).catch(() => {});
+    const wasActiveId = (await readActiveProviderId()) === req.params.id;
+    if (wasActiveId) await unlink(ACTIVE_PROVIDER_PATH).catch(() => {});
+    if (hitActiveProxy || wasActiveId) {
+      try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
+    }
     res.json({ ok: true });
   } catch (err) { sendRouteError(res, err); }
 }));
@@ -4658,6 +4705,7 @@ router.put('/provider-models/:id', async (req, res) => {
     await writeProviderModels(map);
     // Multi-select is for OpenAI-format providers (cc-switch codex/opencode).
     await syncActiveProviderSnapshot(OPENAI_ACTIVE_PATH, req.params.id, map[req.params.id] || []);
+    try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
     res.json({ ok: true, models: map[req.params.id] || [] });
   } catch (err) { sendRouteError(res, err); }
 });

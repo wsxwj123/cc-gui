@@ -21,7 +21,7 @@ import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.
 import { detachChildrenOf, removeSideBranch } from '../services/side-branches.js';
 import { deleteRewindPoint } from '../services/rewind-points.js';
 import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
-import { cancelSessionPredict } from '../services/input-predict.js';
+import { cancelSessionPredict, markSessionDeletedForPredict } from '../services/input-predict.js';
 
 // Guard against path traversal: projectHash / sessionId arrive from request
 // bodies and queries, then get concatenated into fs paths. A crafted value
@@ -1057,6 +1057,7 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
   }
   if (!skipProcessStop) await abortSideRewindsForSession(sid);
   try { cancelSessionPredict(sid); } catch {}
+  try { markSessionDeletedForPredict(sid); } catch {}
   const runDelete = async () => {
     if (!skipProcessStop) {
       const ownCliPids = sessionCliPids(sid);

@@ -119,12 +119,17 @@ import {
   decideTurnPromptSuggest,
   triggerInputPredict,
 } from '../services/input-predict.js';
-import { isValidDialogueText } from '../utils/input-predict-sanitize.js';
+import { isValidDialogueText, PRE_TRUNCATE_CHARS } from '../utils/input-predict-sanitize.js';
 
 const RECENT_DIALOGUE_MAX = 6;
+function preTruncateDialogue(str, maxUnits = PRE_TRUNCATE_CHARS) {
+  if (typeof str !== 'string' || str.length <= maxUnits) return str;
+  const last = str.charCodeAt(maxUnits - 1);
+  return str.slice(0, last >= 0xd800 && last <= 0xdbff ? maxUnits - 1 : maxUnits);
+}
 function pushSlotRecentDialogue(slot, role, rawText, { uuid = null, messageId = null } = {}) {
   if (!slot || (role !== 'user' && role !== 'assistant')) return;
-  const text = typeof rawText === 'string' ? rawText.trim() : '';
+  const text = typeof rawText === 'string' ? preTruncateDialogue(rawText.trim(), PRE_TRUNCATE_CHARS) : '';
   if (!isValidDialogueText(role, text)) return;
   if (!Array.isArray(slot.recentDialogue)) slot.recentDialogue = [];
   const arr = slot.recentDialogue;
@@ -136,6 +141,18 @@ function pushSlotRecentDialogue(slot, role, rawText, { uuid = null, messageId = 
   if (arr.length > RECENT_DIALOGUE_MAX) {
     arr.splice(0, arr.length - RECENT_DIALOGUE_MAX);
   }
+}
+
+/**
+ * r372 F1: 在保持 chatCompatKey 精确键序不变的前提下，核对空闲热槽的 suggestOn 与本回合决策是否一致。
+ * 不一致时：若有新鲜活后台任务则返回 'defer' 暂不强拆，否则返回 'close' 强制冷启重建。
+ */
+export function resolveSlotSuggestReuseMode(baseMode, { slotSuggestOn, wantSuggestOn, hasFreshTasks = false } = {}) {
+  if (baseMode === 'close') return 'close';
+  if (Boolean(slotSuggestOn) !== Boolean(wantSuggestOn)) {
+    return hasFreshTasks ? 'defer' : 'close';
+  }
+  return baseMode;
 }
 
 configureInputPredictBridge({
@@ -4979,9 +4996,17 @@ async function handleChatPostInner(req, res, contCtx) {
         continue;
       }
       // r214:键与常驻开关都没变的 'defer'(常驻关、为后台任务留着)和收尾宽限里的 'close' 按照常复用,见 reuseModeWithoutDeferral。
-      const reuseMode = reuseModeWithoutDeferral(
+      // r372 F1: 保持 chatCompatKey 键序不变，在此额外核对槽位 spawn 时的 suggestOn 与本回合真值表决策是否一致，
+      // 不一致则按有活后台任务 'defer' / 无活后台任务 'close' 冷启重建，杜绝第三方双倍扣费与 4s 窗复活。
+      const baseReuseMode = reuseModeWithoutDeferral(
         decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),
         { slotCompatKey: s.compatKey, reuseKey, slotKeepAlive: s.keepAlive, wantKeepAlive, inCloseGrace: inBgTaskCloseGrace(s) });
+      const wantSuggestOn = decideTurnPromptSuggest(promptSuggestions).suggestOn;
+      const reuseMode = resolveSlotSuggestReuseMode(baseReuseMode, {
+        slotSuggestOn: s.suggestOn,
+        wantSuggestOn,
+        hasFreshTasks: hasFreshLiveTask(s.liveTasks, Date.now()),
+      });
       if (reuseMode === 'close') {
         s.replacingForRebuild = true;
         s.closing = true;
@@ -5319,6 +5344,7 @@ async function handleChatPostInner(req, res, contCtx) {
           s.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
           s.lastPromptSuggestionsPref = promptSuggestions;
           s.isManualCompactTurn = isManualCompactPrompt(turnPrompt);
+          s.pendingPredictSnapshot = null;
           pushSlotRecentDialogue(s, 'user', turnPrompt, { uuid: messageUuid });
           // R13:复用同一进程开新回合 —— 记录绑到本回合的 turnEpoch 上(旧回合的记录早已
           // 在它自己的收尾点结算,pid→record 的映射换成这一回合,停止才不会停错回合)。
@@ -5745,6 +5771,8 @@ async function handleChatPostInner(req, res, contCtx) {
     recentDialogue: [],
     lastPromptSuggestionsPref: promptSuggestions,
     isManualCompactTurn: isManualCompactPrompt(turnPrompt),
+    suggestOn: false,
+    pendingPredictSnapshot: null,
   };
   pushSlotRecentDialogue(slot, 'user', turnPrompt, { uuid: messageUuid });
   slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
@@ -5903,6 +5931,7 @@ async function handleChatPostInner(req, res, contCtx) {
   if (globalRead) options.allowedTools = [GLOBAL_READ_ALLOW_RULE];
   // 输入预测:统一真值表决定是否走原生 SDK promptSuggestions（旁路增强接管或第三方熔断时 suggestOn=false，零双倍计费与 4s 窗）。
   const suggestOn = decideTurnPromptSuggest(promptSuggestions).suggestOn;
+  slot.suggestOn = suggestOn;
   if (suggestOn) options.promptSuggestions = true;
   // --agent 仅新会话首轮(会话级设定,resume 时传会被拒)。
   if (typeof agent === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(agent) && !sessionId) options.agent = agent;
@@ -6132,6 +6161,13 @@ async function handleChatPostInner(req, res, contCtx) {
     slot.idleTimer = graceTimer;
     slot.bgGraceTimer = graceTimer;
   };
+  const flushPendingPredict = () => {
+    const snap = slot.pendingPredictSnapshot;
+    slot.pendingPredictSnapshot = null;
+    if (snap && snap.sessionId) {
+      void triggerInputPredict(snap).catch(() => {});
+    }
+  };
   const finalize = (opts) => {
     cancelClose();
     slot.retryWaitUntil = 0;
@@ -6170,6 +6206,8 @@ async function handleChatPostInner(req, res, contCtx) {
         emitSessionIdleIfNeeded(slot);
       }
       deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: (slot.turnEpoch | 0) + 1 }));
+      // r372 M3: 真正收尾、会话转空闲并发完 done 后再触发异步旁路预测，避免 4s 子代理去抖窗误杀。
+      flushPendingPredict();
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
       // r214:常驻关时不按空闲回收时长回收,只等手上的后台任务结束(或过新鲜窗)
       if (!slot.keepAlive) {
@@ -6213,6 +6251,8 @@ async function handleChatPostInner(req, res, contCtx) {
         slot.normalFinishClose = true;
       }
       try { input.close(); } catch {}
+      // r372 M3: 不保活回合正常收尾置 normalFinishClose 后再触发异步旁路预测。
+      flushPendingPredict();
       // r363 M2: SDK 0.3.358 在 sessionState === 'requires_action' 时收到 interrupted result 后，
       // streamInput() 会因 hasBidirectionalNeeds 阻塞在 waitForRunEnd() 不关子进程 stdin；
       // 若此时 slot.closing 为真（强停/关闭），显式关闭 query 释放子进程并触发 finishSlot -> emitSessionIdleIfNeeded。
@@ -6635,8 +6675,8 @@ async function handleChatPostInner(req, res, contCtx) {
         try { applyBackgroundSignals(slot, m); } catch (e) { console.warn('[bg] 转到后台簿记异常:', e?.message || e); }
         // r217(接口 3.3):带回退点启动的进程在 system/init 之前给出错误结果 → 删回退点,先发 cgui_rewind_cleared,再照常发这条结果。
         if (rewindStartPending && m.type === 'result' && m.is_error) await clearRewindOnStartFailure(m.errors?.[0] ?? m.result);
-        // r372: 本回合未启用原生建议时（总闸关/增强旁路接管/第三方熔断），忽略非预期的原生 prompt_suggestion。
-        if (m.type === 'prompt_suggestion' && !suggestOn) {
+        // r372 F1: 本回合或槽位未启用原生建议时（总闸关/增强旁路接管/第三方熔断/defer 复用），忽略非预期的原生 prompt_suggestion。
+        if (m.type === 'prompt_suggestion' && !(slot.suggestOn && decideTurnPromptSuggest(slot.lastPromptSuggestionsPref).suggestOn)) {
           continue;
         }
         deliverLine(slot, line);
@@ -6909,15 +6949,10 @@ async function handleChatPostInner(req, res, contCtx) {
           // 等它自己的结果才收尾。要比段号、不能只看停止请求:停止标记到下一个用户回合才清,只看它会让续跑自己的结果也不等输入预测。
           const wasClosingBeforeFinalize = Boolean(slot.closing);
           const resultOfStoppedSegment = slot.turnStopRequested && slot.stoppedSegment === activitySegment(slot);
-          const delay = resultOfStoppedSegment ? 0 : (slot.turnSubagentSeen || suggestOn) ? 4000 : 0;
-          closeDelayMs = delay;
-          if (delay) { cancelClose(); closeTimer = setTimeout(() => finalize(), delay); }
-          else finalize({ keepStopTimer: resultOfStoppedSegment }); // r199-1:被停那一段立即收尾时保留停止兜底(见 finalize 清兜底处)
-          // r151c:收尾窗只为等输入预测(不是子代理去抖窗)→ 跨会话判定把本会话当空闲(只读标记,不改收尾时序)
-          slot.suggestWaitSince = delay && suggestOn && !slot.turnSubagentSeen ? Date.now() : 0;
-          // r372: 回合正常收尾后异步旁路预测（fire-and-forget，绝不阻断或拖慢收尾）
-          if (slot.sessionId) {
-            void triggerInputPredict({
+          // r372 M3: 先记录本回合旁路预测快照，由 finalize() 在真正转空闲/normalFinishClose 并发完 done 后触发，
+          // 彻底避免子代理 4s 去抖窗内被 isSessionBusy / 前端 runningSessionIds 误杀。
+          slot.pendingPredictSnapshot = slot.sessionId
+            ? {
               sessionId: slot.sessionId,
               recentDialogue: Array.isArray(slot.recentDialogue) ? [...slot.recentDialogue] : [],
               promptSuggestions: slot.lastPromptSuggestionsPref,
@@ -6927,8 +6962,14 @@ async function handleChatPostInner(req, res, contCtx) {
               isError: Boolean(m.is_error),
               turnStopRequested: Boolean(slot.turnStopRequested || resultOfStoppedSegment),
               slotClosing: wasClosingBeforeFinalize,
-            }).catch(() => {});
-          }
+            }
+            : null;
+          const delay = resultOfStoppedSegment ? 0 : (slot.turnSubagentSeen || suggestOn) ? 4000 : 0;
+          closeDelayMs = delay;
+          if (delay) { cancelClose(); closeTimer = setTimeout(() => finalize(), delay); }
+          else finalize({ keepStopTimer: resultOfStoppedSegment }); // r199-1:被停那一段立即收尾时保留停止兜底(见 finalize 清兜底处)
+          // r151c:收尾窗只为等输入预测(不是子代理去抖窗)→ 跨会话判定把本会话当空闲(只读标记,不改收尾时序)
+          slot.suggestWaitSince = delay && suggestOn && !slot.turnSubagentSeen ? Date.now() : 0;
         } else if (m.type === 'prompt_suggestion') {
           // 建议是本回合最后一条消息:result 已到(closeTimer 在挂)就立即收尾,
           // 不能走下面的 cancelClose 分支——那会把关闭取消掉、进程挂死等不到下一条。
@@ -6955,6 +6996,7 @@ async function handleChatPostInner(req, res, contCtx) {
           // 由 result 分支单点决定);closeDelayMs 为 0(无子代理无 suggest 本不挂窗)
           // 防御性兜底 4s。未列入白名单的事件类型不再推迟收摊。
           cancelClose();
+          slot.pendingPredictSnapshot = null; // 续跑说明上一 result 非终态，待真正终态 result 重新落快照
           // r199-1:这里原有 r198 给停止过的回合记新段的一行(停止请求在、段号仍是被停那一段 → 复活次数加一),已删。
           // 现在停止之后不再留收尾窗:被停那一段的结果到了就立即收尾(上面 result 分支),等输入预测时点停止也立即收尾(applyStop),
           // 命令行之后的续跑一律从空闲经上面的复活守卫记段。那一行还能命中的只剩「停止之后、中断结果之前」命令行吐的残片(被打断时
@@ -9140,6 +9182,7 @@ function stopTimeoutResult(pid, owner) {
 // 停止的实际动作(硬/选择性两条路径的时序与改动前逐字节一致)。flags = {hard, allTasks},
 // 只认显式 true(路由层已归一)。返回值 = 该请求的 JSON 响应体。
 export function applyStop(slot, pid, flags) { // export 仅为可单测(check-stop-timing-behavior.mjs)
+  if (slot) slot.pendingPredictSnapshot = null;
   if (slot?.sessionId) {
     try { cancelSessionPredict(slot.sessionId); } catch {}
   }
