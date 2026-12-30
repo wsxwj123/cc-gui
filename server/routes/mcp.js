@@ -24,8 +24,10 @@ import {
 import {
   buildMcpNetworkEnv,
   classifyMcpFailure,
+  extractProxySecrets,
   extractProxySecretsFromEnv,
   getEnvCI,
+  parseProxyUrlLoose,
 } from '../utils/mcp-network-env.js';
 import { searchRegistry, browseRegistry } from '../services/mcp-registry.js';
 import { assertWritable, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
@@ -57,11 +59,13 @@ import { registerShutdownTask } from '../utils/shutdown.js';
 const execFileP = promisify(execFile);
 
 const STDIO_STDERR_CAP_BYTES = 64 * 1024;
+const STDIO_STDOUT_CAP_BYTES = 1024 * 1024;
 const CTRL_NL_NUL_RE = /[\r\n\0]/;
 const WIN_CMD_DANGEROUS_CHAR_RE = /[&|<>^%"!\r\n\0]/;
-const OLD_BUNDLED_NODE_RE = /[\\/]bundled-runtime[\\/]bin[\\/]node\.exe$/i;
-const OLD_BUNDLED_NPM_CLI_RE = /[\\/]bundled-runtime[\\/]bin[\\/]node_modules[\\/]npm[\\/]bin[\\/](npx|npm)-cli\.js$/i;
-const OLD_BUNDLED_UV_RE = /[\\/]bundled-runtime[\\/]bin[\\/](uvx|uv)\.exe$/i;
+const WIN_ABS_PATH_RE = /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/;
+const OLD_BUNDLED_NODE_RE = /[\\/](?:bundled-runtime|runtime)[\\/]bin[\\/]node\.exe$/i;
+const OLD_BUNDLED_NPM_CLI_RE = /[\\/]node_modules[\\/]npm[\\/]bin[\\/](npx|npm)-cli\.js$/i;
+const OLD_BUNDLED_UV_RE = /[\\/](?:bundled-runtime|runtime)[\\/]bin[\\/](uvx|uv)\.exe$/i;
 
 function resolveGlobalClaudeJsonPath() {
   const cfg = cliConfigDir(process.env, homedir());
@@ -173,15 +177,17 @@ export async function resolveWinNativeCommand(command, args = [], {
     return String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   });
 
-  // 1. 识别裸 npx/npm（含 .cmd）或已失效的旧随包 node.exe + {npx,npm}-cli.js
+  // 1. 识别裸 npx/npm（含 .cmd）或已失效的旧随包/旧安装绝对路径 node.exe + {npx,npm}-cli.js
   let npmTool = null;
   let npmRestArgs = rawArgs;
   const bareNpmMatch = cmd.match(/^(npx|npm)(?:\.cmd)?$/i);
   if (bareNpmMatch) {
     npmTool = bareNpmMatch[1].toLowerCase();
   } else if (
-    OLD_BUNDLED_NODE_RE.test(cmd)
+    WIN_ABS_PATH_RE.test(cmd)
+    && (OLD_BUNDLED_NODE_RE.test(cmd) || /[\\/]node\.exe$/i.test(cmd))
     && rawArgs.length > 0
+    && WIN_ABS_PATH_RE.test(rawArgs[0])
     && OLD_BUNDLED_NPM_CLI_RE.test(rawArgs[0])
     && (!exists(cmd) || !exists(rawArgs[0]))
   ) {
@@ -236,13 +242,13 @@ export async function resolveWinNativeCommand(command, args = [], {
     };
   }
 
-  // 2. 识别裸 uvx/uv（含 .exe）或已失效的旧随包 uvx.exe/uv.exe
+  // 2. 识别裸 uvx/uv（含 .exe）或已失效的旧随包绝对路径 uvx.exe/uv.exe
   let uvTool = null;
   let uvWasStaleBundled = false;
   const bareUvMatch = cmd.match(/^(uvx|uv)(?:\.exe)?$/i);
   if (bareUvMatch) {
     uvTool = bareUvMatch[1].toLowerCase();
-  } else if (OLD_BUNDLED_UV_RE.test(cmd) && !exists(cmd)) {
+  } else if (WIN_ABS_PATH_RE.test(cmd) && OLD_BUNDLED_UV_RE.test(cmd) && !exists(cmd)) {
     uvTool = cmd.match(OLD_BUNDLED_UV_RE)[1].toLowerCase();
     uvWasStaleBundled = true;
   }
@@ -291,8 +297,8 @@ export async function resolveWinNativeCommand(command, args = [], {
     };
   }
 
-  // 3. 识别裸 node（非旧 npx-cli.js 封装）或失效旧随包 node.exe
-  if (/^node(?:\.exe)?$/i.test(cmd) || (OLD_BUNDLED_NODE_RE.test(cmd) && !exists(cmd))) {
+  // 3. 识别裸 node（非旧 npx-cli.js 封装）或失效旧随包绝对路径 node.exe
+  if (/^node(?:\.exe)?$/i.test(cmd) || (WIN_ABS_PATH_RE.test(cmd) && OLD_BUNDLED_NODE_RE.test(cmd) && !exists(cmd))) {
     const bundledNode = resolveBundledToolFn('node', { platform: 'win32', env });
     if (bundledNode?.path) {
       return {
@@ -321,25 +327,35 @@ export async function normalizeWinStdioCommand(command, args = [], opts = {}) {
   }
   const hit = await resolveWinNativeCommand(command, args, { ...opts, platform: 'win32' });
   const finalArgs = [...hit.prefixArgs, ...hit.args];
-  if (hit.viaCmd) {
+  let viaCmd = hit.viaCmd;
+  if (hit.source === 'direct' && !viaCmd && hit.file && !/[\\/]/.test(hit.file)) {
+    const resolveWinFn = opts.resolveMcpCommandWinFn || resolveMcpCommandWin;
+    const directHit = await resolveWinFn(hit.file, opts.env || process.env);
+    if (directHit?.viaCmd) viaCmd = true;
+  }
+  if (viaCmd) {
     assertSafeWinCmdArgs(hit.file, finalArgs, { platform: 'win32' });
   }
-  return { command: hit.file, args: finalArgs, viaCmd: hit.viaCmd, source: hit.source };
+  return { command: hit.file, args: finalArgs, viaCmd, source: hit.source };
 }
 
 // MCP command 来自用户配置,shell:true 会让每个 arg 过 cmd 元字符解释 = 命令注入面。
 // r360: Windows 优先走 resolveWinNativeCommand 原生 PE（node.exe + npx-cli.js / uvx.exe，零 cmd.exe），
 // 仅双无回退或显式 .cmd/.bat 时先过 assertSafeWinCmdArgs 再经 winCmdSpawnSpec；全路径 windowsHide: true。
-async function spawnMcpCommand(command, args, opts) {
+export async function spawnMcpCommand(command, args, opts, _deps = null) {
+  const platform = _deps?.platform || process.platform;
+  const spawnFn = _deps?.spawnFn || spawn;
+  const resolveNativeFn = _deps?.resolveWinNativeCommandFn || resolveWinNativeCommand;
+  const resolveCmdWinFn = _deps?.resolveMcpCommandWinFn || resolveMcpCommandWin;
   const spawnOpts = { ...(opts || {}), windowsHide: true };
-  if (process.platform !== 'win32') return spawn(command, args, spawnOpts);
-  const nativeHit = await resolveWinNativeCommand(command, args, { platform: 'win32', env: spawnOpts.env || process.env });
+  if (platform !== 'win32') return spawnFn(command, args, spawnOpts);
+  const nativeHit = await resolveNativeFn(command, args, { platform: 'win32', env: spawnOpts.env || process.env });
   let hit = null;
   if (nativeHit.source !== 'direct') {
     hit = nativeHit;
     args = [...nativeHit.prefixArgs, ...nativeHit.args];
   } else {
-    hit = await resolveMcpCommandWin(command, spawnOpts.env);
+    hit = await resolveCmdWinFn(command, spawnOpts.env);
   }
   // 解析不出就原样交给 spawn:子进程 env 可能自带更全的 PATH(cfg.env 覆盖),
   // 不能因为本进程找不到就先行拒绝。真失败时 ENOENT 由调用方翻成 missingCommandHint。
@@ -349,9 +365,9 @@ async function spawnMcpCommand(command, args, opts) {
     assertSafeWinCmdArgs(resolved, args, { platform: 'win32' });
     opts = spawnOpts;
     const s = winCmdSpawnSpec(resolved, args, opts);
-    return spawn(s.file, s.args, s.opts);
+    return spawnFn(s.file, s.args, s.opts);
   }
-  return spawn(resolved, args, spawnOpts);
+  return spawnFn(resolved, args, spawnOpts);
 }
 
 // r110:winCmdSpawnSpec 搬到 server/utils/win-cmd.js —— claude 自己那条路(claude.cmd)也要用
@@ -405,7 +421,7 @@ export function withTimeout(promise, ms, fallback) {
 const _winCmdCache = makeTtlCache(30_000);
 
 async function resolveMcpCommandWin(command, env = process.env) {
-  if (process.platform !== 'win32' || !command || /[\\/]/.test(command)) return null;
+  if (process.platform !== 'win32' || !command || /[\\/*?:\r\n\0]/.test(command)) return null;
   if (/^(uv|uvx)$/i.test(command)) {
     const bundled = resolveBundledTool(command.toLowerCase(), { env });
     if (bundled) return { file: bundled.path, viaCmd: false, viaCandidates: false, source: 'bundled' };
@@ -415,7 +431,7 @@ async function resolveMcpCommandWin(command, env = process.env) {
   if (cached !== undefined) return cached; // null 是合法缓存值("确实找不到"),与未缓存区分
   let out = null;
   try {
-    const { stdout } = await execFileP('where', [command], { timeout: 5000, windowsHide: true });
+    const { stdout } = await execFileP('where', [command], { timeout: 5000, env, windowsHide: true });
     const hits = String(stdout).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     // 裸名可能同时命中无扩展名 shim 与 .cmd/.exe:优先可直接执行的扩展名。
     const hit = hits.find((h) => /\.(exe|cmd|bat)$/i.test(h)) || hits[0] || '';
@@ -552,7 +568,7 @@ async function probeStdioStderr(cfg, timeoutMs = 6000, childEnv = null) {
     child.on('error', (e) => finish(e.code === 'ENOENT'
       ? `\n${missingCommandHint(cfg.command)}`
       : `\n${e.message}`));
-    child.on('exit', (code) => finish(code ? `\n(子进程退出码 ${code})` : ''));
+    child.on('close', (code) => finish(code ? `\n(子进程退出码 ${code})` : ''));
     timer = setTimeout(() => finish(), timeoutMs);
   });
 }
@@ -846,11 +862,11 @@ async function writeDisabledMcpTools(map) { await writeJsonFile(DISABLED_TOOLS_F
 
 // r360: CLI 2.1.358 在未信任 cwd 下对 stdio MCP 返回 `Status: - Not checked` 时，
 // 接管执行直连 MCP JSON-RPC initialize 握手探针（绝不修改 ownEmptyDir 信任状态）。
-async function probeStdioInitialize(cfg, timeoutMs = 15000, childEnv = null) {
+export async function probeStdioInitialize(cfg, timeoutMs = 15000, childEnv = null, _deps = null) {
   if (!cfg || !cfg.command) {
     return { ok: false, status: 'error', detail: '缺少启动命令', serverMessage: '', stderr: '' };
   }
-  const isWin = process.platform === 'win32';
+  const isWin = (_deps?.platform || process.platform) === 'win32';
   const env = childEnv
     ? stripShellRuntimeEnv(childEnv)
     : { ...stripShellRuntimeEnv(process.env), ...(cfg.env || {}) };
@@ -859,7 +875,7 @@ async function probeStdioInitialize(cfg, timeoutMs = 15000, childEnv = null) {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     detached: !isWin,
-  }).catch((e) => e);
+  }, _deps).catch((e) => e);
   if (spawnIt instanceof Error) {
     return {
       ok: false,
@@ -895,11 +911,22 @@ async function probeStdioInitialize(cfg, timeoutMs = 15000, childEnv = null) {
       false,
       e.code === 'ENOENT' ? missingCommandHint(cfg.command) : `启动失败: ${e.message}`,
     ));
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       finish(false, code ? `子进程退出码 ${code}` : (signal ? `子进程被信号 ${signal} 终止` : '子进程意外退出'));
     });
+    let stdoutBytes = 0;
     child.stdout?.on('data', (d) => {
+      if (done) return;
+      stdoutBytes += Buffer.isBuffer(d) ? d.length : Buffer.byteLength(String(d), 'utf8');
+      if (stdoutBytes > STDIO_STDOUT_CAP_BYTES) {
+        finish(false, '标准输出超过 1 MiB 上限');
+        return;
+      }
       buf += d.toString('utf8');
+      if (Buffer.byteLength(buf, 'utf8') > STDIO_STDOUT_CAP_BYTES) {
+        finish(false, '标准输出超过 1 MiB 上限');
+        return;
+      }
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -950,11 +977,14 @@ export async function listToolsFromCfg(cfg, timeoutMs = 15000, childEnv = null) 
     windowsHide: true,
     detached: !isWin,
   }).catch((e) => e);
-  if (spawnIt instanceof Error) return { transport: 'stdio', tools: null, note: `启动失败: ${spawnIt.message}`, stderr: spawnIt.message };
+  if (spawnIt instanceof Error) {
+    if (spawnIt.status === 400) throw spawnIt;
+    return { transport: 'stdio', tools: null, note: `启动失败: ${spawnIt.message}`, stderr: spawnIt.message };
+  }
   const child = spawnIt;
   return await new Promise((resolve) => {
     const errBuf = { chunks: [], bytes: 0 };
-    let done = false, buf = '', timer; // timer 提前声明:finish 里 clearTimeout(timer) 在
+    let done = false, buf = '', stdoutBytes = 0, timer; // timer 提前声明:finish 里 clearTimeout(timer) 在
     // 同步失败路径会先于末尾赋值执行,用 const 声明会 TDZ ReferenceError 污染错误文案。
     const finish = (tools, note = '') => {
       if (done) return; done = true;
@@ -966,7 +996,7 @@ export async function listToolsFromCfg(cfg, timeoutMs = 15000, childEnv = null) 
     child.stdin?.on('error', () => {});
     child.stderr?.on('data', (d) => appendCappedUtf8(errBuf, d, STDIO_STDERR_CAP_BYTES));
     child.on('error', (e) => finish(null, e.code === 'ENOENT' ? missingCommandHint(cfg.command) : `启动失败: ${e.message}`));
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       if (!done) {
         const stderr = Buffer.concat(errBuf.chunks).toString('utf8').trim();
         finish(null, stderr ? stderr.slice(0, 1200) : (code ? `子进程提前退出（退出码 ${code}）` : '子进程提前退出'));
@@ -975,7 +1005,17 @@ export async function listToolsFromCfg(cfg, timeoutMs = 15000, childEnv = null) 
     const send = (o) => { try { child.stdin.write(JSON.stringify(o) + '\n'); } catch {} };
     // 按行解析 JSON-RPC,拿到 id:2(tools/list)的 result 即完成。
     child.stdout.on('data', (d) => {
-      buf += d.toString();
+      if (done) return;
+      stdoutBytes += Buffer.isBuffer(d) ? d.length : Buffer.byteLength(String(d), 'utf8');
+      if (stdoutBytes > STDIO_STDOUT_CAP_BYTES) {
+        finish(null, '标准输出超过 1 MiB 上限');
+        return;
+      }
+      buf += d.toString('utf8');
+      if (Buffer.byteLength(buf, 'utf8') > STDIO_STDOUT_CAP_BYTES) {
+        finish(null, '标准输出超过 1 MiB 上限');
+        return;
+      }
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
@@ -1629,7 +1669,9 @@ async function getServerDetails(name) {
     assertSafeName(name);
     const hit = detailsCache.get(name);
     if (hit && (Date.now() - hit.at) < DETAILS_TTL_MS) return hit.out;
-    const out = await runClaude(['mcp', 'get', name]);
+    const net = await buildMcpNetworkEnv({ baseEnv: process.env, mergeExtraEnv: false });
+    const secrets = [...net.proxySecrets, ...extractProxySecretsFromEnv(process.env)];
+    const out = await runClaude(['mcp', 'get', name], { env: net.env, redactSecrets: secrets });
     detailsCache.set(name, { at: Date.now(), out });
     return out;
   } catch {
@@ -1911,6 +1953,16 @@ function shouldUseProxyForUrl(targetUrl, proxyUrl) {
   }
 }
 
+function createProxyAgentSafe(proxyUrl) {
+  const normalized = parseProxyUrlLoose(proxyUrl)?.href;
+  if (!normalized) return null;
+  try {
+    return new ProxyAgent(normalized);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 对远程 HTTP MCP 端点发一次轻量无凭证 JSON-RPC initialize POST 探测，返回 { httpStatus, wwwAuthenticate, message }。
  * 严格守卫：先过 assertPublicBaseURL，redirect:'manual' 遇 3xx 忽略不跟，超时 ≤5000ms，响应体夹紧在 [1, 16KB]，可选走非回环代理。
@@ -1960,8 +2012,8 @@ export async function probeHttpJsonRpcDetailed(url, {
     if (fetchImpl) {
       r = await fetchImpl(url, init);
     } else if (shouldUseProxyForUrl(url, proxyUrl)) {
-      agent = new ProxyAgent(proxyUrl);
-      r = await undiciFetch(url, { ...init, dispatcher: agent });
+      agent = createProxyAgentSafe(proxyUrl);
+      r = agent ? await undiciFetch(url, { ...init, dispatcher: agent }) : await fetch(url, init);
     } else {
       r = await fetch(url, init);
     }
@@ -2030,6 +2082,7 @@ router.get('/mcp/:name/ping', async (req, res) => {
   if (isTunnelRestrictedRead(req)) {
     return res.status(403).json({ error: '仅本机允许执行 MCP 连通探测', code: 'LOCAL_ONLY' });
   }
+  const outerSecrets = [...extractProxySecretsFromEnv(process.env)];
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -2044,6 +2097,7 @@ router.get('/mcp/:name/ping', async (req, res) => {
       : null;
     const { cfg } = await readMcpEntryAcrossScopes(name, preferredScope);
     const cfgSecrets = collectMcpSecrets({ raw: cfg });
+    outerSecrets.push(...cfgSecrets);
     const cfgIsHttp = Boolean(cfg && (cfg.type === 'http' || cfg.type === 'sse' || (!cfg.command && cfg.url)));
     const isStdioKnown = Boolean(cfg && !cfgIsHttp && cfg.command);
 
@@ -2056,6 +2110,7 @@ router.get('/mcp/:name/ping', async (req, res) => {
       args: isStdioKnown && Array.isArray(cfg.args) ? cfg.args : [],
     });
     const allSecrets = [...cfgSecrets, ...net1.proxySecrets];
+    outerSecrets.push(...net1.proxySecrets);
     const activeHttpProxyUrl = getEnvCI(net1.env, 'HTTPS_PROXY') || getEnvCI(net1.env, 'HTTP_PROXY') || null;
     const canMirrorRetry = isStdioKnown && net1.canMirrorFallback;
 
@@ -2069,6 +2124,7 @@ router.get('/mcp/:name/ping', async (req, res) => {
     let stderr = '';
     let httpStatus = null;
     let usedDirectProbe = false;
+    let effectiveProxyUsed = net1.proxyUsed;
 
     const runCliGet = async (envObj, timeoutMs) => {
       const r = await runClaude(['mcp', 'get', name], {
@@ -2154,6 +2210,8 @@ router.get('/mcp/:name/ping', async (req, res) => {
             args: Array.isArray(cfg.args) ? cfg.args : [],
           });
           allSecrets.push(...directNet1.proxySecrets);
+          outerSecrets.push(...directNet1.proxySecrets);
+          effectiveProxyUsed = directNet1.proxyUsed;
           const leftPhase1 = phase1Deadline - Date.now();
           if (leftPhase1 >= 1_000) {
             const pRes = await probeStdioInitialize(cfg, clampTimeout(leftPhase1), directNet1.env);
@@ -2192,8 +2250,8 @@ router.get('/mcp/:name/ping', async (req, res) => {
         const headInit = { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(headTimeout) };
         let r;
         if (shouldUseProxyForUrl(targetUrl, activeHttpProxyUrl)) {
-          headAgent = new ProxyAgent(activeHttpProxyUrl);
-          r = await undiciFetch(targetUrl, { ...headInit, dispatcher: headAgent });
+          headAgent = createProxyAgentSafe(activeHttpProxyUrl);
+          r = headAgent ? await undiciFetch(targetUrl, { ...headInit, dispatcher: headAgent }) : await fetch(targetUrl, headInit);
         } else {
           r = await fetch(targetUrl, headInit);
         }
@@ -2223,12 +2281,12 @@ router.get('/mcp/:name/ping', async (req, res) => {
     if (status === 'error' && !serverMessage) {
       serverMessage = parseMcpServerMessage(cleanOut);
     }
-    if (status === 'error' && targetUrl && urlAllowed && (!serverMessage || (!staticAuth && (httpStatus === 401 || httpStatus === null))) && remMs() >= 2_500) {
+    if (status === 'error' && targetUrl && urlAllowed && (!serverMessage || (!staticAuth && (httpStatus === 401 || httpStatus === 405 || httpStatus === null))) && remMs() >= 2_500) {
       const httpProbe = await probeHttpJsonRpcDetailed(targetUrl, {
         proxyUrl: activeHttpProxyUrl,
         timeoutMs: Math.min(4_000, Math.max(1_000, remMs() - 1_000)),
       });
-      if (httpProbe.httpStatus && httpStatus === null) httpStatus = httpProbe.httpStatus;
+      if (httpProbe.httpStatus && (httpStatus === null || httpStatus === 405)) httpStatus = httpProbe.httpStatus;
       if (!staticAuth && httpProbe.httpStatus === 401 && isMcpOAuthWwwAuthenticate(httpProbe.wwwAuthenticate)) {
         status = 'needs-auth';
         needsAuth = true;
@@ -2374,7 +2432,7 @@ router.get('/mcp/:name/ping', async (req, res) => {
       status,
       needsAuth: status === 'needs-auth',
       viaMirror: status === 'ok' && viaMirror,
-      proxyUsed: viaMirror ? null : net1.proxyUsed,
+      proxyUsed: viaMirror ? null : effectiveProxyUsed,
       ms: Date.now() - start,
       httpStatus,
       output: safeOutput,
@@ -2383,7 +2441,7 @@ router.get('/mcp/:name/ping', async (req, res) => {
       stderr: safeStderr,
     });
   } catch (err) {
-    res.status(err?.status || 400).json({ error: err.message });
+    res.status(err?.status || 400).json({ error: redactSecretValues(err?.message || '探测失败', outerSecrets) });
   }
 });
 
@@ -2438,6 +2496,10 @@ router.post('/mcp/:name/logout', async (req, res) => {
 });
 
 router.put('/mcp/:name/enable', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
+  const fallbackSecrets = [...extractProxySecretsFromEnv(process.env)];
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -2461,28 +2523,49 @@ router.put('/mcp/:name/enable', async (req, res) => {
         error: `无法启用「${name}」：该 ${config.transport} 服务器的连接地址(URL)未保存(早期版本禁用 http MCP 时丢了 URL)。请点删除后用「添加」重新填写 URL 即可。`,
       });
     }
-    const secrets = collectMcpSecrets({ env: config.env, headers: config.headers, raw: config.raw });
+    const secrets = [
+      ...collectMcpSecrets({ env: config.env, headers: config.headers, raw: config.raw }),
+      ...extractProxySecretsFromEnv(process.env, config.env, config.raw?.env),
+      ...extractProxySecrets([httpUrl, config.raw?.url]),
+    ];
+    fallbackSecrets.push(...secrets);
     const useStdin = await cliSupportsAddJsonStdin(resolveClaude()?.path || null);
     let args;
     let stdin = null;
     if (config.raw && typeof config.raw === 'object' && !Array.isArray(config.raw)) {
-      // r145 F2 / r313:禁用时存了 CLI 原条目 → 支持 add-json - 时经 stdin 原样写回同一 scope,否则回退 argv。
+      // r145 F2 / r313 / r360: 禁用时存了 CLI 原条目 → 若为 stdio 同步走 Windows 旧随包路径归一，
+      // 支持 add-json - 时经 stdin 原样写回同一 scope,否则回退 argv。
+      let rawToWrite = config.raw;
+      if (!isHttp && typeof config.raw.command === 'string' && config.raw.command.trim()) {
+        const winNorm = await normalizeWinStdioCommand(
+          config.raw.command.trim(),
+          Array.isArray(config.raw.args) ? config.raw.args.map(String) : [],
+        );
+        rawToWrite = { ...config.raw, command: winNorm.command, args: winNorm.args };
+      }
       if (useStdin) {
         args = ['mcp', 'add-json', '-s', scope, name, '-'];
-        stdin = JSON.stringify(config.raw);
+        stdin = JSON.stringify(rawToWrite);
       } else {
-        args = ['mcp', 'add-json', '-s', scope, name, JSON.stringify(config.raw)];
+        args = ['mcp', 'add-json', '-s', scope, name, JSON.stringify(rawToWrite)];
       }
     } else if (useStdin) {
-      // r313:无 raw 的旧版禁用条目同样统一走 add-json - stdin(stdio 无损保留 command/args 数组,http/sse 不附带 env)。
-      const cfg = isHttp
-        ? buildAddJsonConfig({ transport: config.transport, url: String(httpUrl).trim(), headers: config.headers || {} })
-        : buildAddJsonConfig({
+      // r313 / r360: 无 raw 的旧版禁用条目同样统一走 add-json - stdin，stdio 补 Windows 路径归一。
+      let cfg;
+      if (isHttp) {
+        cfg = buildAddJsonConfig({ transport: config.transport, url: String(httpUrl).trim(), headers: config.headers || {} });
+      } else {
+        const winNorm = await normalizeWinStdioCommand(
+          String(config.command || '').trim(),
+          Array.isArray(config.args) ? config.args.map(String) : [],
+        );
+        cfg = buildAddJsonConfig({
           transport: 'stdio',
-          command: String(config.command || '').trim(),
-          args: Array.isArray(config.args) ? config.args.map(String) : [],
+          command: winNorm.command,
+          args: winNorm.args,
           env: config.env || {},
         });
+      }
       args = ['mcp', 'add-json', '-s', scope, name, '-'];
       stdin = JSON.stringify(cfg);
     } else {
@@ -2501,11 +2584,15 @@ router.put('/mcp/:name/enable', async (req, res) => {
           if (HEADER_KEY_RE.test(String(k).trim())) args.push('-H', `${String(k).trim()}: ${v ?? ''}`);
         }
       } else {
+        const winNorm = await normalizeWinStdioCommand(
+          String(config.command || '').trim(),
+          Array.isArray(config.args) ? config.args.map(String) : [],
+        );
         // -e 在名称之后、-- 之前(-e 是变长参数,-- 终止它),与 buildAddArgs 同口径。
         for (const [k, v] of Object.entries(config.env || {})) {
           if (k && String(k).trim()) args.push('-e', `${String(k).trim()}=${v ?? ''}`);
         }
-        args.push('--', String(config.command), ...((config.args || []).map(String)));
+        args.push('--', winNorm.command, ...winNorm.args);
       }
     }
 
@@ -2522,11 +2609,14 @@ router.put('/mcp/:name/enable', async (req, res) => {
     invalidateMcpCache();
     res.json({ ok: true, name, enabled: true });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: redactSecretValues(err.message || '启用失败', fallbackSecrets) });
   }
 });
 
 router.put('/mcp/:name/disable', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -2847,6 +2937,9 @@ async function runMcpAdd(args, name, { stdin = null, redactSecrets = [] } = {}) 
 // POST /api/mcp — 新增一个 MCP 服务器。
 // body: { name, transport, commandLine?, command?, args?, url?, env?, headers?, scope?, autoApprove?, label?, templateId?, allowIncomplete? }
 router.post('/mcp', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   try {
     const b = req.body || {};
     const droppedHeaderKeys = [];
@@ -2854,6 +2947,7 @@ router.post('/mcp', async (req, res) => {
     const secrets = [
       ...collectMcpSecrets({ env: norm.env, headers: norm.headers }),
       ...extractProxySecretsFromEnv(process.env, norm.env),
+      ...extractProxySecrets([norm.url]),
     ];
     const useStdin = await cliSupportsAddJsonStdin(resolveClaude()?.path || null);
     if (useStdin) {
@@ -2878,6 +2972,7 @@ router.post('/mcp', async (req, res) => {
     const fallbackSecrets = [
       ...collectMcpSecrets({ env: req.body?.env, headers: req.body?.headers }),
       ...extractProxySecretsFromEnv(process.env, req.body?.env),
+      ...extractProxySecrets([req.body?.url]),
     ];
     res.status(err.status || 500).json({ error: redactSecretValues(err.message || '保存失败', fallbackSecrets) });
   }
@@ -2885,6 +2980,9 @@ router.post('/mcp', async (req, res) => {
 
 // PUT /api/mcp/:name/config — 编辑:先 remove 再按新配置 add(claude 无 in-place 编辑)。
 router.put('/mcp/:name/config', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -2895,6 +2993,7 @@ router.put('/mcp/:name/config', async (req, res) => {
     const secrets = [
       ...collectMcpSecrets({ env: norm.env, headers: norm.headers }),
       ...extractProxySecretsFromEnv(process.env, norm.env),
+      ...extractProxySecrets([norm.url]),
     ];
     const useStdin = await cliSupportsAddJsonStdin(resolveClaude()?.path || null);
     const addStdin = useStdin ? JSON.stringify(buildAddJsonConfig(norm)) : null;
@@ -2925,6 +3024,7 @@ router.put('/mcp/:name/config', async (req, res) => {
     const fallbackSecrets = [
       ...collectMcpSecrets({ env: req.body?.env, headers: req.body?.headers }),
       ...extractProxySecretsFromEnv(process.env, req.body?.env),
+      ...extractProxySecrets([req.body?.url]),
     ];
     res.status(err.status || 500).json({ error: redactSecretValues(err.message || '保存失败', fallbackSecrets) });
   }
@@ -2932,11 +3032,17 @@ router.put('/mcp/:name/config', async (req, res) => {
 
 // DELETE /api/mcp/:name — 彻底删除(不进禁用列表):各 scope remove + 清理 GUI 元数据。
 router.delete('/mcp/:name', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
+  const secrets = [...extractProxySecretsFromEnv(process.env)];
   try {
     const { name } = req.params;
     assertSafeName(name);
+    const net = await buildMcpNetworkEnv({ baseEnv: process.env, mergeExtraEnv: false });
+    secrets.push(...net.proxySecrets);
     for (const s of ['user', 'project', 'local']) {
-      try { await runClaude(['mcp', 'remove', name, '-s', s]); } catch {}
+      try { await runClaude(['mcp', 'remove', name, '-s', s], { env: net.env, redactSecrets: secrets }); } catch {}
     }
     try { const dis = await readDisabled(); if (dis[name]) { delete dis[name]; await writeDisabled(dis); } } catch {}
     await setAutoApprove(name, false);
@@ -2944,7 +3050,9 @@ router.delete('/mcp/:name', async (req, res) => {
     try { await syncMcpToAgents({ remove: [name] }); } catch {} // 删 MCP 同步移除各 agent 的 mcp__name__*
     invalidateMcpCache();
     res.json({ ok: true, name });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    res.status(err?.status || 500).json({ error: redactSecretValues(err?.message || '删除失败', secrets) });
+  }
 });
 
 // GET /api/mcp/:name/config — 取结构化配置供编辑表单回填(优先原始条目保真 args 边界,
@@ -3027,11 +3135,17 @@ router.get('/mcp/:name/config', async (req, res) => {
       env,
       headers: transport !== 'stdio' ? parseHeadersFromDetails(details) : {},
     });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    const secrets = extractProxySecretsFromEnv(process.env);
+    res.status(err?.status || 500).json({ error: redactSecretValues(err?.message || '读取配置失败', secrets) });
+  }
 });
 
 // PUT /api/mcp/:name/autoapprove { on } — 单独切换"自动执行工具"。
 router.put('/mcp/:name/autoapprove', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -4472,6 +4586,9 @@ router.get('/mcp/:name/tools', async (req, res) => {
 // PUT /api/mcp/:name/tools { disabled: ["toolName", ...] } — 保存该 server 手动禁用的工具清单。
 // 禁用即 chat.js 下一回合把 mcp__name__tool 加进 disallowedTools,模型看不到该工具。
 router.put('/mcp/:name/tools', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -4518,6 +4635,9 @@ router.get('/mcp-workspace', async (req, res) => {
 // 调命令行原生 toggleMcpServer,成败以回读命令行配置为准。名字放请求体(不经 URL 编码);入参校验与错误码在取数层。
 // 成功后不动界面停用表、不 touch 全局换代戳、不清全局列表缓存(只作废这个工作区的工具清单缓存,取数层做)。
 router.put('/mcp-workspace', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   try {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const field = (k) => (Object.hasOwn(body, k) ? body[k] : undefined);
@@ -4538,6 +4658,9 @@ router.put('/mcp-workspace', async (req, res) => {
 // 里的一台服务器。写根的 .claude/settings.local.json(根就是工作区时即工作区本地设置),只改两个列表键;成功 → { name, state, via? }。
 // 校验、判定、写入与错误码都在 services/mcpjson-approval.js;失败 → { code, error, location? },未信任 → 第一段的统一 403 返回体。
 router.put('/mcp-workspace/approval', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   try {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const field = (k) => (Object.hasOwn(body, k) ? body[k] : undefined);

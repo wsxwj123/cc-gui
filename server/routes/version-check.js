@@ -697,7 +697,7 @@ async function readSystemProxy() {
   }
   if (process.platform === 'win32') {
     // reg query 输出形如:ProxyEnable REG_DWORD 0x1 / ProxyServer REG_SZ 127.0.0.1:7890
-    const { stdout } = await run('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { timeout: 3000 });
+    const { stdout } = await run('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { timeout: 3000, windowsHide: true });
     if (!/ProxyEnable\s+REG_DWORD\s+0x1/i.test(stdout)) return null;
     const m = stdout.match(/ProxyServer\s+REG_SZ\s+(\S+)/i);
     if (!m) return null;
@@ -804,8 +804,43 @@ export function clearLocalProxyCache() {
   _localProxyInflight = null;
 }
 
+function getEnvProxyCI(baseEnv) {
+  if (!baseEnv || typeof baseEnv !== 'object') return '';
+  for (const target of ['https_proxy', 'http_proxy']) {
+    const upper = target.toUpperCase();
+    if (Object.hasOwn(baseEnv, upper) && typeof baseEnv[upper] === 'string' && baseEnv[upper].trim()) {
+      return baseEnv[upper];
+    }
+    if (Object.hasOwn(baseEnv, target) && typeof baseEnv[target] === 'string' && baseEnv[target].trim()) {
+      return baseEnv[target];
+    }
+    for (const k of Object.keys(baseEnv)) {
+      if (k.toLowerCase() === target && typeof baseEnv[k] === 'string' && baseEnv[k].trim()) {
+        return baseEnv[k];
+      }
+    }
+  }
+  return '';
+}
+
+function withTaskTimeout(promise, ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve(v);
+    };
+    const t = setTimeout(() => done(null), ms);
+    Promise.resolve(promise).then(done, () => done(null));
+  });
+}
+
 async function probeSystemAndPortsOnce({ readSystem, probeHttp, ports }) {
-  const sysTask = (async () => {
+  const results = new Array(1 + ports.length).fill(null);
+
+  const sysTask = withTaskTimeout((async () => {
     const sys = await readSystem().catch(() => null);
     if (!sys) return null;
     try {
@@ -818,22 +853,21 @@ async function probeSystemAndPortsOnce({ readSystem, probeHttp, ports }) {
     } catch {
       return null;
     }
-  })();
+  })(), LOCAL_PROXY_DETECT_BUDGET_MS).then((hit) => { results[0] = hit; });
 
-  const portTasks = ports.map(async (port) => {
+  const portTasks = ports.map((port, idx) => withTaskTimeout((async () => {
     const ok = await probeHttp('127.0.0.1', port, { timeoutMs: 500, requireProxySignal: true }).catch(() => false);
     return ok ? `http://127.0.0.1:${port}` : null;
-  });
+  })(), LOCAL_PROXY_DETECT_BUDGET_MS).then((hit) => { results[1 + idx] = hit; }));
 
   let timer = null;
   try {
     const allPromise = Promise.all([sysTask, ...portTasks]);
     const timeoutPromise = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(null), LOCAL_PROXY_DETECT_BUDGET_MS);
+      timer = setTimeout(resolve, LOCAL_PROXY_DETECT_BUDGET_MS);
     });
-    const results = await Promise.race([allPromise, timeoutPromise]);
-    if (!Array.isArray(results)) return null;
-    // 固定优先级顺序：系统代理 > 常用候选端口数组顺序，消除并发竞态抖动
+    await Promise.race([allPromise, timeoutPromise]);
+    // 固定优先级顺序：系统代理 > 常用候选端口数组顺序，各路独立超时互不拖死
     for (const hit of results) {
       if (hit) return hit;
     }
@@ -850,8 +884,8 @@ export async function detectLocalProxy({
   probeHttp = probeHttpProxyProtocol,
   ports = COMMON_PROXY_PORTS,
 } = {}) { // export:skills.js / mcp-network-env.js 复用
-  // 环境变量永远实时读取，绝不进 20s 缓存
-  const envProxy = baseEnv?.HTTPS_PROXY || baseEnv?.https_proxy || baseEnv?.HTTP_PROXY || baseEnv?.http_proxy;
+  // 环境变量永远实时、大小写无关读取，绝不进 20s 缓存
+  const envProxy = getEnvProxyCI(baseEnv);
   if (envProxy) return envProxy;
 
   const useCache = !forceRefresh && readSystem === readSystemProxy && probeHttp === probeHttpProxyProtocol && ports === COMMON_PROXY_PORTS;
@@ -1676,7 +1710,7 @@ export async function detectUv() { // export:mcp.js 把裸 uvx 改写为真实 u
   }
   const tryRun = async (bin) => {
     try {
-      const { stdout } = await execFileP(bin, ['--version'], { timeout: 5000 });
+      const { stdout } = await execFileP(bin, ['--version'], { timeout: 5000, windowsHide: true });
       const m = String(stdout).match(/(\d+\.\d+\.\d+)/);
       if (m) return { version: m[1], path: bin };
     } catch {}
@@ -1765,7 +1799,7 @@ function envInstallCmd(target, proxyUrl = null, method = null) {
 async function detectGit() {
   const tryRun = async (bin) => {
     try {
-      const { stdout } = await execFileP(bin, ['--version'], { timeout: 5000 });
+      const { stdout } = await execFileP(bin, ['--version'], { timeout: 5000, windowsHide: true });
       const m = String(stdout).match(/(\d+\.\d+\.\d+)/);
       if (m) return { version: m[1], path: bin };
     } catch {}

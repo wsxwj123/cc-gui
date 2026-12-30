@@ -4,6 +4,7 @@
 // 双引号无损转义往返与 OAuth 精确判定）。
 // Run: node tests/unit/check-r360-mcp-installer-hardening.mjs
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -11,6 +12,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileP = promisify(execFile);
 
 import {
   collectManagedFiles,
@@ -48,7 +52,11 @@ import {
   hasCustomUvPythonMirror,
   maskProxyUrl,
   mergeLoopbackNoProxy,
+  normalizeProxyUrlString,
 } from '../../server/utils/mcp-network-env.js';
+import {
+  isTunnelRestrictedLocalOnly,
+} from '../../server/services/local-only-gate.js';
 import {
   probeHttpProxyProtocol,
   clearLocalProxyCache,
@@ -59,11 +67,14 @@ import {
   formatCommandLine,
   hasStaticAuthHeader,
   isMcpOAuthWwwAuthenticate,
+  listToolsFromCfg,
   normalizeMcpFormInput,
   normalizeWinStdioCommand,
   parseCommandLine,
+  probeStdioInitialize,
   redactSecretValues,
   resolveWinNativeCommand,
+  spawnMcpCommand,
 } from '../../server/routes/mcp.js';
 import { formatPingDetail } from '../../client/src/utils/mcpPingFormat.js';
 
@@ -338,15 +349,24 @@ await check('2.2 classifyMcpRuntime / isAbsoluteFsPath / applyBuiltinMcpEnvClean
   assert.equal(isAbsoluteFsPath('/Users/alice/My Project'), true);
   assert.equal(isAbsoluteFsPath('D:\\R&D\\My Docs'), true);
   assert.equal(isAbsoluteFsPath('\\\\fileserver\\share\\docs'), true);
-  for (const bad of ['', '   ', './rel', '../up', '~/Desktop', '-y', 'C:relative', '/bad\npath', '/bad\0path']) {
+  for (const bad of [
+    '', '   ', './rel', '../up', '~/Desktop', '-y', 'C:relative', '/bad\npath', '/bad\0path',
+    ' /leading/space', '/trailing/space ', '/Users/alice/../etc', 'C:\\Work\\..\\Windows',
+    'C:\\Work\\.. \\Windows', 'C:\\Work\\...\\Windows', '\\\\server\\share\\..',
+  ]) {
     assert.equal(isAbsoluteFsPath(bad), false, `非法路径应拒: ${JSON.stringify(bad)}`);
   }
 
-  // Filesystem 在 Windows node.exe + npx-cli.js 形态下准确跳过 args[0] 提取目录并校验全部目录
+  // Filesystem 在 Windows node.exe + npx-cli.js 形态下准确跳过 args[0] 提取目录并校验全部目录；未匹配包名返回 []
   const fsTpl = findBuiltinMcp('filesystem');
   assert.deepEqual(
     extractBuiltinArgDirectories(fsTpl, 'C:\\rt\\bin\\node.exe', ['C:\\rt\\bin\\node_modules\\npm\\bin\\npx-cli.js', '-y', '@modelcontextprotocol/server-filesystem', 'D:\\R&D\\My Docs']),
     ['D:\\R&D\\My Docs'],
+  );
+  assert.deepEqual(
+    extractBuiltinArgDirectories(fsTpl, 'npx', ['-y', 'other-unmatched-pkg', '/tmp/a']),
+    [],
+    'prefixes 非空且未匹配到包名时须返回 []',
   );
   assert.equal(validateBuiltinMcpInput('filesystem', { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem'] }).ok, false);
   assert.equal(validateBuiltinMcpInput('filesystem', { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp/ok', '~/bad'] }).ok, false);
@@ -433,12 +453,13 @@ await check('3.2 maskProxyUrl 与 extractProxySecrets：无凭据代理不误脱
 });
 
 await check('3.3 buildMcpNetworkEnv：死回环清理、SOCKS 剥离/npx 仅计 HTTP、NO_PROXY、私服整体跳过与 Windows 键去重', async () => {
-  // 场景 A：npx 遇 dead HTTP + alive ALL_PROXY=socks5://，无本机 HTTP 代理 → 剥离死代理、hadLiveProxy=false、开放国内镜像、强制 NO_PROXY
+  // 场景 A：npx 遇 dead HTTP + alive ALL_PROXY=socks5://，无本机 HTTP 代理 → 剥离死代理与残留 ALL_PROXY、hadLiveProxy=false、开放国内镜像
   const netA = await buildMcpNetworkEnv({
     baseEnv: {
       HTTP_PROXY: 'http://127.0.0.1:19991',
       HTTPS_PROXY: 'socks5://127.0.0.1:1080',
       ALL_PROXY: 'socks5://127.0.0.1:1080',
+      all_proxy: 'socks5://127.0.0.1:1080',
       NO_PROXY: 'corp.local',
     },
     command: 'C:\\rt\\bin\\node.exe',
@@ -458,9 +479,30 @@ await check('3.3 buildMcpNetworkEnv：死回环清理、SOCKS 剥离/npx 仅计 
   assert.equal(netA.env.npm_config_registry, CN_MIRROR_NPM_REGISTRY);
   assert.equal(netA.env.HTTP_PROXY, undefined);
   assert.equal(netA.env.HTTPS_PROXY, undefined);
-  assert.equal(netA.env.ALL_PROXY, 'socks5://127.0.0.1:1080');
-  assert.equal(netA.env.NO_PROXY, mergeLoopbackNoProxy('corp.local'));
-  assert.equal(netA.env.no_proxy, undefined, 'Windows 仅写单一规范大写 NO_PROXY 键');
+  assert.equal(netA.env.ALL_PROXY, undefined, 'npx 进入镜像回退时须清除残留 ALL_PROXY');
+  assert.equal(netA.env.all_proxy, undefined, 'npx 进入镜像回退时须清除残留 all_proxy');
+
+  // 场景 A2：无 scheme 代理（含凭据与裸 host:port）自动补全 scheme 并强制注入 Windows 单一大写 NO_PROXY
+  assert.equal(normalizeProxyUrlString('127.0.0.1:7897'), 'http://127.0.0.1:7897');
+  assert.equal(normalizeProxyUrlString('u1:p%211@127.0.0.1:7897'), 'http://u1:p%211@127.0.0.1:7897');
+  const netNoScheme = await buildMcpNetworkEnv({
+    baseEnv: {
+      HTTPS_PROXY: 'u1:p%211@127.0.0.1:7897',
+      NO_PROXY: 'corp.local',
+    },
+    command: 'npx',
+    args: ['-y', 'pkg'],
+    platform: 'win32',
+    detectProxy: async () => null,
+    probeHttp: async (_h, p) => p === 7897,
+    applyToolchain: () => {},
+    readFileFn: () => { throw new Error('ENOENT'); },
+  });
+  assert.equal(netNoScheme.hadLiveProxy, true);
+  assert.equal(netNoScheme.env.HTTPS_PROXY, 'http://u1:p%211@127.0.0.1:7897', '无 scheme 代理必须补全 http:// 以防 ProxyAgent 抛错');
+  assert.equal(netNoScheme.proxyUsed, 'http://***@127.0.0.1:7897');
+  assert.equal(netNoScheme.env.NO_PROXY, mergeLoopbackNoProxy('corp.local'));
+  assert.equal(netNoScheme.env.no_proxy, undefined, 'Windows 仅写单一规范大写 NO_PROXY 键');
 
   // 场景 B：uv 自定义 PyPI 私服（uv.toml via XDG_CONFIG_HOME，含注释行区分）→ 整体跳过 UV_DEFAULT_INDEX 与 UV_PYTHON_INSTALL_MIRROR
   const uvTomlCommentOnly = '# default-index = "https://corp.invalid/simple"\n';
@@ -586,17 +628,106 @@ await check('4.2 resolveWinNativeCommand & normalizeWinStdioCommand & assertSafe
   assert.deepEqual(r1.args, [bundledNpm.cliScript, '-y', '@modelcontextprotocol/server-filesystem', 'D:\\R&D\\My Docs']);
 
   // 失效旧随包 node.exe + old npx-cli.js 自动重指向新随包且剥离旧 npx-cli.js（零重复）
-  const r2 = await normalizeWinStdioCommand(
-    'C:\\OldApp\\vendor\\bundled-runtime\\bin\\node.exe',
-    ['C:\\OldApp\\vendor\\bundled-runtime\\bin\\node_modules\\npm\\bin\\npx-cli.js', '-y', 'pkg'],
-    {
+  // 同时覆盖 OldRemovedVersion\runtime\bin\...（不含 bundled-runtime 字样）真实旧安装路径
+  for (const [oldNode, oldCli] of [
+    [
+      'C:\\OldApp\\vendor\\bundled-runtime\\bin\\node.exe',
+      'C:\\OldApp\\vendor\\bundled-runtime\\bin\\node_modules\\npm\\bin\\npx-cli.js',
+    ],
+    [
+      'C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\node.exe',
+      'C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\node_modules\\npm\\bin\\npx-cli.js',
+    ],
+  ]) {
+    const rStale = await normalizeWinStdioCommand(oldNode, [oldCli, '-y', 'pkg'], {
       platform: 'win32',
       existsSync: () => false,
       resolveBundledNpmCliScriptFn: () => bundledNpm,
+    });
+    assert.equal(rStale.command, bundledNpm.nodePath);
+    assert.deepEqual(rStale.args, [bundledNpm.cliScript, '-y', 'pkg'], `失效旧路径应剥离旧 cli 零重复: ${oldNode}`);
+  }
+
+  // 当旧路径实际存在时不得误触发改写
+  const rExisting = await resolveWinNativeCommand(
+    'C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\node.exe',
+    ['C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\node_modules\\npm\\bin\\npx-cli.js', '-y', 'pkg'],
+    {
+      platform: 'win32',
+      existsSync: () => true,
+      resolveBundledNpmCliScriptFn: () => bundledNpm,
     },
   );
-  assert.equal(r2.command, bundledNpm.nodePath);
-  assert.deepEqual(r2.args, [bundledNpm.cliScript, '-y', 'pkg']);
+  assert.equal(rExisting.rewritten, false);
+  assert.equal(rExisting.file, 'C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\node.exe');
+
+  // system-node 次选分支：无随包时自动回退系统 node.exe + 同目录 npx-cli.js
+  const sysNode = 'C:\\Program Files\\nodejs\\node.exe';
+  const sysNpxCli = 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js';
+  const rSysNode = await resolveWinNativeCommand('npx', ['-y', 'demo'], {
+    platform: 'win32',
+    resolveBundledNpmCliScriptFn: () => null,
+    findSystemNodeExeFn: async () => sysNode,
+    existsSync: (p) => p === sysNode || p === sysNpxCli,
+  });
+  assert.equal(rSysNode.source, 'system-node');
+  assert.equal(rSysNode.viaCmd, false);
+  assert.equal(rSysNode.file, sysNode);
+  assert.deepEqual(rSysNode.prefixArgs, [sysNpxCli]);
+
+  // system-uv 次选分支：无随包时自动回退 detectUv 同目录 uvx.exe
+  const sysUvExe = 'C:\\Users\\demo\\.local\\bin\\uv.exe';
+  const sysUvxExe = 'C:\\Users\\demo\\.local\\bin\\uvx.exe';
+  const rSysUv = await resolveWinNativeCommand('uvx', ['--with', 'mcp<2', 'paper-search-mcp'], {
+    platform: 'win32',
+    resolveBundledToolFn: () => null,
+    detectUvFn: async () => ({ installed: true, path: sysUvExe }),
+    existsSync: (p) => p === sysUvxExe,
+  });
+  assert.equal(rSysUv.source, 'system-uv');
+  assert.equal(rSysUv.viaCmd, false);
+  assert.equal(rSysUv.file, sysUvxExe);
+  assert.ok(rSysUv.args.includes('mcp<2'));
+
+  // 非 npx/npm/uvx/node 的裸名命令经 resolveMcpCommandWin 落点为 .cmd 时立即触发 assertSafeWinCmdArgs
+  await assert.rejects(
+    () => normalizeWinStdioCommand('custom-mcp', ['ok', 'D:\\R&D\\bad'], {
+      platform: 'win32',
+      resolveMcpCommandWinFn: async () => ({ file: 'C:\\Tools\\custom-mcp.cmd', viaCmd: true }),
+    }),
+    (e) => e.status === 400,
+    '非 npx/uvx 的 .cmd 裸名在落盘前须触发 assertSafeWinCmdArgs',
+  );
+  const rCustomCmdOk = await normalizeWinStdioCommand('custom-mcp', ['--safe', 'arg1'], {
+    platform: 'win32',
+    resolveMcpCommandWinFn: async () => ({ file: 'C:\\Tools\\custom-mcp.cmd', viaCmd: true }),
+  });
+  assert.equal(rCustomCmdOk.viaCmd, true);
+
+  // 失效旧随包 OldRemovedVersion\runtime\bin\uvx.exe 与 node.exe（单 node）自愈
+  const rOldRuntimeUv = await normalizeWinStdioCommand(
+    'C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\uvx.exe',
+    ['--with', 'mcp<2', 'zotero-mcp'],
+    {
+      platform: 'win32',
+      existsSync: () => false,
+      resolveBundledToolFn: (n) => (n === 'uvx' ? { path: 'C:\\NewApp\\vendor\\bundled-runtime\\bin\\uvx.exe' } : null),
+    },
+  );
+  assert.equal(rOldRuntimeUv.command, 'C:\\NewApp\\vendor\\bundled-runtime\\bin\\uvx.exe');
+  assert.equal(rOldRuntimeUv.viaCmd, false);
+
+  const rOldRuntimeNode = await normalizeWinStdioCommand(
+    'C:\\Program Files\\OldRemovedVersion\\runtime\\bin\\node.exe',
+    ['server.js'],
+    {
+      platform: 'win32',
+      existsSync: () => false,
+      resolveBundledToolFn: (n) => (n === 'node' ? { path: bundledNpm.nodePath } : null),
+    },
+  );
+  assert.equal(rOldRuntimeNode.command, bundledNpm.nodePath);
+  assert.deepEqual(rOldRuntimeNode.args, ['server.js']);
 
   // 双无回退：显式重置 file 为逻辑工具名 'npx'，绝不带入失效旧 node.exe；含危险元字符直接 400 拒绝
   const rFallback = await resolveWinNativeCommand(
@@ -688,13 +819,318 @@ await check('4.4 OAuth needs-auth 精确判定与 formatPingDetail 格式化', (
   assert.match(formatPingDetail({ status: 'needs-auth', needsAuth: true, ms: 30, detail: 'needs-auth' }), /OAuth/);
   assert.match(formatPingDetail({ status: 'ok', viaMirror: true, ms: 420, detail: 'connected' }), /国内镜像/);
   assert.equal(formatPingDetail({ status: 'ok', viaMirror: false, ms: 18, detail: 'connected' }), '18ms · connected');
+  assert.equal(formatPingDetail({ error: '仅本机允许执行 MCP 连通探测', code: 'LOCAL_ONLY' }), '仅本机允许执行 MCP 连通探测');
 });
 
-await check('4.5 CI 配置 .github/workflows/tauri.yml 与 public-build.cjs 均已启用 --verify-only --smoke', () => {
+await check('4.5 CI 配置 .github/workflows/tauri.yml（macOS + Windows）与 public-build.cjs 均启用 --verify-only --smoke', () => {
   const yml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'tauri.yml'), 'utf8');
   const pub = fs.readFileSync(path.join(ROOT, 'scripts', 'public-build.cjs'), 'utf8');
   assert.ok(yml.includes('--verify-only --smoke'), 'tauri.yml 须追加 --smoke 自检');
+  assert.ok(/Verify Windows bundled runtime[\s\S]{0,400}--verify-only --smoke/.test(yml), 'tauri.yml Windows 须补对称 --smoke 自检');
   assert.ok(pub.includes("'--verify-only', '--smoke'"), 'public-build.cjs 须追加 --smoke 自检');
+});
+
+// ── 5. R1 安全与跨平台补充守卫（公网受限门禁、spawnMcpCommand、windowsHide、Not checked 端到端）──
+await check('5.1 静态外置隧道与动态托管隧道公网受限门禁：/api/mcp* 与 /api/mcp-workspace* 全量非 GET/HEAD 返 403 LOCAL_ONLY + 路由双检', () => {
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    for (const p of [
+      '/api/mcp',
+      '/api/mcp/demo/config',
+      '/api/mcp/demo',
+      '/api/mcp/demo/enable',
+      '/api/mcp/demo/disable',
+      '/api/mcp/demo/autoapprove',
+      '/api/mcp/demo/tools',
+      '/api/mcp/demo/login',
+      '/api/mcp/demo/logout',
+      '/api/mcp/preview-tools',
+      '/api/mcp-workspace',
+      '/api/mcp-workspace/approval',
+    ]) {
+      assert.equal(
+        isTunnelRestrictedLocalOnly(method, p, { hasQuery: false }),
+        true,
+        `受限态 ${method} ${p} 必须强制 LOCAL_ONLY`,
+      );
+    }
+  }
+  // 无参只读脱敏端点仍保持放行由路由脱敏
+  assert.equal(isTunnelRestrictedLocalOnly('GET', '/api/mcp', { hasQuery: false }), false);
+  assert.equal(isTunnelRestrictedLocalOnly('GET', '/api/mcp/demo/config', { hasQuery: false }), false);
+  assert.equal(isTunnelRestrictedLocalOnly('GET', '/api/mcp', { hasQuery: true }), true);
+
+  // 源码守卫：mcp.js 全部 MCP 写端点入口均有 isTunnelRestrictedRead(req) 双检
+  const mcpSrc = fs.readFileSync(path.join(ROOT, 'server/routes/mcp.js'), 'utf8');
+  for (const sig of [
+    "router.post('/mcp',",
+    "router.put('/mcp/:name/config',",
+    "router.delete('/mcp/:name',",
+    "router.put('/mcp/:name/enable',",
+    "router.put('/mcp/:name/disable',",
+    "router.put('/mcp/:name/autoapprove',",
+    "router.put('/mcp/:name/tools',",
+    "router.post('/mcp/preview-tools',",
+    "router.post('/mcp/:name/login',",
+    "router.post('/mcp/:name/logout',",
+    "router.put('/mcp-workspace',",
+    "router.put('/mcp-workspace/approval',",
+  ]) {
+    const idx = mcpSrc.indexOf(sig);
+    assert.ok(idx > 0, `未找到路由声明: ${sig}`);
+    const head = mcpSrc.slice(idx, idx + 320);
+    assert.match(head, /if\s*\(\s*isTunnelRestrictedRead\(req\)\s*\)/, `${sig} 入口缺少 isTunnelRestrictedRead 双检`);
+  }
+});
+
+await check('5.2 spawnMcpCommand win32 全分支（原生直启 / viaCmd 拦截 / winCmdSpawnSpec）与全链路 windowsHide: true 源码守卫', async () => {
+  const calls = [];
+  const fakeSpawn = (file, args, opts) => {
+    calls.push({ file, args, opts });
+    return { pid: 12345 };
+  };
+  // 分支 1：win32 原生 node.exe + npx-cli.js 直启（不经 cmd.exe，保留含 & 参数且 windowsHide: true）
+  await spawnMcpCommand('npx', ['-y', 'pkg', 'D:\\R&D\\Docs'], { env: {} }, {
+    platform: 'win32',
+    spawnFn: fakeSpawn,
+    resolveWinNativeCommandFn: async () => ({
+      file: 'C:\\rt\\bin\\node.exe',
+      prefixArgs: ['C:\\rt\\bin\\node_modules\\npm\\bin\\npx-cli.js'],
+      args: ['-y', 'pkg', 'D:\\R&D\\Docs'],
+      viaCmd: false,
+      source: 'bundled',
+    }),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'C:\\rt\\bin\\node.exe');
+  assert.deepEqual(calls[0].args, ['C:\\rt\\bin\\node_modules\\npm\\bin\\npx-cli.js', '-y', 'pkg', 'D:\\R&D\\Docs']);
+  assert.equal(calls[0].opts.windowsHide, true);
+
+  // 分支 2：win32 viaCmd 含危险元字符直接 400 拒绝且零 spawn
+  await assert.rejects(
+    () => spawnMcpCommand('custom-tool', ['safe', 'bad&cmd'], { env: {} }, {
+      platform: 'win32',
+      spawnFn: fakeSpawn,
+      resolveWinNativeCommandFn: async () => ({ file: 'custom-tool', prefixArgs: [], args: ['safe', 'bad&cmd'], viaCmd: false, source: 'direct' }),
+      resolveMcpCommandWinFn: async () => ({ file: 'C:\\Tools\\custom-tool.cmd', viaCmd: true }),
+    }),
+    (e) => e.status === 400,
+  );
+  assert.equal(calls.length, 1, '拦截危险元字符时绝不得触发 spawn');
+
+  // 分支 3：win32 viaCmd 合法参数走 winCmdSpawnSpec 且带 windowsHide: true
+  await spawnMcpCommand('custom-tool', ['--flag', 'My Dir'], { env: {} }, {
+    platform: 'win32',
+    spawnFn: fakeSpawn,
+    resolveWinNativeCommandFn: async () => ({ file: 'custom-tool', prefixArgs: [], args: ['--flag', 'My Dir'], viaCmd: false, source: 'direct' }),
+    resolveMcpCommandWinFn: async () => ({ file: 'C:\\Tools\\custom-tool.cmd', viaCmd: true }),
+  });
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].file, /cmd\.exe$/i);
+  assert.equal(calls[1].opts.windowsHide, true);
+  assert.equal(calls[1].opts.windowsVerbatimArguments, true);
+
+  // 源码守卫：mcp.js / version-check.js / picker.js 关键执行点均含 windowsHide: true，picker.js 经 powershellExePath + UTF8
+  const mcpSrc = fs.readFileSync(path.join(ROOT, 'server/routes/mcp.js'), 'utf8');
+  const vcSrc = fs.readFileSync(path.join(ROOT, 'server/routes/version-check.js'), 'utf8');
+  const pickerSrc = fs.readFileSync(path.join(ROOT, 'server/routes/picker.js'), 'utf8');
+  assert.match(mcpSrc, /execFileP\('where', \[command\], \{ timeout: 5000, env, windowsHide: true \}\)/, 'mcp.js where 须传 env 与 windowsHide: true');
+  assert.match(vcSrc, /run\('reg', \['query',[^\n]+windowsHide:\s*true/, 'version-check.js reg query 须 windowsHide: true');
+  assert.match(vcSrc, /execFileP\(bin, \['--version'\], \{ timeout: 5000, windowsHide: true \}\)/, 'version-check.js detectUv 须 windowsHide: true');
+  assert.match(pickerSrc, /powershellExePath\(process\.env\)/, 'picker.js Windows 须走 powershellExePath');
+  assert.match(pickerSrc, /'-ExecutionPolicy', 'Bypass'/, 'picker.js Windows 须传 -ExecutionPolicy Bypass');
+  assert.match(pickerSrc, /\[Console\]::OutputEncoding = \$OutputEncoding = \[System\.Text\.Encoding\]::UTF8/, 'picker.js Windows 须设 UTF8 输出编码');
+  assert.match(pickerSrc, /windowsHide:\s*true/, 'picker.js Windows 须传 windowsHide: true');
+
+  // listToolsFromCfg 遇到 status=400 校验错须向上抛出而非吞为 200（借助非法命令参数在 win32 下验证源码分支存在）
+  assert.match(mcpSrc, /if \(spawnIt instanceof Error\) \{\s*if \(spawnIt\.status === 400\) throw spawnIt;/, 'listToolsFromCfg 须向上抛 status=400');
+  assert.equal(typeof listToolsFromCfg, 'function');
+
+  // probeStdioInitialize 遇 win32 危险元字符收口为 status: 'error' 且零 spawn
+  const initWinErr = await probeStdioInitialize(
+    { command: 'custom-tool', args: ['safe', 'bad&cmd'], env: {} },
+    5000,
+    {},
+    {
+      platform: 'win32',
+      spawnFn: fakeSpawn,
+      resolveWinNativeCommandFn: async () => ({ file: 'custom-tool', prefixArgs: [], args: ['safe', 'bad&cmd'], viaCmd: false, source: 'direct' }),
+      resolveMcpCommandWinFn: async () => ({ file: 'C:\\Tools\\custom-tool.cmd', viaCmd: true }),
+    },
+  );
+  assert.equal(initWinErr.ok, false);
+  assert.equal(initWinErr.status, 'error');
+  assert.match(initWinErr.detail, /不安全字符/);
+  assert.equal(calls.length, 2, 'probeStdioInitialize 拦截危险元字符时绝不得触发 spawn');
+});
+
+await check('5.3 端到端 HTTP GET /api/mcp/:name/ping 接管 CLI Not checked（握手成功 + directNet1 proxyUsed / 阶段2镜像重试 / unknown / error）', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(tmpBase, 'cgui-r360-unit-not-checked-')));
+  // 启动一个本地真实 HTTP 代理，供验证 directNet1.proxyUsed 独立接管（仅放在 cfg.env，不在外层 process.env）
+  const proxySrv = trackSockets(net.createServer((sock) => {
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      sock.end();
+    });
+  }));
+  const proxyPort = await listenServer(proxySrv);
+  try {
+    const fakeBin = path.join(dir, 'bin');
+    const cfgDir = path.join(dir, 'claude-cfg');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+
+    // 空 scutil 避免读到宿主机系统代理
+    fs.writeFileSync(path.join(fakeBin, 'scutil'), '#!/bin/sh\necho "<dictionary> {}"\n', { mode: 0o755 });
+
+    // 假 claude CLI：对任意 mcp get 固定返回 CLI 2.1.358 `Status: - Not checked`
+    const fakeClaude = path.join(fakeBin, 'claude');
+    fs.writeFileSync(fakeClaude, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.358 (Claude Code)"; exit 0; fi
+if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then
+  echo "$3:"
+  echo "  Scope: User config"
+  echo "  Type: stdio"
+  echo "  Status: - Not checked"
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 });
+
+    // 假 stdio MCP 脚本：
+    // - ok-srv：立即完成 JSON-RPC initialize 握手
+    // - mirror-srv（通过假 npx 启动）：无 npm_config_registry 时向 stderr 写 ETIMEDOUT 并立刻退出（验证 close 完整收 stderr），
+    //   注入国内镜像后握手成功
+    // - err-srv：写 stderr 并以退出码 2 退出
+    const mcpWorker = path.join(dir, 'mcp-worker.mjs');
+    fs.writeFileSync(mcpWorker, `
+import readline from 'node:readline';
+const mode = process.argv[2] || 'ok';
+if (mode === 'mirror' && !process.env.npm_config_registry) {
+  process.stderr.write('request to https://registry.npmjs.org failed, reason: ETIMEDOUT\\n');
+  process.exit(1);
+}
+if (mode === 'err') {
+  process.stderr.write('fatal startup error: invalid argument --broken\\n');
+  process.exit(2);
+}
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  try {
+    const msg = JSON.parse(line);
+    if (msg.id === 1 && msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: mode, version: '1.0.0' } } }) + '\\n');
+    }
+  } catch {}
+});
+`, 'utf8');
+
+    const fakeNpx = path.join(fakeBin, 'npx');
+    fs.writeFileSync(fakeNpx, `#!/bin/sh\nexec "${process.execPath}" "${mcpWorker}" "$@"\n`, { mode: 0o755 });
+
+    // 写入 ~/.claude.json（CLAUDE_CONFIG_DIR/.claude.json）：含 ok-srv（cfg.env 带存活代理）、mirror-srv、err-srv，刻意不含 missing-cfg-srv
+    fs.writeFileSync(path.join(cfgDir, '.claude.json'), JSON.stringify({
+      mcpServers: {
+        'ok-srv': {
+          command: fakeNpx,
+          args: ['ok'],
+          env: { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` },
+        },
+        'mirror-srv': {
+          command: 'npx',
+          args: ['mirror'],
+          env: {},
+        },
+        'err-srv': {
+          command: fakeNpx,
+          args: ['err'],
+          env: {},
+        },
+      },
+    }, null, 2));
+
+    // 在完全隔离的短生命周期子进程中挂载 mcpRouter 并请求 4 个场景
+    const runnerScript = path.join(dir, 'run-e2e.mjs');
+    fs.writeFileSync(runnerScript, `
+import net from 'node:net';
+// 仅在白盒测试子进程内屏蔽宿主机常用代理端口，确保本机开着 Clash 时仍能稳定实测无代理 -> 阶段 2 国内镜像重试
+const BLOCKED_HOST_PROXY_PORTS = new Set([7890, 7897, 1087, 8889, 8118, 10809]);
+const origConnect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function patchedConnect(...args) {
+  const first = args[0];
+  const opt = Array.isArray(first) ? first[0] : first;
+  const port = typeof opt === 'object' && opt ? Number(opt.port) : Number(opt);
+  if (BLOCKED_HOST_PROXY_PORTS.has(port)) {
+    queueMicrotask(() => this.destroy(Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' })));
+    return this;
+  }
+  return origConnect.apply(this, args);
+};
+import express from ${JSON.stringify(path.join(ROOT, 'node_modules/express/index.js'))};
+import mcpRouter from ${JSON.stringify(path.join(ROOT, 'server/routes/mcp.js'))};
+import { clearLocalProxyCache } from ${JSON.stringify(path.join(ROOT, 'server/routes/version-check.js'))};
+
+clearLocalProxyCache();
+const app = express();
+app.use(express.json());
+app.use('/api', mcpRouter);
+const server = app.listen(0, '127.0.0.1', async () => {
+  const { port } = server.address();
+  const base = 'http://127.0.0.1:' + port;
+  const get = async (p) => {
+    const r = await fetch(base + p);
+    return { status: r.status, body: await r.json() };
+  };
+  try {
+    const rOk = await get('/api/mcp/ok-srv/ping');
+    const rMirror = await get('/api/mcp/mirror-srv/ping');
+    const rUnknown = await get('/api/mcp/missing-cfg-srv/ping');
+    const rErr = await get('/api/mcp/err-srv/ping');
+    process.stdout.write(JSON.stringify({ rOk, rMirror, rUnknown, rErr }));
+  } finally {
+    server.close(() => process.exit(0));
+  }
+});
+`, 'utf8');
+
+    const { stdout } = await execFileP(process.execPath, [runnerScript], {
+      timeout: 30_000,
+      env: {
+        HOME: dir,
+        CLAUDE_CONFIG_DIR: cfgDir,
+        PATH: `${fakeBin}:/usr/bin:/bin`,
+        // 隔离 scutil / 代理环境，避免宿主机代理干扰 mirror-srv 走阶段 2 镜像
+        NO_PROXY: '127.0.0.1,localhost,::1',
+      },
+    });
+    const out = JSON.parse(stdout);
+
+    // 1. Not checked 握手成功且 proxyUsed 取自 directNet1（cfg.env 中的代理）
+    assert.equal(out.rOk.status, 200);
+    assert.equal(out.rOk.body.status, 'ok');
+    assert.equal(out.rOk.body.viaMirror, false);
+    assert.equal(out.rOk.body.proxyUsed, `http://127.0.0.1:${proxyPort}`, 'Not checked 直连路径 proxyUsed 须取自 directNet1');
+
+    // 2. Not checked 阶段 1 ETIMEDOUT（close 完整排空 stderr）后自动阶段 2 国内镜像重试成功
+    assert.equal(out.rMirror.status, 200);
+    assert.equal(out.rMirror.body.status, 'ok', `阶段 2 镜像重试须连通: ${JSON.stringify(out.rMirror.body)}`);
+    assert.equal(out.rMirror.body.viaMirror, true);
+    assert.equal(out.rMirror.body.proxyUsed, null);
+
+    // 3. Not checked 无本地 cfg 时返回 200 { status: "unknown" }
+    assert.equal(out.rUnknown.status, 200);
+    assert.equal(out.rUnknown.body.status, 'unknown');
+    assert.equal(out.rUnknown.body.detail, 'folder-not-trusted');
+
+    // 4. Not checked 终局失败不重试且完整保留 stderr 收口为 status: "error"
+    assert.equal(out.rErr.status, 200);
+    assert.equal(out.rErr.body.status, 'error');
+    assert.equal(out.rErr.body.viaMirror, false);
+    assert.match(out.rErr.body.stderr || '', /invalid argument --broken/);
+  } finally {
+    await closeServer(proxySrv);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 console.log(`check-r360-mcp-installer-hardening: ${passed} passed, ${failed} failed`);

@@ -3,6 +3,10 @@
 
 export function formatPingDetail(d) {
   const data = d && typeof d === 'object' ? d : {};
+  const errMsg = typeof data.error === 'string' ? data.error.trim() : '';
+  if (!data.status && errMsg) {
+    return errMsg;
+  }
   const head = `${data.ms ?? 0}ms${data.httpStatus ? ` · HTTP ${data.httpStatus}` : ''}${data.detail ? ' · ' + data.detail : ''}`;
   if (data.status === 'ok') {
     if (data.viaMirror === true) {
@@ -22,6 +26,7 @@ export function formatPingDetail(d) {
     ? `\n代理：${data.proxyUsed.trim()}`
     : '';
   if (!serverMessage && !stderr) {
+    if (errMsg) return `${head}${proxyLine}\n\n${errMsg}`;
     return `${head}${proxyLine}\n(未捕获到子进程报错;可能是命令静默挂起或网络超时)`;
   }
   let out = `${head}${proxyLine}`;

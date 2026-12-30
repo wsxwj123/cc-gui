@@ -256,18 +256,24 @@ export function classifyMcpRuntime(command, args = []) {
 /**
  * 跨平台绝对路径强校验：
  * - 允许 POSIX `/...`、Windows 盘符 `C:\...` / `C:/...` 或 UNC `\\server\share...`；
- * - 显式拒绝空串、`~/`、相对路径、前导 `-` 及控制字符 `[\r\n\0]`。
+ * - 显式拒绝空串、前导/尾随空白、`~/`、相对路径、前导 `-`、控制字符 `[\r\n\0]` 及任何 `..` 路径穿越段（Windows 同时拒 `^\.\.[\s.]*$`）。
  */
 export function isAbsoluteFsPath(p) {
-  if (typeof p !== 'string') return false;
+  if (typeof p !== 'string' || !p) return false;
   if (/[\r\n\0]/.test(p)) return false;
-  const trimmed = p.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith('-') || trimmed.startsWith('~')) return false;
-  if (trimmed.startsWith('/')) return true;
-  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return true;
-  if (/^\\\\[^\\]+\\[^\\]+/.test(trimmed)) return true;
-  return false;
+  if (p !== p.trim()) return false;
+  if (p.startsWith('-') || p.startsWith('~')) return false;
+  const isPosixAbs = p.startsWith('/');
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(p);
+  const isWinUnc = /^\\\\[^\\]+\\[^\\]+/.test(p);
+  if (!isPosixAbs && !isWinDrive && !isWinUnc) return false;
+  const isWinStyle = isWinDrive || isWinUnc;
+  const segs = p.split(/[\\/]/);
+  for (const seg of segs) {
+    if (seg === '..') return false;
+    if (isWinStyle && /^\.\.[\s.]*$/.test(seg)) return false;
+  }
+  return true;
 }
 
 export function isZoteroLocalEnabled(env = {}) {
@@ -320,12 +326,12 @@ export function extractBuiltinArgDirectories(template, command, args = []) {
   while (idx < effective.length && (effective[idx] === '-y' || effective[idx] === '--yes' || effective[idx] === '--')) {
     idx += 1;
   }
-  if (prefixes.length > 0 && idx < effective.length) {
+  if (prefixes.length > 0) {
+    if (idx >= effective.length) return [];
     const tok = effective[idx];
     const matchedPkg = prefixes.some((pref) => tok === pref || tok.startsWith(`${pref}@`));
-    if (matchedPkg) idx += 1;
-  } else if (prefixes.length > 0) {
-    return [];
+    if (!matchedPkg) return [];
+    idx += 1;
   }
   return effective.slice(idx);
 }

@@ -27,8 +27,11 @@ function PingButton({ name, disabled = false, onLogin = null }) {
     setState('busy'); setDetail('');
     try {
       const r = await fetch(`/api/mcp/${encodeURIComponent(name)}/ping`);
-      const d = await r.json();
-      if (d.status === 'ok') {
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setDetail((typeof d?.error === 'string' && d.error.trim()) || `HTTP ${r.status}`);
+        setState('err');
+      } else if (d.status === 'ok') {
         setDetail(formatPingDetail(d));
         setState(d.viaMirror ? 'mirror-ok' : 'ok');
         timerRef.current = setTimeout(() => setState(null), d.viaMirror ? 6000 : 3000);
@@ -282,9 +285,11 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
     setProbe({ name, busy: true });
     try {
       const r = await fetch(`/api/mcp/${encodeURIComponent(name)}/ping`);
-      const d = await r.json();
+      const d = await r.json().catch(() => ({}));
       if (!mounted.current) return;
-      if (d.status === 'ok') {
+      if (!r.ok) {
+        setProbe({ name, status: 'error', detail: (typeof d?.error === 'string' && d.error.trim()) || `HTTP ${r.status}` });
+      } else if (d.status === 'ok') {
         if (d.viaMirror) {
           setProbe({ name, status: 'mirror-ok', detail: '已自动通过国内镜像完成首次依赖拉取并连通' });
         } else {

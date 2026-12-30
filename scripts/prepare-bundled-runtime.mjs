@@ -1350,14 +1350,20 @@ export function runVerifySmokeTests(outReal, manifest) {
       if (f.executable && f.path.startsWith('bin/')) requiredEntries.push(f.path);
     }
   }
+  const winSystemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const defaultCmdExe = path.win32.join(winSystemRoot, 'System32', 'cmd.exe');
+  const rawComSpec = String(process.env.ComSpec || '').trim();
+  const safeComSpec = isWin && rawComSpec && /[\\/]cmd\.exe$/i.test(rawComSpec) && fs.existsSync(rawComSpec)
+    ? rawComSpec
+    : defaultCmdExe;
   const smokeEnv = isWin
     ? {
-      SystemRoot: process.env.SystemRoot || 'C:\\Windows',
-      ComSpec: process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe',
+      SystemRoot: winSystemRoot,
+      ComSpec: safeComSpec,
       TEMP: process.env.TEMP || os.tmpdir(),
       TMP: process.env.TMP || os.tmpdir(),
       USERPROFILE: process.env.USERPROFILE || os.homedir(),
-      PATH: `${path.join(outReal, 'bin')};${process.env.SystemRoot || 'C:\\Windows'}\\System32`,
+      PATH: `${path.join(outReal, 'bin')};${winSystemRoot}\\System32`,
       UV_NO_PROGRESS: '1',
       NO_UPDATE_NOTIFIER: '1',
       DISABLE_AUTOUPDATER: '1',
@@ -1376,7 +1382,7 @@ export function runVerifySmokeTests(outReal, manifest) {
       throw new FatalContractError(`--smoke 缺少必需可执行入口: ${rel}`);
     }
     const res = isWin && /\.(cmd|bat)$/i.test(full)
-      ? spawnSync(smokeEnv.ComSpec, ['/d', '/s', '/c', `"${full}" --version`], {
+      ? spawnSync(safeComSpec, ['/d', '/s', '/c', `""${full}" --version"`], {
         encoding: 'utf8', timeout: 15_000, env: smokeEnv, windowsHide: true, windowsVerbatimArguments: true,
       })
       : spawnSync(full, ['--version'], {

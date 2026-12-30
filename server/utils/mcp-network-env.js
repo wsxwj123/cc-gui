@@ -85,6 +85,18 @@ function defaultPortForProtocol(protocol) {
 }
 
 /**
+ * 规范化代理 URL：若无 scheme 则补全 `http://`（完整保留原始 userinfo 与 host:port），
+ * 防止后续 new ProxyAgent(url) 因裸 `host:port` 抛 Invalid URL。
+ */
+export function normalizeProxyUrlString(rawVal, parsedUrl = null) {
+  const s = String(rawVal ?? '').trim();
+  const u = parsedUrl || parseProxyUrlLoose(s);
+  if (!u) return null;
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(s)) return s;
+  return `${u.protocol}//${s}`;
+}
+
+/**
  * 遮罩代理地址中的用户名/密码，仅在含凭据时输出 `<protocol>//***@<host>`；
  * 无凭据代理原样返回 `<protocol>//<host>`；解析失败安全兜底返回 null。
  */
@@ -172,11 +184,28 @@ export function mergeLoopbackNoProxy(existingRaw) {
   return items.join(',');
 }
 
+const MAX_CONFIG_FILE_BYTES = 64 * 1024;
+
 function readTextSafe(filePath, readFileFn = fs.readFileSync) {
   if (!filePath) return '';
   try {
+    if (readFileFn === fs.readFileSync) {
+      const lst = fs.lstatSync(filePath);
+      if (lst.isSymbolicLink() || !lst.isFile()) return '';
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const len = Math.min(Math.max(0, Number(lst.size) || 0), MAX_CONFIG_FILE_BYTES);
+        if (len === 0) return '';
+        const buf = Buffer.allocUnsafe(len);
+        const bytesRead = fs.readSync(fd, buf, 0, len, 0);
+        return buf.subarray(0, bytesRead).toString('utf8');
+      } finally {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
     const raw = readFileFn(filePath, 'utf8');
-    return Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw || '');
+    const str = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw || '');
+    return str.slice(0, MAX_CONFIG_FILE_BYTES);
   } catch {
     return '';
   }
@@ -387,7 +416,12 @@ export async function buildMcpNetworkEnv({
       continue;
     }
     const pairedLower = key === 'HTTP_PROXY' || key === 'HTTPS_PROXY' || key === 'ALL_PROXY';
-    setEnvNormalized(env, key, val.trim(), { platform, pairedLower });
+    const normalizedProxy = normalizeProxyUrlString(val, u);
+    if (!normalizedProxy) {
+      deleteEnvCI(env, key);
+      continue;
+    }
+    setEnvNormalized(env, key, normalizedProxy, { platform, pairedLower });
   }
 
   // 若尚无可用 HTTP(S) 代理（npx/npm 即便有 ALL_PROXY=socks* 仍允许探测本机 HTTP 代理），自动探测系统/常见端口
@@ -406,10 +440,13 @@ export async function buildMcpNetworkEnv({
       if (du && isHttpProxyProtocol(du)) {
         const ok = await isProxyAlive(detected, { isAllProxy: false, probeHttp, probeTcpFn });
         if (ok) {
-          setEnvNormalized(env, 'HTTP_PROXY', detected.trim(), { platform, pairedLower: true });
-          setEnvNormalized(env, 'HTTPS_PROXY', detected.trim(), { platform, pairedLower: true });
-          aliveHttp = detected.trim();
-          aliveHttps = detected.trim();
+          const normalizedDetected = normalizeProxyUrlString(detected, du);
+          if (normalizedDetected) {
+            setEnvNormalized(env, 'HTTP_PROXY', normalizedDetected, { platform, pairedLower: true });
+            setEnvNormalized(env, 'HTTPS_PROXY', normalizedDetected, { platform, pairedLower: true });
+            aliveHttp = normalizedDetected;
+            aliveHttps = normalizedDetected;
+          }
         }
       }
     }
@@ -419,18 +456,6 @@ export async function buildMcpNetworkEnv({
   const activeProxy = isNodePkgRuntime ? activeHttpProxy : (activeHttpProxy || aliveAll || null);
   const hadLiveProxy = Boolean(activeProxy);
   const proxyUsed = activeProxy ? maskProxyUrl(activeProxy) : null;
-
-  // 只要子进程含任意代理变量，强制保护本地回环 NO_PROXY / no_proxy
-  const hasAnyProxyVar = Boolean(
-    activeHttpProxy
-    || aliveAll
-    || getEnvCI(env, 'npm_config_proxy')
-    || getEnvCI(env, 'npm_config_https_proxy'),
-  );
-  if (hasAnyProxyVar) {
-    const mergedNoProxy = mergeLoopbackNoProxy(getEnvCI(env, 'NO_PROXY'));
-    setEnvNormalized(env, 'NO_PROXY', mergedNoProxy, { platform, pairedLower: true });
-  }
 
   // 计算 canMirrorFallback 与阶段 2 封闭国内主镜像注入（严守私服保护，绝不写磁盘配置）
   let canMirrorFallback = false;
@@ -444,6 +469,9 @@ export async function buildMcpNetworkEnv({
       mirrorSkippedReason = 'custom_npm_registry';
     } else {
       canMirrorFallback = true;
+      // npx/npm 无 HTTP 代理进入镜像回退路径时，清除残留 ALL_PROXY 避免与直连镜像源矛盾
+      deleteEnvCI(env, 'ALL_PROXY');
+      aliveAll = null;
       if (mirrorProfile === 'cn') {
         deleteEnvCI(env, 'npm_config_registry');
         env.npm_config_registry = CN_MIRROR_NPM_REGISTRY;
@@ -467,6 +495,18 @@ export async function buildMcpNetworkEnv({
     }
   } else {
     mirrorSkippedReason = 'non_package_runtime';
+  }
+
+  // 只要子进程仍含任意代理变量，强制保护本地回环 NO_PROXY / no_proxy
+  const hasAnyProxyVar = Boolean(
+    activeHttpProxy
+    || aliveAll
+    || getEnvCI(env, 'npm_config_proxy')
+    || getEnvCI(env, 'npm_config_https_proxy'),
+  );
+  if (hasAnyProxyVar) {
+    const mergedNoProxy = mergeLoopbackNoProxy(getEnvCI(env, 'NO_PROXY'));
+    setEnvNormalized(env, 'NO_PROXY', mergedNoProxy, { platform, pairedLower: true });
   }
 
   return {

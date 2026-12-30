@@ -202,6 +202,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
   };
 
   const dirtyRef = useRef(false);
+  const commandLineDirtyManuallyRef = useRef(false);
 
   useEffect(() => {
     const onEsc = (e) => {
@@ -241,6 +242,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     setSelectedTemplateId(null);
     setFsDirs([]);
     setStructuredCmd(null);
+    commandLineDirtyManuallyRef.current = false;
     setAllowIncomplete(false);
     setMissingFields([]);
     setName(it.id || '');
@@ -351,6 +353,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     const t = findBuiltinMcp(id);
     if (!t) return;
     setSelectedTemplateId(t.id);
+    commandLineDirtyManuallyRef.current = false;
     setAllowIncomplete(false);
     setMissingFields([]);
     setRevealedEnv(new Set());
@@ -480,7 +483,6 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     }
     return parseClientCommandLine(commandLine);
   };
-  const commandLineDirtyManuallyRef = useRef(false);
 
   const loadTools = async (refresh = false) => {
     if (effectiveRestricted) return;
@@ -557,6 +559,13 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
       url,
     });
   })();
+
+  // 当勾选「仍要先保存」后用户又补齐全部必填项时，自动复位 allowIncomplete，确保保存后恢复正常自动探测
+  useEffect(() => {
+    if (selectedTemplateId && liveTemplateValidation.ok && allowIncomplete) {
+      setAllowIncomplete(false);
+    }
+  }, [selectedTemplateId, liveTemplateValidation.ok, allowIncomplete]);
 
   const focusFirstMissingField = (fields) => {
     if (!Array.isArray(fields) || fields.length === 0) return;
@@ -640,7 +649,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '保存失败');
       onSaved?.(name.trim(), !isEdit, {
-        incomplete: Boolean(savedAsIncomplete || allowIncomplete),
+        incomplete: Boolean(savedAsIncomplete),
         templateId: selectedTemplateId,
       });
       if (d.warning || d.hint) { setWarn([d.warning, d.hint].filter(Boolean).join('\n')); return; }
@@ -663,7 +672,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
         onClick={(e) => e.stopPropagation()}>
         <div className="px-5 py-4 border-b border-canvas-deep flex items-center gap-3 shrink-0 bg-canvas">
           <button type="button" onClick={onClose} className="p-1 -ml-1 text-ink-faint hover:text-ink rounded transition-colors" title="返回"><ArrowLeft size={16} /></button>
-          <div className="flex-1 text-[length:var(--fs-body)] font-medium text-ink font-body">{isEdit ? '编辑 MCP 服务器' : '添加 MCP 服务器'}</div>
+          <div className="flex-1 text-[length:var(--fs-prose)] font-medium text-ink font-body">{isEdit ? '编辑 MCP 服务器' : '添加 MCP 服务器'}</div>
           <button type="button" onClick={onClose} className="p-1.5 hover:bg-canvas-warm rounded transition-colors"><X size={14} className="text-ink-faint" /></button>
         </div>
 
@@ -689,6 +698,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
                       setTplMeta(null);
                       setFsDirs([]);
                       setStructuredCmd(null);
+                      commandLineDirtyManuallyRef.current = false;
                       setAllowIncomplete(false);
                       setMissingFields([]);
                       return;

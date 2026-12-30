@@ -190,11 +190,16 @@ const TUNNEL_RESTRICTED_NO_QUERY_EXACT = new Set([
 ]);
 
 /**
- * r353: 判定 (method, rawPath, { hasQuery }) 是否在公网受限访问态下强制拦截为 403 LOCAL_ONLY。
+ * r353/r360: 判定 (method, rawPath, { hasQuery }) 是否在公网受限访问态下强制拦截为 403 LOCAL_ONLY。
  */
 export function isTunnelRestrictedLocalOnly(method, rawPath, { hasQuery = false } = {}) {
+  const m = String(method || 'GET').toUpperCase();
+  const isRead = m === 'GET' || m === 'HEAD';
   const p = normalizeGatePath(rawPath);
   if (!p) return false;
+  if (!isRead && (matchPrefix(p, '/api/mcp') || matchPrefix(p, '/api/mcp-workspace'))) {
+    return true;
+  }
   for (const pref of TUNNEL_RESTRICTED_LOCAL_ONLY_PREFIXES) {
     if (matchPrefix(p, pref)) return true;
   }

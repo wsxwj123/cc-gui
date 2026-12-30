@@ -3,6 +3,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { platform, homedir } from 'os';
 import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { powershellExePath } from '../utils/win-cmd.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -33,7 +34,7 @@ router.post('/pick-directory', async (req, res) => {
     const script = [
       // UTF-8 stdout so Chinese paths survive the round-trip (Windows
       // PowerShell 5's default is the system code page → garbled CJK).
-      "[Console]::OutputEncoding = [Text.UTF8Encoding]::new()",
+      "[Console]::OutputEncoding = $OutputEncoding = [System.Text.Encoding]::UTF8",
       "Add-Type -AssemblyName System.Windows.Forms",
       // CP-1:FolderBrowserDialog 由独立 powershell 进程开,不属于 GUI 窗口、拿不到前台焦点 →
       // 被 GUI 窗口盖在后面(用户报"被置顶的 GUI 盖住")。给它一个 TopMost 的隐藏 owner 窗口,
@@ -55,9 +56,9 @@ router.post('/pick-directory', async (req, res) => {
       // -Sta: WinForms REQUIRES single-threaded apartment; PowerShell defaults
       // to MTA which crashes ShowDialog with "OLE called on a thread that
       // hasn't been initialized as STA".
-      const { stdout } = await execFileP('powershell.exe', [
-        '-NoProfile', '-Sta', '-Command', script,
-      ], { timeout: 120000, encoding: 'utf8' });
+      const { stdout } = await execFileP(powershellExePath(process.env), [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Sta', '-Command', script,
+      ], { timeout: 120000, encoding: 'utf8', windowsHide: true });
       const dir = stdout.trim();
       if (!dir) return res.json({ path: null });  // user cancelled
       res.json({ path: dir });

@@ -128,6 +128,18 @@ jobs:
             "$BUNDLED_NODE" -e "const pty=require(process.argv[1]);const p=pty.spawn('/bin/sh',['-c','echo PTY_OK_R326'],{cols:80,rows:24});let out='',s=false;const done=(c)=>{if(s)return;s=true;try{p.kill()}catch{}process.exit(c)};p.onData((d)=>{out+=d;if(out.includes('PTY_OK_R326'))setTimeout(()=>done(0),100)});p.onExit(({exitCode})=>done(exitCode===0&&out.includes('PTY_OK_R326')?0:1));setTimeout(()=>done(1),10000);" "$PTY_MOD"
           fi
 
+      # r360: Windows 构建后对称执行随包运行时静态校验与极简 PATH 烟测（与 macOS 对齐）。
+      - name: Verify Windows bundled runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/prepare-bundled-runtime.mjs --verify-only --smoke --out-dir vendor/bundled-runtime
+          $releaseRt = 'src-tauri/target/release/_up_/vendor/bundled-runtime'
+          if (Test-Path $releaseRt) {
+            node scripts/prepare-bundled-runtime.mjs --verify-only --smoke --out-dir $releaseRt
+          }
+
       # macOS dmg 里塞一个「使用说明.txt」,与 app 并列。此前塞的是 .command 脚本,
       # 但未公证脚本在 macOS 15(Sequoia)连右键打开都不放行(用户实测报
       # "Apple 无法验证…是否包含恶意软件"),双击必被 Gatekeeper 拦。文本文件

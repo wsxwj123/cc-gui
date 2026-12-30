@@ -206,7 +206,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // 覆盖带 bot 本地版丢 bots.local.js/FDA)都以此为准。
 const IS_LOCAL_BUILD = existsSync(join(__dirname, 'routes', 'bots.local.js'));
 
-import { filterPathDirs, getBundledBinDirPlan, getToolchainEnvSnapshot, resolveSystemToolFromPath } from './utils/bundled-tools.js';
+import { filterPathDirs, getBundledBinDirPlan, getToolchainEnvSnapshot } from './utils/bundled-tools.js';
 // Tauri 启动的 server 从 GUI 进程继承 PATH,通常缺少用户 shell 里手工加的目录。
 // curl install.sh 装的 claude 落在 ~/.claude/local/bin(macOS/Linux/Windows 一致),
 // npm i -g 装的在 ~/.local/bin 或 NPM prefix。Tauri spawn 不走 shell,这些路径
@@ -254,20 +254,14 @@ import { filterPathDirs, getBundledBinDirPlan, getToolchainEnvSnapshot, resolveS
   const degradedKeys = new Set(degradedDirs.filter(Boolean).map(lower));
   const cleanExisting = existing.filter((d) => d && !priKeys.has(lower(d)) && !degradedKeys.has(lower(d)));
   const cleanExistingLower = new Set(cleanExisting.map(lower));
-  // 仅在桌面壳托管启动（极简 GUI PATH）或已有 PATH 找不到 claude 时，补挂宿主机常见安装目录；
-  // 若非桌面壳启动且调用方已显式配置含 claude 的 PATH（如 nvm/nix/隔离环境），尊重其 PATH 不强塞无关宿主目录。
-  const existingHasClaude = !MANAGED_BY_SHELL
-    && Boolean(resolveSystemToolFromPath('claude', { env: { PATH: cleanExisting.join(sep) } }));
   const toAdd = [];
-  if (!existingHasClaude) {
-    const seenAdd = new Set();
-    for (const d of dirs) {
-      if (!d) continue;
-      const k = lower(d);
-      if (priKeys.has(k) || degradedKeys.has(k) || seenAdd.has(k) || cleanExistingLower.has(k)) continue;
-      seenAdd.add(k);
-      toAdd.push(d);
-    }
+  const seenAdd = new Set();
+  for (const d of dirs) {
+    if (!d) continue;
+    const k = lower(d);
+    if (priKeys.has(k) || degradedKeys.has(k) || seenAdd.has(k) || cleanExistingLower.has(k)) continue;
+    seenAdd.add(k);
+    toAdd.push(d);
   }
   const finalDegraded = degradedDirs.filter((d) => d && !priKeys.has(lower(d)));
   // 顺序：健康随包工具 > 进程已有 PATH（尊重用户 nvm/自定义 PATH）> 补齐的常见系统目录 > 降级损坏随包目录
