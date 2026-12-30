@@ -66,8 +66,16 @@ test('U06 [B09/B05-403] 本机冷启权限确认门禁、跨安全域/远程受�
   };
   await page.route((u) => urlMatchesPath(u.toString(), '/api/auth-status'), authDelayRoute);
 
+  const authRespPromise = page.waitForResponse(
+    (res) => urlMatchesPath(res.url(), '/api/auth-status') && res.status() === 200,
+    { timeout: 10_000 },
+  );
   await bootApp(page, srv.base);
-  expect(authConfirmed, '冷启须经 /api/auth-status 完成权限确认').toBe(true);
+  await expect.poll(() => authConfirmed, {
+    timeout: 5_000,
+    message: '冷启须经 /api/auth-status 完成权限确认',
+  }).toBe(true);
+  await authRespPromise;
   await page.unroute((u) => urlMatchesPath(u.toString(), '/api/auth-status'), authDelayRoute);
 
   // 在本机域打开 sLocal 入内存缓存

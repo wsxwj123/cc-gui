@@ -15,6 +15,7 @@ import {
   measureRowTopInList,
   messageList,
   messageRows,
+  observeMessagesUpstream,
   openSessionByTitle,
   scrollListTo,
   scrubberOf,
@@ -139,7 +140,6 @@ test('U02 [B02/B03] LRU 瞬时切回保留多页历史与精确阅读位置（�
     turns: [{ q: 'U02B提问', a: 'U02B_BODY_READY' }],
   });
 
-  const traffic = watchMessagesTraffic(page);
   await bootApp(page, srv.base);
   await openSessionByTitle(page, sA.title, { workspaceName: ws.name, waitText: 'U02A助手第150轮回复摘要' });
 
@@ -164,49 +164,50 @@ test('U02 [B02/B03] LRU 瞬时切回保留多页历史与精确阅读位置（�
   // 切至会话 B
   await openSessionByTitle(page, sB.title, { workspaceName: ws.name, waitText: 'U02B_BODY_READY' });
 
-  // 扣住切回 A 后的后台静默对账请求 600ms：验证在网络返回前首帧已瞬间还原 A 的多页历史、刻度条与精确滚位
+  // 扣住切回 A 后的后台静默对账请求：验证网络返回前首帧已瞬间还原多页历史与精确滚位，并通过 route.fetch() 观测服务端真实 304
   let releaseReconcile = () => {};
   const reconcileHeld = new Promise((resolve) => { releaseReconcile = resolve; });
   let sawBackRequest = false;
   let sentIfNoneMatch = null;
-  const backRoute = async (route) => {
-    const req = route.request();
-    if (req.url().includes(`/api/sessions/${sA.sid}/messages`)) {
+  const upstreamObs = await observeMessagesUpstream(page, {
+    pattern: `**/api/sessions/${sA.sid}/messages*`,
+    async beforeFetch(req) {
       sawBackRequest = true;
       sentIfNoneMatch = req.headers()['if-none-match'] || null;
       await reconcileHeld;
-    }
-    await route.continue();
-  };
-  await page.route(`**/api/sessions/${sA.sid}/messages*`, backRoute);
+    },
+  });
 
-  const backAt = Date.now();
-  await openSessionByTitle(page, sA.title, { workspaceName: ws.name });
+  try {
+    const backAt = Date.now();
+    await openSessionByTitle(page, sA.title, { workspaceName: ws.name });
 
-  // 后台对账尚在挂起时，首帧已瞬间呈现原先锚点与已加载多页（零白屏、无加载阻塞）
-  const instantPos = await measureRowTopInList(page, anchorUuid);
-  expect(instantPos, '切回已缓存会话 A 时，在对账响应返回前须首帧瞬时还原原锚点消息').toBeTruthy();
-  expect(Math.abs(instantPos.topOffset - anchorTopBefore), `首帧还原阅读位置偏差过大: before=${anchorTopBefore}, instant=${instantPos.topOffset}`).toBeLessThanOrEqual(8);
-  expect(await messageRows(page).count(), '首帧须保留原先已翻页数量').toBeGreaterThanOrEqual(rowsLoadedBefore - 2);
-  await expect(scrubberOf(page), '首帧须同时呈现完整回合刻度条').toBeVisible();
+    // 后台对账尚在挂起时，首帧已瞬间呈现原先锚点与已加载多页（零白屏、无加载阻塞）
+    const instantPos = await measureRowTopInList(page, anchorUuid);
+    expect(instantPos, '切回已缓存会话 A 时，在对账响应返回前须首帧瞬时还原原锚点消息').toBeTruthy();
+    expect(Math.abs(instantPos.topOffset - anchorTopBefore), `首帧还原阅读位置偏差过大: before=${anchorTopBefore}, instant=${instantPos.topOffset}`).toBeLessThanOrEqual(8);
+    expect(await messageRows(page).count(), '首帧须保留原先已翻页数量').toBeGreaterThanOrEqual(rowsLoadedBefore - 2);
+    await expect(scrubberOf(page), '首帧须同时呈现完整回合刻度条').toBeVisible();
 
-  // 放行对账请求并确认携带 If-None-Match 稳定收到 304 且位置零抖动
-  expect(await waitFor(() => sawBackRequest, 8_000), '切回缓存会话须触发后台静默对账请求').toBe(true);
-  expect(sentIfNoneMatch, '后台静默对账请求须携带 If-None-Match 请求头').toBeTruthy();
-  releaseReconcile();
+    // 放行对账请求并确认携带 If-None-Match 且服务端真实返回 304、位置零抖动
+    expect(await waitFor(() => sawBackRequest, 8_000), '切回缓存会话须触发后台静默对账请求').toBe(true);
+    expect(sentIfNoneMatch, '后台静默对账请求须携带 If-None-Match 请求头').toBeTruthy();
+    releaseReconcile();
 
-  const backRec = await waitFor(
-    () => traffic.find((r) => r.sid === sA.sid && r.at >= backAt && r.status !== null),
-    10_000,
-  );
-  expect(backRec?.status, `未变化会话切回后台对账须收到 304，实际=${backRec?.status}`).toBe(304);
-  await page.waitForTimeout(250);
+    const backRec = await waitFor(
+      () => upstreamObs.records.find((r) => r.sid === sA.sid && r.at >= backAt && r.status !== null),
+      10_000,
+    );
+    expect(backRec?.status, `未变化会话切回后台对账须收到服务端真实 304，实际=${backRec?.status}`).toBe(304);
+    await page.waitForTimeout(250);
 
-  const after304Pos = await measureRowTopInList(page, anchorUuid);
-  expect(after304Pos, '304 落地后原锚点消息须仍在视口原位').toBeTruthy();
-  expect(Math.abs(after304Pos.topOffset - instantPos.topOffset), `304 落地后滚动位置须零抖动: instant=${instantPos.topOffset}, after=${after304Pos.topOffset}`).toBeLessThanOrEqual(4);
-
-  await page.unroute(`**/api/sessions/${sA.sid}/messages*`, backRoute);
+    const after304Pos = await measureRowTopInList(page, anchorUuid);
+    expect(after304Pos, '304 落地后原锚点消息须仍在视口原位').toBeTruthy();
+    expect(Math.abs(after304Pos.topOffset - instantPos.topOffset), `304 落地后滚动位置须零抖动: instant=${instantPos.topOffset}, after=${after304Pos.topOffset}`).toBeLessThanOrEqual(4);
+  } finally {
+    releaseReconcile();
+    await upstreamObs.stop();
+  }
 });
 
 test('U03 [B04/B05] 离开期间外部增量合入（中段锁锚/贴底跟底）、外部缩短重写安全替换及 404 外部删除立即清空旧缓存', async ({ page }) => {
@@ -372,7 +373,6 @@ test('U05 [B08] 连续访问超过 15 个会话按 LRU 淘汰最早未访问项 
     sessions.push({ tag, ...s });
   }
 
-  const traffic = watchMessagesTraffic(page);
   await bootApp(page, srv.base);
 
   // 依次访问全部 18 个会话（01 最早被访问，18 最新）
@@ -380,25 +380,31 @@ test('U05 [B08] 连续访问超过 15 个会话按 LRU 淘汰最早未访问项 
     await openSessionByTitle(page, s.title, { workspaceName: wsLru.name, waitText: `U05_SECRET_BODY_TOKEN_${s.tag}` });
   }
 
-  // 切回倒数第 2 个（17，仍在 15 条容量预算内）→ 命中缓存，发送 If-None-Match 收到 304
-  const t17 = Date.now();
-  await openSessionByTitle(page, sessions[16].title, { workspaceName: wsLru.name });
-  const r17 = await waitFor(
-    () => traffic.find((r) => r.sid === sessions[16].sid && r.at >= t17 && r.status !== null),
-    10_000,
-  );
-  expect(r17?.headers?.['if-none-match'], '最近 15 个会话内的 S17 切回须命中缓存并发 If-None-Match').toBeTruthy();
-  expect(r17?.status, 'S17 后台对账须收到 304').toBe(304);
+  // 挂载真实上游观测路由（绕过 WebKit Inspector 对 304 的缓存重组上报）
+  const upstreamObs = await observeMessagesUpstream(page);
+  try {
+    // 切回倒数第 2 个（17，仍在 15 条容量预算内）→ 命中缓存，发送 If-None-Match 且服务端真实返回 304
+    const t17 = Date.now();
+    await openSessionByTitle(page, sessions[16].title, { workspaceName: wsLru.name });
+    const r17 = await waitFor(
+      () => upstreamObs.records.find((r) => r.sid === sessions[16].sid && r.at >= t17 && r.status !== null),
+      10_000,
+    );
+    expect(r17?.headers?.['if-none-match'], '最近 15 个会话内的 S17 切回须命中缓存并发 If-None-Match').toBeTruthy();
+    expect(r17?.status, `S17 后台对账须收到服务端真实 304，实际=${r17?.status}`).toBe(304);
 
-  // 切回最早访问的 01（已被 15 条 LRU 预算淘汰）→ 必须冷拉取（无 If-None-Match 且返 200）
-  const t01 = Date.now();
-  await openSessionByTitle(page, sessions[0].title, { workspaceName: wsLru.name, waitText: 'U05_SECRET_BODY_TOKEN_01' });
-  const r01 = await waitFor(
-    () => traffic.find((r) => r.sid === sessions[0].sid && r.at >= t01 && r.status !== null),
-    10_000,
-  );
-  expect(r01?.headers?.['if-none-match'] || null, '超出 15 条预算被淘汰的最早会话 S01 切回不应携带旧 If-None-Match').toBeNull();
-  expect(r01?.status, 'S01 冷加载应返 200').toBe(200);
+    // 切回最早访问的 01（已被 15 条 LRU 预算淘汰）→ 必须冷拉取（无 If-None-Match 且服务端真实返 200）
+    const t01 = Date.now();
+    await openSessionByTitle(page, sessions[0].title, { workspaceName: wsLru.name, waitText: 'U05_SECRET_BODY_TOKEN_01' });
+    const r01 = await waitFor(
+      () => upstreamObs.records.find((r) => r.sid === sessions[0].sid && r.at >= t01 && r.status !== null),
+      10_000,
+    );
+    expect(r01?.headers?.['if-none-match'] || null, '超出 15 条预算被淘汰的最早会话 S01 切回不应携带旧 If-None-Match').toBeNull();
+    expect(r01?.status, `S01 冷加载须收到服务端真实 200，实际=${r01?.status}`).toBe(200);
+  } finally {
+    await upstreamObs.stop();
+  }
 
   // 校验浏览器本地持久存储（localStorage / sessionStorage）中零会话消息快照残留，刷新后再次校验
   const checkZeroPersistedMessages = async (stage) => {

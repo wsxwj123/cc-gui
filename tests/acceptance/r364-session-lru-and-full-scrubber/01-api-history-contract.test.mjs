@@ -302,11 +302,15 @@ test('A03 [§1.1/B13/B14] untilUuid 连续补齐与 2000 条/16MiB 双重上限�
     assert.equal(rUntilMiss.json.untilReached, false);
     assert.equal(rUntilMiss.json.messages.length, 40, '目标不存在时须回退常规 40 条切片');
 
-    // 2) 超 2000 条条数上限：600 轮 × 4 条/轮 = 2400 条，测 untilUuid 触顶与 anchorUuid 一步直达
-    const s2400 = srv.seedLongSession(ws, { title: 'A03超2000条会话', turnCount: 600, prefix: 'BIG2400', withToolPerTurn: true });
+    // 2) 超 2000 条条数上限：1100 轮 × 2 条组装消息/轮 = 2200 条，测 untilUuid 触顶与 anchorUuid 一步直达
+    const s2200 = srv.seedLongSession(ws, { title: 'A03超2000条会话', turnCount: 1100, prefix: 'BIG2200' });
+    const tailBig = await srv.api('GET', `/api/sessions/${s2200.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&limit=40`);
+    assert.equal(tailBig.status, 200);
+    assert.ok(tailBig.json.total > 2000, `前置：超大会话组装后消息总数须超过 2000 条，实际=${tailBig.json.total}`);
+    assert.ok(tailBig.json.beforeCursor > 2000, `前置：尾页游标须距第 1 轮超过 2000 条，实际=${tailBig.json.beforeCursor}`);
     const rUntilCapCount = await srv.api(
       'GET',
-      `/api/sessions/${s2400.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&limit=40&before=2360&untilUuid=${s2400.uUuids[0]}`,
+      `/api/sessions/${s2200.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&limit=40&before=${tailBig.json.beforeCursor}&untilUuid=${s2200.uUuids[0]}`,
     );
     assert.equal(rUntilCapCount.status, 200);
     assert.equal(rUntilCapCount.json.anchorFound, true, '目标存在但超 2000 条上限时 anchorFound 仍须为 true');
@@ -316,20 +320,20 @@ test('A03 [§1.1/B13/B14] untilUuid 连续补齐与 2000 条/16MiB 双重上限�
     // 2b) anchorUuid 一步直达早期第 5 轮（不传 limit 默认 120）
     const rAnchorEarly = await srv.api(
       'GET',
-      `/api/sessions/${s2400.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&anchorUuid=${s2400.uUuids[4]}`,
+      `/api/sessions/${s2200.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&anchorUuid=${s2200.uUuids[4]}`,
     );
     assert.equal(rAnchorEarly.status, 200);
     assert.equal(rAnchorEarly.json.anchorFound, true);
     assert.equal(rAnchorEarly.json.anchorMode, true);
     assert.equal(rAnchorEarly.json.hasNewer, true);
     assert.equal('untilReached' in rAnchorEarly.json, false, '传 anchorUuid 时须严格省略 untilReached');
-    assert.ok(rAnchorEarly.json.messages.some((m) => m.uuid === s2400.uUuids[4]), '锚点窗口须包含目标回合');
+    assert.ok(rAnchorEarly.json.messages.some((m) => m.uuid === s2200.uUuids[4]), '锚点窗口须包含目标回合');
     assert.ok(rAnchorEarly.json.messages.length <= 160 && rAnchorEarly.json.messages.length >= 4, '默认 limit=120 应切出合理上下文窗口');
 
     // 2c) anchorUuid 命中接近尾端（窗口覆盖至最末条）→ 自然回归常规态
     const rAnchorTail = await srv.api(
       'GET',
-      `/api/sessions/${s2400.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&anchorUuid=${s2400.uUuids[598]}`,
+      `/api/sessions/${s2200.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&anchorUuid=${s2200.uUuids[1098]}`,
     );
     assert.equal(rAnchorTail.status, 200);
     assert.equal(rAnchorTail.json.anchorFound, true);
@@ -340,7 +344,7 @@ test('A03 [§1.1/B13/B14] untilUuid 连续补齐与 2000 条/16MiB 双重上限�
     // 2d) anchorUuid 目标不存在 → 回退常规尾页
     const rAnchorMiss = await srv.api(
       'GET',
-      `/api/sessions/${s2400.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&anchorUuid=u-no-such-anchor`,
+      `/api/sessions/${s2200.sid}/messages?projectHash=${encodeURIComponent(ws.hash)}&anchorUuid=u-no-such-anchor`,
     );
     assert.equal(rAnchorMiss.status, 200);
     assert.equal(rAnchorMiss.json.anchorFound, false);

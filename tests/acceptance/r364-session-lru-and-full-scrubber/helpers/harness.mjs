@@ -708,7 +708,7 @@ export async function startIsolatedServer({
       return { ...res, lastUuid: parentUuid, turns: turnMeta };
     },
 
-    /** 快速生成 N 轮标准长会话（支持每轮附带工具调用以放大消息条数，或每轮追加固定大小载荷以逼近体积上限）。 */
+    /** 快速生成 N 轮标准长会话（支持每轮附带工具调用，或对全量/指定轮次区间追加固定大小载荷以逼近体积上限）。 */
     seedLongSession(proj, {
       sid = newUuid(),
       title = 'R364长会话',
@@ -716,12 +716,16 @@ export async function startIsolatedServer({
       prefix = 'R364LONG',
       withToolPerTurn = false,
       padReplyBytes = 0,
+      padTurnRange = null,
       baseTsMs = Date.now() - 7_200_000,
       stepMs = 15_000,
       mtimeMs = null,
     } = {}) {
       const baseFields = { sessionId: sid, cwd: proj.cwd, version: '2.1.358', userType: 'external', isSidechain: false, gitBranch: '' };
       const pad = padReplyBytes > 0 ? ` ${'P'.repeat(padReplyBytes)}` : '';
+      const hasPadRange = Array.isArray(padTurnRange) && padTurnRange.length === 2;
+      const padStart = hasPadRange ? Number(padTurnRange[0]) : 1;
+      const padEnd = hasPadRange ? Number(padTurnRange[1]) : turnCount;
       const outLines = [];
       const uUuids = [];
       const aUuids = [];
@@ -780,6 +784,7 @@ export async function startIsolatedServer({
 
         const aId = `a-${prefix}-${i}`;
         aUuids.push(aId);
+        const turnPad = pad && i >= padStart && i <= padEnd ? pad : '';
         outLines.push(JSON.stringify({
           ...baseFields,
           parentUuid,
@@ -792,7 +797,7 @@ export async function startIsolatedServer({
             role: 'assistant',
             model: 'claude-sonnet-4-6',
             stop_reason: 'end_turn',
-            content: [{ type: 'text', text: `${prefix}助手第${i}轮回复摘要：已完成第 ${i} 项核对。${pad}` }],
+            content: [{ type: 'text', text: `${prefix}助手第${i}轮回复摘要：已完成第 ${i} 项核对。${turnPad}` }],
             usage: { input_tokens: 100, output_tokens: 40 },
           },
         }));

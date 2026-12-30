@@ -112,18 +112,24 @@ test('U09 [B13/B17] 点击未加载早期回合单次 untilUuid 补齐平滑高�
   await openSessionByTitle(page, sOther.title, { workspaceName: ws.name, waitText: 'U09_OTHER_BODY' });
 });
 
-test('U10 [B14] 超大会话（2400 条 > 2000 上限）点击极早期回合自动切入锚点窗口并显「返回最新对话」横条，尾端跳转回归常规态', async ({ page }) => {
-  // 600 轮 × 4 条/轮 = 2400 条：600 轮全在 1000 轮 turnIndex 内，但距尾端 > 2000 条触发 anchorUuid
+// 400 轮超大会话夹具：全部 400 轮均在 1000 轮刻度条预算内；中间第 280–289 轮每轮附带 2 MiB 回复载荷（合计 20 MiB > 16 MiB 单跳上限），
+// 尾页（第 341–400 轮）与早期/中期锚点窗均保持轻量化以兼顾执行速度与渲染性能
+const BIG_ANCHOR_TURN_COUNT = 400;
+const BIG_ANCHOR_PAD_BYTES = 2 * 1024 * 1024;
+const BIG_ANCHOR_PAD_RANGE = [280, 289];
+
+test('U10 [B14] 超大会话（超单次 16 MiB 上限）点击极早期回合自动切入锚点窗口并显「返回最新对话」横条，尾端跳转回归常规态', async ({ page }) => {
   const sBig = srv.seedLongSession(ws, {
-    title: 'U10超大2400条锚点会话',
-    turnCount: 600,
+    title: 'U10超大16MiB锚点会话',
+    turnCount: BIG_ANCHOR_TURN_COUNT,
     prefix: 'U10BIG',
-    withToolPerTurn: true,
+    padReplyBytes: BIG_ANCHOR_PAD_BYTES,
+    padTurnRange: BIG_ANCHOR_PAD_RANGE,
   });
 
   const traffic = watchMessagesTraffic(page);
   await bootApp(page, srv.base);
-  await openSessionByTitle(page, sBig.title, { workspaceName: ws.name, waitText: 'U10BIG助手第600轮回复摘要' });
+  await openSessionByTitle(page, sBig.title, { workspaceName: ws.name, waitText: `U10BIG助手第${BIG_ANCHOR_TURN_COUNT}轮回复摘要` });
 
   // 1) 点击极早期第 1 轮 → 自动走 anchorUuid 一步切换至包含第 1 轮的锚点窗口，底部显示「返回最新对话」横条
   const jumpAt = Date.now();
@@ -134,28 +140,29 @@ test('U10 [B14] 超大会话（2400 条 > 2000 上限）点击极早期回合自
     () => traffic.find((r) => r.sid === sBig.sid && r.at >= jumpAt && Boolean(r.params.anchorUuid)),
     10_000,
   );
-  expect(anchorReq, '超过单次 2000 条上限须自动走 anchorUuid 一步直达').toBeTruthy();
+  expect(anchorReq, '超过单次 16 MiB 上限须自动走 anchorUuid 一步直达').toBeTruthy();
   await expect(returnLatestBtn(page), '窗口右侧仍有更新消息时底部须展示「返回最新对话」横条').toBeVisible({ timeout: 8_000 });
 
-  // 2) 点击最底部远端短线条带的最后一条（第 600 轮，覆盖至尾端）→ 自然回归常规态，「返回最新对话」横条消失
+  // 2) 点击最底部远端短线条带的最后一条（第 400 轮，覆盖至尾端）→ 自然回归常规态，「返回最新对话」横条消失
   await clickBandGroupItem(page, { bandIndex: -1, itemIndex: -1 });
-  await expect(page.getByText('U10BIG助手第600轮回复摘要').first(), '点击尾端回合须回到第 600 轮').toBeInViewport({ timeout: 15_000 });
+  await expect(page.getByText(`U10BIG助手第${BIG_ANCHOR_TURN_COUNT}轮回复摘要`).first(), `点击尾端回合须回到第 ${BIG_ANCHOR_TURN_COUNT} 轮`).toBeInViewport({ timeout: 15_000 });
   await expect(returnLatestBtn(page), '已覆盖至尾端回归常规态后「返回最新对话」横条须消失').toBeHidden({ timeout: 8_000 });
 });
 
 test('U11 [B15] 锚点窗口全套交互：后台更新不覆写、窗内前翻保持锚点态、跳窗外切新锚点窗、点「返回最新对话」中止在飞前翻回尾页', async ({ page }) => {
   const sBig = srv.seedLongSession(ws, {
-    title: 'U11锚点全交互2400条会话',
-    turnCount: 600,
+    title: 'U11锚点全交互超大会话',
+    turnCount: BIG_ANCHOR_TURN_COUNT,
     prefix: 'U11ANC',
-    withToolPerTurn: true,
+    padReplyBytes: BIG_ANCHOR_PAD_BYTES,
+    padTurnRange: BIG_ANCHOR_PAD_RANGE,
   });
 
   const traffic = watchMessagesTraffic(page);
   await bootApp(page, srv.base);
-  await openSessionByTitle(page, sBig.title, { workspaceName: ws.name, waitText: 'U11ANC助手第600轮回复摘要' });
+  await openSessionByTitle(page, sBig.title, { workspaceName: ws.name, waitText: `U11ANC助手第${BIG_ANCHOR_TURN_COUNT}轮回复摘要` });
 
-  // 先切入第 1 个早期条带靠后的回合（例如条带 1 或第 20 轮左右），确保锚点窗前面还有更早消息可点「加载更早」
+  // 先切入第 1 个早期条带靠后的回合（例如条带 1 末尾），位于 16 MiB 体积墙之前，且锚点窗左侧仍有更早消息可点「加载更早」
   const bands = scrubberOf(page).locator('[data-scrubber-kind="band"]');
   const bandCount = await bands.count();
   const midBandIdx = bandCount >= 3 ? 1 : 0;
@@ -164,23 +171,22 @@ test('U11 [B15] 锚点窗口全套交互：后台更新不覆写、窗内前翻�
   const anchorSnap = await inspectListAnchor(page);
   expect(anchorSnap.anchor, '进入锚点窗后视口须有可见锚点消息').toBeTruthy();
 
-  // 1) 后台更新（磁盘追加第 601 轮并派发 sessions-changed）不得覆写当前锚点窗
-  srv.appendTurnToSession(sBig, { q: 'U11外部新增第601轮提问', a: 'U11ANC_APPENDED_601_LATEST' });
+  // 1) 后台更新（磁盘追加最新第 401 轮并派发 sessions-changed）不得覆写当前锚点窗
+  srv.appendTurnToSession(sBig, { q: `U11外部新增第${BIG_ANCHOR_TURN_COUNT + 1}轮提问`, a: 'U11ANC_APPENDED_LATEST_BODY' });
   await page.evaluate((sid) => {
     window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: `/${sid}.jsonl` } }));
   }, sBig.sid);
   await page.waitForTimeout(800);
   await expect(returnLatestBtn(page), '后台更新到来后须仍保持锚点窗口，不被拉回常规尾页').toBeVisible();
-  await expect(messageList(page), '后台更新不得覆写锚点窗口正文').not.toContainText('U11ANC_APPENDED_601_LATEST');
+  await expect(messageList(page), '后台更新不得覆写锚点窗口正文').not.toContainText('U11ANC_APPENDED_LATEST_BODY');
 
   // 2) 窗内点击「加载更早」→ 仍保持锚点状态（「返回最新对话」横条不消失），已加载行数增加
   const rowsInAnchorBefore = await messageRows(page).count();
   const olderInAnchor = loadOlderEntry(page);
-  if (await olderInAnchor.isVisible().catch(() => false)) {
-    await olderInAnchor.click();
-    await expect.poll(() => messageRows(page).count(), { timeout: 15_000 }).toBeGreaterThan(rowsInAnchorBefore);
-    await expect(returnLatestBtn(page), '锚点窗内继续前翻后须仍保持锚点状态').toBeVisible();
-  }
+  await expect(olderInAnchor, '锚点窗内左侧仍有更早消息，须呈现「加载更早」入口').toBeVisible({ timeout: 8_000 });
+  await olderInAnchor.click();
+  await expect.poll(() => messageRows(page).count(), { timeout: 15_000 }).toBeGreaterThan(rowsInAnchorBefore);
+  await expect(returnLatestBtn(page), '锚点窗内继续前翻后须仍保持锚点状态').toBeVisible();
 
   // 3) 点窗外另一条带（更早第 1 轮或中期回合）→ 一步切换新锚点窗
   const switchAt = Date.now();
@@ -192,9 +198,9 @@ test('U11 [B15] 锚点窗口全套交互：后台更新不覆写、窗内前翻�
   ).toBe(true);
   await expect(returnLatestBtn(page)).toBeVisible();
 
-  // 4) 点击「返回最新对话」→ 退回常规尾页并呈现外部新增的第 601 轮，横条消失
+  // 4) 点击「返回最新对话」→ 退回常规尾页并呈现外部新增的最新轮，横条消失
   await returnLatestBtn(page).click();
-  await expect(page.getByText('U11ANC_APPENDED_601_LATEST').first(), '点击「返回最新对话」须退回常规尾页并看到最新第 601 轮').toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('U11ANC_APPENDED_LATEST_BODY').first(), '点击「返回最新对话」须退回常规尾页并看到最新追加轮').toBeVisible({ timeout: 15_000 });
   await expect(returnLatestBtn(page), '退回常规尾页后「返回最新对话」横条须消失').toBeHidden({ timeout: 8_000 });
 });
 
@@ -203,10 +209,11 @@ test('U12 [B16] 停留在锚点历史窗口时发送新消息：退回尾页失�
   allowExpectedConsoleError(page, /500|Internal Server Error|HISTORY_READ_FAILED/i);
 
   const sBig = srv.seedLongSession(ws, {
-    title: 'U12锚点发消息2400条会话',
-    turnCount: 600,
+    title: 'U12锚点发消息超大会话',
+    turnCount: BIG_ANCHOR_TURN_COUNT,
     prefix: 'U12SEND',
-    withToolPerTurn: true,
+    padReplyBytes: BIG_ANCHOR_PAD_BYTES,
+    padTurnRange: BIG_ANCHOR_PAD_RANGE,
   });
 
   srv.writeScript('u12-anchor-send', [
@@ -214,7 +221,7 @@ test('U12 [B16] 停留在锚点历史窗口时发送新消息：退回尾页失�
   ]);
 
   await bootApp(page, srv.base);
-  await openSessionByTitle(page, sBig.title, { workspaceName: ws.name, waitText: 'U12SEND助手第600轮回复摘要' });
+  await openSessionByTitle(page, sBig.title, { workspaceName: ws.name, waitText: `U12SEND助手第${BIG_ANCHOR_TURN_COUNT}轮回复摘要` });
 
   // 切入早期第 1 轮锚点窗口
   await clickBandGroupItem(page, { bandIndex: 0, itemIndex: 0 });
@@ -261,7 +268,7 @@ test('U12 [B16] 停留在锚点历史窗口时发送新消息：退回尾页失�
 
   await expect(returnLatestBtn(page), '发送前须自动退回最新尾页并隐藏「返回最新对话」横条').toBeHidden({ timeout: 12_000 });
   await expect(page.getByText('U12_ANCHOR_SEND_SUCCEEDED_REPLY').first(), '新回复须在最新尾页吸底呈现').toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText('U12SEND助手第600轮回复摘要').first(), '新消息须紧接最新尾页第 600 轮，不断层').toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(`U12SEND助手第${BIG_ANCHOR_TURN_COUNT}轮回复摘要`).first(), `新消息须紧接最新尾页第 ${BIG_ANCHOR_TURN_COUNT} 轮，不断层`).toBeVisible({ timeout: 10_000 });
 });
 
 test('U13 [B18/B19] 超千轮会话发新提问刻度条实时递增且落盘合并零重复 + 常规翻页传 includeTurnIndex=0 且缩短自动整页刷新', async ({ page }) => {

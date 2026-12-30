@@ -347,3 +347,43 @@ export function watchMessagesTraffic(page) {
   });
   return records;
 }
+
+/** 通过 route.fetch() 透明观测 /api/sessions/:id/messages 的服务端真实 HTTP 状态码（绕过 WebKit Inspector 对 304 的缓存重组上报）。 */
+export async function observeMessagesUpstream(page, { pattern = '**/api/sessions/*/messages*', beforeFetch = null } = {}) {
+  const records = [];
+  const handler = async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    const m = /^\/api\/sessions\/([^/]+)\/messages$/.exec(u.pathname);
+    if (!m) {
+      await route.continue();
+      return;
+    }
+    const rec = {
+      sid: decodeURIComponent(m[1]),
+      url: req.url(),
+      params: Object.fromEntries(u.searchParams.entries()),
+      headers: req.headers(),
+      at: Date.now(),
+      status: null,
+    };
+    records.push(rec);
+    if (typeof beforeFetch === 'function') {
+      await beforeFetch(req, rec);
+    }
+    try {
+      const upstream = await route.fetch();
+      rec.status = upstream.status();
+      await route.fulfill({ response: upstream });
+    } catch {
+      try { await route.abort(); } catch { /* ignore */ }
+    }
+  };
+  await page.route(pattern, handler);
+  return {
+    records,
+    async stop() {
+      await page.unroute(pattern, handler);
+    },
+  };
+}
