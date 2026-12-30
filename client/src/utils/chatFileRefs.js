@@ -965,27 +965,39 @@ function stripTrailingBarePunct(text, start, end) {
 
 /**
  * 判断从 `pos` 开始的单个空格之后是否紧跟合法文件尾段（用于未收录含空格前瞻与 SKIP_OVERLONG 持续跳过）。
- * 连续允许单空格拼接（上限 6 段），仅当最终合并尾段具有合法 `FILE_EXT_RE` 扩展名（或括号+扩展名）且不含硬终结符时返回终点。
+ * 采用「单段上限 maxSegmentLen = 512 × 最多 maxSegments = 6 段」严格线性预算：
+ * - 不因中间长词截断总距离而漏吞后续文件尾段；
+ * - 遇到自身超 512 字符的超长中间段时推进至该词真实终点并交由调用方无缝转入 SKIP_OVERLONG，保证 O(L) 且零二次点亮。
  */
-function probeSpacedTailEnd(text, pos, { maxSegments = 6, maxAdvance = 128, allowSlash = false } = {}) {
+function probeSpacedTailEnd(text, pos, { maxSegments = 6, maxSegmentLen = MAX_CANDIDATE_LEN, allowSlash = false } = {}) {
   const len = text.length;
   let cur = pos;
   let bestValidEnd = -1;
-  const limit = Math.min(len, pos + maxAdvance);
 
   for (let step = 0; step < maxSegments; step += 1) {
-    if (cur >= limit || text[cur] !== ' ') break;
-    // 连续双空格为硬边界
-    if (cur + 1 >= limit || text[cur + 1] === ' ' || isHardStopChar(text[cur + 1])) break;
+    if (cur >= len || text[cur] !== ' ') break;
+    // 连续双空格或硬终结符为硬边界
+    if (cur + 1 >= len || text[cur + 1] === ' ' || isHardStopChar(text[cur + 1])) break;
     const tokStart = cur + 1;
-    const tokEnd = scanNoSpacePathToken(text, tokStart, { stopOnCjk: true, maxEnd: limit });
+    // 中文句词不视作未收录含空格文件尾段（真实索引中文含空格文件已由 pathTrie 优先精确命中）
+    if (isCjkCode(text.charCodeAt(tokStart))) break;
+
+    const segLimit = Math.min(len, tokStart + maxSegmentLen + 2);
+    let tokEnd = scanNoSpacePathToken(text, tokStart, { stopOnCjk: true, maxEnd: segLimit });
     if (tokEnd <= tokStart) break;
+
+    // 单段自身超 512 字符：推进至该超长非空白词末端，交由外层 skipOverlongCandidate 持续推进防二次点亮
+    if (tokEnd - tokStart > maxSegmentLen) {
+      while (tokEnd < len && text[tokEnd] !== ' ' && !isHardStopChar(text[tokEnd]) && !isCjkCode(text.charCodeAt(tokEnd))) {
+        tokEnd += 1;
+      }
+      return tokEnd;
+    }
+
     const cleanEnd = stripTrailingBarePunct(text, tokStart, tokEnd);
     const token = text.slice(tokStart, cleanEnd);
     if (!token) break;
     if (!allowSlash && (token.includes('/') || token.includes('\\'))) break;
-    // 中文句词不视作未收录含空格文件尾段（真实索引中文含空格文件已由 pathTrie 优先精确命中）
-    if (isCjkCode(token.charCodeAt(0))) break;
 
     const parsedTail = parseLocalPathInput(token, 'fs-literal');
     const tailBase = parsedTail.ok ? parsedTail.decodedPath : token;
@@ -994,8 +1006,8 @@ function probeSpacedTailEnd(text, pos, { maxSegments = 6, maxAdvance = 128, allo
       bestValidEnd = cleanEnd;
       break;
     }
-    // 仅允许普通单词或 `(1)` 这类短中段继续向下探寻扩展名尾段
-    const midRe = allowSlash ? /^[A-Za-z0-9._/\\()-]+$/ : /^[A-Za-z0-9._()-]+$/;
+    // 仅允许普通单词、`(1)` 或 `[1]` 这类短中段继续向下探寻扩展名尾段
+    const midRe = allowSlash ? /^[A-Za-z0-9._/\\()[\]-]+$/ : /^[A-Za-z0-9._()[\]-]+$/;
     if (!midRe.test(token)) break;
   }
   return bestValidEnd;
@@ -1011,12 +1023,12 @@ function skipOverlongCandidate(text, start, currentPos) {
   let i = currentPos;
   while (i < len) {
     // 先跳过当前无空白续接字符直到空白或硬终结符
-    while (i < len && text[i] !== ' ' && !isHardStopChar(text[i])) {
+    while (i < len && text[i] !== ' ' && !isHardStopChar(text[i]) && !isCjkCode(text.charCodeAt(i))) {
       i += 1;
     }
-    // 若在单空格停下，探查后方是否紧跟合法含空格/含斜杠文件尾段（如 ` notes.md`、` folder/notes.md`、` my folder/notes.md`）
+    // 若在单空格停下，探查后方是否紧跟合法含空格/含斜杠文件尾段（或另一超长中段）
     if (i < len && text[i] === ' ') {
-      const spacedEnd = probeSpacedTailEnd(text, i, { maxSegments: 6, maxAdvance: MAX_CANDIDATE_LEN, allowSlash: true });
+      const spacedEnd = probeSpacedTailEnd(text, i, { maxSegments: 6, maxSegmentLen: MAX_CANDIDATE_LEN, allowSlash: true });
       if (spacedEnd > i) {
         i = spacedEnd;
         continue;
@@ -1193,10 +1205,10 @@ export function scanBareFileRefs(text, {
             continue;
           }
           candEnd = stripTrailingBarePunct(text, i, tokEnd);
-          // 未收录含空格前瞻（如截断态 `/ws/my notes.md` 必须整段纳入候选以命中 P6 整段拒，绝不截断为 `/ws/my`）
+          // 未收录含空格前瞻（如截断态 `/ws/my notes.md`、`/ws/my src/App.jsx` 必须整段纳入候选以命中 P6 整段拒，绝不截断为 `/ws/my`）
           const relSlice = text.slice(relStart, candEnd);
           if (candEnd < len && text[candEnd] === ' ' && !hasValidFileExt(relSlice)) {
-            const spacedEnd = probeSpacedTailEnd(text, candEnd);
+            const spacedEnd = probeSpacedTailEnd(text, candEnd, { allowSlash: true });
             if (spacedEnd > candEnd) {
               if (spacedEnd - i > MAX_CANDIDATE_LEN) {
                 i = skipOverlongCandidate(text, i, spacedEnd);
@@ -1323,19 +1335,22 @@ export function scanBareFileRefs(text, {
           }
         }
       } else if (candEnd < len && text[candEnd] === ' ') {
-        // 未收录含空格前瞻（含 UNC/设备路径与 `../` 越界含空格路径整体吞并防二次点亮）
+        // 未收录含空格前瞻（含 UNC/设备路径、Windows 盘符反斜杠路径与 `../`/`a\..\..\` 越界含空格路径整体吞并防二次点亮）
         const isAbsStart = tokenStr.startsWith('/') || tokenStr.startsWith('\\') || WIN_DRIVE_ABS_RE.test(tokenStr);
-        const isBackslashPath = tokenStr.startsWith('\\');
+        const isBackslashPath = tokenStr.startsWith('\\') || (WIN_DRIVE_ABS_RE.test(tokenStr) && tokenStr.includes('\\'));
         const isEscapingRel = !isAbsStart
-          && (tokenStr.startsWith('../') || tokenStr.startsWith('..\\') || tokenStr.includes('/..'))
+          && (
+            tokenStr.startsWith('../')
+            || tokenStr.startsWith('..\\')
+            || tokenStr.includes('/..')
+            || tokenStr.includes('\\..')
+          )
           && !normalizeRelativeLexicalPath(tokenStr).ok;
-        const maxAdvance = Math.max(0, MAX_CANDIDATE_LEN - (candEnd - i) + 2);
         const tokenHasExt = hasValidFileExt(tokenStr);
 
         if (!tokenHasExt) {
           const spacedEnd = probeSpacedTailEnd(text, candEnd, {
             allowSlash: isAbsStart || isEscapingRel,
-            maxAdvance,
           });
           if (spacedEnd > candEnd) {
             if (spacedEnd - i > MAX_CANDIDATE_LEN) {
@@ -1345,11 +1360,10 @@ export function scanBareFileRefs(text, {
             candEnd = spacedEnd;
           }
         } else if (isBackslashPath) {
-          // 反斜杠开头的 UNC / 设备路径即使前段形似带扩展名（如 `\\server.local\my.share`、`\\?\C:\my.dir`），
-          // 仍探查后方是否紧跟带 `\` 的续接尾段并整体吞并；若后方仅是独立 POSIX 路径（如 `src/App.jsx` 不含 `\`）则不误吞
+          // 反斜杠开头的 UNC / 设备路径或带反斜杠 Windows 盘符路径（如 `\\server.local\my.share`、`C:\outside\my.dir`），
+          // 即使前段形似带扩展名，仍探查后方是否紧跟带 `\` 的续接尾段并整体吞并；若后方仅是独立 POSIX 路径（不含 `\`）则不误吞
           const spacedEnd = probeSpacedTailEnd(text, candEnd, {
             allowSlash: true,
-            maxAdvance,
           });
           if (spacedEnd > candEnd && text.slice(candEnd, spacedEnd).includes('\\')) {
             if (spacedEnd - i > MAX_CANDIDATE_LEN) {

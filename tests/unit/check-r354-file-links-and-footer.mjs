@@ -534,16 +534,20 @@ await check('MarkdownRenderer SSR 真渲染：零嵌套 <a>、嵌套 blockquote 
     assert.ok(htmlRichSpoof.includes(' → .env'), '应展示真实目标 → .env');
     assert.ok(htmlRichSpoof.includes(' → other/src/App.jsx'), '同名异目录欺骗应展示目录区分提示 → other/src/App.jsx');
 
-    // (b) 未知 scheme:数字（ms-msdt:123 / vscode:123 / slack:123）不得渲染为 <a>；file:// / README.md:120 / Makefile:12 / 绝对路径 /ws/... 的 <a href> 绝不直出协议或根路径
-    const htmlSchemes = mod.renderMd('[x](ms-msdt:123) [y](vscode:123) [z](slack:123) [m](Makefile:12) [r](README.md:120) [f](file:///ws/src/a.ts) [abs](/ws/src/a.ts)', {
-      workspaceRoot: '/ws',
-      indexEntry: idx,
-    });
+    // (b) 未知 scheme:数字（ms-msdt:123 / vscode:123 / slack:123）不得渲染为 <a>；
+    // 全部 local-file <a> 的 href 均统一收口为 #cgui-file（绝不直出协议、根路径或 ./api/... 相对接口路径防右键同源 GET）
+    const htmlSchemes = mod.renderMd(
+      '[x](ms-msdt:123) [y](vscode:123) [z](slack:123) [m](Makefile:12) [r](README.md:120) [f](file:///ws/src/a.ts) [abs](/ws/src/a.ts) [api1](./api/files/read?path=/etc/passwd&raw=1) [api2](api/diagnostics/local)',
+      { workspaceRoot: '/ws', indexEntry: idx },
+    );
     assert.ok(!/href="ms-msdt:/i.test(htmlSchemes) && !/href="vscode:/i.test(htmlSchemes) && !/href="slack:/i.test(htmlSchemes), '未知 scheme:数字不得生成带协议 href 的 <a>');
     assert.ok(!/href="file:\/\//i.test(htmlSchemes), 'local-file <a> 的 href 不得直出 file:// 原始协议');
     assert.ok(!/href="(?:Makefile|README\.md):/i.test(htmlSchemes), '带冒号行号的 local-file <a> 不得直出 scheme:数字 形态 href');
-    assert.ok(!/href="\/ws\//i.test(htmlSchemes), '根相对绝对路径 local-file <a> 的 href 须降级为 #cgui-file，防右键误发同源 GET');
-    assert.equal((htmlSchemes.match(/data-link-kind="local-file"/g) || []).length, 4, '仅 Makefile:12、README.md:120、file:///ws/src/a.ts 与 /ws/src/a.ts 应作为本地文件链接');
+    assert.ok(!/href="\/ws\//i.test(htmlSchemes), '根相对绝对路径 local-file <a> 的 href 须降级为 #cgui-file');
+    assert.ok(!/href="\.?\/?api\//i.test(htmlSchemes), '相对路径 local-file <a> 的 href 须降级为 #cgui-file，防右键同源 GET /api/*');
+    const localHrefMatches = [...htmlSchemes.matchAll(/<a href="([^"]+)"[^>]*data-link-kind="local-file"/g)].map((m) => m[1]);
+    assert.equal(localHrefMatches.length, 6, '应产出 6 个 local-file 锚点');
+    assert.ok(localHrefMatches.every((h) => h === '#cgui-file'), `全部 local-file 锚点 href 须统一为 #cgui-file，实际 ${JSON.stringify(localHrefMatches)}`);
 
     // (c) blockquote 与无序列表流式尾叶防抖（跳过 remark-rehype 合成的无 position 空白节点）
     const htmlStreamBq = mod.renderMd('> 请看 src/a.ts', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
@@ -781,8 +785,8 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
     assert.equal(r.rule, 'P0');
   }
 
-  // 7) Judge R2 & Security R3 终审回归守卫：
-  // (a) 静态守卫：全仓 client/src/ 除 ChatLinkPopover.jsx 本身外零裸 <ChatWorkspaceContext.Provider
+  // 7) Judge R2/R3 & Security R3/R4 终审回归守卫：
+  // (a) 静态守卫：全仓 client/src/ 除 ChatLinkPopover.jsx 本身外零裸 ChatWorkspaceContext.Provider（含 JSX 与 createElement）
   const bareProviderHits = [];
   const walkSrc = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -794,24 +798,29 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
         const rel = path.relative(root, p).replace(/\\/g, '/');
         if (rel === 'client/src/components/ChatLinkPopover.jsx') continue;
         const srcText = fs.readFileSync(p, 'utf8');
-        if (srcText.includes('<ChatWorkspaceContext.Provider')) {
+        if (srcText.includes('ChatWorkspaceContext.Provider')) {
           bareProviderHits.push(rel);
         }
       }
     }
   };
   walkSrc(path.join(root, 'client/src'));
-  assert.deepEqual(bareProviderHits, [], `全仓除 ChatLinkPopover.jsx 外严禁裸用 <ChatWorkspaceContext.Provider>: ${bareProviderHits.join(', ')}`);
+  assert.deepEqual(bareProviderHits, [], `全仓除 ChatLinkPopover.jsx 外严禁裸用 ChatWorkspaceContext.Provider: ${bareProviderHits.join(', ')}`);
 
-  // (b) 欺骗标签清洗：软连字符 / BiDi 格式控制字符 / :L42 / :42-L 全部命中 isSpoof -> .env
+  // (b) 欺骗标签清洗：软连字符 / 全类 \p{Cf} BiDi / 变体选择符 / :L42 / :42-L / : / :L 全部命中 isSpoof -> .env；普通概念短语零误判
   for (const spoofLabel of [
     'src/App.j\u00ADsx',
     'src/App.jsx\u200E',
     'src/App.jsx\u200F',
     'src/App.jsx\u2066',
+    'src/App.jsx\u206A',
     'src/App.\u202Exsj',
+    'src/App.jsx\uFE0F',
+    'src/App.jsx\uFE0E',
     'src/App.jsx:L42',
     'src/App.jsx:42-L',
+    'src/App.jsx:',
+    'src/App.jsx:L',
   ]) {
     const d = chatLinks.formatFileLinkDisplay({
       rawLabel: spoofLabel,
@@ -822,8 +831,11 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
     assert.equal(d.isSpoof, true, `${JSON.stringify(spoofLabel)} 必须判定为路径欺骗`);
     assert.equal(d.targetHint, '.env', `${JSON.stringify(spoofLabel)} 的 targetHint 须为 .env`);
   }
+  for (const conceptLabel of ['参考: 指南', 'A/B测试', '前端/后端架构', '说明:']) {
+    assert.equal(chatLinks.isPathLikeSpoofLabel(conceptLabel), false, `普通概念短语 ${conceptLabel} 不得误判为路径欺骗`);
+  }
 
-  // (c) UNC / Windows 设备路径 & ../ 越界路径含空格防二次点亮全 8 反例 + 1 正例
+  // (c) UNC / Windows 设备路径 / 盘符反斜杠 / ../ 与 a\..\..\ 越界 / 跨 512 含空格 / Step 5 / 方括号中段全反例 + 正例
   const idxR3 = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
     'folder/a.ts',
     'src/App.jsx',
@@ -838,8 +850,20 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
     '\\\\.\\pipe\\my.pipe name\\src\\App.jsx',
     `\\\\server\\share\\my ${seg130}/src/App.jsx`,
     `\\\\server\\share\\my ${seg130} src/App.jsx`,
+    `\\\\server\\share\\my ${'x'.repeat(490)} src/App.jsx`,
     '../my src/App.jsx',
     'a/../../my src/App.jsx',
+    'a\\..\\..\\my src\\App.jsx',
+    'a\\..\\..\\my src/App.jsx',
+    `../my ${'x'.repeat(500)} src/App.jsx`,
+    `/outside/my ${'a'.repeat(500)} src/App.jsx`,
+    `${'dir/'.repeat(128)}x ${'a'.repeat(505)} src/App.jsx`,
+    `${'dir/'.repeat(128)}x ${'a'.repeat(600)} src/App.jsx`,
+    '/ws/my src/App.jsx',
+    `/ws/my ${seg130} src/App.jsx`,
+    '../my [1] src/App.jsx',
+    '\\\\server\\share\\my [1] folder\\a.ts',
+    'C:\\outside\\my.dir name\\src\\App.jsx',
   ];
   for (const textCase of r3BlockedCases) {
     const res = chatFileRefs.scanBareFileRefs(`查看 ${textCase} 结束`, {
@@ -850,17 +874,33 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
     assert.equal(res.matchCount, 0, `安全反例 ${textCase.slice(0, 60)} 必须 0 命中，实际 ${JSON.stringify(res.segments.filter((x) => x.kind === 'file'))}`);
   }
 
-  // 正例回归：UNC 独立完整路径后跟空格 + 独立 POSIX 路径 src/App.jsx，后方 src/App.jsx 须正常点亮
-  const r3Positive = chatFileRefs.scanBareFileRefs('\\\\server\\share\\a.ts src/App.jsx', {
-    workspaceRoot: '/ws',
-    indexEntry: idxR3,
-    isRestricted: false,
-  });
-  assert.deepEqual(
-    r3Positive.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
-    ['src/App.jsx'],
-    'UNC 路径后方独立的 POSIX 路径 src/App.jsx 必须正常点亮',
-  );
+  // 正例回归：UNC 与 Windows 盘符独立完整路径后跟空格 + 独立 POSIX 路径 src/App.jsx，后方 src/App.jsx 均须正常点亮
+  for (const posCase of ['\\\\server\\share\\a.ts src/App.jsx', 'C:\\outside\\a.ts src/App.jsx']) {
+    const rPos = chatFileRefs.scanBareFileRefs(posCase, {
+      workspaceRoot: '/ws',
+      indexEntry: idxR3,
+      isRestricted: false,
+    });
+    assert.deepEqual(
+      rPos.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+      ['src/App.jsx'],
+      `正例 ${posCase} 后方独立的 POSIX 路径 src/App.jsx 必须正常点亮`,
+    );
+  }
+
+  // (d) 16KB 病理输入 ReDoS 线性耗时守卫（全部 < 50ms）
+  const pathologicalInputs = [
+    '../a '.repeat(3277),
+    (`${'a'.repeat(400)} `).repeat(40),
+    '\\\\server\\share\\my '.repeat(900),
+    'foo bar baz '.repeat(1365),
+  ];
+  for (const pText of pathologicalInputs) {
+    const tStart = performance.now();
+    chatFileRefs.scanBareFileRefs(pText, { workspaceRoot: '/ws', indexEntry: idxR3, isRestricted: false });
+    const elapsed = performance.now() - tStart;
+    assert.ok(elapsed < 50, `16KB 病理输入扫描耗时须 < 50ms，实际 ${elapsed.toFixed(2)}ms`);
+  }
 });
 
 console.log(`\ncheck-r354-file-links-and-footer: ${passed} passed, ${failed} failed`);

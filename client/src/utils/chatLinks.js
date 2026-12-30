@@ -1059,9 +1059,9 @@ function indexHasConflictingRelPath(indexEntry, relPathNorm, ignoreCase) {
   return false;
 }
 
-const SPOOF_ZERO_WIDTH_RE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+const SPOOF_ZERO_WIDTH_RE = /[\p{Cf}\u034F\u115F\u1160\u180E\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
 const SPOOF_HASH_LINE_SUFFIX_RE = /#(?:L\d+(?:-L?\d+)?|\d+-\d+)$/i;
-const SPOOF_COLON_LINE_SUFFIX_RE = /:L?\d+(?:[:-]L?\d*)*$/i;
+const SPOOF_COLON_LINE_SUFFIX_RE = /:(?:L?\d+(?:[:-]L?\d*)*|L)?$/i;
 
 function stripSpoofInvisibleAndLineSuffix(labelPath) {
   if (typeof labelPath !== 'string') return '';

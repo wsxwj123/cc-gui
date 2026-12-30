@@ -318,18 +318,12 @@ export function extractVisibleLabelText(node) {
   return '';
 }
 
-const ANCHOR_SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
-
 /**
- * 禁止将任何协议形态 rawHref（如 `file://...`、`README.md:120`、`Makefile:12`、`C:/...`）
- * 或根相对绝对路径（`/Users/...`，防右键新标签页误发同源 GET）直接写入 `<a href>`；
- * 统一降级为安全本地占位 `#cgui-file`（点击事件始终走 handleLocalClick）。
+ * 所有本地文件链接点击一律由 handleLocalClick 接管，永不触发浏览器原生同源 HTTP 导航
+ * （彻底杜绝协议形态、根相对路径或 `./api/...` 等相对路径被右键「在新标签页打开」发起同源 GET）。
  */
-function buildSafeLocalFileAnchorHref(rawHref) {
-  if (typeof rawHref !== 'string') return '#cgui-file';
-  const trimmed = rawHref.trim();
-  if (!trimmed || ANCHOR_SCHEME_PREFIX_RE.test(trimmed) || trimmed.startsWith('/')) return '#cgui-file';
-  return trimmed;
+export function buildSafeLocalFileAnchorHref() {
+  return '#cgui-file';
 }
 
 /**
