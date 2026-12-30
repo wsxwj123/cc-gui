@@ -1,0 +1,537 @@
+// check-r369-write-overwrite-diff: Write 覆写已有文件三级旧内容回查与安全守卫白盒单元测试（P1-DIFF-WRITE-01）。
+// 运行：node tests/unit/check-r369-write-overwrite-diff.mjs
+// 覆盖：
+//   U1 第一优先：toolUseResult.originalFile 覆写（含空串原文件与缺省 tur.type）
+//   U2 第二优先：无 originalFile 同会话连续 Write（含失败写入隔离、本轮二次写不退回快照、跨轮首次写优先本轮备份）
+//   U3 create 新建文件不变（即使存在 originalFile / 历史 Write / 原生备份，仍保持全绿新增与 isNewFile=true）
+//   U4 单条 user 记录多 tool_result 块精准配对（混杂 Edit+Write / 数组乱序 / 块级 toolUseResult）
+//   U5 跨平台 Windows 反斜杠与大小写路径匹配（同步与备份回查，及 Linux 大小写敏感不误合并）
+//   U6 安全守卫：超限（>2 MiB）/ 二进制（含 NUL）/ 文件软链 / 目录软链 / 非法备份名 / 目录充当备份拒读 & >200 字符完整内容重算
+//   U7 动态 HOME 切换：同一路由实例运行时切换 process.env.HOME 实时命中新 HOME 下的会话与备份
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+const ORIG_HOME = process.env.HOME;
+const ORIG_USERPROFILE = process.env.USERPROFILE;
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r369-unit-')));
+const homeA = path.join(tmp, 'home-a');
+const homeB = path.join(tmp, 'home-b');
+const outsideDir = path.join(tmp, 'outside');
+for (const d of [
+  path.join(homeA, '.claude', 'projects'),
+  path.join(homeA, '.claude', 'file-history'),
+  path.join(homeB, '.claude', 'projects'),
+  path.join(homeB, '.claude', 'file-history'),
+  outsideDir,
+]) {
+  fs.mkdirSync(d, { recursive: true });
+}
+
+process.env.HOME = homeA;
+process.env.USERPROFILE = homeA;
+process.env.CGUI_DISABLE_FILE_WATCHER = '1';
+
+const { default: express } = await import('express');
+const {
+  default: fileChangesRoutes,
+  extractFileChanges,
+  hydrateWriteOverwriteDiffs,
+  MAX_BACKUP_READ_BYTES,
+} = await import('../../server/routes/file-changes.js');
+
+const results = [];
+async function check(name, fn) {
+  try {
+    await fn();
+    results.push(true);
+    console.log(`  ok  ${name}`);
+  } catch (e) {
+    results.push(false);
+    console.log(`  FAIL ${name}\n       ${String(e?.stack || e).split('\n').slice(0, 6).join('\n       ')}`);
+  }
+}
+
+let seq = 0;
+const ts = (n) => `2026-12-30T11:${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}.000Z`;
+const promptRec = (uuid, text, cwd, n) => ({
+  type: 'user', uuid, cwd, timestamp: ts(n), message: { role: 'user', content: text },
+});
+const snapRec = (id, backups, n) => ({
+  type: 'file-history-snapshot',
+  messageId: id,
+  snapshot: { messageId: id, trackedFileBackups: backups, timestamp: ts(n) },
+});
+const assistantTools = (blocks, cwd, n) => ({
+  type: 'assistant',
+  uuid: `a-${++seq}`,
+  cwd,
+  timestamp: ts(n),
+  message: { model: 'claude-test', content: blocks },
+});
+const writeBlock = (id, filePath, content) => ({
+  type: 'tool_use', id, name: 'Write', input: { file_path: filePath, content },
+});
+const editBlock = (id, filePath, oldString, newString) => ({
+  type: 'tool_use', id, name: 'Edit', input: { file_path: filePath, old_string: oldString, new_string: newString },
+});
+const toolResultRec = (blocks, toolUseResult, cwd, n) => ({
+  type: 'user',
+  uuid: `r-${++seq}`,
+  cwd,
+  timestamp: ts(n),
+  ...(toolUseResult !== undefined ? { toolUseResult } : {}),
+  message: { role: 'user', content: blocks },
+});
+const trBlock = (id, content = 'ok', extra = {}) => ({
+  type: 'tool_result', tool_use_id: id, content, ...extra,
+});
+
+// 挂载共享 Express 路由用于真实 HTTP 测试与动态 HOME 测试
+const app = express();
+app.use('/api', fileChangesRoutes);
+const server = await new Promise((resolve) => {
+  const s = app.listen(0, '127.0.0.1', () => resolve(s));
+});
+const port = server.address().port;
+
+function getJson(p) {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: `/api${p}` }, (res) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { buf += c; });
+      res.on('end', () => {
+        try { resolve({ status: res.statusCode, body: JSON.parse(buf) }); }
+        catch (e) { reject(e); }
+      });
+    }).on('error', reject);
+  });
+}
+
+function writeSession(homeDir, projectHash, sid, records) {
+  const dir = path.join(homeDir, '.claude', 'projects', projectHash);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${sid}.jsonl`), `${records.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
+}
+
+const WS = path.join(homeA, 'ws');
+fs.mkdirSync(WS, { recursive: true });
+
+await check('U1 第一优先：originalFile 覆写（含空串原文件与缺省 tur.type）', async () => {
+  const f1 = path.join(WS, 'app.js');
+  const f2 = path.join(WS, 'empty.txt');
+  const f3 = path.join(WS, 'no-type.txt');
+  const records = [
+    promptRec('u1-1', '改写三个文件', WS, 1),
+    assistantTools([writeBlock('tu_1', f1, 'a\nB\nc\nd\n')], WS, 2),
+    toolResultRec([trBlock('tu_1')], { type: 'update', filePath: f1, originalFile: 'a\nb\nc\n' }, WS, 3),
+    assistantTools([writeBlock('tu_2', f2, 'filled\n')], WS, 4),
+    toolResultRec([trBlock('tu_2')], { type: 'update', filePath: f2, originalFile: '' }, WS, 5),
+    assistantTools([writeBlock('tu_3', f3, 'new-line')], WS, 6),
+    toolResultRec([trBlock('tu_3')], { filePath: f3, originalFile: 'old-line' }, WS, 7),
+  ];
+
+  const changes = extractFileChanges(records);
+  assert.equal(changes.length, 3);
+
+  assert.equal(changes[0].isNewFile, false);
+  assert.equal(changes[0].deletions, 1);
+  assert.equal(changes[0].additions, 2);
+  assert.match(changes[0].diff, /^-b$/m);
+  assert.match(changes[0].diff, /^\+B$/m);
+  assert.match(changes[0].diff, /^\+d$/m);
+  assert.equal(changes[0].oldPreview, 'a\nb\nc\n');
+
+  assert.equal(changes[1].isNewFile, false);
+  assert.equal(Object.hasOwn(changes[1], 'oldPreview'), true);
+  assert.equal(changes[1].oldPreview, '');
+  assert.equal(changes[1].additions, 1, '空串原文件与 "filled\\n" 比对仅 1 行新增（尾空行作为上下文，区别于 null 新建的 2 行）');
+  assert.equal(changes[1].deletions, 0);
+  assert.match(changes[1].diff, /^\+filled$/m);
+
+  assert.equal(changes[2].isNewFile, null);
+  assert.equal(changes[2].deletions, 1);
+  assert.equal(changes[2].additions, 1);
+  assert.match(changes[2].diff, /^-old-line$/m);
+  assert.match(changes[2].diff, /^\+new-line$/m);
+  assert.equal(changes[2].oldPreview, 'old-line');
+});
+
+await check('U2 第二优先：无 originalFile 同会话连续 Write、失败写入隔离、本轮二次写与跨轮快照优先级', async () => {
+  const sid = 'a3690000-0000-4000-8000-000000000002';
+  const f = path.join(WS, 'chain.txt');
+  const fhDir = path.join(homeA, '.claude', 'file-history', sid);
+  fs.mkdirSync(fhDir, { recursive: true });
+  const bTurn1 = '1111111111111111@v1';
+  const bTurn2 = '2222222222222222@v1';
+  fs.writeFileSync(path.join(fhDir, bTurn1), 'external-v0\nkeep\n', 'utf8');
+  fs.writeFileSync(path.join(fhDir, bTurn2), 'edited-between-turns\nkeep\n', 'utf8');
+
+  const records = [
+    snapRec('u2-t1', { 'chain.txt': { backupFileName: bTurn1, version: 1, realParentDir: WS } }, 1),
+    promptRec('u2-t1', '第一轮连写', WS, 2),
+    // 本轮第 1 次 Write（无 originalFile，无前序 Write → 第三优先命中 bTurn1）
+    assistantTools([writeBlock('tu_c1', f, 'v1\nkeep\n')], WS, 3),
+    toolResultRec([trBlock('tu_c1')], { type: 'update', filePath: f, originalFile: null }, WS, 4),
+    // 失败的 Write（is_error=true）：不污染 lastWrittenContentByFile
+    assistantTools([writeBlock('tu_c_fail', f, 'CORRUPTED\n')], WS, 5),
+    toolResultRec([trBlock('tu_c_fail', 'Permission denied', { is_error: true })], { type: 'update', filePath: f, originalFile: null }, WS, 6),
+    // 本轮第 2 次 Write（无 originalFile → 必须对比 v1，而不是退回 bTurn1，也不受失败写污染）
+    assistantTools([writeBlock('tu_c2', f, 'v2\nkeep\n')], WS, 7),
+    toolResultRec([trBlock('tu_c2')], { type: 'update', filePath: f, originalFile: null }, WS, 8),
+    // 第二轮新快照（模拟两轮之间外部把文件改为 edited-between-turns）
+    snapRec('u2-t2', { 'chain.txt': { backupFileName: bTurn2, version: 2, realParentDir: WS } }, 10),
+    promptRec('u2-t2', '第二轮再写', WS, 11),
+    // 第二轮第 1 次 Write（无 originalFile）：同步阶段先算 v2->v3，路由回查升级为 edited-between-turns->v3
+    assistantTools([writeBlock('tu_c3', f, 'v3\nkeep\n')], WS, 12),
+    toolResultRec([trBlock('tu_c3')], { type: 'update', filePath: f, originalFile: null }, WS, 13),
+    // 第二轮第 2 次 Write（无 tool_result，isNewFile=null）：必须对比 v3
+    assistantTools([writeBlock('tu_c4', f, 'v4\nkeep\n')], WS, 14),
+  ];
+
+  // 先测纯同步结果（验证不读盘也能从前序 Write 算出真实 diff）
+  const syncChanges = extractFileChanges(records);
+  assert.equal(syncChanges.length, 5);
+  assert.equal(syncChanges[0].deletions, 0, '同步阶段首次写无前序内容暂为新建风格');
+  assert.match(syncChanges[2].diff, /^-v1$/m, '同步阶段本轮第二次 Write 应对比 v1 而非失败写入');
+  assert.doesNotMatch(syncChanges[2].diff, /CORRUPTED/);
+  assert.match(syncChanges[3].diff, /^-v2$/m, '同步阶段第二轮首次写回退对比上轮 v2');
+  assert.match(syncChanges[4].diff, /^-v3$/m, '无 tool_result 的 isNewFile=null 同样对比前序 v3');
+
+  // 再经异步备份回查
+  await hydrateWriteOverwriteDiffs(syncChanges, records, sid);
+  assert.match(syncChanges[0].diff, /^-external-v0$/m, '第一轮首次 Write 命中原生备份 bTurn1');
+  assert.match(syncChanges[0].diff, /^\+v1$/m);
+  assert.match(syncChanges[2].diff, /^-v1$/m, '第一轮第二次 Write 不退回 bTurn1，仍对比 v1');
+  assert.doesNotMatch(syncChanges[2].diff, /external-v0/);
+  assert.match(syncChanges[3].diff, /^-edited-between-turns$/m, '第二轮首次 Write 升级使用本轮原生备份 bTurn2');
+  assert.match(syncChanges[3].diff, /^\+v3$/m);
+  assert.match(syncChanges[4].diff, /^-v3$/m, '第二轮第二次 Write 保持对比 v3');
+});
+
+await check('U3 create 新建文件不变：忽略 originalFile、前序 Write 与原生备份', async () => {
+  const sid = 'a3690000-0000-4000-8000-000000000003';
+  const f = path.join(WS, 'fresh.txt');
+  const fhDir = path.join(homeA, '.claude', 'file-history', sid);
+  fs.mkdirSync(fhDir, { recursive: true });
+  const bName = '3333333333333333@v1';
+  fs.writeFileSync(path.join(fhDir, bName), 'stale-backup\n', 'utf8');
+
+  const records = [
+    snapRec('u3-1', { 'fresh.txt': { backupFileName: bName, version: 1, realParentDir: WS } }, 1),
+    promptRec('u3-1', '写后再重建', WS, 2),
+    assistantTools([writeBlock('tu_old', f, 'prev-content\n')], WS, 3),
+    toolResultRec([trBlock('tu_old')], { type: 'create', filePath: f }, WS, 4),
+    assistantTools([writeBlock('tu_recreate', f, 'brand-new-1\nbrand-new-2')], WS, 5),
+    toolResultRec([trBlock('tu_recreate')], { type: 'create', filePath: f, originalFile: 'should-ignore' }, WS, 6),
+  ];
+
+  const changes = extractFileChanges(records);
+  await hydrateWriteOverwriteDiffs(changes, records, sid);
+  assert.equal(changes.length, 2);
+  for (const ch of changes) {
+    assert.equal(ch.isNewFile, true);
+    assert.equal(ch.deletions, 0);
+    assert.equal(Object.hasOwn(ch, 'oldPreview'), false, '新建文件不附带 oldPreview');
+  }
+  assert.equal(changes[1].additions, 2);
+  assert.doesNotMatch(changes[1].diff, /prev-content|should-ignore|stale-backup/);
+});
+
+await check('U4 单条 user 记录内多个 tool_result 块精准配对', async () => {
+  const fA = path.join(WS, 'multi-a.js');
+  const fB = path.join(WS, 'multi-b.js');
+  const fC = path.join(WS, 'multi-c.js');
+  const fD = path.join(WS, 'multi-d.js');
+
+  const records = [
+    promptRec('u4-1', '并行工具调用', WS, 1),
+    // 4a: Edit 在前，Write 在后，单个 toolUseResult 对象绑定给 Write
+    assistantTools([
+      editBlock('tu_m_ed', fA, 'e1', 'e2'),
+      writeBlock('tu_m_wr', fB, 'new-b'),
+    ], WS, 2),
+    toolResultRec(
+      [trBlock('tu_m_ed'), trBlock('tu_m_wr')],
+      { type: 'update', filePath: fB, originalFile: 'old-b' },
+      WS, 3,
+    ),
+    // 4b: 两个 Write + 数组 toolUseResult（故意反序，按 filePath 精准配对）
+    assistantTools([
+      writeBlock('tu_arr_1', fC, 'new-c'),
+      writeBlock('tu_arr_2', fD, 'new-d'),
+    ], WS, 4),
+    toolResultRec(
+      [trBlock('tu_arr_1'), trBlock('tu_arr_2')],
+      [
+        { type: 'update', filePath: fD, originalFile: 'old-d' },
+        { type: 'update', filePath: fC, originalFile: 'old-c' },
+      ],
+      WS, 5,
+    ),
+    // 4c: 块级 toolUseResult
+    assistantTools([
+      writeBlock('tu_blk_1', fC, 'new-c-2'),
+      writeBlock('tu_blk_2', fD, 'new-d-2'),
+    ], WS, 6),
+    toolResultRec(
+      [
+        trBlock('tu_blk_1', 'ok', { toolUseResult: { type: 'update', originalFile: 'blk-old-c' } }),
+        trBlock('tu_blk_2', 'ok', { toolUseResult: { type: 'create' } }),
+      ],
+      undefined,
+      WS, 7,
+    ),
+  ];
+
+  const changes = extractFileChanges(records);
+  const byId = (tid) => changes.find((c) => c.toolUseId === tid);
+
+  assert.equal(byId('tu_m_wr').isNewFile, false);
+  assert.match(byId('tu_m_wr').diff, /^-old-b$/m);
+  assert.match(byId('tu_m_wr').diff, /^\+new-b$/m);
+
+  assert.match(byId('tu_arr_1').diff, /^-old-c$/m);
+  assert.match(byId('tu_arr_1').diff, /^\+new-c$/m);
+  assert.match(byId('tu_arr_2').diff, /^-old-d$/m);
+  assert.match(byId('tu_arr_2').diff, /^\+new-d$/m);
+
+  assert.match(byId('tu_blk_1').diff, /^-blk-old-c$/m);
+  assert.match(byId('tu_blk_1').diff, /^\+new-c-2$/m);
+  assert.equal(byId('tu_blk_2').isNewFile, true);
+  assert.equal(byId('tu_blk_2').deletions, 0);
+});
+
+await check('U5 Windows 反斜杠与大小写路径匹配（同步 + 备份回查 + Linux 大小写隔离）', async () => {
+  const sid = 'a3690000-0000-4000-8000-000000000005';
+  const winCwd = 'C:\\Users\\Dev\\MyRepo';
+  const winFile1 = 'C:\\Users\\Dev\\MyRepo\\Src\\App.tsx';
+  const winFile1Alt = 'c:/users/dev/myrepo/src/app.tsx';
+  const winFile2 = 'C:\\Users\\Dev\\MyRepo\\Cfg\\Settings.json';
+  const winFile3 = 'C:\\Users\\Dev\\MyRepo\\Doc\\Readme.md';
+
+  const fhDir = path.join(homeA, '.claude', 'file-history', sid);
+  fs.mkdirSync(fhDir, { recursive: true });
+  const bRel = '5555555555555551@v1';
+  const bAbs = '5555555555555552@v1';
+  fs.writeFileSync(path.join(fhDir, bRel), 'win-rel-old\nshared\n', 'utf8');
+  fs.writeFileSync(path.join(fhDir, bAbs), 'win-abs-old\nshared\n', 'utf8');
+
+  const records = [
+    snapRec('u5-1', {
+      '.\\Cfg\\settings.json': { backupFileName: bRel, version: 1, realParentDir: 'C:\\Users\\Dev\\MyRepo\\Cfg' },
+      'c:/users/dev/myrepo/doc/readme.md': { backupFileName: bAbs, version: 1, realParentDir: 'C:\\Users\\Dev\\MyRepo\\Doc' },
+    }, 1),
+    promptRec('u5-1', 'Windows 路径测试', winCwd, 2),
+    // 连续 Write 同一文件但斜杠与大小写不同
+    assistantTools([writeBlock('tu_w_1', winFile1, 'line1\noldWin\n')], winCwd, 3),
+    toolResultRec([trBlock('tu_w_1')], { type: 'create', filePath: winFile1 }, winCwd, 4),
+    assistantTools([writeBlock('tu_w_2', winFile1Alt, 'line1\nnewWin\n')], winCwd, 5),
+    toolResultRec([trBlock('tu_w_2')], { type: 'update', filePath: winFile1, originalFile: null }, winCwd, 6),
+    // 备份回查：相对反斜杠路径 + 绝对斜杠路径
+    assistantTools([
+      writeBlock('tu_w_3', winFile2, 'win-rel-new\nshared\n'),
+      writeBlock('tu_w_4', winFile3, 'win-abs-new\nshared\n'),
+    ], winCwd, 7),
+    toolResultRec(
+      [trBlock('tu_w_3'), trBlock('tu_w_4')],
+      [
+        { type: 'update', filePath: winFile2, originalFile: null },
+        { type: 'update', filePath: winFile3, originalFile: null },
+      ],
+      winCwd, 8,
+    ),
+  ];
+
+  // 即使在 Linux 平台下，Windows 盘符/反斜杠路径依然正确匹配
+  for (const plat of ['win32', 'linux']) {
+    const ch = extractFileChanges(records, { platform: plat });
+    await hydrateWriteOverwriteDiffs(ch, records, sid, { platform: plat });
+    const byId = (tid) => ch.find((c) => c.toolUseId === tid);
+
+    assert.equal(byId('tu_w_2').deletions, 1, `${plat}: 连续 Write 跨斜杠大小写匹配`);
+    assert.match(byId('tu_w_2').diff, /^-oldWin$/m);
+    assert.match(byId('tu_w_2').diff, /^\+newWin$/m);
+
+    assert.match(byId('tu_w_3').diff, /^-win-rel-old$/m, `${plat}: Windows 相对反斜杠 trackingPath 命中`);
+    assert.match(byId('tu_w_3').diff, /^\+win-rel-new$/m);
+
+    assert.match(byId('tu_w_4').diff, /^-win-abs-old$/m, `${plat}: Windows 绝对路径大小写混用 trackingPath 命中`);
+    assert.match(byId('tu_w_4').diff, /^\+win-abs-new$/m);
+  }
+
+  // Linux 下 POSIX 路径保持大小写敏感，不误合并两个不同文件
+  const linuxRecs = [
+    promptRec('u5-lin', 'Linux 大小写敏感', '/srv/app', 1),
+    assistantTools([writeBlock('tu_l1', '/srv/app/Foo.js', 'UPPER')], '/srv/app', 2),
+    toolResultRec([trBlock('tu_l1')], { type: 'create', filePath: '/srv/app/Foo.js' }, '/srv/app', 3),
+    assistantTools([writeBlock('tu_l2', '/srv/app/foo.js', 'lower')], '/srv/app', 4),
+    toolResultRec([trBlock('tu_l2')], { type: 'update', filePath: '/srv/app/foo.js', originalFile: null }, '/srv/app', 5),
+  ];
+  const linChanges = extractFileChanges(linuxRecs, { platform: 'linux' });
+  assert.equal(linChanges[1].deletions, 0, 'Linux 下 Foo.js 与 foo.js 不应误合并');
+});
+
+await check('U6 安全守卫：超限 / 二进制 / 文件软链 / 目录软链 / 非法名 / >200 字符完整内容', async () => {
+  const sid = 'a3690000-0000-4000-8000-000000000006';
+  const fhDir = path.join(homeA, '.claude', 'file-history', sid);
+  fs.mkdirSync(fhDir, { recursive: true });
+
+  const secretPath = path.join(outsideDir, 'secret.txt');
+  fs.writeFileSync(secretPath, 'SECRET_OUTSIDE_CONTENT\n', 'utf8');
+
+  const bBig = '6666666666666661@v1';
+  const bBin = '6666666666666662@v1';
+  const bSym = '6666666666666663@v1';
+  const bDir = '6666666666666664@v1';
+  const bLong = '6666666666666665@v1';
+  const bBadName = '../outside/secret.txt';
+
+  // 超限 > 2 MiB
+  fs.writeFileSync(path.join(fhDir, bBig), Buffer.alloc(MAX_BACKUP_READ_BYTES + 1, 0x61));
+  // 含 NUL 疑似二进制
+  fs.writeFileSync(path.join(fhDir, bBin), Buffer.from([0x68, 0x69, 0x00, 0x77, 0x6f, 0x72, 0x6c, 0x64]));
+  // 文件软链指向外部机密
+  fs.symlinkSync(secretPath, path.join(fhDir, bSym));
+  // 用目录充当备份文件
+  fs.mkdirSync(path.join(fhDir, bDir));
+  // 超过 200 字符的长文本，验证不会误用 preview(200) 截断算 diff
+  const longHeader = `${'H'.repeat(240)}\n`;
+  fs.writeFileSync(path.join(fhDir, bLong), `${longHeader}old-tail-line\n`, 'utf8');
+
+  const fBig = path.join(WS, 'big.txt');
+  const fBin = path.join(WS, 'bin.dat');
+  const fSym = path.join(WS, 'sym.txt');
+  const fDir = path.join(WS, 'dir.txt');
+  const fBad = path.join(WS, 'bad.txt');
+  const fLong = path.join(WS, 'long.txt');
+
+  const records = [
+    snapRec('u6-1', {
+      'big.txt': { backupFileName: bBig, version: 1, realParentDir: WS },
+      'bin.dat': { backupFileName: bBin, version: 1, realParentDir: WS },
+      'sym.txt': { backupFileName: bSym, version: 1, realParentDir: WS },
+      'dir.txt': { backupFileName: bDir, version: 1, realParentDir: WS },
+      'bad.txt': { backupFileName: bBadName, version: 1, realParentDir: WS },
+      'long.txt': { backupFileName: bLong, version: 1, realParentDir: WS },
+    }, 1),
+    promptRec('u6-1', '安全守卫矩阵', WS, 2),
+    assistantTools([
+      writeBlock('tu_big', fBig, 'small-new\n'),
+      writeBlock('tu_bin', fBin, 'text-new\n'),
+      writeBlock('tu_sym', fSym, 'safe-new\n'),
+      writeBlock('tu_dir', fDir, 'dir-new\n'),
+      writeBlock('tu_bad', fBad, 'bad-new\n'),
+      writeBlock('tu_long', fLong, `${longHeader}new-tail-line\n`),
+    ], WS, 3),
+    toolResultRec(
+      [
+        trBlock('tu_big'), trBlock('tu_bin'), trBlock('tu_sym'),
+        trBlock('tu_dir'), trBlock('tu_bad'), trBlock('tu_long'),
+      ],
+      [
+        { type: 'update', filePath: fBig, originalFile: null },
+        { type: 'update', filePath: fBin, originalFile: null },
+        { type: 'update', filePath: fSym, originalFile: null },
+        { type: 'update', filePath: fDir, originalFile: null },
+        { type: 'update', filePath: fBad, originalFile: null },
+        { type: 'update', filePath: fLong, originalFile: null },
+      ],
+      WS, 4,
+    ),
+  ];
+
+  const changes = extractFileChanges(records);
+  await hydrateWriteOverwriteDiffs(changes, records, sid);
+  const byId = (tid) => changes.find((c) => c.toolUseId === tid);
+
+  for (const tid of ['tu_big', 'tu_bin', 'tu_sym', 'tu_dir', 'tu_bad']) {
+    const c = byId(tid);
+    assert.equal(c.deletions, 0, `${tid} 必须拒读并回退新建风格 diff`);
+    assert.equal(Object.hasOwn(c, 'oldPreview'), false, `${tid} 不得写入 oldPreview`);
+    assert.doesNotMatch(c.diff, /SECRET_OUTSIDE_CONTENT/, `${tid} 严禁泄露外部文件内容`);
+  }
+
+  // 验证长文本（>200 字符）使用完整 newContent 计算 diff，公共 240 字符头部应作为上下文而非被截断
+  const cLong = byId('tu_long');
+  assert.equal(cLong.deletions, 1);
+  assert.equal(cLong.additions, 1);
+  assert.match(cLong.diff, /^-old-tail-line$/m);
+  assert.match(cLong.diff, /^\+new-tail-line$/m);
+  assert.equal(cLong.oldPreview.length, 200);
+  assert.equal(cLong.preview.length, 200);
+
+  // 目录级软链：<home>/.claude/file-history/<sidDirSym> -> outsideDir
+  const sidDirSym = 'a3690000-0000-4000-8000-00000000006d';
+  const outsideBackup = '6666666666666669@v1';
+  fs.writeFileSync(path.join(outsideDir, outsideBackup), 'DIR_SYMLINK_SECRET\n', 'utf8');
+  fs.symlinkSync(outsideDir, path.join(homeA, '.claude', 'file-history', sidDirSym));
+  const dirSymRecs = [
+    snapRec('u6-ds', { 'ds.txt': { backupFileName: outsideBackup, version: 1, realParentDir: WS } }, 1),
+    promptRec('u6-ds', '目录软链拒绝', WS, 2),
+    assistantTools([writeBlock('tu_ds', path.join(WS, 'ds.txt'), 'after\n')], WS, 3),
+    toolResultRec([trBlock('tu_ds')], { type: 'update', filePath: path.join(WS, 'ds.txt'), originalFile: null }, WS, 4),
+  ];
+  const dsChanges = extractFileChanges(dirSymRecs);
+  await hydrateWriteOverwriteDiffs(dsChanges, dirSymRecs, sidDirSym);
+  assert.equal(dsChanges[0].deletions, 0, '目录级软链必须拒读');
+  assert.doesNotMatch(dsChanges[0].diff, /DIR_SYMLINK_SECRET/);
+});
+
+await check('U7 动态 HOME 切换：同一路由实例实时读新 HOME 下的会话与原生备份', async () => {
+  const sid = 'a3690000-0000-4000-8000-000000000007';
+  const ph = '-r369-dyn-home';
+  const wsA = path.join(homeA, 'repo');
+  const wsB = path.join(homeB, 'repo');
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+
+  const bA = '7777777777777771@v1';
+  const bB = '7777777777777772@v1';
+  fs.mkdirSync(path.join(homeA, '.claude', 'file-history', sid), { recursive: true });
+  fs.mkdirSync(path.join(homeB, '.claude', 'file-history', sid), { recursive: true });
+  fs.writeFileSync(path.join(homeA, '.claude', 'file-history', sid, bA), 'from-home-A-old\ncommon\n', 'utf8');
+  fs.writeFileSync(path.join(homeB, '.claude', 'file-history', sid, bB), 'from-home-B-old\ncommon\n', 'utf8');
+
+  writeSession(homeA, ph, sid, [
+    snapRec('u7-a', { 'target.txt': { backupFileName: bA, version: 1, realParentDir: wsA } }, 1),
+    promptRec('u7-a', 'HOME A', wsA, 2),
+    assistantTools([writeBlock('tu_7a', path.join(wsA, 'target.txt'), 'from-home-A-new\ncommon\n')], wsA, 3),
+    toolResultRec([trBlock('tu_7a')], { type: 'update', filePath: path.join(wsA, 'target.txt'), originalFile: null }, wsA, 4),
+  ]);
+  writeSession(homeB, ph, sid, [
+    snapRec('u7-b', { 'target.txt': { backupFileName: bB, version: 1, realParentDir: wsB } }, 1),
+    promptRec('u7-b', 'HOME B', wsB, 2),
+    assistantTools([writeBlock('tu_7b', path.join(wsB, 'target.txt'), 'from-home-B-new\ncommon\n')], wsB, 3),
+    toolResultRec([trBlock('tu_7b')], { type: 'update', filePath: path.join(wsB, 'target.txt'), originalFile: null }, wsB, 4),
+  ]);
+
+  process.env.HOME = homeA;
+  process.env.USERPROFILE = homeA;
+  const rA = await getJson(`/sessions/${sid}/file-changes?projectHash=${encodeURIComponent(ph)}`);
+  assert.equal(rA.status, 200);
+  assert.equal(rA.body.length, 1);
+  assert.match(rA.body[0].diff, /^-from-home-A-old$/m);
+  assert.match(rA.body[0].diff, /^\+from-home-A-new$/m);
+
+  // 运行时切换 HOME，不重新加载模块
+  process.env.HOME = homeB;
+  process.env.USERPROFILE = homeB;
+  const rB = await getJson(`/sessions/${sid}/file-changes?projectHash=${encodeURIComponent(ph)}`);
+  assert.equal(rB.status, 200);
+  assert.equal(rB.body.length, 1);
+  assert.match(rB.body[0].diff, /^-from-home-B-old$/m);
+  assert.match(rB.body[0].diff, /^\+from-home-B-new$/m);
+});
+
+await new Promise((resolve) => server.close(resolve));
+if (ORIG_HOME !== undefined) process.env.HOME = ORIG_HOME;
+if (ORIG_USERPROFILE !== undefined) process.env.USERPROFILE = ORIG_USERPROFILE;
+fs.rmSync(tmp, { recursive: true, force: true });
+
+const passed = results.filter(Boolean).length;
+console.log(`\ncheck-r369-write-overwrite-diff: ${passed} passed, ${results.length - passed} failed`);
+process.exit(passed === results.length ? 0 : 1);

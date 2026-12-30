@@ -2,10 +2,11 @@ import { Router } from 'express';
 import { parseJsonl } from '../utils/jsonl-parser.js';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { join, dirname, relative, sep, basename } from 'path';
+import { join, dirname, relative, sep, basename, posix as posixPath } from 'path';
 import { homedir } from 'os';
-import { stat, unlink } from 'fs/promises';
-import { checkWorkspacePath } from '../utils/safe-path.js';
+import { constants as fsConstants } from 'fs';
+import { stat, lstat, open, unlink } from 'fs/promises';
+import { checkWorkspacePath, isWindowsNetworkPath } from '../utils/safe-path.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import { isLocalReq } from '../services/auth.js';
@@ -13,12 +14,64 @@ import { isRemoteSensitiveHomePath, sendSensitiveLocalOnly } from '../services/l
 import { gitIn } from '../services/launch-gate.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listSubagentTranscripts } from '../services/subagent-usage.js';
+import { readFileHistory, BACKUP_NAME_RE } from '../services/file-history-restore.js';
+import { cwdFromHead } from '../services/session-reader.js';
 import { lineDiff, unifiedDiff, diffStats } from '../utils/line-diff.js';
 
 const execFileP = promisify(execFile);
 
 const router = Router();
-const PROJECTS_DIR = join(homedir(), '.claude', 'projects');
+// 动态求值 homedir()，避免顶层静态固化导致运行时切换 HOME / 测试隔离失配。
+const projectsDir = () => join(homedir(), '.claude', 'projects');
+const claudeConfigDir = () => join(homedir(), '.claude');
+
+export const MAX_BACKUP_READ_BYTES = 2 * 1024 * 1024;
+const O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+// 内部元数据映射：保存每个 Write 条目的完整新内容与旧内容解析状态，避免向返回对象注入额外字段破坏契约。
+const writeMetaByChange = new WeakMap();
+
+const WIN_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+const WIN_DRIVE_ROOT_RE = /^[a-zA-Z]:\/$/;
+
+function isWindowsPathShape(p) {
+  return typeof p === 'string' && (WIN_DRIVE_RE.test(p) || p.includes('\\'));
+}
+
+function normalizePosixSlashes(p) {
+  const replaced = String(p).replace(/\\/g, '/');
+  let norm = posixPath.normalize(replaced);
+  if (norm.length > 1 && !WIN_DRIVE_ROOT_RE.test(norm)) {
+    norm = norm.replace(/\/+$/, '');
+  }
+  return norm;
+}
+
+// 跨平台路径归一化键：反斜杠统一为 '/'，macOS/Windows 或 Windows 路径形态按大小写无关折叠。
+function normalizeFileKey(filePath, { platform = process.platform, foldCase = null } = {}) {
+  if (typeof filePath !== 'string' || !filePath) return '';
+  const norm = normalizePosixSlashes(filePath);
+  const shouldFold = typeof foldCase === 'boolean'
+    ? foldCase
+    : (platform === 'darwin' || platform === 'win32' || isWindowsPathShape(filePath));
+  return shouldFold ? norm.toLowerCase() : norm;
+}
+
+function normalizeRelPath(relPath, foldCase) {
+  if (typeof relPath !== 'string' || !relPath) return '';
+  let norm = normalizePosixSlashes(relPath);
+  while (norm.startsWith('./')) norm = norm.slice(2);
+  return foldCase ? norm.toLowerCase() : norm;
+}
+
+function isAbsoluteAnyPlatform(p) {
+  return typeof p === 'string' && (p.startsWith('/') || WIN_DRIVE_RE.test(p));
+}
+
+function baseNameAnyPlatform(p) {
+  if (typeof p !== 'string' || !p) return '';
+  const parts = p.split(/[\\/]/);
+  return parts[parts.length - 1] || '';
+}
 
 // projectHash / sessionId arrive from the request and get concatenated into an
 // fs path under PROJECTS_DIR. A crafted `../../` would escape it. Real values
@@ -54,7 +107,106 @@ function snapshotMessageIdOf(record) {
   return typeof id === 'string' && id ? id : null;
 }
 
-export function extractFileChanges(records) {
+// 预扫 assistant 中的 tool_use 与 user 中的 toolUseResult：
+// 支持单条 user 记录内多个 tool_result 块按显式 tool_use_id / filePath / Write 唯一性精准配对。
+function indexWriteToolResults(records, platform) {
+  const toolUseById = new Map();
+  for (const record of records) {
+    if (record?.type !== 'assistant') continue;
+    const content = record.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (block?.type !== 'tool_use' || typeof block.id !== 'string' || !block.id) continue;
+      const fp = typeof block.input?.file_path === 'string' ? block.input.file_path : '';
+      toolUseById.set(block.id, {
+        name: block.name,
+        filePath: fp,
+        fileKey: fp ? normalizeFileKey(fp, { platform }) : '',
+      });
+    }
+  }
+
+  const writeIsNew = new Map();
+  const writeOriginalFile = new Map();
+  const failedToolUseIds = new Set();
+
+  const applyTur = (tid, tur) => {
+    if (typeof tid !== 'string' || !tid || !tur || typeof tur !== 'object' || Array.isArray(tur)) return;
+    if (tur.type === 'create' || tur.type === 'update') {
+      writeIsNew.set(tid, tur.type === 'create');
+    }
+    if (tur.type !== 'create' && typeof tur.originalFile === 'string') {
+      writeOriginalFile.set(tid, tur.originalFile);
+    }
+  };
+
+  const resolveTargetId = (tur, resultBlocks, usedIds) => {
+    const explicitId = typeof tur.tool_use_id === 'string' && tur.tool_use_id
+      ? tur.tool_use_id
+      : (typeof tur.toolUseId === 'string' && tur.toolUseId ? tur.toolUseId : null);
+    if (explicitId) return explicitId;
+
+    const available = resultBlocks.filter((b) => !usedIds.has(b.tool_use_id));
+    if (!available.length) return null;
+
+    if (typeof tur.filePath === 'string' && tur.filePath) {
+      const targetKey = normalizeFileKey(tur.filePath, { platform });
+      const byPath = available.find((b) => {
+        const meta = toolUseById.get(b.tool_use_id);
+        return meta?.name === 'Write' && meta.fileKey === targetKey;
+      });
+      if (byPath) return byPath.tool_use_id;
+    }
+
+    const writeBlocks = available.filter((b) => toolUseById.get(b.tool_use_id)?.name === 'Write');
+    if (writeBlocks.length === 1) return writeBlocks[0].tool_use_id;
+    if (available.length === 1 && resultBlocks.length === 1) return available[0].tool_use_id;
+    return null;
+  };
+
+  for (const record of records) {
+    if (record?.type !== 'user') continue;
+    const c = record.message?.content;
+    const resultBlocks = Array.isArray(c)
+      ? c.filter((b) => b?.type === 'tool_result' && typeof b.tool_use_id === 'string' && b.tool_use_id)
+      : [];
+
+    const blockMatchedIds = new Set();
+    for (const b of resultBlocks) {
+      if (b.is_error === true) failedToolUseIds.add(b.tool_use_id);
+      if (b.toolUseResult && typeof b.toolUseResult === 'object') {
+        blockMatchedIds.add(b.tool_use_id);
+        applyTur(b.tool_use_id, b.toolUseResult);
+      }
+    }
+
+    const tur = record.toolUseResult;
+    if (!tur || typeof tur !== 'object') continue;
+    if (Array.isArray(tur)) {
+      const usedIds = new Set(blockMatchedIds);
+      tur.forEach((item, idx) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+        let tid = resolveTargetId(item, resultBlocks, usedIds);
+        if (!tid && tur.length === resultBlocks.length && resultBlocks[idx] && !usedIds.has(resultBlocks[idx].tool_use_id)) {
+          tid = resultBlocks[idx].tool_use_id;
+        }
+        if (tid) {
+          usedIds.add(tid);
+          applyTur(tid, item);
+        }
+      });
+    } else {
+      const tid = resolveTargetId(tur, resultBlocks, blockMatchedIds);
+      if (tid) applyTur(tid, tur);
+    }
+  }
+
+  return { writeIsNew, writeOriginalFile, failedToolUseIds };
+}
+
+export function extractFileChanges(records, options = {}) {
+  const platform = options?.platform || process.platform;
+  const list = Array.isArray(records) ? records : [];
   const changes = [];
   const seen = new Set();
   // 回合追踪:每条"真用户输入"开启一个新回合,后续文件变更都归到这个回合 —— 让前端
@@ -67,20 +219,14 @@ export function extractFileChanges(records) {
   // 退回去会把改动算到更早一轮,单文件恢复就会写回错的版本。
   let snapshotMessageId = null;
 
-  // 预扫 Write 的执行结果:toolUseResult.type==='create'(真新建)/'update'(覆写已
-  // 存在文件)。按 tool_use_id 索引,回填到 change.isNewFile,供前端决定回滚能否删除。
-  const writeIsNew = new Map();
-  for (const record of records) {
-    if (record.type !== 'user') continue;
-    const tur = record.toolUseResult;
-    if (tur && typeof tur === 'object' && (tur.type === 'create' || tur.type === 'update')) {
-      const c = record.message?.content;
-      const tid = Array.isArray(c) ? c.find((b) => b?.type === 'tool_result')?.tool_use_id : null;
-      if (tid) writeIsNew.set(tid, tur.type === 'create');
-    }
-  }
+  // 预扫 Write 的执行结果:isNewFile (create/update)、originalFile 与失败状态。
+  const { writeIsNew, writeOriginalFile, failedToolUseIds } = indexWriteToolResults(list, platform);
+  // 第二优先：同会话按顺序追踪每个文件最近一次写入的文本（跨平台路径键）。
+  const lastWrittenContentByFile = new Map();
+  // 记录每个快照轮次内已 Write 过的文件键，用于区分「本轮首次写可尝试原生备份」与「本轮后续写用上次 Write」。
+  const writtenFilesBySnapshot = new Map();
 
-  for (const record of records) {
+  for (const record of list) {
     if (record.type === 'file-history-snapshot') {
       snapshotMessageId = snapshotMessageIdOf(record);
       continue;
@@ -154,8 +300,33 @@ export function extractFileChanges(records) {
         const key = `write:${toolUseId || record.uuid}:${input.file_path}:0`;
         if (!seen.has(key)) {
           seen.add(key);
-          const diff = unifiedDiff(input.file_path, null, input.content ?? '', 'new-file');
-          changes.push({
+          const isNewFile = writeIsNew.has(toolUseId) ? writeIsNew.get(toolUseId) : null;
+          const newContent = typeof input.content === 'string' ? input.content : '';
+          const fileKey = normalizeFileKey(input.file_path, { platform });
+          const turnBucketKey = snapshotMessageId || `turn:${turnIndex}`;
+          let writtenInThisTurn = writtenFilesBySnapshot.get(turnBucketKey);
+          if (!writtenInThisTurn) {
+            writtenInThisTurn = new Set();
+            writtenFilesBySnapshot.set(turnBucketKey, writtenInThisTurn);
+          }
+          const alreadyWrittenInTurn = fileKey ? writtenInThisTurn.has(fileKey) : false;
+
+          let oldContent = null;
+          let resolvedByOriginal = false;
+          if (isNewFile !== true) {
+            if (toolUseId && writeOriginalFile.has(toolUseId)) {
+              oldContent = writeOriginalFile.get(toolUseId);
+              resolvedByOriginal = true;
+            } else if (fileKey && lastWrittenContentByFile.has(fileKey)) {
+              oldContent = lastWrittenContentByFile.get(fileKey);
+            }
+          }
+
+          const hasOldContent = typeof oldContent === 'string';
+          const diff = hasOldContent
+            ? unifiedDiff(input.file_path, oldContent, newContent)
+            : unifiedDiff(input.file_path, null, newContent, 'new-file');
+          const change = {
             id: key,
             ...fileMeta,
             type: 'write',
@@ -164,15 +335,32 @@ export function extractFileChanges(records) {
             // true。Write 也能【覆写】已存在文件(type==='update'),此时回滚不能当新建
             // 直接删——CLAUDE.local.md / .env 等 gitignored 文件被覆写后若按"新建"删除
             // 就把用户原文件销毁了。null=jsonl 无结果记录(保守当非新建,不授权删除)。
-            isNewFile: writeIsNew.has(toolUseId) ? writeIsNew.get(toolUseId) : null,
+            isNewFile,
             file: input.file_path,
             timestamp: record.timestamp,
             model: record.message?.model,
             uuid: record.uuid,
             diff,
             ...diffStats(diff),
-            preview: input.content?.slice(0, 200) || '',
+            preview: newContent.slice(0, 200),
+            ...(hasOldContent ? { oldPreview: oldContent.slice(0, 200) } : {}),
+          };
+          writeMetaByChange.set(change, {
+            newContent,
+            hasOldContent,
+            // 仅当非新建、无 originalFile、且为本轮首次写该文件时，路由层可尝试用本轮原生备份提供写前外部旧内容。
+            canUpgradeFromTurnBackup: isNewFile !== true && !resolvedByOriginal && !alreadyWrittenInTurn,
           });
+          changes.push(change);
+
+          if (fileKey) {
+            if (!toolUseId || !failedToolUseIds.has(toolUseId)) {
+              lastWrittenContentByFile.set(fileKey, newContent);
+              writtenInThisTurn.add(fileKey);
+            } else if (resolvedByOriginal) {
+              lastWrittenContentByFile.set(fileKey, oldContent);
+            }
+          }
         }
       } else if (name === 'NotebookEdit' && input?.notebook_path) {
         // .ipynb 单元格编辑:old 内容不在 input 里拿不到,diff 只展示新内容(insert/
@@ -224,6 +412,166 @@ export function extractFileChanges(records) {
   return changes;
 }
 
+// 在本轮 file-history 登记中查找与目标文件匹配的合法 backupFileName（兼容相对 cwd、绝对路径及 realParentDir）。
+function matchTrackedBackupName(registration, targetFile, headCwd, platform) {
+  if (!registration || typeof targetFile !== 'string' || !targetFile || targetFile.includes('\0')) return null;
+  if (isWindowsNetworkPath(targetFile, platform)) return null;
+
+  const validHeadCwd = typeof headCwd === 'string' && headCwd && !isWindowsNetworkPath(headCwd, platform)
+    ? headCwd
+    : null;
+  const foldCase = platform === 'darwin'
+    || platform === 'win32'
+    || isWindowsPathShape(targetFile)
+    || isWindowsPathShape(validHeadCwd);
+
+  const normTarget = normalizeFileKey(targetFile, { platform, foldCase });
+  const normCwd = validHeadCwd ? normalizeFileKey(validHeadCwd, { platform, foldCase }) : '';
+  let normRelFromCwd = '';
+  if (normCwd) {
+    const prefix = normCwd.endsWith('/') ? normCwd : `${normCwd}/`;
+    if (normTarget.startsWith(prefix)) {
+      normRelFromCwd = normTarget.slice(prefix.length);
+    }
+  }
+
+  for (const [trackingPath, entry] of registration) {
+    if (!entry || typeof entry.backupFileName !== 'string' || !BACKUP_NAME_RE.test(entry.backupFileName)) continue;
+    if (typeof trackingPath !== 'string' || !trackingPath || trackingPath.includes('\0')) continue;
+    if (isWindowsNetworkPath(trackingPath, platform)) continue;
+
+    if (isAbsoluteAnyPlatform(trackingPath)) {
+      if (normalizeFileKey(trackingPath, { platform, foldCase }) === normTarget) {
+        return entry.backupFileName;
+      }
+      continue;
+    }
+
+    const normRelTp = normalizeRelPath(trackingPath, foldCase);
+    if (normRelFromCwd && normRelTp === normRelFromCwd) {
+      return entry.backupFileName;
+    }
+    if (normCwd) {
+      const joined = normalizeFileKey(`${normCwd}/${trackingPath}`, { platform, foldCase });
+      if (joined === normTarget) return entry.backupFileName;
+    }
+    if (typeof entry.realParentDir === 'string' && entry.realParentDir && !isWindowsNetworkPath(entry.realParentDir, platform)) {
+      const base = baseNameAnyPlatform(trackingPath);
+      if (base) {
+        const byRealParent = normalizeFileKey(`${entry.realParentDir}/${base}`, { platform, foldCase });
+        if (byRealParent === normTarget) return entry.backupFileName;
+      }
+    }
+  }
+  return null;
+}
+
+async function isNonSymlinkDir(dirPath) {
+  try {
+    const st = await lstat(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// 安全读取原生备份文本：强校验 sessionId/backupFileName、逐级目录与目标文件 lstat 非软链、O_NOFOLLOW + fd.stat()、字节上限与二进制拦截。
+async function readSafeNativeBackupText(sessionId, backupFileName, { maxBytes = MAX_BACKUP_READ_BYTES } = {}) {
+  if (!safeId(sessionId) || typeof backupFileName !== 'string' || !BACKUP_NAME_RE.test(backupFileName)) {
+    return null;
+  }
+  const limit = Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.min(maxBytes, MAX_BACKUP_READ_BYTES) : MAX_BACKUP_READ_BYTES;
+  const configDir = claudeConfigDir();
+  const historyRoot = join(configDir, 'file-history');
+  const sessionDir = join(historyRoot, sessionId);
+  const backupPath = join(sessionDir, backupFileName);
+
+  if (!(await isNonSymlinkDir(configDir))) return null;
+  if (!(await isNonSymlinkDir(historyRoot))) return null;
+  if (!(await isNonSymlinkDir(sessionDir))) return null;
+
+  try {
+    const lst = await lstat(backupPath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > limit) return null;
+  } catch {
+    return null;
+  }
+
+  let fh = null;
+  try {
+    fh = await open(backupPath, fsConstants.O_RDONLY | O_NOFOLLOW);
+    const fst = await fh.stat();
+    if (!fst.isFile() || fst.size > limit) return null;
+
+    const chunks = [];
+    let total = 0;
+    const chunkSize = Math.min(65536, Math.max(1024, limit));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, chunkSize, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > limit) return null;
+      const slice = Buffer.from(buf.subarray(0, bytesRead));
+      if (slice.includes(0)) return null; // 含 NUL 字节疑似二进制，跳过回查
+      chunks.push(slice);
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+// 第三优先：对仍缺少旧内容（或本轮首次覆写可按本轮快照升级）的 Write 覆写条目异步安全回查原生备份并重算 diff。
+export async function hydrateWriteOverwriteDiffs(changes, records, sessionId, options = {}) {
+  if (!Array.isArray(changes) || !changes.length || !safeId(sessionId)) return changes;
+  const candidates = changes.filter((change) => {
+    if (!change || change.type !== 'write' || change.isNewFile === true || !change.messageUuid) return false;
+    const meta = writeMetaByChange.get(change);
+    return Boolean(meta && (!meta.hasOldContent || meta.canUpgradeFromTurnBackup));
+  });
+  if (!candidates.length) return changes;
+
+  const platform = options?.platform || process.platform;
+  const maxBytes = options?.maxBytes ?? MAX_BACKUP_READ_BYTES;
+  const turns = readFileHistory(records);
+  if (!turns.size) return changes;
+  const headCwd = cwdFromHead(Array.isArray(records) ? records : []);
+  const backupCache = new Map();
+
+  for (const change of candidates) {
+    const registration = turns.get(change.messageUuid);
+    if (!registration) continue;
+    const backupFileName = matchTrackedBackupName(registration, change.file, headCwd, platform);
+    if (!backupFileName) continue;
+
+    let oldContent;
+    if (backupCache.has(backupFileName)) {
+      oldContent = backupCache.get(backupFileName);
+    } else {
+      oldContent = await readSafeNativeBackupText(sessionId, backupFileName, { maxBytes });
+      backupCache.set(backupFileName, oldContent);
+    }
+    if (typeof oldContent !== 'string') continue;
+
+    const meta = writeMetaByChange.get(change);
+    const newContent = meta?.newContent ?? '';
+    const diff = unifiedDiff(change.file, oldContent, newContent);
+    Object.assign(change, {
+      diff,
+      ...diffStats(diff),
+      oldPreview: oldContent.slice(0, 200),
+    });
+    if (meta) {
+      meta.hasOldContent = true;
+      meta.canUpgradeFromTurnBackup = false;
+    }
+  }
+  return changes;
+}
+
 // GET /api/sessions/:sessionId/file-changes — file changes in a session
 router.get('/sessions/:sessionId/file-changes', async (req, res) => {
   try {
@@ -234,16 +582,20 @@ router.get('/sessions/:sessionId/file-changes', async (req, res) => {
     if (!safeId(projectHash) || !safeId(req.params.sessionId)) {
       return res.status(400).json({ error: 'invalid id' });
     }
-    const filePath = join(PROJECTS_DIR, projectHash, `${req.params.sessionId}.jsonl`);
+    const baseProjectsDir = projectsDir();
+    const filePath = join(baseProjectsDir, projectHash, `${req.params.sessionId}.jsonl`);
     const records = await parseJsonl(filePath);
     const changes = extractFileChanges(records);
+    try {
+      await hydrateWriteOverwriteDiffs(changes, records, req.params.sessionId);
+    } catch { /* 备份回查异常静默降级为原 diff，绝不令接口 500 */ }
     // 子代理(Task)的改动落在 <sid>/subagents/agent-*.jsonl,工作流起的子代理落在
     // <sid>/subagents/workflows/wf_*/agent-*.jsonl,都不在主 jsonl —— 漏掉它们=派发出去的
     // 文件修改在审查面板完全隐身。列举与用量统计共用 listSubagentTranscripts(两处位置都列,
     // 只收 agent- 开头的普通文件,目录不存在时返回空)。每个子代理单独提取(忽略其内部
     // 回合划分),按时间戳归入主时间线的对应回合,带 subagent 字段标来源。
     try {
-      const subDir = join(PROJECTS_DIR, projectHash, req.params.sessionId, 'subagents');
+      const subDir = join(baseProjectsDir, projectHash, req.params.sessionId, 'subagents');
       const transcripts = await listSubagentTranscripts(subDir);
       if (transcripts.length) {
         const turns = [];
