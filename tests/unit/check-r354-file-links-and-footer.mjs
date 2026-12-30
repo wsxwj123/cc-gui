@@ -1,0 +1,588 @@
+#!/usr/bin/env node
+// r354 M2 + M3 白盒单元测试：
+// 1. P0–P8 互斥优先级裁决矩阵（含越界相对路径、真实 vs 虚构 a/b、触达唯一短名、Makefile 裸/反引号、前 500 vs 第 501 含空格）；
+// 2. 三类 sourceKind 优先级与 4 步不可重入解码流水线（a%20b.md vs a b.md、%252F、%23L8、非法 %）；
+// 3. 安全短名折叠、索引截断/冲突禁尾段折叠、路径欺骗含空格可见提示与同名异目录相对路径提示；
+// 4. 单趟 O(L) 扫描器：SKIP_OVERLONG 含空格延续（跨 512 边界）、中文邻接、成对括号、命令替换与 1KB/4KB/8KB/16KB 线性耗时；
+// 5. HAST 纯函数插件：整棵排除子树（零嵌套 <a>）、最外层块级容器 16,384 字符 / 64 处不可变预分配（含嵌套 blockquote）、StrictMode 幂等、精确末端偏移流式防抖；
+// 6. authEpoch 单调版本凭证：迟到旧响应静默丢弃与本机配置变更后平滑重拉；
+// 7. index.css 16 类浅/深 32 色值两两唯一性 + Mobile-first 无 .98px 四段无缝底栏断点校验。
+// Run: node tests/unit/check-r354-file-links-and-footer.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+import * as chatLinks from '../../client/src/utils/chatLinks.js';
+import * as chatFileRefs from '../../client/src/utils/chatFileRefs.js';
+import { extractTurnTouchedFiles } from '../../client/src/utils/turnChangedFiles.js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const clientDir = path.join(root, 'client');
+const requireCjs = createRequire(import.meta.url);
+
+let passed = 0;
+let failed = 0;
+async function check(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  ✓ ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.log(`  ✗ ${name}\n      ${String(err?.stack || err).split('\n').slice(0, 8).join('\n      ')}`);
+  }
+}
+
+console.log('1. P0–P8 互斥优先级裁决表与 500 条含空格加速表边界');
+
+await check('P0 越界相对路径、工作区外绝对路径、相邻前缀、非法行号、ADS、保留设备名与受限态全拦', () => {
+  const idxFull = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['src/a.ts', 'foo.txt', 'outside.ts'], false);
+  const idxTrunc = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['src/a.ts'], true);
+  const badInputs = [
+    '../outside.ts',
+    'a/../../outside.ts',
+    '/etc/passwd',
+    '/ws2/a.ts',
+    'file:///ws2/a.ts',
+    'file:///outside/secret.txt',
+    'foo.txt:stream',
+    'foo.txt:0',
+    'foo.txt:10-5',
+    'CON.txt',
+    'docs/a%2fb.txt',
+    'javascript:alert(1)',
+    'foo()',
+    'arr[0]',
+    '$(cat a.ts)',
+    `${'dir/'.repeat(130)}a.ts`,
+  ];
+  for (const idx of [idxFull, idxTrunc]) {
+    for (const raw of badInputs) {
+      const r = chatFileRefs.evaluateFileRefCandidate(raw, {
+        workspaceRoot: '/ws',
+        indexEntry: idx,
+        isRestricted: false,
+        entryKind: 'bare',
+      });
+      assert.equal(r.accepted, false, `应拒绝 ${raw}`);
+      assert.equal(r.rule, 'P0', `${raw} 应命中 P0，实际 ${JSON.stringify(r)}`);
+    }
+  }
+  // 受限态即使本轮触达也命中 P0
+  const touched = extractTurnTouchedFiles({
+    toolCalls: [{ id: '1', name: 'Write', input: { file_path: '/ws/src/a.ts' }, result: { isError: false } }],
+  }, '/ws');
+  const restrictedRes = chatFileRefs.evaluateFileRefCandidate('src/a.ts', {
+    workspaceRoot: '/ws',
+    indexEntry: idxFull,
+    turnTouchedFiles: touched,
+    isRestricted: true,
+    entryKind: 'bare',
+  });
+  assert.equal(restrictedRes.accepted, false);
+  assert.equal(restrictedRes.rule, 'P0');
+});
+
+await check('P1–P8：触达优先、真实 vs 虚构 a/b、Makefile 裸/反引号、截断态降级与未收录含空格整段拒', () => {
+  const idxFull = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    'a/b',
+    'build/Makefile',
+    'packages/a/index.ts',
+    'packages/b/index.ts',
+    'docs/my notes.md',
+    'docs/Screenshot (1).png',
+    'app/(auth)/page.tsx',
+    'pages/[id].tsx',
+  ], false);
+  const idxTrunc = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    'docs/my notes.md',
+    'docs/Screenshot (1).png',
+  ], true);
+  const touched = extractTurnTouchedFiles({
+    toolCalls: [
+      { id: 'w1', name: 'Edit', input: { file_path: '/ws/packages/b/index.ts' }, result: { isError: false } },
+      { id: 'w2', name: 'Write', input: { file_path: '/ws/docs/new touched notes.md' }, result: { isError: false } },
+    ],
+  }, '/ws');
+
+  // P1: 本轮触达唯一短名优先于工作区重名拒绝（且不受截断态影响）
+  const rTouchedShort = chatFileRefs.evaluateFileRefCandidate('index.ts', {
+    workspaceRoot: '/ws', indexEntry: idxFull, turnTouchedFiles: touched, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rTouchedShort.accepted, true);
+  assert.equal(rTouchedShort.rule, 'P1');
+  assert.equal(rTouchedShort.relPath, 'packages/b/index.ts');
+
+  // P1: 截断态下本轮触达含空格路径放行
+  const rTouchedSpaced = chatFileRefs.evaluateFileRefCandidate('docs/new touched notes.md', {
+    workspaceRoot: '/ws', indexEntry: idxTrunc, turnTouchedFiles: touched, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rTouchedSpaced.accepted, true);
+  assert.equal(rTouchedSpaced.rule, 'P1');
+
+  // 无触达时重名短名拒绝
+  const rDup = chatFileRefs.evaluateFileRefCandidate('index.ts', {
+    workspaceRoot: '/ws', indexEntry: idxFull, turnTouchedFiles: [], isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rDup.accepted, false);
+
+  // P2: 真实存在的无扩展名文件 a/b 放行；虚构 x/y 命中 P7 拒绝
+  const rRealNoExt = chatFileRefs.evaluateFileRefCandidate('a/b', {
+    workspaceRoot: '/ws', indexEntry: idxFull, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rRealNoExt.accepted, true);
+  assert.equal(rRealNoExt.rule, 'P2');
+  const rFakeNoExt = chatFileRefs.evaluateFileRefCandidate('x/y', {
+    workspaceRoot: '/ws', indexEntry: idxFull, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rFakeNoExt.accepted, false);
+  assert.equal(rFakeNoExt.rule, 'P7');
+
+  // P4: Makefile 裸文本拒绝（P7），反引号放行指向 build/Makefile（P4）
+  const rMakeBare = chatFileRefs.evaluateFileRefCandidate('Makefile', {
+    workspaceRoot: '/ws', indexEntry: idxFull, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rMakeBare.accepted, false);
+  assert.equal(rMakeBare.rule, 'P7');
+  const rMakeCode = chatFileRefs.evaluateFileRefCandidate('Makefile', {
+    workspaceRoot: '/ws', indexEntry: idxFull, isRestricted: false, entryKind: 'code',
+  });
+  assert.equal(rMakeCode.accepted, true);
+  assert.equal(rMakeCode.rule, 'P4');
+  assert.equal(rMakeCode.relPath, 'build/Makefile');
+
+  // P4: 成对括号路径与唯一含空格短名 Screenshot (1).png
+  const rShot = chatFileRefs.evaluateFileRefCandidate('Screenshot (1).png', {
+    workspaceRoot: '/ws', indexEntry: idxFull, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rShot.accepted, true);
+  assert.equal(rShot.rule, 'P4');
+  assert.equal(rShot.relPath, 'docs/Screenshot (1).png');
+
+  // P3: 截断态无斜杠短名一律拒绝
+  const rTruncShort = chatFileRefs.evaluateFileRefCandidate('Screenshot (1).png', {
+    workspaceRoot: '/ws', indexEntry: idxTrunc, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rTruncShort.accepted, false);
+  assert.equal(rTruncShort.rule, 'P3');
+
+  // P5: 截断态未收录无空格显式路径降级放行
+  const rTruncExplicit = chatFileRefs.evaluateFileRefCandidate('src/deep/new.ts', {
+    workspaceRoot: '/ws', indexEntry: idxTrunc, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rTruncExplicit.accepted, true);
+  assert.equal(rTruncExplicit.rule, 'P5');
+
+  // P6: 截断态未收录含空格路径整体拒绝
+  const rTruncSpaced = chatFileRefs.evaluateFileRefCandidate('/ws/my notes.md', {
+    workspaceRoot: '/ws', indexEntry: idxTrunc, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rTruncSpaced.accepted, false);
+  assert.equal(rTruncSpaced.rule, 'P6');
+});
+
+await check('前 500 vs 第 501 条含空格根目录唯一短名与显式路径（裸文本/反引号/触达三对照）', () => {
+  const files = [];
+  for (let i = 1; i <= 600; i += 1) {
+    files.push(`f${String(i).padStart(4, '0')} notes.md`);
+  }
+  const idx = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', files, false);
+  assert.equal(idx.bareSpacedExactSet.size, 500);
+  assert.equal(idx.bareSpacedExactSet.has('f0500 notes.md'), true);
+  assert.equal(idx.bareSpacedExactSet.has('f0501 notes.md'), false);
+
+  // 第 500 条裸文本放行（P4）
+  const r500 = chatFileRefs.evaluateFileRefCandidate('f0500 notes.md', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(r500.accepted, true);
+  assert.equal(r500.rule, 'P4');
+
+  // 第 501 条未触达裸文本拒绝（P6），扫描器也整段保持纯文本绝不点亮 notes.md
+  const r501Bare = chatFileRefs.evaluateFileRefCandidate('f0501 notes.md', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(r501Bare.accepted, false);
+  assert.equal(r501Bare.rule, 'P6');
+  const scan501 = chatFileRefs.scanBareFileRefs('请看 f0500 notes.md 和 f0501 notes.md', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false,
+  });
+  assert.equal(scan501.matchCount, 1);
+  assert.equal(scan501.segments.find((s) => s.kind === 'file')?.relPath, 'f0500 notes.md');
+
+  // 第 501 条反引号不受 500 限制 → 放行（P4）
+  const r501Code = chatFileRefs.evaluateFileRefCandidate('f0501 notes.md', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'code',
+  });
+  assert.equal(r501Code.accepted, true);
+  assert.equal(r501Code.rule, 'P4');
+
+  // 第 501 条本轮触达后裸文本同样放行（P1）
+  const touched501 = extractTurnTouchedFiles({
+    toolCalls: [{ id: 't501', name: 'Read', input: { file_path: '/ws/f0501 notes.md' }, result: { isError: false } }],
+  }, '/ws');
+  const scan501Touched = chatFileRefs.scanBareFileRefs('请看 f0501 notes.md', {
+    workspaceRoot: '/ws', indexEntry: idx, turnTouchedFiles: touched501, isRestricted: false,
+  });
+  assert.equal(scan501Touched.matchCount, 1);
+  assert.equal(scan501Touched.segments.find((s) => s.kind === 'file')?.rule, 'P1');
+});
+
+console.log('\n2. 三类编码来源、4 步不可重入流水线、短名折叠与欺骗提示');
+
+await check('4 步流水线与同名编码隔离：a%20b.md vs a b.md、反引号 file://、%252F、%23L8、非法 %', () => {
+  // file:// 在反引号内优先归 raw-uri
+  assert.equal(chatLinks.determinePathSourceKind('file:///ws/docs/a%20b.md', 'fs-literal'), 'raw-uri');
+  const idx = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    'docs/a%20b.md',
+    'docs/a b.md',
+    'docs/a%2Fb.md',
+    'docs/note#L8.md',
+  ], false);
+
+  const rUriCode = chatFileRefs.evaluateFileRefCandidate('file:///ws/docs/a%20b.md', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'code',
+  });
+  assert.equal(rUriCode.accepted, true);
+  assert.equal(rUriCode.relPath, 'docs/a b.md');
+
+  // fs-literal 0 次解码隔离
+  const rLitPct = chatFileRefs.evaluateFileRefCandidate('docs/a%20b.md', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rLitPct.accepted, true);
+  assert.equal(rLitPct.relPath, 'docs/a%20b.md');
+  const rLitSpace = chatFileRefs.evaluateFileRefCandidate('docs/a b.md', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false, entryKind: 'bare',
+  });
+  assert.equal(rLitSpace.accepted, true);
+  assert.equal(rLitSpace.relPath, 'docs/a b.md');
+
+  // %252F 不被步骤 ① 误拒也不二次解为 /
+  const cDouble = chatLinks.classifyMarkdownHref('./docs/a%252Fb.md');
+  assert.equal(cDouble.kind, 'local-file');
+  assert.equal(cDouble.filePath, './docs/a%2Fb.md');
+  const dDouble = chatLinks.formatFileLinkDisplay({
+    rawLabel: 'docs/a%252Fb.md',
+    resolvedRelPath: 'docs/a%2Fb.md',
+    indexEntry: idx,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(dDouble.folded, true);
+  assert.equal(dDouble.displayText, 'a%2Fb.md');
+
+  // %23L8 非字面 #，不被二次剥离行号
+  const cHash = chatLinks.classifyMarkdownHref('./docs/note%23L8.md');
+  assert.equal(cHash.kind, 'local-file');
+  assert.equal(cHash.filePath, './docs/note#L8.md');
+  assert.equal(cHash.startLine, null);
+  assert.equal(cHash.hasLineFragment, false);
+
+  // 非法 % 不崩溃
+  const cBadPct = chatLinks.classifyMarkdownHref('./docs/100%ZZ.md');
+  assert.equal(cBadPct.kind, 'local-file');
+  assert.equal(cBadPct.filePath, './docs/100%ZZ.md');
+});
+
+await check('安全折叠、尾段冲突保护、普通含 / 标题与路径型欺骗可见提示', () => {
+  const idxNoConflict = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['other/src/App.jsx', 'docs/arch.md', '.env'], false);
+  const idxConflict = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['src/App.jsx', 'other/src/App.jsx', '.env'], false);
+  const idxTrunc = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['other/src/App.jsx'], true);
+
+  // 普通含 / 概念标题：不折叠、无欺骗提示
+  const dTitle = chatLinks.formatFileLinkDisplay({
+    rawLabel: '前端/后端架构',
+    resolvedRelPath: 'docs/arch.md',
+    indexEntry: idxNoConflict,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(dTitle.folded, false);
+  assert.equal(dTitle.isSpoof, false);
+  assert.equal(dTitle.targetHint, '');
+
+  // 含空格路径欺骗：[docs/my notes.md](./.env) → 提示 .env
+  const dSpoofSpace = chatLinks.formatFileLinkDisplay({
+    rawLabel: 'docs/my notes.md',
+    resolvedRelPath: '.env',
+    indexEntry: idxNoConflict,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(dSpoofSpace.folded, false);
+  assert.equal(dSpoofSpace.isSpoof, true);
+  assert.equal(dSpoofSpace.targetHint, '.env');
+
+  // 完整无冲突允许受控尾段折叠
+  const dTailOk = chatLinks.formatFileLinkDisplay({
+    rawLabel: 'src/App.jsx',
+    resolvedRelPath: 'other/src/App.jsx',
+    resolvedAbsPath: '/ws/other/src/App.jsx',
+    indexEntry: idxNoConflict,
+    workspaceRoot: '/ws',
+  });
+  assert.equal(dTailOk.folded, true);
+  assert.equal(dTailOk.displayText, 'App.jsx');
+
+  // 冲突或截断态禁止尾段折叠并展示相对路径提示 other/src/App.jsx
+  for (const idx of [idxConflict, idxTrunc, null]) {
+    const dTailBlocked = chatLinks.formatFileLinkDisplay({
+      rawLabel: 'src/App.jsx',
+      resolvedRelPath: 'other/src/App.jsx',
+      resolvedAbsPath: '/ws/other/src/App.jsx',
+      indexEntry: idx,
+      workspaceRoot: '/ws',
+    });
+    assert.equal(dTailBlocked.folded, false);
+    assert.equal(dTailBlocked.isSpoof, true);
+    assert.equal(dTailBlocked.targetHint, 'other/src/App.jsx');
+  }
+});
+
+console.log('\n3. 单趟 O(L) 扫描器、SKIP_OVERLONG、中文邻接与线性耗时');
+
+await check('中文邻接、成对括号、外层括号、命令替换、未收录含空格整段拒与 SKIP_OVERLONG 跨 512 边界', () => {
+  const idx = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    '资料/报告.md',
+    'docs/a.md',
+    'docs/b.md',
+    'docs/v1.2 notes.md',
+    'app/(auth)/page.tsx',
+    'pages/[id].tsx',
+    'notes.md',
+    'a.ts',
+  ], false);
+
+  const s1 = chatFileRefs.scanBareFileRefs('查看资料/报告.md即可，请打开docs/a.md和docs/b.md，以及(见 docs/a.md)和docs/v1.2 notes.md、app/(auth)/page.tsx、pages/[id].tsx', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false,
+  });
+  const got1 = s1.segments.filter((x) => x.kind === 'file').map((x) => x.relPath);
+  assert.deepEqual(got1, [
+    '资料/报告.md',
+    'docs/a.md',
+    'docs/b.md',
+    'docs/a.md',
+    'docs/v1.2 notes.md',
+    'app/(auth)/page.tsx',
+    'pages/[id].tsx',
+  ]);
+
+  // SKIP_OVERLONG: 513 字符 + 空格 + 工作区唯一 notes.md，必须整体跳过绝不点亮 notes.md
+  const overlongText = `${'dir/'.repeat(128)}x notes.md`;
+  assert.ok(overlongText.indexOf(' ') > 512);
+  const sOver = chatFileRefs.scanBareFileRefs(overlongText, {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false,
+  });
+  assert.equal(sOver.matchCount, 0, '跨 512 边界含空格尾段 notes.md 绝不得被二次点亮');
+
+  // 命令结构 ./test.sh a.ts:5 与命令替换 $(cat a.ts) 零局部子串点亮
+  const sCmd = chatFileRefs.scanBareFileRefs('运行 ./test.sh a.ts:5 和 $(cat a.ts) 以及 foo.txt:stream foo.txt:0 foo.txt:10-5 ../outside.ts a/../../outside.ts', {
+    workspaceRoot: '/ws', indexEntry: idx, isRestricted: false,
+  });
+  assert.equal(sCmd.matchCount, 0, `非法/命令片段不得点亮任何子串，实际 ${JSON.stringify(sCmd.segments.filter((x) => x.kind === 'file'))}`);
+
+  // 截断态未收录 /ws/my notes.md 整段拒绝绝不截断成 /ws/my
+  const idxTrunc = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['docs/a.md'], true);
+  const sTruncSpaced = chatFileRefs.scanBareFileRefs('读取 /ws/my notes.md 失败', {
+    workspaceRoot: '/ws', indexEntry: idxTrunc, isRestricted: false,
+  });
+  assert.equal(sTruncSpaced.matchCount, 0);
+});
+
+await check('单趟扫描 1KB / 4KB / 8KB / 16KB 阶梯线性耗时无指数回溯', () => {
+  const idx = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['src/app.ts', 'docs/my notes.md'], false);
+  const unit = '请检查 src/app.ts 与 docs/my notes.md 以及一些普通英文 words (not-a-path) and a/b/c/d 重复文本。';
+  const times = [];
+  for (const sizeKb of [1, 4, 8, 16]) {
+    const targetLen = sizeKb * 1024;
+    const text = unit.repeat(Math.ceil(targetLen / unit.length)).slice(0, targetLen);
+    const t0 = performance.now();
+    chatFileRefs.scanBareFileRefs(text, { workspaceRoot: '/ws', indexEntry: idx, isRestricted: false });
+    times.push(performance.now() - t0);
+  }
+  // 16KB 单趟扫描必须在 80ms 内完成（通常 < 5ms），验证无回溯灾难
+  assert.ok(times[3] < 80, `16KB 扫描耗时应 < 80ms，实际 ${times.map((x) => x.toFixed(2)).join(' / ')}ms`);
+});
+
+console.log('\n4. HAST 纯函数预分配：排除子树、嵌套块 64 处 / 16,384 字符熔断、幂等性与精确末端防抖');
+
+await check('MarkdownRenderer SSR 真渲染：零嵌套 <a>、嵌套 blockquote 严格 64 处、16,384 字符熔断、精确末端防抖与 StrictMode 幂等', async () => {
+  let esbuild;
+  try {
+    esbuild = requireCjs(path.join(clientDir, 'node_modules/esbuild'));
+    requireCjs(path.join(clientDir, 'node_modules/react-dom/server'));
+  } catch {
+    console.log('    (跳过 SSR 渲染验证：未安装 client/node_modules)');
+    return;
+  }
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r354-md-'));
+  try {
+    const entry = path.join(work, 'entry.jsx');
+    const src = (p) => JSON.stringify(path.join(clientDir, 'src', p));
+    fs.writeFileSync(entry, [
+      "import React, { StrictMode } from 'react';",
+      "import { renderToStaticMarkup } from 'react-dom/server';",
+      `import { MarkdownRenderer, createRehypeAnnotateBareFileRefs } from ${src('components/MarkdownRenderer.jsx')};`,
+      `import { ChatWorkspaceContext } from ${src('components/ChatLinkPopover.jsx')};`,
+      `import { buildWorkspaceFileIndexEntry } from ${src('utils/chatFileRefs.js')};`,
+      'export { buildWorkspaceFileIndexEntry, createRehypeAnnotateBareFileRefs };',
+      'export function renderMd(content, { workspaceRoot, indexEntry, isRestricted = false, isStreaming = false, strict = false } = {}) {',
+      '  const ctxVal = { workspaceRoot, baseDir: "", workspaceIndex: indexEntry, isRestricted, authEpoch: 1 };',
+      '  const inner = React.createElement(ChatWorkspaceContext.Provider, { value: ctxVal }, React.createElement(MarkdownRenderer, { content, isStreaming }));',
+      '  return renderToStaticMarkup(strict ? React.createElement(StrictMode, null, inner) : inner);',
+      '}',
+    ].join('\n'));
+
+    await esbuild.build({
+      entryPoints: [entry], bundle: true, format: 'cjs', platform: 'node', outfile: path.join(work, 'bundle.cjs'), jsx: 'automatic',
+      nodePaths: [path.join(clientDir, 'node_modules')], logLevel: 'silent',
+      loader: { '.js': 'jsx', '.css': 'empty', '.woff': 'empty', '.woff2': 'empty', '.ttf': 'empty', '.svg': 'empty', '.png': 'empty' },
+    });
+    const mod = requireCjs(path.join(work, 'bundle.cjs'));
+    const idx = mod.buildWorkspaceFileIndexEntry('/ws', ['src/a.ts', 'docs/a.md', '.env'], false);
+
+    // 4.1 外部链接内嵌格式与代码块/公式零嵌套 <a>
+    const nestedMd = [
+      '外部链接：[**src/a.ts**](https://example.com) 与 [_docs/a.md_](https://example.com) 与 [`src/a.ts`](https://example.com)',
+      '',
+      '```ts',
+      'src/a.ts',
+      '```',
+      '',
+      '公式 $x + src/a.ts$',
+    ].join('\n');
+    const htmlNested = mod.renderMd(nestedMd, { workspaceRoot: '/ws', indexEntry: idx });
+    assert.equal((htmlNested.match(/data-link-kind="local-file"/g) || []).length, 0, '排除子树内不得生成本地文件链接');
+    assert.equal((htmlNested.match(/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*?<a\b/g) || []).length, 0, '严禁嵌套 <a>');
+
+    // 4.2 同一 blockquote 内嵌套两个各 35 处路径的子段落 → 严格仅前 64 处渲染为链接（第 2 段后 6 处纯文本）
+    const p35 = Array.from({ length: 35 }, () => 'src/a.ts').join(' ');
+    const bqMd = `> ${p35}\n>\n> ${p35}`;
+    const htmlBq1 = mod.renderMd(bqMd, { workspaceRoot: '/ws', indexEntry: idx });
+    const htmlBqStrict = mod.renderMd(bqMd, { workspaceRoot: '/ws', indexEntry: idx, strict: true });
+    assert.equal((htmlBq1.match(/data-link-kind="local-file"/g) || []).length, 64, '嵌套 blockquote 两段合计应严格上限 64 处');
+    assert.equal(htmlBq1, htmlBqStrict, 'StrictMode 与普通渲染必须 100% 幂等');
+
+    // 4.3 混合格式段落（普通 35 + 加粗 25 + 斜体 10 = 70 处）严格仅前 64 处
+    const mixedMd = `${Array.from({ length: 35 }, () => 'src/a.ts').join(' ')} **${Array.from({ length: 25 }, () => 'src/a.ts').join(' ')}** *${Array.from({ length: 10 }, () => 'src/a.ts').join(' ')}*`;
+    const htmlMixed = mod.renderMd(mixedMd, { workspaceRoot: '/ws', indexEntry: idx });
+    assert.equal((htmlMixed.match(/data-link-kind="local-file"/g) || []).length, 64, '混合格式同段上限应严格 64 处');
+
+    // 4.4 累计超 16,384 字符的嵌套 blockquote 整块保持纯文本
+    const pad9k = 'a'.repeat(9000);
+    const hugeBqMd = `> src/a.ts ${pad9k}\n>\n> src/a.ts ${pad9k}`;
+    const htmlHugeBq = mod.renderMd(hugeBqMd, { workspaceRoot: '/ws', indexEntry: idx });
+    assert.equal((htmlHugeBq.match(/data-link-kind="local-file"/g) || []).length, 0, '超 16,384 字符引用块应整块保持纯文本');
+
+    // 4.5 精确末端偏移流式防抖：
+    // - 末尾未闭合 `请看 src/a.ts` 在首帧流式保持纯文本（等待 150ms 防抖）；
+    // - 末尾已闭合 `请看 **docs/a.md**` 首帧立即渲染为链接（end.offset = len - 2 < len）；
+    // - 末尾为外链 `请看 docs/a.md [link](https://example.com)` 前序 docs/a.md 首帧立即渲染为链接。
+    const htmlStreamUnclosed = mod.renderMd('请看 src/a.ts', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
+    assert.equal((htmlStreamUnclosed.match(/data-link-kind="local-file"/g) || []).length, 0, '流式末尾未闭合路径首帧应防抖暂按纯文本');
+
+    const htmlStreamBoldClosed = mod.renderMd('请看 **docs/a.md**', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
+    assert.equal((htmlStreamBoldClosed.match(/data-link-kind="local-file"/g) || []).length, 1, '已由 ** 闭合的尾部路径应零防抖立即渲染');
+
+    const htmlStreamAfterLink = mod.renderMd('请看 docs/a.md [外链](https://example.com)', { workspaceRoot: '/ws', indexEntry: idx, isStreaming: true });
+    assert.equal((htmlStreamAfterLink.match(/data-link-kind="local-file"/g) || []).length, 1, '末尾为外链时前序路径应零防抖立即渲染');
+
+    // 4.6 5 类代码微标为空 <span aria-hidden="true" data-file-badge="TS" />，无真实字母文本节点
+    const htmlTs = mod.renderMd('查看 src/a.ts', { workspaceRoot: '/ws', indexEntry: idx });
+    assert.ok(htmlTs.includes('data-file-badge="TS"'), 'TS 链接应带 data-file-badge="TS"');
+    assert.ok(htmlTs.includes('<span aria-hidden="true" data-file-badge="TS" data-file-tone="ts" class="cgui-file-link-badge cgui-file-badge"></span>'), 'TS 缩写微标必须为空 span 走 CSS ::before');
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+console.log('\n5. authEpoch 单调版本隔离（迟到旧响应丢弃 + 本机配置变更平滑重拉）');
+
+await check('受限前发出的慢响应在切受限再回本机后迟到抵达时被静默丢弃，不覆写新索引', async () => {
+  chatFileRefs._resetWorkspaceFileIndexForTest({ allowLocal: false });
+  // 未确认态：零请求
+  let fetchCount = 0;
+  const unconfirmed = await chatFileRefs.refreshWorkspaceFileIndex('/ws', {
+    fetchFn: async () => { fetchCount += 1; return { ok: true, json: async () => ({ files: ['a.ts'], truncated: false }) }; },
+  });
+  assert.equal(fetchCount, 0);
+  assert.equal(unconfirmed.status, 'idle');
+
+  // 切到本机态（epoch 1）并发起一个慢请求
+  chatFileRefs.syncWorkspaceIndexAuthState({ resolved: true, isLocal: true, viaTunnel: false, accessProfile: 'local-a' });
+  const ep1 = chatFileRefs.getWorkspaceAuthEpoch();
+  let resolveSlowFetch;
+  const slowPromise = chatFileRefs.refreshWorkspaceFileIndex('/ws', {
+    fetchFn: () => new Promise((resolve) => { resolveSlowFetch = resolve; }),
+  });
+
+  // 切到受限态（epoch 2）
+  chatFileRefs.syncWorkspaceIndexAuthState({ resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'remote' });
+  assert.ok(chatFileRefs.getWorkspaceAuthEpoch() > ep1);
+  assert.equal(chatFileRefs.getWorkspaceFileIndexSnapshot('/ws'), null);
+
+  // 重回本机态（epoch 3）并立即拿到新索引
+  chatFileRefs.syncWorkspaceIndexAuthState({ resolved: true, isLocal: true, viaTunnel: false, accessProfile: 'local-b' });
+  const fresh = await chatFileRefs.refreshWorkspaceFileIndex('/ws', {
+    fetchFn: async () => ({ ok: true, json: async () => ({ files: ['fresh.ts'], truncated: false }) }),
+  });
+  assert.deepEqual(fresh.files, ['fresh.ts']);
+
+  // 此时旧的 epoch 1 慢请求才迟到抵达：必须被静默丢弃！
+  resolveSlowFetch({ ok: true, json: async () => ({ files: ['stale-poison.ts'], truncated: false }) });
+  const staleResult = await slowPromise;
+  assert.equal(staleResult, null, '迟到旧 epoch 响应必须返回 null 被丢弃');
+  assert.deepEqual(chatFileRefs.getWorkspaceFileIndexSnapshot('/ws')?.files, ['fresh.ts'], '绝不得覆写新索引');
+
+  // 本机配置项变更（accessProfile 变更但仍为本机）→ 递增 epoch、清空旧缓存，允许平滑重拉
+  const epBefore = chatFileRefs.getWorkspaceAuthEpoch();
+  chatFileRefs.syncWorkspaceIndexAuthState({ resolved: true, isLocal: true, viaTunnel: false, accessProfile: 'local-c' });
+  assert.equal(chatFileRefs.getWorkspaceAuthEpoch(), epBefore + 1);
+  assert.equal(chatFileRefs.getWorkspaceFileIndexSnapshot('/ws'), null);
+  const reloaded = await chatFileRefs.refreshWorkspaceFileIndex('/ws', {
+    fetchFn: async () => ({ ok: true, json: async () => ({ files: ['reloaded.ts'], truncated: false }) }),
+  });
+  assert.deepEqual(reloaded.files, ['reloaded.ts']);
+  chatFileRefs._resetWorkspaceFileIndexForTest({ allowLocal: false });
+});
+
+console.log('\n6. CSS 16 类 32 语义色两两唯一性与 Mobile-first 无 .98px 底栏断点守卫');
+
+await check('index.css 16 类文件色板浅/深各 16 色互不重复 + 四段无缝容器查询无 .98px 缝隙', () => {
+  const css = fs.readFileSync(path.join(root, 'client/src/index.css'), 'utf8');
+  const tones = ['html', 'js', 'ts', 'jsx', 'py', 'rs', 'css', 'json', 'md', 'docx', 'xlsx', 'pdf', 'img', 'vid', 'sh', 'txt'];
+
+  const lightColors = [];
+  const darkColors = [];
+  const darkStart = css.indexOf(':root[data-theme="dark"],');
+  assert.ok(darkStart > 0);
+  const lightBlock = css.slice(0, darkStart);
+  const darkBlock = css.slice(darkStart, css.indexOf('\n}\n', darkStart) + 3);
+
+  for (const t of tones) {
+    const re = new RegExp(`--cgui-ft-${t}:\\s*(#[0-9A-Fa-f]{6});`);
+    const lm = re.exec(lightBlock);
+    const dm = re.exec(darkBlock);
+    assert.ok(lm, `浅色缺少 --cgui-ft-${t}`);
+    assert.ok(dm, `深色缺少 --cgui-ft-${t}`);
+    lightColors.push(lm[1].toUpperCase());
+    darkColors.push(dm[1].toUpperCase());
+  }
+  assert.equal(new Set(lightColors).size, 16, '浅色 16 类色值必须两两唯一');
+  assert.equal(new Set(darkColors).size, 16, '深色 16 类色值必须两两唯一');
+  assert.equal(new Set([...lightColors, ...darkColors]).size, 32, '浅/深 32 色值必须两两唯一');
+
+  // Mobile-first 四段无缝容器查询校验（零 .98px 缝隙）
+  const footerSection = css.slice(css.indexOf('.cgui-turn-footer-scope'));
+  assert.ok(footerSection.includes('container-name: turn-footer;'));
+  assert.ok(footerSection.includes('@container turn-footer (min-width: 260px)'));
+  assert.ok(footerSection.includes('@container turn-footer (min-width: 320px)'));
+  assert.ok(footerSection.includes('@container turn-footer (min-width: 580px)'));
+  assert.ok(!/\.98px|\.99px|@container[^{]*max-width/.test(footerSection), '底栏容器查询必须采用 Mobile-first min-width，严禁 max-width 查询或 .98px 缝隙');
+});
+
+console.log(`\ncheck-r354-file-links-and-footer: ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

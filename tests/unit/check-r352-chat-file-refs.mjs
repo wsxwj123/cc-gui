@@ -63,12 +63,11 @@ async function check(name, fn) {
 
 console.log('1. chatLinks.js stripTrailingColonLineRange 与 #L 优先');
 
-await check('合法冒号行号与列号区间全部通过（含逆序自动交换与省略 L 的 #120-145）', () => {
+await check('合法冒号行号与列号区间全部通过（含省略 L 的 #120-145；冒号逆序区间按 r354 P0 拦截）', () => {
   const cases = [
     ['src/app.js:120', 'src/app.js', 120, 120],
     ['src/app.js:120:5', 'src/app.js', 120, 120],
     ['src/app.js:120-145', 'src/app.js', 120, 145],
-    ['src/app.js:145-120', 'src/app.js', 120, 145],
     ['src/app.js:120-L145', 'src/app.js', 120, 145],
     ['src/app.js:120:5-130', 'src/app.js', 120, 130],
     ['src/app.js:120:5-130:20', 'src/app.js', 120, 130],
@@ -84,6 +83,7 @@ await check('合法冒号行号与列号区间全部通过（含逆序自动交�
     assert.equal(res.startLine, s, href);
     assert.equal(res.endLine, e, href);
   }
+  assert.equal(chatLinks.classifyMarkdownHref('src/app.js:145-120').kind, 'blocked', '冒号逆序区间 :145-120 应被 P0 拦截');
 });
 
 await check('已有 #L 时严禁二次剥离冒号；盘符/空名/非数字/编码/越界严厉拦截', () => {
@@ -126,10 +126,27 @@ await check('含空格工作区前缀剥离保留原始大小写 + 纯数字/代
   assert.ok(rootPre);
   assert.equal(rootPre.candidatePath, 'etc/hosts');
 
-  // 无后缀真实文件通过快筛
+  // 无后缀真实文件与含空格/括号真实文件通过快筛
   const df = chatFileRefs.quickPrecheckInlineFileRef('Dockerfile', '/repo');
   assert.ok(df);
   assert.equal(df.candidatePath, 'Dockerfile');
+  const spaced = chatFileRefs.quickPrecheckInlineFileRef('docs/my notes.md:12', '/repo');
+  assert.ok(spaced);
+  assert.equal(spaced.candidatePath, 'docs/my notes.md');
+  assert.equal(spaced.startLine, 12);
+  const paren = chatFileRefs.quickPrecheckInlineFileRef('Screenshot (1).png', '/repo');
+  assert.ok(paren);
+  assert.equal(paren.candidatePath, 'Screenshot (1).png');
+
+  // r354 M2: 三类编码来源与 a%20b.md / a b.md 同存隔离
+  const uriInCode = chatFileRefs.quickPrecheckInlineFileRef('file:///repo/docs/a%20b.md', '/repo');
+  assert.ok(uriInCode);
+  assert.equal(uriInCode.sourceKind, 'raw-uri');
+  assert.equal(uriInCode.candidatePath, 'docs/a b.md');
+  const literalPct = chatFileRefs.quickPrecheckInlineFileRef('docs/a%20b.md', '/repo');
+  assert.ok(literalPct);
+  assert.equal(literalPct.sourceKind, 'fs-literal');
+  assert.equal(literalPct.candidatePath, 'docs/a%20b.md');
 
   // 安全防误判矩阵：全部拦在快筛层
   for (const noise of [

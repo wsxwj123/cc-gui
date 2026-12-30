@@ -768,11 +768,12 @@ export function CoworkBlocks({
     void chatFoldBar;
     void chatUnfoldBar;
     const out = [];
+    const lastIdx = list.length - 1;
     list.forEach((b, i) => {
       if (b.type === 'text' && b.content) {
         out.push(b.errorText
           ? <ErrorPlainText key={`b-${i}`} text={b.content} />
-          : <MarkdownRenderer key={`b-${i}`} content={b.content} dockKeyPrefix={`${dockKeyPrefix}:${i}`} isStreaming={isLive} />);
+          : <MarkdownRenderer key={`b-${i}`} content={b.content} dockKeyPrefix={`${dockKeyPrefix}:${i}`} isStreaming={isLive && i === lastIdx} />);
       }
     });
     return <div data-strip-root data-strip-state="off" className="space-y-2">{out}{trailing}</div>;
@@ -802,8 +803,9 @@ export function CoworkBlocks({
       switch (seg.kind) {
         case 'text':
           // r183:报错原文块(errorText 标记)原样显示,不交给 Markdown。seg.index 是它在 list 里的下标。
+          // r354 M2: 仅当本轮正在流式且该文本块是 list 末块时透传 isStreaming=true，前序已完成文本块立即定稿零防抖。
           if (list[seg.index]?.errorText) return <ErrorPlainText text={seg.content} />;
-          return <MarkdownRenderer content={seg.content} dockKeyPrefix={`${dockKeyPrefix}:${seg.index}`} isStreaming={isLive} />;
+          return <MarkdownRenderer content={seg.content} dockKeyPrefix={`${dockKeyPrefix}:${seg.index}`} isStreaming={isLive && seg.index === list.length - 1} />;
         case 'task':
           return (
             <ToolCallWithRetry toolCall={seg.toolCall} onRetryTool={onRetryTool} hoverOnly>

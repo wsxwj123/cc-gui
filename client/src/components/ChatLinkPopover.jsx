@@ -2,29 +2,44 @@
 // 1. ChatWorkspaceContext（结构化 { workspaceRoot, baseDir } 三层上下文）；
 // 2. 风格 1 · 无底原生微标本地文件链接渲染件与 MarkdownLink 路由；
 // 3. 全局单例网页链接二选一气泡（chat-link-popover）与非阻塞提示条（chat-link-notice）。
-import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, ExternalLink, Globe, X } from './Icon.jsx';
+import { useStore } from '../stores/sessionStore.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { officeMediaKind } from '../utils/officeMedia.js';
 import {
   classifyMarkdownHref,
   createLinkEventNonce,
+  determinePathSourceKind,
   dispatchOpenInBrowser,
   fileLinkIconSpec,
+  formatFileLinkDisplay,
   getChatWebLinkMode,
   normalizePathKeyForCompare,
   parentDirOfPath,
   resolveWorkspaceFileLink,
 } from '../utils/chatLinks.js';
 import { getLockedPanelScope } from './PanelScopeContext.jsx';
-import { formatFileLinkHoverTitle } from '../utils/chatFileRefs.js';
+import {
+  EMPTY_INDEX_SNAPSHOT,
+  NOOP_SUBSCRIBE,
+  formatFileLinkHoverTitle,
+  getEmptyWorkspaceIndexSnapshot,
+  getWorkspaceAuthEpoch,
+  getWorkspaceFileIndexSnapshot,
+  subscribeWorkspaceFileIndex,
+  syncWorkspaceIndexAuthState,
+} from '../utils/chatFileRefs.js';
 import { normalizeWorkspaceRelPath } from '../utils/turnChangedFiles.js';
 
 const DEFAULT_CHAT_WORKSPACE = Object.freeze({
   workspaceRoot: '',
   baseDir: '',
+  workspaceIndex: EMPTY_INDEX_SNAPSHOT,
+  isRestricted: true,
+  authEpoch: 0,
 });
 
 export const ChatWorkspaceContext = createContext(DEFAULT_CHAT_WORKSPACE);
@@ -33,6 +48,68 @@ export const InsideLinkContext = createContext(false);
 
 export function useChatWorkspace() {
   return useContext(ChatWorkspaceContext);
+}
+
+/**
+ * r354 M2: 窗格级单源工作区文件索引 Provider（Fail-Closed 无条件 Hook 订阅 + 单调 authEpoch 隔离）：
+ * - 全窗格恒为 1 次无条件 useSyncExternalStore 调用；
+ * - 未确认本机身份或公网受限态时传入常量 NOOP_SUBSCRIBE 与 getEmptyWorkspaceIndexSnapshot，零网络请求；
+ * - remoteAuth 核心四字段任一变更均同步递增 authEpoch、清空索引缓存并中止全部在途请求。
+ */
+export function ChatWorkspaceProvider({ workspaceRoot = '', baseDir = '', children }) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const resolved = Boolean(remoteAuth?.resolved);
+  const isLocal = remoteAuth?.isLocal === true;
+  const viaTunnel = Boolean(remoteAuth?.viaTunnel);
+  const accessProfile = remoteAuth?.accessProfile ?? null;
+  const isRestricted = !resolved || !isLocal;
+  const cleanRoot = typeof workspaceRoot === 'string' ? workspaceRoot : '';
+  const cleanBaseDir = typeof baseDir === 'string' ? baseDir : '';
+  const authSig = `${resolved ? '1' : '0'}:${isLocal ? '1' : '0'}:${viaTunnel ? '1' : '0'}:${accessProfile ?? ''}`;
+
+  // 先于订阅拉取同步认证状态与 authEpoch（仅在 authSig 变更时递增并清空旧缓存/中止旧请求）
+  useLayoutEffect(() => {
+    syncWorkspaceIndexAuthState({ resolved, isLocal, viaTunnel, accessProfile });
+  }, [resolved, isLocal, viaTunnel, accessProfile]);
+
+  const subscribe = useCallback(
+    (onStoreChange) => {
+      if (isRestricted || !cleanRoot) return NOOP_SUBSCRIBE(onStoreChange);
+      syncWorkspaceIndexAuthState({ resolved, isLocal, viaTunnel, accessProfile });
+      return subscribeWorkspaceFileIndex(cleanRoot, onStoreChange);
+    },
+    // authSig 变化触发退订旧源并按新 authEpoch 重订
+    [isRestricted, cleanRoot, authSig, resolved, isLocal, viaTunnel, accessProfile],
+  );
+
+  const getSnapshot = useCallback(() => {
+    if (isRestricted || !cleanRoot) return getEmptyWorkspaceIndexSnapshot();
+    return getWorkspaceFileIndexSnapshot(cleanRoot) || EMPTY_INDEX_SNAPSHOT;
+  }, [isRestricted, cleanRoot]);
+
+  const workspaceIndex = useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    getEmptyWorkspaceIndexSnapshot,
+  );
+
+  const authEpoch = getWorkspaceAuthEpoch();
+  const contextValue = useMemo(
+    () => ({
+      workspaceRoot: cleanRoot,
+      baseDir: cleanBaseDir,
+      workspaceIndex: isRestricted ? EMPTY_INDEX_SNAPSHOT : workspaceIndex,
+      isRestricted,
+      authEpoch,
+    }),
+    [cleanRoot, cleanBaseDir, workspaceIndex, isRestricted, authEpoch],
+  );
+
+  return (
+    <ChatWorkspaceContext.Provider value={contextValue}>
+      {children}
+    </ChatWorkspaceContext.Provider>
+  );
 }
 
 // ── 全局单例气泡与提示条总线（仅宿主订阅，MarkdownLink 零订阅零重渲染） ──────────────
@@ -62,6 +139,7 @@ const BLOCKED_LOCAL_REASONS = new Set([
   'encoded-separator',
   'reserved-device-name',
   'ads-or-colon',
+  'invalid-line-range',
   'empty-file-path',
   'file-userinfo',
   'file-port',
@@ -79,6 +157,8 @@ function blockedLocalReasonMessage(reason) {
       return '路径命中系统保留设备名，已安全拦截';
     case 'ads-or-colon':
       return '路径包含非法数据流或冒号，已安全拦截';
+    case 'invalid-line-range':
+      return '路径包含非法行号区间，已安全拦截';
     case 'empty-file-path':
       return '本地文件链接路径为空，已安全拦截';
     case 'file-userinfo':
@@ -195,42 +275,46 @@ function FileLinkSvgIcon({ icon, tone }) {
 export function FileLinkBadge({ spec }) {
   if (!spec) return null;
   if (spec.kind === 'badge') {
+    // r354 M2: 空元素 + CSS ::before { content: attr(data-file-badge); user-select: none; }
+    // 选区与剪贴板严格零脏字符，且无真实文本节点、隐藏于辅助树（不被 sub-12px 文本巡检误拦）
     return (
       <span
         aria-hidden="true"
         data-file-badge={spec.badge}
         data-file-tone={spec.tone}
-        className="cgui-file-link-badge"
-      >
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.5}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="cgui-file-link-svg"
-        >
-          <path d="M4 2.5h5.2L12.5 5.8V13.5H4V2.5Z" />
-          <path d="M9 2.5v3.5h3.5" />
-          <path d="M6.4 8.4 5.2 9.6l1.2 1.2" />
-          <path d="M9.6 8.4 10.8 9.6l-1.2 1.2" />
-        </svg>
-      </span>
+        className="cgui-file-link-badge cgui-file-badge"
+      />
     );
   }
   return <FileLinkSvgIcon icon={spec.icon} tone={spec.tone} />;
+}
+
+function extractPlainLabelText(children) {
+  if (typeof children === 'string') return children;
+  if (Array.isArray(children) && children.every((c) => typeof c === 'string')) {
+    return children.join('');
+  }
+  return null;
 }
 
 /**
  * AI 回复正文与 Markdown 预览通用链接组件：
  * - 普通 inline 流式折行，零 SSR 副作用；
  * - 本地文件链接渲染风格 1 无底原生微标（CSS ::before / aria-hidden SVG），复制纯文本零脏字符；
+ * - 显式 Markdown 链接执行安全短名折叠 + 尾段冲突保护 + 路径欺骗可见真实目标提示；
  * - 网页链接按「每次询问 / 默认内置 / 默认外部」三态路由；
  * - 危险协议严格剥离 href 与事件呈惰性文本。
  */
-export function MarkdownLink({ href, basePath = '', className = '', titleOverride = '', isCodeFileRef = false, children }) {
+export function MarkdownLink({
+  href,
+  basePath = '',
+  className = '',
+  titleOverride = '',
+  foldedLabel = '',
+  isCodeFileRef = false,
+  isBareFileRef = false,
+  children,
+}) {
   const ctx = useChatWorkspace();
   const classified = classifyMarkdownHref(href);
 
@@ -402,14 +486,49 @@ export function MarkdownLink({ href, basePath = '', className = '', titleOverrid
       window.dispatchEvent(new CustomEvent('cgui:files-select', { detail }));
     };
 
-    const displayRel = ctx?.workspaceRoot
-      ? normalizeWorkspaceRelPath(classified.filePath, ctx.workspaceRoot)
-      : classified.filePath;
+    const workspaceRoot = ctx?.workspaceRoot || '';
+    const baseDir = ctx?.baseDir || (basePath ? parentDirOfPath(basePath) : '');
+    const preResolved = workspaceRoot
+      ? resolveWorkspaceFileLink(classified, { workspaceRoot, baseDir })
+      : null;
+    const rawRelForDisplay = preResolved?.ok
+      ? normalizeWorkspaceRelPath(preResolved.targetPath, workspaceRoot)
+      : (workspaceRoot
+        ? normalizeWorkspaceRelPath(classified.filePath, workspaceRoot)
+        : classified.filePath);
+    const displayRel = String(rawRelForDisplay || classified.filePath || '').replace(/^(?:\.\/)+/, '');
+    const lineRange = classified.hasLineFragment && Number.isInteger(classified.startLine)
+      ? { startLine: classified.startLine, endLine: classified.endLine }
+      : null;
     const hoverTitle = titleOverride || formatFileLinkHoverTitle(
       displayRel || classified.filePath,
-      classified.hasLineFragment ? classified.startLine : null,
-      classified.hasLineFragment ? classified.endLine : null,
+      lineRange ? lineRange.startLine : null,
+      lineRange ? lineRange.endLine : null,
     );
+
+    let renderedLabel = children;
+    let targetHint = '';
+    if (foldedLabel) {
+      renderedLabel = foldedLabel;
+    } else if (!isCodeFileRef && !isBareFileRef) {
+      const plainLabel = extractPlainLabelText(children);
+      if (plainLabel !== null) {
+        const display = formatFileLinkDisplay({
+          rawLabel: plainLabel,
+          labelSourceKind: determinePathSourceKind(plainLabel, 'md-encoded-label'),
+          resolvedRelPath: displayRel,
+          resolvedAbsPath: preResolved?.ok ? preResolved.targetPath : (classified.isAbsolute ? classified.filePath : ''),
+          lineRange,
+          indexEntry: ctx?.workspaceIndex || null,
+          workspaceRoot,
+        });
+        if (display.folded && display.displayText) {
+          renderedLabel = display.displayText;
+        } else if (display.isSpoof && display.targetHint) {
+          targetHint = display.targetHint;
+        }
+      }
+    }
 
     return (
       <InsideLinkContext.Provider value={true}>
@@ -418,6 +537,7 @@ export function MarkdownLink({ href, basePath = '', className = '', titleOverrid
           data-link-kind="local-file"
           data-file-category={iconSpec.category}
           data-code-file-ref={isCodeFileRef ? '1' : undefined}
+          data-bare-file-ref={isBareFileRef ? '1' : undefined}
           onClick={(e) => { void handleLocalClick(e); }}
           onAuxClick={(e) => {
             if (e.button === 1) {
@@ -429,7 +549,12 @@ export function MarkdownLink({ href, basePath = '', className = '', titleOverrid
           className={className ? `cgui-local-file-link ${className}` : 'cgui-local-file-link'}
         >
           <FileLinkBadge spec={iconSpec} />
-          {children}
+          {renderedLabel}
+          {targetHint ? (
+            <span className="cgui-file-target-hint" data-cgui="file-link-target-hint">
+              {` → ${targetHint}`}
+            </span>
+          ) : null}
         </a>
       </InsideLinkContext.Provider>
     );

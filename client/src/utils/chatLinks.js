@@ -24,6 +24,17 @@ const FORBIDDEN_URI_SCHEMES = new Set([
   'jar', 'magnet', 'intent',
 ]);
 const PCT_RUN_RE = /(?:%[0-9A-Fa-f]{2})+/g;
+const RAW_ENCODED_SEP_RE = /%2f|%5c/i;
+const VALID_FILE_EXT_RE = /^[a-z0-9][a-z0-9_-]{0,11}$/i;
+const HARD_SPOOF_CODE_OP_RE = /[${}=<>|&;*?"'`]/;
+const SPOOF_CJK_PUNCT_RE = /[、，。；：！？（）【】《》「」『』“”‘’—…]/;
+const CONVENTIONAL_EXTLESS_LABELS = new Set([
+  'makefile', 'dockerfile', 'license', 'licence', 'readme', 'changelog',
+  'gemfile', 'procfile', 'rakefile', 'vagrantfile', 'justfile', 'jenkinsfile',
+  'brewfile', 'podfile', 'cartfile', 'fastfile', 'cmakelists', 'kbuild',
+  'build', 'workspace', 'authors', 'contributors', 'notice', 'copying',
+  'codeowners',
+]);
 
 const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 
@@ -33,25 +44,45 @@ function utf8ByteLength(str) {
 }
 
 /**
- * 单段安全解码：仅对合法连续 `%XX` 序列尝试 UTF-8 `decodeURIComponent`，
- * 兼容含字面 `%` 的文件名（如 `report_100%.md`）及孤立非法百分号序列；
- * 若解码后包含 `/` 或 `\`，立即返回 `{ ok: false, reason: 'encoded-separator' }`。
+ * r354 M2: 唯一三类编码来源判定（按优先级首次命中即归类，零交叉）：
+ * 1. `'raw-uri'`（最高优先）：任何以 `file://`（忽略大小写）开头的候选（含反引号内 `file://...`）；
+ * 2. `'md-encoded-label'`：显式 Markdown `[label](href)` 的标签与非 `file://` 的 href；
+ * 3. `'fs-literal'`：其余反引号路径、非 `file://` 句中裸路径、工作区索引项与本轮触达文件。
+ */
+export function determinePathSourceKind(raw, hintKind = 'fs-literal') {
+  if (typeof raw === 'string' && /^file:\/\//i.test(raw.trim())) {
+    return 'raw-uri';
+  }
+  if (hintKind === 'md-encoded-label') return 'md-encoded-label';
+  return 'fs-literal';
+}
+
+/**
+ * 单次安全解码：仅对连续 `%XX` 序列尝试 UTF-8 `decodeURIComponent` 恰好 1 次；
+ * 遇到非法 `%` 或孤立百分号（如 `report_100%.md`、`%ZZ`）原样保留绝不抛错；
+ * 绝不在此处复检编码分隔符（由 4 步流水线步骤 ① 对原始串前置检查，杜绝 `%252F` 误拒）。
+ */
+export function decodeLocalPathOnce(str) {
+  if (typeof str !== 'string' || !str.includes('%')) return typeof str === 'string' ? str : '';
+  return str.replace(PCT_RUN_RE, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+}
+
+/**
+ * 单段安全解码：仅在步骤 ① 对原始串拦截 `%2f`/`%5c`（忽略大小写），
+ * 随后执行恰好 1 次安全 UTF-8 解码；`%252F` 解码后保留字面 `%2F` 不触发误拒。
  */
 export function safeDecodeSegment(seg) {
   if (typeof seg !== 'string') return { ok: false, value: '', reason: 'invalid-segment' };
-  let decoded = seg;
-  if (seg.includes('%')) {
-    decoded = seg.replace(PCT_RUN_RE, (run) => {
-      try {
-        return decodeURIComponent(run);
-      } catch {
-        return run;
-      }
-    });
-  }
-  if (decoded.includes('/') || decoded.includes('\\')) {
+  if (RAW_ENCODED_SEP_RE.test(seg)) {
     return { ok: false, value: '', reason: 'encoded-separator' };
   }
+  const decoded = decodeLocalPathOnce(seg);
   return { ok: true, value: decoded };
 }
 
@@ -137,12 +168,146 @@ export function stripTrailingColonLineRange(decodedPath) {
 
   const n1 = Number(line1Str);
   const n2 = line2Str !== undefined ? Number(line2Str) : n1;
+  // r354 M2 P0: 冒号行号区间逆序（如 `:10-5`）明确判定为非法行号，不静默交换
+  if (line2Str !== undefined && n2 < n1) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false, invalidRange: true };
+  }
   return {
     path: prefix + baseTail,
-    startLine: Math.min(n1, n2),
-    endLine: Math.max(n1, n2),
+    startLine: n1,
+    endLine: n2,
     matched: true,
+    invalidRange: false,
   };
+}
+
+/**
+ * r354 M2: 不可颠倒、严禁重入的 4 步本地路径输入流水线：
+ * ① 原始串检查 `%2f`/`%5c`（仅对原始串检查，`%252F` 不被误拒）；
+ * ② 原始字面行号提取（仅从原始串提取 `#L...`/`#start-end` 与字面 `:line`，`%23L8` 非字面 `#` 完整保留）；
+ * ③ 仅对 `'raw-uri'` 与 `'md-encoded-label'` 逐段解码恰好 1 次（`'fs-literal'` 0 次解码）；
+ * ④ 返回不可变 `{ ok, decodedPath, lineRange, startLine, endLine, hasLineFragment, docFragment, sourceKind, reason }`，
+ *    下游直接消费，严禁重入 ①②③。
+ */
+export function parseLocalPathInput(raw, hintSourceKind = 'fs-literal') {
+  if (typeof raw !== 'string') {
+    return { ok: false, reason: 'empty-file-path', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind: 'fs-literal' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, reason: 'empty-file-path', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind: 'fs-literal' };
+  }
+  if (ASCII_CTRL_RE.test(trimmed)) {
+    return { ok: false, reason: 'control-char', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind: 'fs-literal' };
+  }
+
+  const sourceKind = determinePathSourceKind(trimmed, hintSourceKind);
+
+  // ① 仅对原始串检查编码分隔符 `%2f`/`%5c`（仅编码来源与原始路径段，且 `%252F` 不含 `%2f` 不误拒）
+  let rawBody = trimmed;
+  let isFileUri = false;
+  if (sourceKind === 'raw-uri') {
+    isFileUri = true;
+    const headMatch = /^file:\/\/([^/?#]*)([\s\S]*)$/i.exec(trimmed);
+    if (!headMatch) {
+      return { ok: false, reason: 'invalid-file-uri', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    }
+    const rawAuthority = headMatch[1] || '';
+    const rest = headMatch[2] || '';
+    if (rawAuthority.includes('@')) return { ok: false, reason: 'file-userinfo', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    if (rawAuthority.includes(':')) return { ok: false, reason: 'file-port', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    const hostLower = rawAuthority.toLowerCase();
+    if (hostLower !== '' && hostLower !== 'localhost') {
+      return { ok: false, reason: 'file-non-local-host', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    }
+    if (!rest || !rest.startsWith('/')) {
+      return { ok: false, reason: 'empty-file-path', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    }
+    rawBody = rest;
+  }
+
+  // 步骤 ②：先在解码前按原始字面提取 `#L` / `#start-end` 与 `?query`
+  const tail = splitTailFragmentAndQuery(rawBody);
+  let rawPathPart = tail.pathPart;
+  let startLine = tail.startLine;
+  let endLine = tail.endLine;
+  let hasLineFragment = tail.hasLineFragment;
+  const docFragment = tail.docFragment;
+
+  if (!rawPathPart || (isFileUri && !rawPathPart.startsWith('/'))) {
+    return { ok: false, reason: 'empty-file-path', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+  }
+  if (isFileUri && (WIN_DOUBLE_SEP_RE.test(rawPathPart) || /^\/\\/.test(rawPathPart))) {
+    return { ok: false, reason: 'network-or-device', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+  }
+  if (!isFileUri && (WIN_DOUBLE_SEP_RE.test(rawPathPart) || WIN_DEVICE_PREFIX_RE.test(rawPathPart) || rawPathPart.startsWith('\\'))) {
+    return { ok: false, reason: 'network-or-device', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+  }
+
+  // 步骤 ②（续）：解码前按原始字面提取尾部冒号行号（仅当尚未提取 `#L` 时）
+  if (!hasLineFragment) {
+    const colonSplit = stripTrailingColonLineRange(rawPathPart);
+    if (colonSplit.invalidRange) {
+      return { ok: false, reason: 'invalid-line-range', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    }
+    if (colonSplit.matched) {
+      rawPathPart = colonSplit.path;
+      startLine = colonSplit.startLine;
+      endLine = colonSplit.endLine;
+      hasLineFragment = true;
+    }
+  }
+
+  // 步骤 ①（严格作用于未解码原始路径段）
+  if (RAW_ENCODED_SEP_RE.test(rawPathPart)) {
+    return { ok: false, reason: 'encoded-separator', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+  }
+
+  // 步骤 ③：仅对 `'raw-uri'` 与 `'md-encoded-label'` 逐段解码恰好 1 次；`'fs-literal'` 执行 0 次解码
+  const leadingSlash = rawPathPart.startsWith('/');
+  const trailingSlash = rawPathPart.length > 1 && (rawPathPart.endsWith('/') || rawPathPart.endsWith('\\'));
+  const rawSegs = rawPathPart.split(/[/\\]/);
+  const outSegs = [];
+  const shouldDecode = sourceKind === 'raw-uri' || sourceKind === 'md-encoded-label';
+  for (let i = 0; i < rawSegs.length; i += 1) {
+    const seg = rawSegs[i];
+    if (seg === '') continue;
+    outSegs.push(shouldDecode ? decodeLocalPathOnce(seg) : seg);
+  }
+  let decodedPath = (leadingSlash ? '/' : '') + outSegs.join('/');
+  if (!decodedPath && leadingSlash) decodedPath = '/';
+  if (trailingSlash && decodedPath && !decodedPath.endsWith('/')) {
+    decodedPath += '/';
+  }
+
+  if (isFileUri) {
+    if (WIN_DOUBLE_SEP_RE.test(decodedPath)) {
+      return { ok: false, reason: 'network-or-device', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    }
+    const winDriveMatch = /^\/([A-Za-z]:\/[\s\S]*)$/.exec(decodedPath);
+    if (winDriveMatch) {
+      decodedPath = winDriveMatch[1];
+    } else if (/^\/([A-Za-z]:)$/.test(decodedPath)) {
+      return { ok: false, reason: 'ads-or-colon', decodedPath: '', lineRange: null, startLine: null, endLine: null, hasLineFragment: false, docFragment: '', sourceKind };
+    }
+  }
+
+  // 步骤 ④：返回不可变结果（下游直接消费，严禁二次检查 `%2f`/`%5c`、二次剥离 `#L` 或二次解码）
+  const lineRange = hasLineFragment && Number.isInteger(startLine)
+    ? Object.freeze({ startLine, endLine: Number.isInteger(endLine) ? endLine : startLine })
+    : null;
+  return Object.freeze({
+    ok: true,
+    reason: '',
+    decodedPath,
+    lineRange,
+    startLine,
+    endLine,
+    hasLineFragment,
+    docFragment,
+    sourceKind,
+    isFileUri,
+  });
 }
 
 /**
@@ -244,41 +409,6 @@ export function validateDecodedLocalPath(decodedPath) {
 }
 
 /**
- * 逐段解码并重组为 `/` 分隔路径。
- */
-function decodeAndRejoinPath(rawPathPart) {
-  if (!rawPathPart) return { ok: false, reason: 'empty-file-path', path: '' };
-  if (WIN_DOUBLE_SEP_RE.test(rawPathPart) || WIN_DEVICE_PREFIX_RE.test(rawPathPart) || rawPathPart.startsWith('\\')) {
-    return { ok: false, reason: 'network-or-device', path: '' };
-  }
-
-  const leadingSlash = rawPathPart.startsWith('/');
-  const trailingSlash = rawPathPart.length > 1 && (rawPathPart.endsWith('/') || rawPathPart.endsWith('\\'));
-  const rawSegs = rawPathPart.split(/[/\\]/);
-  const decodedSegs = [];
-
-  for (let i = 0; i < rawSegs.length; i += 1) {
-    const rawSeg = rawSegs[i];
-    if (rawSeg === '') {
-      // 保留首尾空段逻辑外，检测内部异常双斜杠（允许常规冗余空段在重组时折叠，但首部双斜杠已在前拦截）
-      continue;
-    }
-    const dec = safeDecodeSegment(rawSeg);
-    if (!dec.ok) {
-      return { ok: false, reason: dec.reason, path: '' };
-    }
-    decodedSegs.push(dec.value);
-  }
-
-  let rejoined = (leadingSlash ? '/' : '') + decodedSegs.join('/');
-  if (!rejoined && leadingSlash) rejoined = '/';
-  if (trailingSlash && rejoined && !rejoined.endsWith('/')) {
-    rejoined += '/';
-  }
-  return { ok: true, path: rejoined };
-}
-
-/**
  * Markdown 链接协议白名单分类器。
  * 严格优先级：空串 -> 纯 #hash -> http/https -> mailto -> file:// -> 拒非白名单协议 -> 拒 // 与 \\ -> 本地文件路径。
  */
@@ -312,81 +442,27 @@ export function classifyMarkdownHref(rawHref) {
     return { kind: 'mailto', url: trimmed };
   }
 
-  // 4. file:// URI（严苛校验 authority / 空路径 / 四斜杠 UNC / 段内编码分隔符）
+  // 4. file:// URI（统一走 4 步不可重入流水线：原始串检 %2f/%5c → 原始字面提行号 → 单次逐段解码 → 后置复检）
   if (/^file:\/\//i.test(trimmed)) {
-    // 先把 file:// 之后拆为 authority 与剩余部分（注意先不截断中间段 #）
-    const headMatch = /^file:\/\/([^/?#]*)([\s\S]*)$/i.exec(trimmed);
-    if (!headMatch) return { kind: 'blocked', reason: 'invalid-file-uri' };
-    const rawAuthority = headMatch[1] || '';
-    const rest = headMatch[2] || '';
-
-    if (rawAuthority.includes('@')) return { kind: 'blocked', reason: 'file-userinfo' };
-    if (rawAuthority.includes(':')) return { kind: 'blocked', reason: 'file-port' };
-    const hostLower = rawAuthority.toLowerCase();
-    if (hostLower !== '' && hostLower !== 'localhost') {
-      return { kind: 'blocked', reason: 'file-non-local-host' };
+    const parsed = parseLocalPathInput(trimmed, 'raw-uri');
+    if (!parsed.ok) {
+      return { kind: 'blocked', reason: parsed.reason };
     }
-    if (!rest || !rest.startsWith('/')) {
-      return { kind: 'blocked', reason: 'empty-file-path' };
-    }
-
-    // 按末段规则剥离尾部 #fragment 与 ?query（保中间段 #）
-    const tail = splitTailFragmentAndQuery(rest);
-    const rawPathname = tail.pathPart;
-    if (!rawPathname || !rawPathname.startsWith('/')) {
-      return { kind: 'blocked', reason: 'empty-file-path' };
-    }
-    // 拦截 file:////evil/share/a.txt（rest 为 //evil/share/a.txt）以及 file:///\\evil\share
-    if (WIN_DOUBLE_SEP_RE.test(rawPathname) || /^\/\\/.test(rawPathname)) {
-      return { kind: 'blocked', reason: 'network-or-device' };
-    }
-
-    const decoded = decodeAndRejoinPath(rawPathname);
-    if (!decoded.ok) {
-      return { kind: 'blocked', reason: decoded.reason };
-    }
-
-    let finalPath = decoded.path;
-    // 复检前导 //（防止编码绕过）
-    if (WIN_DOUBLE_SEP_RE.test(finalPath)) {
-      return { kind: 'blocked', reason: 'network-or-device' };
-    }
-    // Windows file:///C:/... 剥离前导 /；裸盘符 file:///C: 直接拒绝
-    const winDriveMatch = /^\/([A-Za-z]:\/[\s\S]*)$/.exec(finalPath);
-    if (winDriveMatch) {
-      finalPath = winDriveMatch[1];
-    } else if (/^\/([A-Za-z]:)$/.test(finalPath)) {
-      return { kind: 'blocked', reason: 'ads-or-colon' };
-    }
-
-    let startLine = tail.startLine;
-    let endLine = tail.endLine;
-    let hasLineFragment = tail.hasLineFragment;
-    if (!hasLineFragment) {
-      const stripped = stripTrailingColonLineRange(finalPath);
-      if (stripped.matched) {
-        finalPath = stripped.path;
-        startLine = stripped.startLine;
-        endLine = stripped.endLine;
-        hasLineFragment = true;
-      }
-    }
-
-    const check = validateDecodedLocalPath(finalPath);
+    const check = validateDecodedLocalPath(parsed.decodedPath);
     if (!check.ok) {
       return { kind: 'blocked', reason: check.reason };
     }
-
     return {
       kind: 'local-file',
       rawHref: trimmed,
-      filePath: finalPath,
+      filePath: parsed.decodedPath,
       isAbsolute: true,
       isFileUri: true,
-      startLine,
-      endLine,
-      hasLineFragment,
-      docFragment: tail.docFragment,
+      startLine: parsed.startLine,
+      endLine: parsed.endLine,
+      hasLineFragment: parsed.hasLineFragment,
+      docFragment: parsed.docFragment,
+      sourceKind: parsed.sourceKind,
     };
   }
 
@@ -401,10 +477,12 @@ export function classifyMarkdownHref(rawHref) {
     const schemePart = trimmed.slice(0, colonIdx);
     const schemeLower = schemePart.toLowerCase();
     const isExplicitProtocol = trimmed.includes('://') || FORBIDDEN_URI_SCHEMES.has(schemeLower);
+    const colonProbe = stripTrailingColonLineRange(splitTailFragmentAndQuery(trimmed).pathPart);
     const looksLikeBareDriveOrFileColon = !isExplicitProtocol && (
       schemePart.length === 1
       || schemePart.includes('.')
-      || stripTrailingColonLineRange(splitTailFragmentAndQuery(trimmed).pathPart).matched
+      || colonProbe.matched
+      || colonProbe.invalidRange
     );
     if (!looksLikeBareDriveOrFileColon) {
       return { kind: 'blocked', reason: 'forbidden-protocol' };
@@ -419,44 +497,28 @@ export function classifyMarkdownHref(rawHref) {
     return { kind: 'blocked', reason: 'network-or-device' };
   }
 
-  // 7. 本地路径（POSIX 绝对 / Windows 盘符绝对 / 工作区相对路径）
-  const tail = splitTailFragmentAndQuery(trimmed);
-  if (!tail.pathPart) {
-    return { kind: 'blocked', reason: 'empty-file-path' };
+  // 7. 本地路径（统一走 4 步不可重入流水线：原始串检 %2f/%5c → 原始字面提行号 → 单次逐段解码 → 后置复检）
+  const parsed = parseLocalPathInput(trimmed, 'md-encoded-label');
+  if (!parsed.ok) {
+    return { kind: 'blocked', reason: parsed.reason };
   }
-  const decoded = decodeAndRejoinPath(tail.pathPart);
-  if (!decoded.ok) {
-    return { kind: 'blocked', reason: decoded.reason };
-  }
-  let finalPath = decoded.path;
-  let startLine = tail.startLine;
-  let endLine = tail.endLine;
-  let hasLineFragment = tail.hasLineFragment;
-  if (!hasLineFragment) {
-    const stripped = stripTrailingColonLineRange(finalPath);
-    if (stripped.matched) {
-      finalPath = stripped.path;
-      startLine = stripped.startLine;
-      endLine = stripped.endLine;
-      hasLineFragment = true;
-    }
-  }
-  const check = validateDecodedLocalPath(finalPath);
+  const check = validateDecodedLocalPath(parsed.decodedPath);
   if (!check.ok) {
     return { kind: 'blocked', reason: check.reason };
   }
 
-  const isAbsolute = finalPath.startsWith('/') || /^[A-Za-z]:\//.test(finalPath);
+  const isAbsolute = parsed.decodedPath.startsWith('/') || /^[A-Za-z]:\//.test(parsed.decodedPath);
   return {
     kind: 'local-file',
     rawHref: trimmed,
-    filePath: finalPath,
+    filePath: parsed.decodedPath,
     isAbsolute,
     isFileUri: false,
-    startLine,
-    endLine,
-    hasLineFragment,
-    docFragment: tail.docFragment,
+    startLine: parsed.startLine,
+    endLine: parsed.endLine,
+    hasLineFragment: parsed.hasLineFragment,
+    docFragment: parsed.docFragment,
+    sourceKind: parsed.sourceKind,
   };
 }
 
@@ -904,4 +966,223 @@ export function normalizePathKeyForCompare(p) {
   const key = isWin ? unified.toLowerCase() : unified;
   if (/^[a-z]:$/.test(key)) return `${key}/`;
   return key || '/';
+}
+
+// ── r354 M2: 安全短名折叠、尾段冲突保护与路径欺骗可见目标提示 ──────────────────────
+
+/** 跨平台按 `[/\\]` 取文件短名（忽略尾斜杠）。 */
+export function basenameOfFilePath(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return '';
+  const stripped = filePath.trim().replace(/[/\\]+$/, '');
+  if (!stripped) return '';
+  const parts = stripped.split(/[/\\]+/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : '';
+}
+
+/** 将短文件名与可选行号区间格式化为 `短文件名` / `短文件名:42` / `短文件名:10-20`。 */
+export function formatShortFileNameWithLine(filePath, startLine = null, endLine = null) {
+  const base = basenameOfFilePath(filePath);
+  if (!base) return '';
+  if (Number.isInteger(startLine) && startLine >= 1) {
+    if (Number.isInteger(endLine) && endLine > startLine) {
+      return `${base}:${startLine}-${endLine}`;
+    }
+    return `${base}:${startLine}`;
+  }
+  return base;
+}
+
+function normalizeRelForCompare(p, ignoreCase = false) {
+  if (typeof p !== 'string') return '';
+  const s = p
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/+$/, '');
+  return ignoreCase ? s.toLowerCase() : s;
+}
+
+function indexHasConflictingRelPath(indexEntry, relPathNorm, ignoreCase) {
+  if (!indexEntry || indexEntry.status !== 'ready') return false;
+  if (indexEntry.relPathExactMap?.has(relPathNorm)) return true;
+  if (ignoreCase && indexEntry.relPathLowerMap?.has(relPathNorm.toLowerCase())) return true;
+  if (!ignoreCase && indexEntry.relPathExactMap) {
+    return indexEntry.relPathExactMap.has(relPathNorm);
+  }
+  return false;
+}
+
+/**
+ * 判定未命中安全折叠的显式 Markdown 标签是否属于「路径型欺骗标签」：
+ * - 允许合法内部单空格路径（如 `docs/my notes.md`、`assets/hero banner.png`）；
+ * - 排除明显概念型短语（含 ` / ` 两侧空格，或无扩展名且非 dotfile/惯例文件如 `前端/后端架构`、`HTTP/HTTPS 说明`）。
+ */
+export function isPathLikeSpoofLabel(labelPath) {
+  if (typeof labelPath !== 'string') return false;
+  const s = labelPath.trim();
+  if (!s || s.length > 512) return false;
+  if (/[\r\n\t]/.test(s) || HARD_SPOOF_CODE_OP_RE.test(s) || SPOOF_CJK_PUNCT_RE.test(s)) return false;
+  if (/\s\/\s|\s\/|\/\s/.test(s)) return false;
+  if (/\s{2,}/.test(s)) return false;
+
+  const normalized = s.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return false;
+  const hasSlash = normalized.includes('/');
+  const segs = normalized.split('/').filter(Boolean);
+  if (segs.length === 0) return false;
+
+  const lastSeg = segs[segs.length - 1];
+  const isDotfile = /^\.[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(lastSeg);
+  const dotIdx = lastSeg.lastIndexOf('.');
+  const hasValidExt = dotIdx > 0 && dotIdx < lastSeg.length - 1 && VALID_FILE_EXT_RE.test(lastSeg.slice(dotIdx + 1));
+  const isConventional = CONVENTIONAL_EXTLESS_LABELS.has(lastSeg.toLowerCase());
+
+  if (!hasValidExt && !isDotfile && !isConventional) {
+    return false;
+  }
+
+  // 非含斜杠单段文件名：避免把整句如 "请查看 README.md" 误判为文件名欺骗
+  if (!hasSlash) {
+    if (/[\u4E00-\u9FFF]\s+/.test(lastSeg) || /\s+[\u4E00-\u9FFF]/.test(lastSeg)) return false;
+    // 最多允许 3 个内部单空格构成真实文件名（如 `my notes.md`、`Screenshot (1).png`）
+    if ((lastSeg.match(/\s/g) || []).length > 3) return false;
+  }
+  return true;
+}
+
+/**
+ * 统一文件链接展示裁决（安全短名折叠 + 尾段冲突保护 + 路径欺骗可见真实目标提示）：
+ * - 精确等价（相对/绝对路径规范化后与目标一致）→ 折叠为 `短文件名`（+ 行号）；
+ * - 受控尾段等价（仅当完整索引就绪 `!truncated` 且索引中无冲突同名路径时）→ 折叠为 `短文件名`；
+ * - 尾段冲突或索引不完整/截断 → 禁止折叠并展示足以区分目录的相对目标路径提示（如 `other/src/App.jsx`）；
+ * - 路径型欺骗标签（含合法内部单空格路径如 `[docs/my notes.md](./.env)`）→ 不折叠，尾部提示 `目标短名`（不同短名）或 `目标相对路径`（同名异目录）；
+ * - 普通含 `/` 自定义标题（如 `[前端/后端架构](./docs/arch.md)`）→ 原样保留，无额外提示。
+ */
+export function formatFileLinkDisplay({
+  rawLabel = '',
+  parsedLabel = null,
+  labelSourceKind = 'md-encoded-label',
+  resolvedRelPath = '',
+  resolvedAbsPath = '',
+  lineRange = null,
+  indexEntry = null,
+  workspaceRoot = '',
+} = {}) {
+  const cleanRel = normalizeRelForCompare(resolvedRelPath, false);
+  const targetBase = basenameOfFilePath(cleanRel || resolvedAbsPath);
+  const labelText = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+
+  if (!labelText || !targetBase) {
+    return { folded: false, displayText: null, isSpoof: false, targetHint: '' };
+  }
+
+  const ignoreCase = isWindowsLikePath(workspaceRoot)
+    || isWindowsLikePath(resolvedAbsPath)
+    || isWindowsLikePath(labelText);
+
+  const labelParsed = parsedLabel || parseLocalPathInput(
+    labelText,
+    determinePathSourceKind(labelText, labelSourceKind),
+  );
+  const decodedLabel = labelParsed?.ok ? labelParsed.decodedPath : labelText;
+  const labelLineRange = labelParsed?.ok && labelParsed.lineRange ? labelParsed.lineRange : null;
+  const effectiveLineRange = lineRange || labelLineRange;
+
+  const targetRelCmp = normalizeRelForCompare(cleanRel, ignoreCase);
+  const targetAbsNorm = resolvedAbsPath ? normalizeAbsoluteLexicalPath(resolvedAbsPath) : null;
+  const targetAbsCmp = targetAbsNorm?.ok ? targetAbsNorm.compareKey : '';
+
+  // 归一化标签用于比较（支持相对路径、绝对路径、`file://`）
+  const labelIsAbs = decodedLabel.startsWith('/') || /^[A-Za-z]:[\\/]/.test(decodedLabel);
+  let labelAbsCmp = '';
+  let labelRelCmp = '';
+  if (labelIsAbs) {
+    const absNorm = normalizeAbsoluteLexicalPath(decodedLabel);
+    if (absNorm.ok) {
+      labelAbsCmp = absNorm.compareKey;
+      if (workspaceRoot && isPathWithinRoot(absNorm.noTrail, workspaceRoot)) {
+        const wsNorm = normalizeAbsoluteLexicalPath(workspaceRoot);
+        if (wsNorm.ok) {
+          const prefix = wsNorm.compareKey.endsWith('/') ? wsNorm.compareKey : `${wsNorm.compareKey}/`;
+          if (absNorm.compareKey.startsWith(prefix)) {
+            labelRelCmp = absNorm.compareKey.slice(prefix.length);
+          }
+        }
+      }
+    }
+  } else {
+    labelRelCmp = normalizeRelForCompare(decodedLabel, ignoreCase);
+  }
+
+  // 1. 精确等价：相对路径或绝对路径完全等价 → 安全折叠为短文件名 + 行号
+  const isExactRelMatch = Boolean(labelRelCmp && targetRelCmp && labelRelCmp === targetRelCmp);
+  const isExactAbsMatch = Boolean(labelAbsCmp && targetAbsCmp && labelAbsCmp === targetAbsCmp);
+  if (isExactRelMatch || isExactAbsMatch) {
+    return {
+      folded: true,
+      displayText: formatShortFileNameWithLine(
+        cleanRel || resolvedAbsPath,
+        effectiveLineRange?.startLine ?? null,
+        effectiveLineRange?.endLine ?? null,
+      ),
+      isSpoof: false,
+      targetHint: '',
+    };
+  }
+
+  // 2. 标签本身即是无路径分隔符的同短文件名（如 `[App.jsx](./src/App.jsx)`）：不是欺骗，保留不折叠
+  const labelHasSlash = decodedLabel.includes('/') || decodedLabel.includes('\\');
+  const labelBase = basenameOfFilePath(decodedLabel);
+  const sameBase = Boolean(
+    labelBase && targetBase
+    && (ignoreCase ? labelBase.toLowerCase() === targetBase.toLowerCase() : labelBase === targetBase),
+  );
+  if (!labelHasSlash && sameBase) {
+    return { folded: false, displayText: null, isSpoof: false, targetHint: '' };
+  }
+
+  // 3. 受控尾段等价（例如 `[src/App.jsx](/ws/other/src/App.jsx)`）
+  const isStrictSuffix = Boolean(
+    labelHasSlash && !labelIsAbs && labelRelCmp && targetRelCmp
+    && targetRelCmp.endsWith(`/${labelRelCmp}`),
+  );
+  if (isStrictSuffix) {
+    const indexComplete = Boolean(indexEntry && indexEntry.status === 'ready' && indexEntry.truncated === false);
+    const labelRelOriginalCase = normalizeRelForCompare(decodedLabel, false);
+    const hasConflict = indexComplete && indexHasConflictingRelPath(indexEntry, labelRelOriginalCase, ignoreCase);
+    if (indexComplete && !hasConflict) {
+      return {
+        folded: true,
+        displayText: formatShortFileNameWithLine(
+          cleanRel || resolvedAbsPath,
+          effectiveLineRange?.startLine ?? null,
+          effectiveLineRange?.endLine ?? null,
+        ),
+        isSpoof: false,
+        targetHint: '',
+      };
+    }
+    // 索引未就绪、截断或存在冲突文件：禁止折叠并展示足以区分目录的相对路径提示
+    return {
+      folded: false,
+      displayText: null,
+      isSpoof: true,
+      targetHint: cleanRel || targetBase,
+    };
+  }
+
+  // 4. 路径型欺骗标签检测（允许合法内部单空格路径如 `[docs/my notes.md](./.env)`）
+  if (isPathLikeSpoofLabel(decodedLabel)) {
+    const targetHint = sameBase ? (cleanRel || targetBase) : targetBase;
+    return {
+      folded: false,
+      displayText: null,
+      isSpoof: true,
+      targetHint,
+    };
+  }
+
+  // 5. 普通自定义标题（含 `[前端/后端架构](./docs/arch.md)`）：原样保留，无额外提示
+  return { folded: false, displayText: null, isSpoof: false, targetHint: '' };
 }

@@ -195,7 +195,7 @@ import {
 } from './components/SidebarQuickPanels.jsx';
 import { useLayoutBudget } from './hooks/useLayoutBudget.js';
 import { PanelScopeProvider, RightPanelHeader } from './components/PanelScopeContext.jsx';
-import { ChatLinkPopoverHost, ChatWorkspaceContext } from './components/ChatLinkPopover.jsx';
+import { ChatLinkPopoverHost, ChatWorkspaceProvider } from './components/ChatLinkPopover.jsx';
 import { isBrowserOpenHandled } from './utils/chatLinks.js';
 
 // r339: 模块顶层加载期预注册唯一 cgui:open-in-browser 代理监听器（恒早于一切 React 组件 useEffect），
@@ -349,7 +349,7 @@ import {
   getWorktreeNamePrefix,
   buildAutoWorktreeName,
 } from './utils/worktreePrefs.js';
-import { refreshWorkspaceFileIndex, setActiveWorkspaceRoots } from './utils/chatFileRefs.js';
+import { setActiveWorkspaceRoots } from './utils/chatFileRefs.js';
 import {
   buildTurnUserAttachmentsMap,
   invalidateInlineMediaCache,
@@ -5969,14 +5969,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
     [sessionWorkspaceRoot],
   );
-  // r352 M11: 保护 1–6 分屏当前活跃工作区不被 LRU 驱逐并预热本窗格文件索引
+  // r352/r354 M2: 仅保护 1–6 分屏当前活跃工作区不被 LRU 驱逐；索引拉取统一由 <ChatWorkspaceProvider> 按 remoteAuth Fail-Closed 单源驱动
   useEffect(() => {
     const roots = (paneSessions || []).map((s) => s?.projectPath).filter(Boolean);
     if (sessionWorkspaceRoot) roots.push(sessionWorkspaceRoot);
     setActiveWorkspaceRoots(roots);
-    if (sessionWorkspaceRoot) {
-      void refreshWorkspaceFileIndex(sessionWorkspaceRoot);
-    }
   }, [paneSessions, sessionWorkspaceRoot]);
   const [branchSummary, setBranchSummary] = useState(null);
   const paneRemoteAuth = useStore((s) => s.remoteAuth);
@@ -14852,7 +14849,7 @@ ${statsScopeLabel}`;
   ) : null;
 
   return (
-    <ChatWorkspaceContext.Provider value={paneChatWorkspaceValue}>
+    <ChatWorkspaceProvider workspaceRoot={paneChatWorkspaceValue.workspaceRoot} baseDir={paneChatWorkspaceValue.baseDir}>
     {splitPaneHeader}
     <div
       ref={setMergedPaneShellRef}
@@ -15538,7 +15535,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         isWorktreeSession={Boolean(branchSummary?.isWorktree || selectedSession?.isWorktree)}
       />
     </div>
-    </ChatWorkspaceContext.Provider>
+    </ChatWorkspaceProvider>
   );
 });
 
@@ -20913,7 +20910,7 @@ export default function App() {
   );
 
   return (
-    <ChatWorkspaceContext.Provider value={appChatWorkspaceValue}>
+    <ChatWorkspaceProvider workspaceRoot={appChatWorkspaceValue.workspaceRoot} baseDir={appChatWorkspaceValue.baseDir}>
     <TopbarSessionSlotContext.Provider value={singleHeaderSlotEl}>
     <div data-cgui-app-root className="flex flex-row overflow-hidden relative isolate" style={{ width: 'var(--app-w, 100vw)', height: 'var(--app-h, 100dvh)' }}>
       {/* r11-③ 皮肤背景层(-z-20 最底);既有全局背景(-z-10)与 pane 背景在其上共存。 */}
@@ -21036,6 +21033,6 @@ export default function App() {
       )}
     </div>
     </TopbarSessionSlotContext.Provider>
-    </ChatWorkspaceContext.Provider>
+    </ChatWorkspaceProvider>
   );
 }
