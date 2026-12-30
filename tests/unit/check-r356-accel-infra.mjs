@@ -472,6 +472,12 @@ await check('8. check-parallel-lock 非 first-parent 最终树不变量、--forc
     const rOk = runCmd('bash', [lockScript, 'taskX', '--base', baseBeforeMerge, '--lock-dir', lockDir], { cwd: tmpRepo });
     assert.equal(rOk.status, 0, `干净非 first-parent 合入须通过: ${rOk.stderr}`);
 
+    // R2 致命 1：--base 传 HEAD 或包含 LOCK_COMMIT 的合入后 main 必须强拒绝（防止 Fail-Open）
+    const rBaseHead = runCmd('bash', [lockScript, 'taskX', '--base', 'HEAD', '--lock-dir', lockDir], { cwd: tmpRepo });
+    assert.notEqual(rBaseHead.status, 0, '--base HEAD 包含当前 HEAD 必须拒绝');
+    const rBaseMain = runCmd('bash', [lockScript, 'taskX', '--base', 'main', '--lock-dir', lockDir], { cwd: tmpRepo });
+    assert.notEqual(rBaseMain.status, 0, '非 first-parent 路径 --base 包含 LOCK_COMMIT 必须拒绝');
+
     // 未传 --base 且 tests/acceptance 相对 LOCK_COMMIT 有异时须拦截，此处反向在合并提交篡改 old 后核查须拦截
     git(['reset', '--hard', baseBeforeMerge]);
     git(['merge', '--no-commit', '--no-ff', 'feat-x']);
@@ -482,6 +488,138 @@ await check('8. check-parallel-lock 非 first-parent 最终树不变量、--forc
     assert.notEqual(rBad.status, 0, '非 first-parent 路径篡改非本任务测试必须被最终树不变量拦截');
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+await check('9. R2 回归：多行任务名注入、字面通配路径、跨迭代无界 ReDoS、行内纯 type 导入与缺失 --files 报错', async () => {
+  // 9a) 多行任务名注入必须被 bash 原生 case 整串拒绝
+  const lockScript = path.join(ROOT, 'scripts', 'check-parallel-lock.sh');
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'r356-u-r2-lock-'));
+  const lockDir = path.join(tmpRepo, '.locks');
+  const git = (args) => execFileSync('git', args, { cwd: tmpRepo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 't@e.com']);
+    git(['config', 'user.name', 'T']);
+    fs.mkdirSync(path.join(tmpRepo, 'tests/acceptance/lit-[a]'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'tests/acceptance/lit-[a]/t.mjs'), 'export const t = 1;\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+
+    for (const badMultiline of ['valid\n/tmp/evil', 'valid\rfoo', '\nvalid']) {
+      const r = runCmd('bash', [lockScript, '--set', badMultiline, '--lock-dir', lockDir], { cwd: tmpRepo });
+      assert.notEqual(r.status, 0, `含换行/回车的任务名 ${JSON.stringify(badMultiline)} 必须拒绝`);
+    }
+
+    assert.equal(runCmd('bash', [lockScript, '--set', 'litTask', '--lock-dir', lockDir], { cwd: tmpRepo }).status, 0);
+    // 路径含 [a] 字符时 --literal-pathspecs 准确校验
+    fs.writeFileSync(path.join(tmpRepo, 'tests/acceptance/lit-[a]/t.mjs'), 'export const t = 2;\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'tamper lit']);
+    assert.notEqual(
+      runCmd('bash', [lockScript, 'litTask', '--lock-dir', lockDir], { cwd: tmpRepo }).status,
+      0,
+      '含 [a] 通配符字面路径篡改必须拦截',
+    );
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+
+  // 9b) 跨迭代首尾无界碰撞 ReDoS 必须命中
+  assert.equal(hasNestedQuantifier('(\\s*,\\s*)+$', ''), true, '(\\s*,\\s*)+$ 跨迭代空白碰撞须拦截');
+  assert.equal(hasNestedQuantifier('(?:a+ba+)+$', ''), true, '(?:a+ba+)+$ 跨迭代首尾碰撞须拦截');
+
+  // 9c) 符号链接调用入口不静默空跑 + 显式 --files 缺失报错 + 行内纯 type 导入不报环
+  const tmpGate = fs.mkdtempSync(path.join(os.tmpdir(), 'r356-u-r2-gate-'));
+  try {
+    const symGate = path.join(tmpGate, 'gate-link.mjs');
+    fs.symlinkSync(path.join(ROOT, 'scripts', 'check-static-safety-gate.mjs'), symGate);
+    const rSym = runNode([symGate, '--selftest']);
+    assert.equal(rSym.status, 0);
+    assert.ok(rSym.stdout.includes('PASS'), '通过软链执行 check-static-safety-gate 必须真实执行不得静默空跑');
+
+    const rMissing = runNode([path.join(ROOT, 'scripts', 'check-static-safety-gate.mjs'), '--files', path.join(tmpGate, 'no-such-file.js')]);
+    assert.notEqual(rMissing.status, 0, '显式 --files 指向不存在文件必须报错非零');
+
+    const t1 = path.join(tmpGate, 'typeA.ts');
+    const t2 = path.join(tmpGate, 'typeB.ts');
+    fs.writeFileSync(t1, "import { type B } from './typeB.js'; export interface A { b?: B; }\n");
+    fs.writeFileSync(t2, "import { type A } from './typeA.js'; export interface B { a?: A; }\n");
+    const typeRes = await scanFiles([t1, t2]);
+    assert.deepEqual(typeRes.violations, [], '行内纯 type 导入环不应误报运行时 ESM 循环');
+
+    const symSwap = path.join(tmpGate, 'swap-link.mjs');
+    fs.symlinkSync(path.join(ROOT, 'scripts', 'atomic-swap-dir.mjs'), symSwap);
+    const rSwapMissing = runNode([symSwap, '--src', path.join(tmpGate, 'missing'), '--dst', path.join(tmpGate, 'd'), '--backup', path.join(tmpGate, 'b')]);
+    assert.notEqual(rSwapMissing.status, 0, '通过软链执行 atomic-swap-dir 必须真实运行校验并返回非零');
+  } finally {
+    fs.rmSync(tmpGate, { recursive: true, force: true });
+  }
+});
+
+await check('10. R2 回归：run-units-parallel 混合大小写隔离键去重、run-eslint-cached 相对 -c 归一化、prepare-prod-modules devOptional 过滤', () => {
+  // 10a) 混合大小写重复环境键（如 temp/home）不会在隔离环境中并存泄漏宿主机路径
+  const runner = path.join(ROOT, 'scripts', 'run-units-parallel.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'r356-u-r2-misc-'));
+  try {
+    const probe = path.join(tmp, 'env-case.mjs');
+    const outFile = path.join(tmp, 'keys.json');
+    fs.writeFileSync(
+      probe,
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(Object.keys(process.env).filter((k) => ['HOME','TMPDIR','TEMP','TMP'].includes(k.toUpperCase()))));\n`,
+    );
+    const r = runNode([runner, '--files', probe, '--no-sandbox', '--timings-file', path.join(tmp, 't.json')], {
+      env: { temp: '/should-not-leak', home: '/should-not-leak' },
+    });
+    assert.equal(r.status, 0, `混合大小写 env 测试须通过: ${r.stderr}`);
+    const keys = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+    assert.ok(!keys.includes('temp') && !keys.includes('home'), `隔离 env 不得残留混合大小写宿主机键: ${JSON.stringify(keys)}`);
+
+    // 10b) 从仓库根传相对路径 -c client/eslint.config.js 经绝对路径归一化正常执行
+    const cacheDir = path.join(tmp, 'ecache');
+    const rCfg = runNode(
+      [path.join(ROOT, 'scripts', 'run-eslint-cached.mjs'), '-c', 'client/eslint.config.js', 'client/src/utils/chatLinks.js'],
+      { cwd: ROOT, env: { CGUI_ESLINT_CACHE_DIR: cacheDir } },
+    );
+    assert.equal(rCfg.status, 0, `相对路径 -c 须归一化为绝对路径并成功执行: ${rCfg.stderr}`);
+
+    // 10c) prepare-prod-modules 排除 devOptional 可选 peer + 透传已安装 optional 包的 optional 子依赖
+    const proj = path.join(tmp, 'proj-devopt');
+    const nm = path.join(proj, 'node_modules');
+    for (const d of ['main-pkg', 'opt-parent', 'dev-opt-pkg']) {
+      fs.mkdirSync(path.join(nm, d), { recursive: true });
+      fs.writeFileSync(path.join(nm, d, 'package.json'), JSON.stringify({ name: d, main: 'index.js' }));
+      fs.writeFileSync(path.join(nm, d, 'index.js'), 'export default 1;\n');
+    }
+    fs.writeFileSync(path.join(proj, 'package.json'), JSON.stringify({
+      name: 'p-devopt',
+      dependencies: { 'main-pkg': '1.0.0' },
+      optionalDependencies: { 'opt-parent': '1.0.0' },
+    }));
+    fs.writeFileSync(path.join(proj, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { 'main-pkg': '1.0.0' }, optionalDependencies: { 'opt-parent': '1.0.0' } },
+        'node_modules/main-pkg': {
+          version: '1.0.0',
+          peerDependencies: { 'dev-opt-pkg': '1.0.0' },
+          peerDependenciesMeta: { 'dev-opt-pkg': { optional: true } },
+        },
+        'node_modules/opt-parent': {
+          version: '1.0.0',
+          optional: true,
+          dependencies: { 'missing-opt-child': '1.0.0' },
+        },
+        'node_modules/missing-opt-child': { version: '1.0.0', optional: true },
+        'node_modules/dev-opt-pkg': { version: '1.0.0', devOptional: true },
+      },
+    }));
+    const outMod = path.join(tmp, 'out-mod');
+    const rPrep = runNode([path.join(ROOT, 'scripts', 'prepare-prod-modules.mjs'), '--root', proj, '--out', outMod, '--verify']);
+    assert.equal(rPrep.status, 0, `devOptional 过滤与 optional 子依赖透传须通过: ${rPrep.stderr}`);
+    assert.ok(!fs.existsSync(path.join(outMod, 'dev-opt-pkg')), 'devOptional 可选 peer 不得进入生产目录');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 

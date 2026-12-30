@@ -29,6 +29,25 @@ gitq() {
   git -c core.quotePath=false "$@"
 }
 
+validate_task_name() {
+  local LC_ALL=C
+  local name="$1"
+  case "$name" in
+    ""|*$'\n'*|*$'\r'*|*..*)
+      return 1
+      ;;
+    [A-Za-z0-9]*)
+      case "$name" in
+        *[!A-Za-z0-9._-]*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --set)
@@ -80,15 +99,8 @@ done
 
 [ -n "$TASK_NAME" ] || usage
 
-# 任务名白名单：仅允许字母数字起头的 [A-Za-z0-9._-]+ 且严禁含 ..
-if ! printf '%s\n' "$TASK_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
-  die "非法任务名（须匹配 ^[A-Za-z0-9][A-Za-z0-9._-]*\$）: $TASK_NAME"
-fi
-case "$TASK_NAME" in
-  *..*)
-    die "非法任务名（禁止包含 ..）: $TASK_NAME"
-    ;;
-esac
+# 任务名白名单：LC_ALL=C 原生 case 整串校验（封堵多行换行/回车注入与 ..）
+validate_task_name "$TASK_NAME" || die "非法任务名（须为单行 ^[A-Za-z0-9][A-Za-z0-9._-]*\$ 且不含 ..）: $TASK_NAME"
 
 # 若调用者传入相对 --lock-dir，先基于调用者原始工作目录固化为绝对路径，再切至仓库根
 ORIG_PWD="$(pwd)"
@@ -120,7 +132,7 @@ blob_of() {
   local commit="$1"
   local file_path="$2"
   local out
-  out="$(gitq ls-tree "$commit" -- "$file_path" 2>/dev/null | awk 'NR==1 {print $1 ":" $2 ":" $3}')"
+  out="$(gitq --literal-pathspecs ls-tree "$commit" -- "$file_path" 2>/dev/null | awk 'NR==1 {print $1 ":" $2 ":" $3}')"
   if [ -z "$out" ]; then
     echo "<DELETED>"
   else
@@ -128,11 +140,16 @@ blob_of() {
   fi
 }
 
-# 禁止 tests/acceptance/ 下存在 symlink (120000) 或 submodule/gitlink (160000)
+# 禁止 tests 自身或 tests/acceptance/ 下存在 symlink (120000) 或 submodule/gitlink (160000)
 check_no_special_modes() {
   local commit="$1"
-  local bad
-  bad="$(gitq ls-tree -r "$commit" -- tests/acceptance 2>/dev/null | awk '$1 == "120000" || $1 == "160000" {print}' || true)"
+  local bad_root bad
+  bad_root="$(gitq --literal-pathspecs ls-tree "$commit" -- tests tests/acceptance 2>/dev/null | awk '$1 == "120000" || $1 == "160000" {print}' || true)"
+  if [ -n "$bad_root" ]; then
+    echo "$bad_root" >&2
+    die "提交 ${commit} 的 tests 或 tests/acceptance 为禁止的 symlink(120000)/submodule(160000)"
+  fi
+  bad="$(gitq --literal-pathspecs ls-tree -r "$commit" -- tests/acceptance 2>/dev/null | awk '$1 == "120000" || $1 == "160000" {print}' || true)"
   if [ -n "$bad" ]; then
     echo "$bad" >&2
     die "提交 ${commit} 的 tests/acceptance/ 中存在禁止的 symlink(120000) 或 submodule(160000) 条目"
@@ -234,6 +251,16 @@ else
     if [ "$FIRST_P1" = "$LOCK_COMMIT" ]; then
       ON_FIRST_PARENT=1
     fi
+  fi
+fi
+
+# 4.5) 强拒绝无效 --base（防止传入 HEAD 或已包含 HEAD/LOCK_COMMIT 的后代造成 Fail-Open 绕过）
+if [ -n "$BASE_COMMIT" ]; then
+  if [ "$HEAD_COMMIT" != "$LOCK_COMMIT" ] && gitq merge-base --is-ancestor "$HEAD_COMMIT" "$BASE_COMMIT"; then
+    die "--base(${BASE_REF}) 包含当前 HEAD(${HEAD_COMMIT})，禁止用包含 HEAD 的基线绕过锁校验"
+  fi
+  if [ "$ON_FIRST_PARENT" -eq 0 ] && gitq merge-base --is-ancestor "$LOCK_COMMIT" "$BASE_COMMIT"; then
+    die "--base(${BASE_REF}) 已包含锁定提交 ${LOCK_COMMIT}；合入后复查须传合入前基线（如 HEAD^1）"
   fi
 fi
 
@@ -340,7 +367,7 @@ else
       echo "$NON_MERGE_TOUCHED" >&2
       die "检测到锁定后非合并提交修改了 tests/acceptance/"
     fi
-    MERGES="$(gitq rev-list --merges "${LOCK_COMMIT}..${HEAD_COMMIT}")"
+    MERGES="$(gitq rev-list --merges "${LOCK_COMMIT}..${HEAD_COMMIT}" --not "$BASE_COMMIT")"
     if [ -n "$MERGES" ]; then
       while IFS= read -r M; do
         [ -n "$M" ] || continue

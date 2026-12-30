@@ -171,6 +171,33 @@ function extractTopLevelPkgName(lockKey) {
   return parts[0];
 }
 
+const WIN_RETRYABLE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* short fallback */ }
+  }
+}
+
+function renameWithRetry(fromPath, toPath) {
+  const maxAttempts = process.platform === 'win32' ? 5 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(fromPath, toPath);
+      return;
+    } catch (err) {
+      if (process.platform === 'win32' && WIN_RETRYABLE_CODES.has(err?.code) && attempt < maxAttempts) {
+        sleepSync(50 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 function readDiskMeta(diskPath) {
   const pkgJsonPath = path.join(diskPath, 'package.json');
   try {
@@ -236,8 +263,12 @@ function computeProdClosure(rootDir, rootModulesReal, pkg, lock) {
     // 当 lockfile 无此条目（走 fallbackDisk）时，主动读磁盘 package.json 补全间接依赖
     const meta = lockMeta || readDiskMeta(diskPath);
 
+    const parentIsOptional = Boolean(optional || (lockMeta?.optional && visitedRequiredState.get(key) !== true));
     for (const dep of Object.keys(meta.dependencies || {})) {
-      enqueueDep(key, dep, { optional: false });
+      const resolvedChild = resolveLockKey(key, dep, packages);
+      // 已安装 optionalDependencies 的子依赖若在 lockfile 中也标 optional: true，透传可选上下文防误报缺失
+      const childOptional = Boolean(parentIsOptional && resolvedChild && packages[resolvedChild]?.optional);
+      enqueueDep(key, dep, { optional: childOptional });
     }
     for (const dep of Object.keys(meta.optionalDependencies || {})) {
       enqueueDep(key, dep, { optional: true });
@@ -248,8 +279,8 @@ function computeProdClosure(rootDir, rootModulesReal, pkg, lock) {
       const resolvedPeer = resolveLockKey(key, dep, packages);
       if (peerOptional) {
         if (!resolvedPeer) continue;
-        // 过滤仅标记 dev 的可选 peer，避免将 devDependencies 带入生产闭包
-        if (packages[resolvedPeer]?.dev) continue;
+        // 过滤标记 dev 或 devOptional 的可选 peer，避免将 devDependencies 带入生产闭包
+        if (packages[resolvedPeer]?.dev || packages[resolvedPeer]?.devOptional) continue;
         const peerDisk = assertSafePackageKey(rootDir, rootModulesReal, resolvedPeer);
         if (fs.existsSync(peerDisk)) {
           enqueueKey(resolvedPeer, true);
@@ -432,12 +463,11 @@ function main() {
   const outParent = path.dirname(outDir);
   fs.mkdirSync(outParent, { recursive: true });
   const stageDir = fs.mkdtempSync(path.join(outParent, '.prod-modules-stage-'));
+  const sameVolumeDarwin = process.platform === 'darwin'
+    && fs.statSync(rootModules).dev === fs.statSync(stageDir).dev;
   let oldOutStash = null;
 
   try {
-    const sameVolumeDarwin = process.platform === 'darwin'
-      && fs.statSync(rootModules).dev === fs.statSync(stageDir).dev;
-
     for (const pkgName of topLevelPackages) {
       const segs = assertSafeTopPkgName(pkgName);
       const srcPkgDir = assertSafePackageKey(rootDir, rootModulesReal, `node_modules/${pkgName}`);
@@ -454,26 +484,31 @@ function main() {
 
     if (existsIncludingSymlink(outDir)) {
       oldOutStash = path.join(outParent, `.prod-modules-old-${process.pid}-${Date.now()}`);
-      fs.renameSync(outDir, oldOutStash);
+      renameWithRetry(outDir, oldOutStash);
     }
 
-    fs.renameSync(stageDir, outDir);
-
-    if (oldOutStash && existsIncludingSymlink(oldOutStash)) {
-      fs.rmSync(oldOutStash, { recursive: true, force: true });
-    }
-
-    const elapsedMs = Date.now() - t0;
-    console.log(
-      `[prepare-prod-modules] OK packages=${topLevelPackages.length} mode=${sameVolumeDarwin ? 'clonefile' : 'copy'} verified=${opts.verify} ms=${elapsedMs}`,
-    );
+    renameWithRetry(stageDir, outDir);
   } catch (err) {
     try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
     if (oldOutStash && existsIncludingSymlink(oldOutStash) && !existsIncludingSymlink(outDir)) {
-      try { fs.renameSync(oldOutStash, outDir); } catch { /* ignore */ }
+      try { renameWithRetry(oldOutStash, outDir); } catch { /* ignore */ }
     }
     throw err;
   }
+
+  // 提交后独立清理旧目标暂存目录：失败仅告警，绝不回滚已成功落位的 outDir
+  if (oldOutStash && existsIncludingSymlink(oldOutStash)) {
+    try {
+      fs.rmSync(oldOutStash, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (cleanupErr) {
+      console.error(`[prepare-prod-modules] WARNING: 旧目标暂存清理失败 (${oldOutStash}): ${cleanupErr?.message || cleanupErr}`);
+    }
+  }
+
+  const elapsedMs = Date.now() - t0;
+  console.log(
+    `[prepare-prod-modules] OK packages=${topLevelPackages.length} mode=${sameVolumeDarwin ? 'clonefile' : 'copy'} verified=${opts.verify} ms=${elapsedMs}`,
+  );
 }
 
 try {

@@ -462,9 +462,14 @@ function hasAdjacentUnboundedConflict(atomInfos) {
 }
 
 // 判定被无界量词修饰的分组中，某含无界量词的分支是否具有确定的迭代切分边界
-function branchHasDeterministicIterationBoundary(atomInfos) {
-  // 规则 A: 存在至少一个非无界必填定界项，其字符集与分支内全部其他项完全不相交
-  // 覆盖前置定界 (?:\.\d+)*、后置定界 (?:[a-z0-9-]+\.)* / (?:[^/"']+\/)+ 及可选空白包裹 (\s*,\s*(...))*
+function branchHasDeterministicIterationBoundary(branch) {
+  const { atomInfos } = branch;
+  const crossIterConflict = branch.hasLeadingUnbounded
+    && branch.hasTrailingUnbounded
+    && charSetsIntersect(branch.leadingUnboundedSet, branch.trailingUnboundedSet);
+
+  // 规则 A: 存在至少一个非无界必填定界项，其字符集与分支内全部其他项完全不相交，
+  // 且不存在跨迭代首尾无界碰撞（防 /(\s*,\s*)+$/ 与 /(?:a+ba+)+$/ 漏检）
   for (let d = 0; d < atomInfos.length; d += 1) {
     const delim = atomInfos[d];
     if (!delim.consumesMin || delim.hasUnbounded) continue;
@@ -476,7 +481,7 @@ function branchHasDeterministicIterationBoundary(atomInfos) {
         break;
       }
     }
-    if (disjointFromAllOthers) return true;
+    if (disjointFromAllOthers && !crossIterConflict) return true;
   }
 
   // 规则 B: 严格交错不相交必填段（去除零宽锚点后 >=2 个全必填段，每相邻两段及首尾两段字符集均不相交）
@@ -543,7 +548,7 @@ function summarizeAtom(atom) {
         nestedRedos = true;
         break;
       }
-      if (b.hasUnbounded && !branchHasDeterministicIterationBoundary(b.atomInfos)) {
+      if (b.hasUnbounded && !branchHasDeterministicIterationBoundary(b)) {
         nestedRedos = true;
         break;
       }
@@ -698,7 +703,7 @@ function isFrontendViewportScope(filePath) {
   const lower = filePath.toLowerCase();
   if (/\.(?:jsx|tsx|css)$/.test(lower)) return true;
   const posix = filePath.split(path.sep).join('/');
-  return /(?:^|\/)client\/src\//.test(posix) && /\.(?:js|ts)$/.test(lower);
+  return /(?:^|\/)client\/src\//i.test(posix) && /\.(?:js|ts)$/.test(lower);
 }
 
 // 括号平衡剥离 var(--app-w, ...) / var(--app-h, ...)，支持嵌套 calc(100dvh - 40px)
@@ -1155,10 +1160,12 @@ async function analyzeJsFile(filePath, source) {
       }
     }
 
-    // 规则 5 采集: 相对路径静态 ESM 导入 / re-export
+    // 规则 5 采集: 相对路径静态 ESM 导入 / re-export（排除 import type 与全行内 type specifiers）
     if (node.type === 'ImportDeclaration' && node.importKind !== 'type') {
+      const specs = Array.isArray(node.specifiers) ? node.specifiers : [];
+      const allInlineType = specs.length > 0 && specs.every((s) => s.importKind === 'type');
       const spec = node.source?.value;
-      if (typeof spec === 'string' && (spec.startsWith('./') || spec.startsWith('../'))) {
+      if (!allInlineType && typeof spec === 'string' && (spec.startsWith('./') || spec.startsWith('../'))) {
         const lineText = lines[line - 1] || '';
         if (!lineText.includes('static-safety-ignore-cycle')) {
           relativeImports.push({ specifier: spec, line });
@@ -1166,8 +1173,10 @@ async function analyzeJsFile(filePath, source) {
       }
     } else if ((node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration')
       && node.source && node.exportKind !== 'type') {
+      const specs = Array.isArray(node.specifiers) ? node.specifiers : [];
+      const allInlineType = node.type === 'ExportNamedDeclaration' && specs.length > 0 && specs.every((s) => s.exportKind === 'type');
       const spec = node.source.value;
-      if (typeof spec === 'string' && (spec.startsWith('./') || spec.startsWith('../'))) {
+      if (!allInlineType && typeof spec === 'string' && (spec.startsWith('./') || spec.startsWith('../'))) {
         const lineText = lines[line - 1] || '';
         if (!lineText.includes('static-safety-ignore-cycle')) {
           relativeImports.push({ specifier: spec, line });
@@ -1424,9 +1433,11 @@ async function runSelfTest() {
             'export const r3 = /(a|a)+$/;',
             'export const r4 = /(a|ab)+$/;',
             'export const r5 = /(,a+a+)+$/;',
+            'export const r6 = /(\\s*,\\s*)+$/;',
+            'export const r7 = /(?:a+ba+)+$/;',
           ].join('\n') + '\n',
         },
-        minHits: 5,
+        minHits: 7,
       },
       {
         rule: 'tailwind-v3-fs-color',
@@ -1514,6 +1525,15 @@ async function main() {
     process.exit(rc);
   }
 
+  // 显式 --files 传入不存在路径时明确报错非零，防止拼错路径静默 0 file PASS
+  for (const raw of opts.files) {
+    const abs = path.resolve(process.cwd(), raw);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      console.error(`[check-static-safety-gate] ERROR: 指定文件不存在或不是普通文件: ${raw}`);
+      process.exit(2);
+    }
+  }
+
   const targetFiles = [...opts.files];
   if (opts.base) {
     targetFiles.push(...collectDiffFiles(opts.base));
@@ -1539,8 +1559,18 @@ async function main() {
   process.exit(0);
 }
 
+function canonicalEntryPath(p) {
+  let resolved;
+  try {
+    resolved = fs.realpathSync.native(path.resolve(p));
+  } catch {
+    resolved = path.resolve(p);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 const isMainEntry = Boolean(
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
+  process.argv[1] && canonicalEntryPath(process.argv[1]) === canonicalEntryPath(fileURLToPath(import.meta.url)),
 );
 if (isMainEntry) {
   main().catch((err) => {

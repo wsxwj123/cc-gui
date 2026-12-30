@@ -259,14 +259,36 @@ function terminateChildTree(child, signal) {
   try { child.kill(signal); } catch { /* ignore */ }
 }
 
+const ISOLATED_ENV_KEYS_UPPER = new Set([
+  'HOME',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+]);
+
 function buildIsolatedEnv(isoHome, isoTmp) {
   const appData = path.join(isoHome, 'AppData', 'Roaming');
   const localAppData = path.join(isoHome, 'AppData', 'Local');
   fs.mkdirSync(appData, { recursive: true });
   fs.mkdirSync(localAppData, { recursive: true });
 
-  const env = {
-    ...process.env,
+  // Windows 环境变量大小写不敏感：先剔除原 env 中任意大小写变体的隔离键，防止混合大小写重复键泄漏宿主机路径
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (ISOLATED_ENV_KEYS_UPPER.has(key.toUpperCase())) {
+      delete env[key];
+    }
+  }
+
+  Object.assign(env, {
     HOME: isoHome,
     USERPROFILE: isoHome,
     APPDATA: appData,
@@ -277,7 +299,7 @@ function buildIsolatedEnv(isoHome, isoTmp) {
     XDG_CONFIG_HOME: path.join(isoHome, '.config'),
     XDG_CACHE_HOME: path.join(isoHome, '.cache'),
     XDG_DATA_HOME: path.join(isoHome, '.local', 'share'),
-  };
+  });
 
   if (process.platform === 'win32') {
     const parsed = path.parse(isoHome);

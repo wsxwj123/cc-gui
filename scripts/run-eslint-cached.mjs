@@ -83,19 +83,6 @@ function readInstalledEslintVersions(devDeps) {
   return versions;
 }
 
-function extractExplicitConfigPaths(flags) {
-  const configs = [];
-  for (let i = 0; i < flags.length; i += 1) {
-    const f = flags[i];
-    if ((f === '-c' || f === '--config') && i + 1 < flags.length) {
-      configs.push(flags[++i]);
-    } else if (f.startsWith('--config=')) {
-      configs.push(f.slice('--config='.length));
-    }
-  }
-  return configs;
-}
-
 function stripCacheFlags(flags) {
   const out = [];
   for (let i = 0; i < flags.length; i += 1) {
@@ -111,20 +98,42 @@ function stripCacheFlags(flags) {
   return out;
 }
 
-function computeConfigHash(sanitizedFlags) {
+function normalizeConfigFlags(flags) {
+  const normalized = [];
+  const explicitConfigs = [];
+  for (let i = 0; i < flags.length; i += 1) {
+    const f = flags[i];
+    if ((f === '-c' || f === '--config') && i + 1 < flags.length) {
+      const cfgArg = flags[++i];
+      const fromCwd = path.resolve(process.cwd(), cfgArg);
+      const fromClient = path.resolve(CLIENT_DIR, cfgArg);
+      const resolved = fs.existsSync(fromCwd) ? fromCwd : (fs.existsSync(fromClient) ? fromClient : cfgArg);
+      normalized.push(f, resolved);
+      explicitConfigs.push(resolved);
+    } else if (f.startsWith('--config=')) {
+      const cfgArg = f.slice('--config='.length);
+      const fromCwd = path.resolve(process.cwd(), cfgArg);
+      const fromClient = path.resolve(CLIENT_DIR, cfgArg);
+      const resolved = fs.existsSync(fromCwd) ? fromCwd : (fs.existsSync(fromClient) ? fromClient : cfgArg);
+      normalized.push(`--config=${resolved}`);
+      explicitConfigs.push(resolved);
+    } else {
+      normalized.push(f);
+    }
+  }
+  return { normalizedFlags: normalized, explicitConfigs };
+}
+
+function computeConfigHash(normalizedFlags, explicitConfigs) {
   const hash = crypto.createHash('sha256');
   const clientAbs = path.resolve(ROOT, 'client');
   hash.update(`clientDir:${clientAbs}\0`);
   hash.update(`nodeMajor:${process.version.split('.')[0]}\0`);
-  hash.update(`flags:${JSON.stringify(sanitizedFlags)}\0`);
+  hash.update(`flags:${JSON.stringify(normalizedFlags)}\0`);
 
-  // 若显式传了 -c / --config，尝试哈希目标配置文件内容；找不到时返回 null 触发安全退回无缓存
-  const explicitConfigs = extractExplicitConfigPaths(sanitizedFlags);
+  // 若显式传了 -c / --config，哈希目标配置文件内容；找不到时返回 null 触发安全退回无缓存
   if (explicitConfigs.length > 0) {
-    for (const cfgArg of explicitConfigs) {
-      const resolved = fs.existsSync(path.resolve(process.cwd(), cfgArg))
-        ? path.resolve(process.cwd(), cfgArg)
-        : path.resolve(CLIENT_DIR, cfgArg);
+    for (const resolved of explicitConfigs) {
       if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
         return null;
       }
@@ -284,14 +293,14 @@ function main() {
   }
 
   const { noCache, extraFlags, targets, isDefaultTargets } = parseCliArgs(process.argv.slice(2));
-  const sanitizedFlags = stripCacheFlags(extraFlags);
+  const { normalizedFlags: sanitizedFlags, explicitConfigs } = normalizeConfigFlags(stripCacheFlags(extraFlags));
   const { internalTargets, externalFiles, emptyExternalDirs } = classifyTargets(targets, { isDefaultTargets });
 
   const envCacheDir = process.env.CGUI_ESLINT_CACHE_DIR;
   const cacheDir = envCacheDir && envCacheDir.trim()
     ? path.resolve(envCacheDir.trim())
     : path.join(os.tmpdir(), 'cgui-eslint-cache');
-  const configHash = computeConfigHash(sanitizedFlags);
+  const configHash = computeConfigHash(sanitizedFlags, explicitConfigs);
   const useCache = !noCache && Boolean(configHash);
   const cacheFile = configHash ? path.join(cacheDir, `eslint-${configHash}.json`) : null;
 

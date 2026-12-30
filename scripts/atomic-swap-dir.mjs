@@ -240,13 +240,6 @@ function main() {
         throw err;
       }
     }
-
-    // 5) 成功后清理先前滞留的旧备份
-    if (oldBackupStash && existsIncludingSymlink(oldBackupStash)) {
-      fs.rmSync(oldBackupStash, { recursive: true, force: true });
-    }
-
-    console.log(`[atomic-swap-dir] OK dst=${dst} backup=${backedUp ? backup : 'none'} backupMode=${backupMode}`);
   } catch (err) {
     // 任一步失败：清理半成品 stageDir / dst，并无条件从完整 backup 原位回滚 dst，同时恢复 oldBackupStash
     try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -271,10 +264,31 @@ function main() {
     }
     throw err;
   }
+
+  // 5) 提交后独立清理先前滞留的旧备份：失败仅告警，绝不回滚已成功落位的 dst
+  if (oldBackupStash && existsIncludingSymlink(oldBackupStash)) {
+    try {
+      fs.rmSync(oldBackupStash, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (cleanupErr) {
+      console.error(`[atomic-swap-dir] WARNING: 旧备份暂存清理失败 (${oldBackupStash}): ${cleanupErr?.message || cleanupErr}`);
+    }
+  }
+
+  console.log(`[atomic-swap-dir] OK dst=${dst} backup=${backedUp ? backup : 'none'} backupMode=${backupMode}`);
+}
+
+function canonicalEntryPath(p) {
+  let resolved;
+  try {
+    resolved = fs.realpathSync.native(path.resolve(p));
+  } catch {
+    resolved = path.resolve(p);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 const isMainEntry = Boolean(
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
+  process.argv[1] && canonicalEntryPath(process.argv[1]) === canonicalEntryPath(fileURLToPath(import.meta.url)),
 );
 if (isMainEntry) {
   try {
