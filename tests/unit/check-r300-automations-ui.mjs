@@ -94,6 +94,7 @@ async function loadFrontendBundle() {
     "import React from 'react';",
     "import { renderToStaticMarkup } from 'react-dom/server';",
     `export * as automationStore from ${src('stores/automationStore.js')};`,
+    `export * as sessionStore from ${src('stores/sessionStore.js')};`,
     `export * as desktopNotify from ${src('utils/desktopNotify.js')};`,
     `export * as quickPanels from ${src('components/SidebarQuickPanels.jsx')};`,
     `export * as automationsPanel from ${src('components/AutomationsPanel.jsx')};`,
@@ -234,6 +235,7 @@ if (!bundle) {
   try {
     const {
       automationStore,
+      sessionStore,
       desktopNotify,
       quickPanels,
       automationsPanel,
@@ -640,7 +642,19 @@ if (!bundle) {
       Object.assign(automationStore.useAutomationStore.getInitialState(), seedPatch);
       automationStore.useAutomationStore.setState(seedPatch);
 
-      const html = renderAutomationsPanel({});
+      // r371: 注入已解析本机 remoteAuth 前置以渲染受 Fail-Closed 门禁保护的清理/删除按钮，测试后复位
+      const prevRemoteAuth = sessionStore.useStore.getState().remoteAuth;
+      const prevInitialRemoteAuth = sessionStore.useStore.getInitialState().remoteAuth;
+      const localResolvedAuth = { resolved: true, isLocal: true, viaTunnel: false, accessProfile: null };
+      sessionStore.useStore.getInitialState().remoteAuth = localResolvedAuth;
+      sessionStore.useStore.setState({ remoteAuth: localResolvedAuth });
+      let html;
+      try {
+        html = renderAutomationsPanel({});
+      } finally {
+        sessionStore.useStore.getInitialState().remoteAuth = prevInitialRemoteAuth;
+        sessionStore.useStore.setState({ remoteAuth: prevRemoteAuth });
+      }
       assert.ok(html.includes('data-testid="automations-panel"'));
       assert.ok(html.includes('data-testid="automation-run-item-run-live"'));
       assert.ok(html.includes('data-testid="run-cancel-run-live"'), '运行中卡片应渲染中止按钮');

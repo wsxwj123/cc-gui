@@ -17,6 +17,7 @@ import {
   rejectNonEmptyDeleteBody,
   precheckRunWorkspaceTrust,
   evaluateAndDisposeRunWorktree,
+  disposeRunWorktreeForEndpoint,
   hasOtherStaticWorktreeRef,
   clearManagedWorktreePointersForPath,
 } from '../../server/routes/automations.js';
@@ -32,6 +33,8 @@ import {
   removePrunableWorktreeMetadata,
   verifyManagedBranchesMerged,
   createManagedWorktree,
+  isSafeManagedBranchRefName,
+  isUnsafeNetworkOrDevicePath,
 } from '../../server/services/worktree-ops.js';
 import {
   withWorktreePathLock,
@@ -115,12 +118,18 @@ function gitSync(cwd, args) {
 
 async function loadFrontendBundle() {
   const esbuild = requireCjs(join(CLIENT_DIR, 'node_modules/esbuild'));
+  requireCjs(join(CLIENT_DIR, 'node_modules/react-dom/server'));
   const work = fs.mkdtempSync(join(tmpdir(), 'cgui-r371-fe-'));
   const entry = join(work, 'entry.jsx');
   const src = (p) => JSON.stringify(join(CLIENT_DIR, 'src', p));
   fs.writeFileSync(entry, [
+    "import React from 'react';",
+    "import { renderToStaticMarkup } from 'react-dom/server';",
     `export * as automationStore from ${src('stores/automationStore.js')};`,
+    `export * as sessionStore from ${src('stores/sessionStore.js')};`,
     `export * as automationsPanel from ${src('components/AutomationsPanel.jsx')};`,
+    `import { AutomationsPanel } from ${src('components/AutomationsPanel.jsx')};`,
+    'export const renderAutomationsPanel = (props) => renderToStaticMarkup(React.createElement(AutomationsPanel, props));',
   ].join('\n'));
   await esbuild.build({
     entryPoints: [entry],
@@ -447,6 +456,57 @@ await check('3b. evaluateAndDisposeRunWorktree：<wtPath>/.git 软链或伪造 g
     assert.equal(gitCalls, 0);
     assert.equal(internalTrustCalls, 0);
     assert.equal(isTrustedSync(wtBroken), false);
+
+    // 夹具 4：DELETE /runs/:runId/worktree 核心（disposeRunWorktreeForEndpoint）对悬空软链与伪造 .git 零 git 子进程拒 403 AUTO_WORKTREE_UNTRUSTED
+    const wtDangling = join(container, 'auto-audit-dangling');
+    await fsp.symlink(join(work, 'never-exists-target'), wtDangling);
+    for (const [label, targetWt] of [
+      ['悬空软链工作树', wtDangling],
+      ['工作树 .git 软链', wtSym],
+      ['工作树伪造 gitdir: 文件', wtFakeGitdir],
+    ]) {
+      await assert.rejects(
+        () => disposeRunWorktreeForEndpoint({
+          hit: {
+            id: `ep-${label}`,
+            taskId: 't-audit',
+            cwd: mainReal,
+            worktree: { path: targetWt, branch: 'gui/auto-audit-sym', status: 'retained' },
+          },
+          force: true,
+          deleteBranch: true,
+          deps: {
+            ...sharedDeps,
+            dirtyFilesFn: async () => { gitCalls += 1; return []; },
+            isTaskRunningFn: () => false,
+            isWorktreePathInActiveRunFn: async () => false,
+          },
+        }),
+        (err) => err?.status === 403 && err?.code === 'AUTO_WORKTREE_UNTRUSTED',
+        `DELETE /runs/:runId/worktree (${label}) 必须拒返 403 AUTO_WORKTREE_UNTRUSTED`,
+      );
+      assert.equal(gitCalls, 0, `DELETE /runs/:runId/worktree (${label}) 必须零 git 子进程`);
+      assert.equal(internalTrustCalls, 0, `DELETE /runs/:runId/worktree (${label}) 不得污染信任表`);
+      assert.equal(isTrustedSync(targetWt), false);
+    }
+
+    // 补强分支名与 Windows 长路径校验断言
+    for (const badBranch of [
+      'gui/auto-x@{0}',
+      'gui/auto-a//b',
+      'gui/auto-a/.b',
+      'gui/auto-a.lock/b',
+      'gui/auto-a]b',
+    ]) {
+      assert.equal(isSafeManagedBranchRefName(badBranch, 'gui/auto-'), false, `必须拒绝非法分支名: ${badBranch}`);
+    }
+    assert.equal(isSafeManagedBranchRefName('gui/auto-task1-ok_2', 'gui/auto-'), true);
+
+    assert.equal(isUnsafeNetworkOrDevicePath('\\\\?\\C:\\repo\\.git', 'win32'), false, 'win32 必须放行合法长路径盘符 \\\\?\\C:\\...');
+    assert.equal(isUnsafeNetworkOrDevicePath('\\\\server\\share', 'win32'), true, 'win32 必须拦截 UNC \\\\server\\share');
+    assert.equal(isUnsafeNetworkOrDevicePath('//server/share', 'win32'), true, 'win32 必须拦截 //server/share');
+    assert.equal(isUnsafeNetworkOrDevicePath('\\\\?\\UNC\\server\\share', 'win32'), true, 'win32 必须拦截 \\\\?\\UNC\\...');
+    assert.equal(isUnsafeNetworkOrDevicePath('\\\\.\\PhysicalDrive0', 'win32'), true, 'win32 必须拦截设备路径 \\\\.\\PhysicalDrive0');
   } finally {
     await fsp.rm(work, { recursive: true, force: true });
   }
@@ -838,6 +898,68 @@ try {
 
     setAutomationStoreAdapters(null);
     useAutomationStore.getState().reset();
+  });
+
+  await check('8. AutomationsPanel SSR：未解析态下 run-clean-worktree-* 与删除控件彻底 Fail-Closed 隐藏，本机已解析态正常展示', () => {
+    const { useAutomationStore } = fe.automationStore;
+    const { useStore } = fe.sessionStore;
+    const { renderAutomationsPanel } = fe;
+
+    const seedPatch = {
+      tasks: [],
+      runs: [
+        {
+          id: 'r-ssr-wt',
+          taskId: 't-ssr',
+          taskName: 'SSR 门禁测试',
+          cwd: '/repo',
+          effectiveCwd: '/repo-worktrees/auto-ssr-1',
+          trigger: 'manual',
+          status: 'succeeded',
+          phase: 'done',
+          sessionId: null,
+          executionEnv: 'worktree',
+          permissionMode: 'default',
+          headlessDenyCount: 0,
+          worktree: { path: '/repo-worktrees/auto-ssr-1', branch: 'gui/auto-ssr-1', status: 'retained', dirtyFileCount: 1, aheadCommitCount: 0 },
+          read: true,
+          archived: false,
+          startedAt: '2026-12-30T01:00:00.000Z',
+        },
+      ],
+      runsFilter: 'all',
+      summary: { unreadCount: 0, runningCount: 0, enabledCount: 0, totalTasks: 0, maxConcurrentRuns: 2, retainedWorktreeCount: 1 },
+      settings: { maxConcurrentRuns: 2 },
+    };
+    const prevAutoInit = { ...useAutomationStore.getInitialState() };
+    const prevRemoteAuth = useStore.getState().remoteAuth;
+    const prevInitialRemoteAuth = useStore.getInitialState().remoteAuth;
+
+    try {
+      Object.assign(useAutomationStore.getInitialState(), seedPatch);
+      useAutomationStore.setState(seedPatch);
+
+      // 1) 未解析态（resolved: false）→ Fail-Closed 隐藏 run-clean-worktree-* 与 run-delete-*
+      const unresolved = { resolved: false, isLocal: true, viaTunnel: false, accessProfile: null };
+      useStore.getInitialState().remoteAuth = unresolved;
+      useStore.setState({ remoteAuth: unresolved });
+      const htmlUnresolved = renderAutomationsPanel({});
+      assert.equal(htmlUnresolved.includes('data-testid="run-clean-worktree-r-ssr-wt"'), false, '未解析态不得渲染 run-clean-worktree-*');
+      assert.equal(htmlUnresolved.includes('data-testid="run-delete-r-ssr-wt"'), false, '未解析态不得渲染 run-delete-*');
+
+      // 2) 本机已解析态（resolved: true, isLocal: true）→ 正常展示
+      const localResolved = { resolved: true, isLocal: true, viaTunnel: false, accessProfile: null };
+      useStore.getInitialState().remoteAuth = localResolved;
+      useStore.setState({ remoteAuth: localResolved });
+      const htmlLocal = renderAutomationsPanel({});
+      assert.equal(htmlLocal.includes('data-testid="run-clean-worktree-r-ssr-wt"'), true, '本机已解析态应展示 run-clean-worktree-*');
+      assert.equal(htmlLocal.includes('data-testid="run-delete-r-ssr-wt"'), true, '本机已解析态应展示 run-delete-*');
+    } finally {
+      Object.assign(useAutomationStore.getInitialState(), prevAutoInit);
+      useAutomationStore.getState().reset();
+      useStore.getInitialState().remoteAuth = prevInitialRemoteAuth;
+      useStore.setState({ remoteAuth: prevRemoteAuth });
+    }
   });
 } finally {
   fe.cleanup();

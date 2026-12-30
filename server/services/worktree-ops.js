@@ -63,8 +63,12 @@ export function generateWorktreeName(now = new Date()) {
 export function isUnsafeNetworkOrDevicePath(p, platform = process.platform) {
   if (typeof p !== 'string' || !p) return true;
   if (p.includes('\0')) return true;
-  if (/^\\\\/.test(p) || /^\/\//.test(p)) return true;
-  return isUnsafeWinNetworkPath(p, platform);
+  if (platform === 'win32') {
+    if (isUnsafeWinNetworkPath(p, platform)) return true;
+    // 放行 Windows 合法本地盘符长路径前缀 \\?\C:\...，拦截其余 \\ 与 // 形态
+    return (/^\\\\/.test(p) || /^\/\//.test(p)) && !/^\\\\\?\\[A-Za-z]:[\\/]/i.test(p);
+  }
+  return /^\\\\/.test(p) || /^\/\//.test(p);
 }
 
 /**
@@ -203,7 +207,7 @@ export async function inspectWorktreeBidirectionalPointer(
     const m = /^gitdir:\s*(.+)$/.exec(firstLine);
     if (!m || !m[1].trim()) return { ok: false, kind: 'broken_gitfile' };
     const rawTarget = m[1].trim();
-    if (isUnsafeNetworkOrDevicePath(rawTarget, platform) && /^(\\\\|\/\/)/.test(rawTarget)) {
+    if (isUnsafeNetworkOrDevicePath(rawTarget, platform)) {
       return { ok: false, kind: 'untrusted' };
     }
 
@@ -359,7 +363,7 @@ export async function resolveWorktreeTrustPrecheck(
         const m = /^gitdir:\s*(.+)$/.exec(firstLine);
         if (!m || !m[1].trim()) return failClosed(dir, false);
         const rawTarget = m[1].trim();
-        if (isUnsafeNetworkOrDevicePath(rawTarget, platform) && /^(\\\\|\/\/)/.test(rawTarget)) {
+        if (isUnsafeNetworkOrDevicePath(rawTarget, platform)) {
           return failClosed(dir, false);
         }
         const resolvedGitDir = pathMod.resolve(dir, rawTarget);
@@ -830,14 +834,24 @@ export async function removePrunableWorktreeMetadata(
   return { found: true, removed: true, entryName: hit.entryName, branch: hit.branch };
 }
 
-function isSafeManagedBranchRefName(branch, allowedPrefix = 'gui/auto-') {
+export function isSafeManagedBranchRefName(branch, allowedPrefix = 'gui/auto-') {
   if (typeof branch !== 'string' || !branch) return false;
   if (allowedPrefix && !branch.startsWith(allowedPrefix)) return false;
   if (branch.length <= (allowedPrefix ? allowedPrefix.length : 0) || branch.length > 200) return false;
-  if (branch.startsWith('-') || branch.includes('..') || branch.endsWith('.') || branch.endsWith('/') || branch.endsWith('.lock')) {
+  if (
+    branch.startsWith('-')
+    || branch.includes('..')
+    || branch.includes('@{')
+    || branch.includes('//')
+    || branch.includes('/.')
+    || branch.includes('.lock/')
+    || branch.endsWith('.')
+    || branch.endsWith('/')
+    || branch.endsWith('.lock')
+  ) {
     return false;
   }
-  return !/[\x00-\x1f\x7f\s~^:?*[\\]/.test(branch);
+  return !/[\x00-\x1f\x7f\s~^:?*[\]\\]/.test(branch);
 }
 
 function isGitExitCode(err, code) {

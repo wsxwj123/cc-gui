@@ -36,7 +36,6 @@ import {
   checkManagedBranchExists,
   verifyManagedBranchesMerged,
   deleteManagedBranches,
-  verifyWorktreeBidirectionalPointer,
   inspectWorktreeBidirectionalPointer,
 } from '../services/worktree-ops.js';
 import {
@@ -649,6 +648,104 @@ async function broadcastRunsDeletedSummary({ deletedIds, scope, autoCleanedWorkt
 }
 
 /**
+ * r371: 目录存在时的统一纯 FS -> 信任 -> 双向指针 -> findGitRoot -> 复验 -> 受管范围核验管道。
+ * 供 evaluateAndDisposeRunWorktree、disposeManagedWorktreeOnChange 与 DELETE /runs/:runId/worktree 共用，
+ * 确保任意软链/未信任/篡改 .git 在派生任何 git 子进程之前即被纯 FS 拦截且不污染信任表。
+ */
+async function resolveExistingManagedWorktreeRoot(cwd, wtPath, deps = null) {
+  const platform = deps?.platform ?? process.platform;
+  const realpathFn = deps?.realpathFn ?? realpathNative;
+  const lstatFn = deps?.lstatFn ?? fsp.lstat;
+  const openFn = deps?.openFn ?? fsp.open;
+  const trustGateFn = deps?.trustGateFn ?? workspaceTrustGate;
+  const findGitRootFn = deps?.findGitRootFn ?? findGitRoot;
+  const inspectPointerFn = deps?.inspectWorktreeBidirectionalPointerFn
+    ?? (deps?.verifyWorktreeBidirectionalPointerFn
+      ? async (...args) => ({ ok: Boolean(await deps.verifyWorktreeBidirectionalPointerFn(...args)), kind: 'untrusted' })
+      : inspectWorktreeBidirectionalPointer);
+  const isManagedTrustedFn = deps?.isManagedWorktreeTrustedForInternalFn ?? isManagedWorktreeTrustedForInternal;
+  const cleanReal = (r) => (platform === 'win32' ? stripWin32LongPrefix(r) : r);
+
+  // 1) 纯 FS 步骤 1–4（零 git 子进程）：校验 cwd 存在/信任与主仓候选根 .git 非软链/信任
+  const preFs = await precheckRunWorkspaceTrust(cwd, {
+    platform,
+    realpathFn,
+    lstatFn,
+    openFn,
+    trustGateFn,
+    findGitRootFn,
+    skipGitRoot: true,
+  });
+  if (!preFs.ok) {
+    return preFs;
+  }
+
+  // 2) 纯 FS 校验目标工作树 <wtPath>/.git 非软链且与主仓候选根双向互指（在任何 git 子进程与 isManagedWorktreeTrustedForInternal 之前！）
+  const bidirPre = await inspectPointerFn(wtPath, preFs.candidateRootReal, {
+    platform,
+    realpathFn,
+    lstatFn,
+  });
+  if (!bidirPre?.ok) {
+    return {
+      ok: false,
+      kind: bidirPre?.kind === 'broken_gitfile' ? 'broken_gitfile' : 'worktree_untrusted',
+    };
+  }
+
+  // 3) 纯 FS 双向互指通过后方调 findGitRoot 归一主仓根；若 rootReal 不同于候选根再复验信任与双向指针
+  let gitRoot = null;
+  try {
+    gitRoot = await findGitRootFn(preFs.realCwd, { timeoutMs: GIT_READ_TIMEOUT_MS });
+  } catch {
+    return { ok: false, kind: 'cwd_unavailable' };
+  }
+  if (!gitRoot) {
+    return { ok: false, kind: 'no_git_root' };
+  }
+  const rootRealRes = await realpathWithinLimit(realpathFn, gitRoot, LSTAT_TIMEOUT_MS);
+  if (rootRealRes === REALPATH_TIMED_OUT || typeof rootRealRes !== 'string' || !rootRealRes) {
+    return { ok: false, kind: 'cwd_unavailable' };
+  }
+  const rootReal = cleanReal(rootRealRes);
+  const normRootReal = normalizeWorktreePathKey(rootReal, platform);
+  const normCandRoot = normalizeWorktreePathKey(preFs.candidateRootReal, platform);
+  const normRealCwd = normalizeWorktreePathKey(preFs.realCwd, platform);
+  if (normRootReal !== normCandRoot) {
+    if (normRootReal !== normRealCwd) {
+      let rootDeny = null;
+      try {
+        rootDeny = await trustGateFn(rootReal, { fresh: true });
+      } catch {
+        rootDeny = { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: '此工作区未信任，需先确认信任后再使用。' } };
+      }
+      if (rootDeny) {
+        return { ok: false, kind: 'workspace_not_trusted', deny: rootDeny };
+      }
+    }
+    const bidirRoot = await inspectPointerFn(wtPath, rootReal, {
+      platform,
+      realpathFn,
+      lstatFn,
+    });
+    if (!bidirRoot?.ok) {
+      return {
+        ok: false,
+        kind: bidirRoot?.kind === 'broken_gitfile' ? 'broken_gitfile' : 'worktree_untrusted',
+      };
+    }
+  }
+
+  // 4) 全部纯 FS 与主仓复验通过后，才调用 4 条件内部受管工作树信任核验
+  const tr = await isManagedTrustedFn({ mainCwd: rootReal, wtPath });
+  if (tr?.trusted !== true) {
+    return { ok: false, kind: 'worktree_untrusted' };
+  }
+
+  return { ok: true, rootReal };
+}
+
+/**
  * r371: 统一评估并清理单条或批量路径组的保留工作树（不包含写盘逻辑或按调用方模式执行）。
  * 供单条 DELETE /runs/:runId（block / force_clean）与批量阶段 1 复用。
  */
@@ -667,16 +764,14 @@ export async function evaluateAndDisposeRunWorktree({
   const openFn = deps?.openFn ?? fsp.open;
   const trustGateFn = deps?.trustGateFn ?? workspaceTrustGate;
   const findGitRootFn = deps?.findGitRootFn ?? findGitRoot;
-  const inspectPointerFn = deps?.inspectWorktreeBidirectionalPointerFn
-    ?? (deps?.verifyWorktreeBidirectionalPointerFn
-      ? async (...args) => ({ ok: Boolean(await deps.verifyWorktreeBidirectionalPointerFn(...args)), kind: 'untrusted' })
-      : inspectWorktreeBidirectionalPointer);
-  const isManagedTrustedFn = deps?.isManagedWorktreeTrustedForInternalFn ?? isManagedWorktreeTrustedForInternal;
   const listWorktreesFn = deps?.listWorktreesFn ?? listWorktrees;
   const inspectWorktreeChangesFn = deps?.inspectWorktreeChangesFn ?? inspectWorktreeChanges;
   const verifyBranchesFn = deps?.verifyManagedBranchesMergedFn ?? verifyManagedBranchesMerged;
   const removeWorktreeFn = deps?.removeManagedWorktreeFn ?? removeManagedWorktree;
-  const cleanReal = (r) => (platform === 'win32' ? stripWin32LongPrefix(r) : r);
+  const findMetadataEntryFn = deps?.findWorktreeMetadataEntryFn ?? findWorktreeMetadataEntry;
+  const removePrunableMetaFn = deps?.removePrunableWorktreeMetadataFn ?? removePrunableWorktreeMetadata;
+  const checkBranchExistsFn = deps?.checkManagedBranchExistsFn ?? checkManagedBranchExists;
+  const deleteBranchesFn = deps?.deleteManagedBranchesFn ?? deleteManagedBranches;
 
   const displayWtPath = run.worktree.path;
   const stRes = lstatResult || await statWithin(displayWtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn, platform });
@@ -699,103 +794,22 @@ export async function evaluateAndDisposeRunWorktree({
 
   // 支路 I：目录存在
   if (dirExists) {
-    // 1) 纯 FS 步骤 1–4（零 git 子进程）：校验 run.cwd 存在/信任与主仓候选根 .git 非软链/信任
-    const preFs = await precheckRunWorkspaceTrust(run.cwd, {
-      platform,
-      realpathFn,
-      lstatFn,
-      openFn,
-      trustGateFn,
-      findGitRootFn,
-      skipGitRoot: true,
-    });
-    if (!preFs.ok) {
+    const resolved = await resolveExistingManagedWorktreeRoot(run.cwd, displayWtPath, deps);
+    if (!resolved.ok) {
       if (policy === 'force_clean') {
-        if (preFs.kind === 'workspace_not_trusted') throwTrustDeny(preFs.deny);
-        if (preFs.kind === 'worktree_untrusted') {
-          throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树或 Git 目录不受信任，已拒绝清理');
-        }
-        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '任务工作区不可用或无法定位目标工作树所属 Git 仓库根');
-      }
-      const blockReason = preFs.kind === 'cwd_unavailable' ? 'unverifiable' : 'untrusted';
-      return { action: 'block', reason: blockReason, dirtyFileCount: null, aheadCommitCount: null };
-    }
-
-    // 2) 纯 FS 校验目标工作树 <wtPath>/.git 非软链且与主仓双向互指（在任何 git 子进程与 isManagedWorktreeTrustedForInternal 之前！）
-    const bidirPre = await inspectPointerFn(displayWtPath, preFs.candidateRootReal, {
-      platform,
-      realpathFn,
-      lstatFn,
-    });
-    if (!bidirPre?.ok) {
-      if (policy === 'force_clean') {
-        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树 .git 指针异常或不受信任，已拒绝清理');
-      }
-      const blockReason = bidirPre?.kind === 'broken_gitfile' ? 'unverifiable' : 'untrusted';
-      return { action: 'block', reason: blockReason, dirtyFileCount: null, aheadCommitCount: null };
-    }
-
-    // 3) 纯 FS 双向互指通过后方调 findGitRoot 归一主仓根，若 rootReal 不同于候选根再复验信任与双向指针
-    let gitRoot = null;
-    try {
-      gitRoot = await findGitRootFn(preFs.realCwd, { timeoutMs: GIT_READ_TIMEOUT_MS });
-    } catch {
-      if (policy === 'force_clean') {
-        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '任务工作区不可用或无法定位目标工作树所属 Git 仓库根');
-      }
-      return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
-    }
-    if (!gitRoot) {
-      if (policy === 'force_clean') {
-        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '任务工作区不可用或无法定位目标工作树所属 Git 仓库根');
-      }
-      return { action: 'block', reason: 'untrusted', dirtyFileCount: null, aheadCommitCount: null };
-    }
-    const rootRealRes = await realpathWithinLimit(realpathFn, gitRoot, LSTAT_TIMEOUT_MS);
-    if (rootRealRes === REALPATH_TIMED_OUT || typeof rootRealRes !== 'string' || !rootRealRes) {
-      if (policy === 'force_clean') {
-        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '任务工作区不可用或无法定位目标工作树所属 Git 仓库根');
-      }
-      return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
-    }
-    const rootReal = cleanReal(rootRealRes);
-    const normRootReal = normalizeWorktreePathKey(rootReal, platform);
-    const normCandRoot = normalizeWorktreePathKey(preFs.candidateRootReal, platform);
-    const normRealCwd = normalizeWorktreePathKey(preFs.realCwd, platform);
-    if (normRootReal !== normCandRoot) {
-      if (normRootReal !== normRealCwd) {
-        let rootDeny = null;
-        try {
-          rootDeny = await trustGateFn(rootReal, { fresh: true });
-        } catch {
-          rootDeny = { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: '此工作区未信任，需先确认信任后再使用。' } };
-        }
-        if (rootDeny) {
-          if (policy === 'force_clean') throwTrustDeny(rootDeny);
-          return { action: 'block', reason: 'untrusted', dirtyFileCount: null, aheadCommitCount: null };
-        }
-      }
-      const bidirRoot = await inspectPointerFn(displayWtPath, rootReal, {
-        platform,
-        realpathFn,
-        lstatFn,
-      });
-      if (!bidirRoot?.ok) {
-        if (policy === 'force_clean') {
+        if (resolved.kind === 'workspace_not_trusted') throwTrustDeny(resolved.deny);
+        if (resolved.kind === 'worktree_untrusted' || resolved.kind === 'broken_gitfile') {
           throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树 .git 指针异常或不受信任，已拒绝清理');
         }
-        const blockReason = bidirRoot?.kind === 'broken_gitfile' ? 'unverifiable' : 'untrusted';
-        return { action: 'block', reason: blockReason, dirtyFileCount: null, aheadCommitCount: null };
+        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '任务工作区不可用或无法定位目标工作树所属 Git 仓库根');
       }
+      const blockReason = (resolved.kind === 'cwd_unavailable' || resolved.kind === 'broken_gitfile')
+        ? 'unverifiable'
+        : 'untrusted';
+      return { action: 'block', reason: blockReason, dirtyFileCount: null, aheadCommitCount: null };
     }
 
-    const tr = await isManagedTrustedFn({ mainCwd: rootReal, wtPath: displayWtPath });
-    if (tr?.trusted !== true) {
-      if (policy === 'force_clean') {
-        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树不在自动化受管范围内，已拒绝清理');
-      }
-      return { action: 'block', reason: 'untrusted', dirtyFileCount: null, aheadCommitCount: null };
-    }
+    const { rootReal } = resolved;
 
     let trees;
     let listedEntry = null;
@@ -803,11 +817,11 @@ export async function evaluateAndDisposeRunWorktree({
     try {
       trees = await listWorktreesFn(rootReal, { timeoutMs: GIT_READ_TIMEOUT_MS });
       mainBranch = trees.find((t) => t.isMain)?.branch || null;
-      const canonWt = await canonicalizePathWithMissingTail(displayWtPath);
+      const canonWt = await canonicalizePathWithMissingTail(displayWtPath, { platform, realpathFn });
       for (const t of trees) {
         if (t.prunable) continue;
-        const canonT = await canonicalizePathWithMissingTail(t.path);
-        if ((canonWt && canonT && canonWt === canonT) || await sameWorktreePath(t.path, displayWtPath)) {
+        const canonT = await canonicalizePathWithMissingTail(t.path, { platform, realpathFn });
+        if ((canonWt && canonT && canonWt === canonT) || await sameWorktreePath(t.path, displayWtPath, { platform, realpathFn })) {
           listedEntry = t;
           break;
         }
@@ -930,24 +944,31 @@ export async function evaluateAndDisposeRunWorktree({
   }
 
   // 支路 II：目录已失（ENOENT）
-  const pre = await precheckRunWorkspaceTrust(run.cwd);
+  const pre = await precheckRunWorkspaceTrust(run.cwd, {
+    platform,
+    realpathFn,
+    lstatFn,
+    openFn,
+    trustGateFn,
+    findGitRootFn,
+  });
   if (!pre.ok) {
     // 目录已失且未过门禁：绝不触 Git，直接删记录返 none
     return { action: 'gone_unmanaged', disposition: 'none' };
   }
   const { rootReal } = pre;
-  const canonWt = await canonicalizePathWithMissingTail(displayWtPath);
-  if (!canonWt || !isLexicalAutoWorktreePath(rootReal, canonWt)) {
+  const canonWt = await canonicalizePathWithMissingTail(displayWtPath, { platform, realpathFn });
+  if (!canonWt || !isLexicalAutoWorktreePath(rootReal, canonWt, platform)) {
     return { action: 'gone_unmanaged', disposition: 'none' };
   }
 
   // 复检目录是否仍为 ENOENT（防并发瞬时重建）
   if (!dryRunOnly) {
-    const recheckSt = await statWithin(displayWtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: fsp.lstat });
+    const recheckSt = await statWithin(displayWtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn, platform });
     if (recheckSt.error?.code !== 'ENOENT') {
       return { action: 'concurrent_recreated' };
     }
-    const recheckTrust = await workspaceTrustGate(rootReal, { fresh: true }).catch(() => ({ denied: true }));
+    const recheckTrust = await trustGateFn(rootReal, { fresh: true }).catch(() => ({ denied: true }));
     if (recheckTrust) {
       return { action: 'gone_unmanaged', disposition: 'none' };
     }
@@ -957,12 +978,12 @@ export async function evaluateAndDisposeRunWorktree({
   let prunableEntry = null;
   let mainBranch = null;
   try {
-    trees = await listWorktrees(rootReal, { timeoutMs: GIT_READ_TIMEOUT_MS });
+    trees = await listWorktreesFn(rootReal, { timeoutMs: GIT_READ_TIMEOUT_MS });
     mainBranch = trees.find((t) => t.isMain)?.branch || null;
     for (const t of trees) {
       if (t.isMain) continue;
-      const canonT = await canonicalizePathWithMissingTail(t.path);
-      if ((canonT && canonT === canonWt) || await sameWorktreePath(t.path, displayWtPath)) {
+      const canonT = await canonicalizePathWithMissingTail(t.path, { platform, realpathFn });
+      if ((canonT && canonT === canonWt) || await sameWorktreePath(t.path, displayWtPath, { platform, realpathFn })) {
         prunableEntry = t;
         break;
       }
@@ -974,7 +995,7 @@ export async function evaluateAndDisposeRunWorktree({
     return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
   }
 
-  const metaEntry = await findWorktreeMetadataEntry(rootReal, displayWtPath);
+  const metaEntry = await findMetadataEntryFn(rootReal, displayWtPath, { platform, realpathFn, lstatFn });
   const managedBranches = collectManagedBranches([
     prunableEntry?.branch,
     metaEntry?.branch,
@@ -987,7 +1008,7 @@ export async function evaluateAndDisposeRunWorktree({
     if (deleteBranch) {
       for (const b of managedBranches) {
         if (mainBranch && b === mainBranch) continue;
-        const ex = await checkManagedBranchExists(rootReal, b, {
+        const ex = await checkBranchExistsFn(rootReal, b, {
           allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
           timeoutMs: GIT_READ_TIMEOUT_MS,
         });
@@ -1010,10 +1031,10 @@ export async function evaluateAndDisposeRunWorktree({
         if (!metaEntry) {
           throw new Error('target metadata entry missing');
         }
-        await removePrunableWorktreeMetadata(rootReal, displayWtPath);
+        await removePrunableMetaFn(rootReal, displayWtPath, { platform, realpathFn, lstatFn });
       }
       if (hasBranches) {
-        const delRes = await deleteManagedBranches(rootReal, existingBranches, {
+        const delRes = await deleteBranchesFn(rootReal, existingBranches, {
           safe: false,
           allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
           mainBranch,
@@ -1031,7 +1052,7 @@ export async function evaluateAndDisposeRunWorktree({
   }
 
   // block / 批量 keepWorktrees=false：清理元数据前必须先校验全部受管分支均已合入 HEAD
-  const branchCheck = await verifyManagedBranchesMerged(rootReal, managedBranches, {
+  const branchCheck = await verifyBranchesFn(rootReal, managedBranches, {
     allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
     timeoutMs: GIT_READ_TIMEOUT_MS,
   });
@@ -1069,10 +1090,10 @@ export async function evaluateAndDisposeRunWorktree({
       if (!metaEntry) {
         return { action: 'block', reason: 'auto_clean_failed', dirtyFileCount: null, aheadCommitCount: null };
       }
-      await removePrunableWorktreeMetadata(rootReal, displayWtPath);
+      await removePrunableMetaFn(rootReal, displayWtPath, { platform, realpathFn, lstatFn });
     }
     if (hasBranches) {
-      const delRes = await deleteManagedBranches(rootReal, branchCheck.verifiedBranches, {
+      const delRes = await deleteBranchesFn(rootReal, branchCheck.verifiedBranches, {
         safe: true,
         allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
         mainBranch,
@@ -1270,35 +1291,66 @@ async function broadcastUpdatedRuns(updatedDtos) {
 }
 
 /**
- * PATCH 环境变更或 DELETE 任务时处置旧托管工作树（PLAN §5.2 N3 / A22）：
+ * PATCH 环境变更或 DELETE 任务时处置旧托管工作树（PLAN §5.2 N3 / A22 / r371）：
+ * - 统一纯 FS lstat -> 信任门禁 -> 双向指针前置，悬空软链/软链/非受管零 git 子进程保守保留；
  * - 无改动（dirty === 0 && ahead === 0）：自动移除并将历史记录同路径 retained 全部标为 auto_cleaned 且广播 WS；
+ * - 目录已失：经纯 FS 信任门禁与词法受管路径核验后定向清理残留元数据并安全删受管分支；
  * - 有改动或基线不可核验：严格保守保留目录并返回 retainedWorktreePath。
  */
 async function disposeManagedWorktreeOnChange(task) {
   const wtPath = task?.managedWorktreePath;
   if (!wtPath) return { retainedWorktreePath: null };
 
-  let existsOnDisk = false;
-  try { existsOnDisk = (await fsp.stat(wtPath)).isDirectory(); } catch {}
-  if (!existsOnDisk) {
+  const stRes = await statWithin(wtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: fsp.lstat });
+  if (stRes.timedOut || (stRes.error && stRes.error.code !== 'ENOENT')) {
+    return { retainedWorktreePath: wtPath };
+  }
+  if (stRes.stat && (stRes.stat.isSymbolicLink() || !stRes.stat.isDirectory())) {
+    // 软链（含悬空软链）或非目录：零 git 子进程，严格保守返回
+    return { retainedWorktreePath: wtPath };
+  }
+
+  // 目录已失（ENOENT）：先过完整纯 FS 信任前置 + 词法受管校验，定向清理残留元数据与已合入受管分支
+  if (stRes.error?.code === 'ENOENT') {
+    try {
+      const pre = await precheckRunWorkspaceTrust(task.cwd);
+      if (pre.ok) {
+        const { rootReal } = pre;
+        const canonWt = await canonicalizePathWithMissingTail(wtPath);
+        if (canonWt && isLexicalAutoWorktreePath(rootReal, canonWt)) {
+          const metaEntry = await findWorktreeMetadataEntry(rootReal, wtPath);
+          const managedBranches = collectManagedBranches([metaEntry?.branch, task.managedWorktreeBranch]);
+          const branchCheck = await verifyManagedBranchesMerged(rootReal, managedBranches, {
+            allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+            timeoutMs: GIT_READ_TIMEOUT_MS,
+          });
+          if (branchCheck.status === 'ok') {
+            if (metaEntry) {
+              await removePrunableWorktreeMetadata(rootReal, wtPath);
+            }
+            if (branchCheck.verifiedBranches.length > 0) {
+              await deleteManagedBranches(rootReal, branchCheck.verifiedBranches, {
+                safe: true,
+                allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+                timeoutMs: GIT_REMOVE_TIMEOUT_MS,
+              });
+            }
+          }
+        }
+      }
+    } catch {}
     const updatedDtos = await markWorktreeRunsStatus(wtPath, 'auto_cleaned');
     await broadcastUpdatedRuns(updatedDtos);
     return { retainedWorktreePath: null };
   }
 
+  // 目录存在：纯 FS 信任前置 -> 双向指针校验 -> findGitRoot -> 复验 -> 受管核验
   try {
-    const root = await findGitRoot(task.cwd, { timeoutMs: 5000 });
-    if (!root) return { retainedWorktreePath: wtPath };
-    let rootReal = root;
-    try { rootReal = await fsp.realpath(root); } catch {}
-    // I1 + r371: 先纯 FS 校验 <wtPath>/.git 非软链与双向互指，再核验受管范围
-    if (!(await verifyWorktreeBidirectionalPointer(wtPath, rootReal))) {
+    const resolved = await resolveExistingManagedWorktreeRoot(task.cwd, wtPath);
+    if (!resolved.ok) {
       return { retainedWorktreePath: wtPath };
     }
-    const tr = await isManagedWorktreeTrustedForInternal({ mainCwd: rootReal, wtPath });
-    if (tr?.trusted !== true) {
-      return { retainedWorktreePath: wtPath };
-    }
+    const { rootReal } = resolved;
 
     // 重要-1: 定位最初基线 baseHead（优先任务自身持久化基线 → 历史最早同路径合法 baseHead → 主仓 HEAD）；
     // 三者均无效时无法核验领先提交，严格保守保留，绝不回退 dirtyFiles 自动删目录。
@@ -1328,8 +1380,9 @@ async function disposeManagedWorktreeOnChange(task) {
         root: rootReal,
         wtPath,
         force: false,
+        safeDeleteBranch: true,
         deleteBranch: true,
-        allowedBranchPrefix: 'gui/auto-',
+        allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
         timeoutMs: 15_000,
       });
       const updatedDtos = await markWorktreeRunsStatus(wtPath, 'auto_cleaned');
@@ -2534,6 +2587,177 @@ router.post('/automations/runs/:runId/retry', async (req, res) => {
   }
 });
 
+/**
+ * r371: DELETE /api/automations/runs/:runId/worktree 的物理与元数据安全清理核心（导出供白盒单测直接断言零 git 子进程）。
+ */
+export async function disposeRunWorktreeForEndpoint({
+  hit,
+  force = false,
+  deleteBranch = true,
+  deps = null,
+} = {}) {
+  const platform = deps?.platform ?? process.platform;
+  const realpathFn = deps?.realpathFn ?? realpathNative;
+  const lstatFn = deps?.lstatFn ?? fsp.lstat;
+  const openFn = deps?.openFn ?? fsp.open;
+  const trustGateFn = deps?.trustGateFn ?? workspaceTrustGate;
+  const findGitRootFn = deps?.findGitRootFn ?? findGitRoot;
+  const dirtyFilesFn = deps?.dirtyFilesFn ?? dirtyFiles;
+  const isTaskRunningFn = deps?.isTaskRunningFn ?? isTaskRunning;
+  const isActivePathFn = deps?.isWorktreePathInActiveRunFn ?? isWorktreePathInActiveRun;
+  const removeWorktreeFn = deps?.removeManagedWorktreeFn ?? removeManagedWorktree;
+  const listWorktreesFn = deps?.listWorktreesFn ?? listWorktrees;
+  const findMetadataEntryFn = deps?.findWorktreeMetadataEntryFn ?? findWorktreeMetadataEntry;
+  const removePrunableMetaFn = deps?.removePrunableWorktreeMetadataFn ?? removePrunableWorktreeMetadata;
+  const checkBranchExistsFn = deps?.checkManagedBranchExistsFn ?? checkManagedBranchExists;
+  const verifyBranchesFn = deps?.verifyManagedBranchesMergedFn ?? verifyManagedBranchesMerged;
+  const deleteBranchesFn = deps?.deleteManagedBranchesFn ?? deleteManagedBranches;
+
+  const wtPath = hit.worktree.path;
+  const stRes = await statWithin(wtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn, platform });
+  if (stRes.timedOut || (stRes.error && stRes.error.code !== 'ENOENT')) {
+    throw new AutomationError(500, 'AUTO_WORKTREE_CLEAN_FAILED', WORKTREE_CLEAN_FAILED_MSG);
+  }
+  if (stRes.stat && (stRes.stat.isSymbolicLink() || !stRes.stat.isDirectory())) {
+    // 软链（含悬空软链）或非目录：零 git 子进程立即拒绝
+    throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树路径不受信任或为符号链接，已拒绝清理');
+  }
+
+  const dirExists = Boolean(stRes.stat && stRes.stat.isDirectory() && !stRes.stat.isSymbolicLink());
+
+  if (dirExists) {
+    // 目录存在：纯 FS lstat -> 信任门禁 -> 双向指针 -> findGitRoot -> 复验 -> 4 条件受管核验
+    const resolved = await resolveExistingManagedWorktreeRoot(hit.cwd, wtPath, deps);
+    if (!resolved.ok) {
+      if (resolved.kind === 'workspace_not_trusted') throwTrustDeny(resolved.deny);
+      if (resolved.kind === 'worktree_untrusted' || resolved.kind === 'broken_gitfile') {
+        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树 .git 指针异常或不受信任，已拒绝清理');
+      }
+      throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '无法定位目标工作树所属 Git 仓库根');
+    }
+    const { rootReal } = resolved;
+
+    if (!force) {
+      // I1: force=false 时 dirtyFiles 失败必须直接上抛，绝不静默回退旧快照导致误删脏树
+      const files = await dirtyFilesFn(wtPath, { timeoutMs: 10_000 });
+      const dirtyCount = files.filter((f) => !f.origin).length;
+      if (dirtyCount > 0) {
+        throw new AutomationError(
+          409,
+          'AUTO_WORKTREE_DIRTY',
+          '工作树包含未提交改动，请确认强制清理',
+          { dirtyFileCount: dirtyCount },
+        );
+      }
+    }
+    // I1 防 TOCTOU：真正删树前二次复核任务运行态与活跃运行工作树路径占用
+    if (isTaskRunningFn(hit.taskId) || await isActivePathFn(wtPath)) {
+      throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
+    }
+    await removeWorktreeFn({
+      cwd: rootReal,
+      root: rootReal,
+      wtPath,
+      force,
+      deleteBranch,
+      allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+      timeoutMs: 15_000,
+    });
+    return { mode: 'exists', rootReal };
+  }
+
+  // 目录已失（ENOENT）：先经完整纯 FS 信任前置 + canonicalizePathWithMissingTail + 词法受管路径校验，定向清理残留元数据与受管分支
+  const pre = await precheckRunWorkspaceTrust(hit.cwd, {
+    platform,
+    realpathFn,
+    lstatFn,
+    openFn,
+    trustGateFn,
+    findGitRootFn,
+  });
+  if (!pre.ok) {
+    if (pre.kind === 'workspace_not_trusted') throwTrustDeny(pre.deny);
+    if (pre.kind === 'worktree_untrusted') {
+      throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树所属仓库 Git 目录不受信任，已拒绝清理');
+    }
+    // 主仓工作区已不存在或非 Git 仓库：不触 Git，直接放行收敛历史状态
+    return { mode: 'missing_no_repo', rootReal: null };
+  }
+
+  const { rootReal } = pre;
+  const canonWt = await canonicalizePathWithMissingTail(wtPath, { platform, realpathFn });
+  if (!canonWt || !isLexicalAutoWorktreePath(rootReal, canonWt, platform)) {
+    throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树路径不在自动化受管范围内，已拒绝清理');
+  }
+  if (isTaskRunningFn(hit.taskId) || await isActivePathFn(wtPath)) {
+    throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
+  }
+
+  try {
+    const metaEntry = await findMetadataEntryFn(rootReal, wtPath, { platform, realpathFn, lstatFn });
+    let mainBranch = null;
+    let prunableBranch = null;
+    try {
+      const trees = await listWorktreesFn(rootReal, { timeoutMs: GIT_READ_TIMEOUT_MS });
+      mainBranch = trees.find((t) => t.isMain)?.branch || null;
+      for (const t of trees) {
+        if (t.isMain) continue;
+        const canonT = await canonicalizePathWithMissingTail(t.path, { platform, realpathFn });
+        if ((canonT && canonT === canonWt) || await sameWorktreePath(t.path, wtPath, { platform, realpathFn })) {
+          prunableBranch = t.branch || null;
+          break;
+        }
+      }
+    } catch {}
+
+    const managedBranches = collectManagedBranches([
+      prunableBranch,
+      metaEntry?.branch,
+      hit.worktree?.branch,
+    ]);
+
+    if (metaEntry) {
+      await removePrunableMetaFn(rootReal, wtPath, { platform, realpathFn, lstatFn });
+    }
+    if (deleteBranch && managedBranches.length > 0) {
+      if (force) {
+        const existingBranches = [];
+        for (const b of managedBranches) {
+          if (mainBranch && b === mainBranch) continue;
+          const ex = await checkBranchExistsFn(rootReal, b, {
+            allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+            timeoutMs: GIT_READ_TIMEOUT_MS,
+          });
+          if (ex === 'exists') existingBranches.push(b);
+        }
+        if (existingBranches.length > 0) {
+          await deleteBranchesFn(rootReal, existingBranches, {
+            safe: false,
+            allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+            mainBranch,
+            timeoutMs: GIT_REMOVE_TIMEOUT_MS,
+          });
+        }
+      } else {
+        const branchCheck = await verifyBranchesFn(rootReal, managedBranches, {
+          allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+          timeoutMs: GIT_READ_TIMEOUT_MS,
+        });
+        if (branchCheck.status === 'ok' && branchCheck.verifiedBranches.length > 0) {
+          await deleteBranchesFn(rootReal, branchCheck.verifiedBranches, {
+            safe: true,
+            allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+            mainBranch,
+            timeoutMs: GIT_REMOVE_TIMEOUT_MS,
+          });
+        }
+      }
+    }
+  } catch {}
+
+  return { mode: 'missing', rootReal };
+}
+
 // ── 15. DELETE /api/automations/runs/:runId/worktree ──────────────────────────
 router.delete('/automations/runs/:runId/worktree', requireNotTunnelRestrictedDelete, deleteCompatJsonParser, async (req, res) => {
   try {
@@ -2561,90 +2785,11 @@ router.delete('/automations/runs/:runId/worktree', requireNotTunnelRestrictedDel
     }
 
     const wtPath = hit.worktree.path;
-    let existsOnDisk = false;
-    try { existsOnDisk = (await fsp.stat(wtPath)).isDirectory(); } catch {}
-
-    const root = await findGitRoot(hit.cwd, { timeoutMs: 5000 });
-    let rootReal = root;
-    if (root) {
-      try { rootReal = await fsp.realpath(root); } catch {}
-    }
-
-    if (existsOnDisk) {
-      if (!rootReal) {
-        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '无法定位目标工作树所属 Git 仓库根');
-      }
-      const rootDeny = await workspaceTrustGate(rootReal, { fresh: true });
-      if (rootDeny) throwTrustDeny(rootDeny);
-      // I1 + r371: 先纯 FS 校验 <wtPath>/.git 非软链与双向互指，再执行 4 条件受管范围核验
-      if (!(await verifyWorktreeBidirectionalPointer(wtPath, rootReal))) {
-        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树 .git 指针异常或不受信任，已拒绝清理');
-      }
-      const tr = await isManagedWorktreeTrustedForInternal({ mainCwd: rootReal, wtPath });
-      if (tr?.trusted !== true) {
-        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树不在自动化受管范围内，已拒绝清理');
-      }
-      if (!force) {
-        // I1: force=false 时 dirtyFiles 失败必须直接上抛，绝不静默回退旧快照导致误删脏树
-        const files = await dirtyFiles(wtPath, { timeoutMs: 10_000 });
-        const dirtyCount = files.filter((f) => !f.origin).length;
-        if (dirtyCount > 0) {
-          throw new AutomationError(
-            409,
-            'AUTO_WORKTREE_DIRTY',
-            '工作树包含未提交改动，请确认强制清理',
-            { dirtyFileCount: dirtyCount },
-          );
-        }
-      }
-      // I1 防 TOCTOU：真正删树前二次复核任务运行态与活跃运行工作树路径占用
-      if (isTaskRunning(hit.taskId) || await isWorktreePathInActiveRun(wtPath)) {
-        throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
-      }
-      await removeManagedWorktree({
-        cwd: rootReal,
-        root: rootReal,
-        wtPath,
-        force,
-        deleteBranch,
-        allowedBranchPrefix: 'gui/auto-',
-        timeoutMs: 15_000,
-      });
-    } else if (rootReal) {
-      // 目录已被外部删掉：校验词法受管路径后再清理残留 git worktree 元数据与受管分支
-      if (!isLexicalAutoWorktreePath(rootReal, wtPath)) {
-        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树路径不在自动化受管范围内，已拒绝清理');
-      }
-      if (isTaskRunning(hit.taskId) || await isWorktreePathInActiveRun(wtPath)) {
-        throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
-      }
-      try {
-        await removeManagedWorktree({
-          cwd: rootReal,
-          root: rootReal,
-          wtPath,
-          force: true,
-          deleteBranch,
-          allowedBranchPrefix: 'gui/auto-',
-          timeoutMs: 15_000,
-        });
-      } catch {}
-    }
+    await disposeRunWorktreeForEndpoint({ hit, force, deleteBranch });
 
     // ④ 清理成功后，同步将所有指向同一规范化路径的 retained Run 置为 cleaned，并清空对应任务指针
     const updatedDtos = await markWorktreeRunsStatus(wtPath, 'cleaned');
-    await mutateTasksState(async (state) => {
-      let changed = false;
-      for (const t of state.tasks) {
-        if (t.managedWorktreePath && await sameWorktreePath(t.managedWorktreePath, wtPath)) {
-          t.managedWorktreePath = null;
-          t.managedWorktreeBranch = null;
-          t.managedWorktreeBaseHead = null;
-          changed = true;
-        }
-      }
-      return { changed };
-    });
+    await clearManagedWorktreePointersForPath(wtPath);
 
     const [tasksAfter, runsAfter] = await Promise.all([readTasksState(), readRunsState()]);
     const finalRun = runsAfter.runs.find((r) => r.id === hit.id);

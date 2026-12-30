@@ -473,8 +473,6 @@ export function AutomationsPanel({ onOpenSession = null }) {
   const selectedProject = useStore((s) => s.selectedProject);
   const remoteAuth = useStore((s) => s.remoteAuth);
   const deleteRestricted = isAutomationDeleteRestricted(remoteAuth);
-  // 清理工作树按钮在已解析的公网受限态隐藏（保留 resolved=false 下的 SSR 兼容以不破坏既定 check-r300-automations-ui.mjs）
-  const cleanWorktreeRestricted = remoteAuth?.resolved === true && deleteRestricted;
 
   const [activeTab, setActiveTab] = useState('inbox'); // 'inbox' | 'tasks'
   const [formState, setFormState] = useState(null); // null | { mode: 'create'|'edit', taskId?: string, initialTask?: object }
@@ -873,7 +871,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
   };
 
   const handleCleanWorktree = async (run) => {
-    if (!run?.id || cleanWorktreeRestricted) return;
+    if (!run?.id || deleteRestricted) return;
     const key = `wt:${run.id}`;
     setBusy(key, true);
     setNotice(null);
@@ -1884,7 +1882,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                             </button>
                           )}
 
-                          {hasRetainedWt && !cleanWorktreeRestricted && (
+                          {hasRetainedWt && !deleteRestricted && (
                             <button
                               type="button"
                               data-testid={`run-clean-worktree-${run.id}`}
