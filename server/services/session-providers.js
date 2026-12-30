@@ -308,8 +308,14 @@ export async function loadOrCreateProviderFpKey({
           await fsp.unlink(tmp).catch(() => {});
           return await readValidatedFpKey(keyPath, { platform });
         }
-        // 仅当底层文件系统不支持硬链时回退 wx 单 Buffer 写入（存在极小崩溃 0 字节窗口，读侧严格 Fail-Closed）
-        if (linkErr?.code === 'ENOTSUP' || linkErr?.code === 'EXDEV' || linkErr?.code === 'EPERM' || linkErr?.code === 'EROFS') {
+        // 仅当底层文件系统不支持硬链时回退 wx 单 Buffer 写入（含 Windows 非 NTFS 卷如 FAT32/exFAT/漫游盘 CreateHardLinkW 映射的 EINVAL；读侧严格 Fail-Closed）
+        if (
+          linkErr?.code === 'ENOTSUP'
+          || linkErr?.code === 'EXDEV'
+          || linkErr?.code === 'EPERM'
+          || linkErr?.code === 'EROFS'
+          || linkErr?.code === 'EINVAL'
+        ) {
           await fsp.unlink(tmp).catch(() => {});
           let directFh = null;
           try {
@@ -921,38 +927,41 @@ export async function statCcSwitchDbSnapshot(dbPath = getCcSwitchDbPath()) {
 
 let ccSwitchCache = { path: '', signature: '', rows: null };
 
-async function readCcSwitchRowsNonBlocking(dbPath = getCcSwitchDbPath()) {
+export async function readCcSwitchRowsNonBlocking(dbPath = getCcSwitchDbPath(), { execFileImpl = execFileP } = {}) {
   const snap = await statCcSwitchDbSnapshot(dbPath);
   if (!snap.ok) {
-    return { ok: false, missing: !snap.exists, rows: [], signature: '' };
+    return { ok: false, missing: !snap.exists, reason: snap.exists ? 'read_error' : 'db_missing', rows: [], signature: '' };
   }
   if (ccSwitchCache.path === dbPath && ccSwitchCache.signature === snap.signature && Array.isArray(ccSwitchCache.rows)) {
-    return { ok: true, missing: false, rows: ccSwitchCache.rows, signature: snap.signature };
+    return { ok: true, missing: false, reason: null, rows: ccSwitchCache.rows, signature: snap.signature };
   }
   // 异步子进程短超时只读查询，避免同步 busy_timeout 阻塞主事件循环
   const sql = "SELECT id, name, app_type, category, is_current, settings_config FROM providers WHERE app_type IN ('claude','codex','opencode') ORDER BY sort_index";
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const { stdout } = await execFileP('sqlite3', ['-json', '-readonly', dbPath, sql], {
+      const { stdout } = await execFileImpl('sqlite3', ['-json', '-readonly', dbPath, sql], {
         timeout: 2000,
         maxBuffer: 8 * 1024 * 1024,
         windowsHide: true,
       });
       const t = String(stdout || '').trim();
       const rows = t ? JSON.parse(t) : [];
-      if (!Array.isArray(rows)) return { ok: false, missing: false, rows: [], signature: '' };
+      if (!Array.isArray(rows)) return { ok: false, missing: false, reason: 'read_error', rows: [], signature: '' };
       ccSwitchCache = { path: dbPath, signature: snap.signature, rows };
-      return { ok: true, missing: false, rows, signature: snap.signature };
+      return { ok: true, missing: false, reason: null, rows, signature: snap.signature };
     } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return { ok: false, missing: false, reason: 'sqlite3_missing', rows: [], signature: '' };
+      }
       const msg = String(err?.stderr || err?.message || '');
       if (attempt === 0 && /locked|busy/i.test(msg)) {
         await sleep(80);
         continue;
       }
-      return { ok: false, missing: false, rows: [], signature: '' };
+      return { ok: false, missing: false, reason: 'read_error', rows: [], signature: '' };
     }
   }
-  return { ok: false, missing: false, rows: [], signature: '' };
+  return { ok: false, missing: false, reason: 'read_error', rows: [], signature: '' };
 }
 
 // ── 服务商描述符解析（custom > cc-switch，绑定后固定 source 绝不跨源回退） ────────
@@ -1223,8 +1232,21 @@ export async function resolveProviderDescriptor(providerId, { forcedSource = nul
     if (!imported) {
       const dbRes = await readCcSwitchRowsNonBlocking();
       if (!dbRes.ok) {
+        if (dbRes.reason === 'sqlite3_missing') {
+          return {
+            found: true,
+            valid: false,
+            reason: 'sqlite3_missing',
+            error: '无法读取外部 cc-switch 数据库：sqlite3 命令不可用',
+          };
+        }
         if (forcedSource === 'cc-switch') {
-          return { found: true, valid: false, error: '外部 cc-switch 数据库不可用' };
+          return {
+            found: true,
+            valid: false,
+            reason: dbRes.reason || 'read_error',
+            error: '外部 cc-switch 数据库不可用',
+          };
         }
         return { found: false, valid: false, error: '服务商不存在' };
       }
@@ -1488,7 +1510,9 @@ async function evaluateExistingBinding(keyBuf, binding) {
     return {
       available: false,
       code: 'SESSION_PROVIDER_UNAVAILABLE',
-      unavailableReason: '绑定的服务商配置已失效或未通过安全校验，请重新确认绑定',
+      unavailableReason: desc.reason === 'sqlite3_missing'
+        ? (desc.error || '无法读取外部 cc-switch 数据库：sqlite3 命令不可用')
+        : '绑定的服务商配置已失效或未通过安全校验，请重新确认绑定',
       providerId: binding.providerId,
       name: desc.name || binding.providerId,
       model: binding.model ?? null,
