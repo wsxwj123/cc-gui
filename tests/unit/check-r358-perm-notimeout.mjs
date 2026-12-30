@@ -550,6 +550,8 @@ await check('server/index.js 前置门禁：本地回环携反代头发送畸形
       { endpoint: '/api/computer-use/access/request', headers: { 'X-Forwarded-Proto': 'https' } },
       { endpoint: '/api/computer-use/access/request', headers: { 'True-Client-IP': '198.51.100.90' } },
       { endpoint: '/api/permissions/request', headers: { 'X-Real-IP': '' } },
+      { endpoint: '/api/permissions/request', headers: { 'CF-Ray': 'r358-cf-only-1' } },
+      { endpoint: '/api/computer-use/access/request', headers: { 'CF-Ray': 'r358-cf-only-2' } },
     ];
     for (const c of cases) {
       const r = await fetch(`http://127.0.0.1:${port}${c.endpoint}`, {
@@ -578,6 +580,76 @@ await check('server/index.js 前置门禁：本地回环携反代头发送畸形
     });
     try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch {}
   }
+});
+
+// ── 7. R2 安全重要-1 & 建议-1：turnEnd/processEnded 同会话存活槽位保护防误杀 + sessionCliPids 大小写归一 ──
+await check('turnEnd/processEnded 存活槽位保护（并发冷启 aborted / 旧槽退出均不误杀）与 sessionCliPids 大小写归一', async () => {
+  const cuMod = await import(pathToFileURL(path.join(ROOT, 'server/computer-use/cu-access.js')).href);
+  const cuRouteMod = await import(pathToFileURL(path.join(ROOT, 'server/routes/computer-use-access.js')).href);
+  const chatMod = await import(pathToFileURL(path.join(ROOT, 'server/routes/chat.js')).href);
+
+  // 1) sessionCliPids 大小写归一
+  const fakeProcs = new Map([
+    ['p1', { sessionId: 'Sess-Case-Cli', cliPid: 12345 }],
+    ['p2', { sessionId: 'sess-case-cli', cliPid: 23456 }],
+    ['p3', { sessionId: 'other-sess', cliPid: 99999 }],
+  ]);
+  assert.deepEqual(chatMod.sessionCliPids('SESS-CASE-CLI', fakeProcs), [12345, 23456], 'sessionCliPids 须大小写不敏感匹配');
+  assert.deepEqual(chatMod.sessionCliPids('  ', fakeProcs), []);
+
+  // 2) 活跃槽 slot1 挂起 cu-access 卡并持有会话级授权与 recentModes
+  const tokMap = new Map([['t-live', 'Sess-Live-Guard']]);
+  const svc = cuMod.createCuAccessService({
+    readState: () => ({ enabled: true }),
+    readGrants: () => ({ version: 2, apps: {}, clipboard: { granted: false }, browserProfile: { granted: false }, foreground: { granted: false } }),
+    listInstalledApps: () => [],
+    verifyToken: (t) => (tokMap.has(t) ? { sessionId: tokMap.get(t) } : null),
+    grantTokenMatches: () => true,
+    broadcast: () => {},
+    log: () => {},
+  });
+  const modesMap = new Map();
+  let activeSnapshot = [
+    { pid: 'slot-1', sessionId: 'Sess-Live-Guard', pumpEnded: false, exitCode: null },
+    { pid: 'slot-old', sessionId: 'sess-live-guard', pumpEnded: true, exitCode: 0 },
+  ];
+  const hooks = cuRouteMod.createCuAccessLifecycleHooks({
+    listProcesses: () => activeSnapshot,
+    getService: () => svc,
+    modesMap,
+  });
+
+  hooks.turnStart({ sessionId: 'Sess-Live-Guard', params: { guiMode: 'acceptEdits' } });
+  svc.addSessionGrant('Sess-Live-Guard', { kind: 'clipboard' });
+  const pCard = svc.handleRequest({ token: 't-live', body: { browserProfile: true, reason: 'slot1-cu-card' } });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(svc.countPendingForSession('sess-live-guard'), 1);
+
+  // 2a) 并发冷启 aborted（procId: null）→ slot-1 存活，绝不得误杀卡/授权/recentModes
+  hooks.processEnded({ procId: null, sessionId: 'sess-live-guard', reason: 'aborted' });
+  assert.equal(svc.countPendingForSession('Sess-Live-Guard'), 1, '并发冷启 aborted 不得误杀存活槽的 cu-access 卡');
+  assert.equal(svc.listSessionGrants('Sess-Live-Guard').length, 1, '并发冷启 aborted 不得清空存活槽的会话级授权');
+  assert.equal(modesMap.get('sess-live-guard'), 'acceptEdits', '并发冷启 aborted 不得清空 recentModes');
+
+  // 2b) 旧槽 exit（procId: 'slot-old'）→ slot-1 仍存活，绝不得误杀
+  hooks.processEnded({ procId: 'slot-old', sessionId: 'SESS-LIVE-GUARD', reason: 'exit' });
+  assert.equal(svc.countPendingForSession('Sess-Live-Guard'), 1, '旧槽 exit 不得误杀存活槽的 cu-access 卡');
+  assert.equal(svc.listSessionGrants('Sess-Live-Guard').length, 1);
+
+  // 2c) 旧槽 turnEnd stopped（pid: 'slot-old'）→ slot-1 仍存活，绝不得误杀
+  hooks.turnEnd({ pid: 'slot-old', sessionId: 'sess-live-guard', outcome: 'stopped' });
+  assert.equal(svc.countPendingForSession('Sess-Live-Guard'), 1, '旧槽 turnEnd stopped 不得误杀存活槽的 cu-access 卡');
+
+  // 2d) 唯一存活槽 slot-1 退出（pumpEnded: true）→ 正常撤卡并清会话授权与 recentModes
+  activeSnapshot = [
+    { pid: 'slot-1', sessionId: 'Sess-Live-Guard', pumpEnded: true, exitCode: 0 },
+  ];
+  hooks.processEnded({ procId: 'slot-1', sessionId: 'Sess-Live-Guard', reason: 'exit' });
+  const out = await pCard;
+  assert.equal(out.denied[0].reason, 'cancelled', '唯一槽退出应正常取消 cu-access 卡');
+  assert.equal(svc.countPendingForSession('Sess-Live-Guard'), 0);
+  assert.equal(svc.listSessionGrants('Sess-Live-Guard').length, 0);
+  assert.equal(modesMap.has('sess-live-guard'), false);
 });
 
 console.log(failed ? `\n${passed} passed, ${failed} failed` : `\n全部通过 (${passed}/${passed})`);

@@ -34,6 +34,57 @@ function resolveSessionMode(sessionId) {
   return typeof cached === 'string' && cached ? cached : 'default';
 }
 
+export function hasOtherLiveSlotForSession(sessionId, excludeProcId = null, listProcesses = getActiveChatProcesses) {
+  const sidKey = normalizeCuSessionKey(sessionId);
+  if (!sidKey) return false;
+  let list = [];
+  try { list = listProcesses(); } catch { list = []; }
+  if (!Array.isArray(list)) return false;
+  return list.some((p) => (
+    p
+    && normalizeCuSessionKey(p.sessionId) === sidKey
+    && (excludeProcId == null || p.pid !== excludeProcId)
+    && p.pumpEnded !== true
+    && p.exitCode === null
+  ));
+}
+
+export function createCuAccessLifecycleHooks({
+  listProcesses = getActiveChatProcesses,
+  getService = getCuAccessService,
+  modesMap = recentModes,
+} = {}) {
+  return {
+    turnStart(info) {
+      if (info?.tag?.automationRunId) return;
+      const sidKey = normalizeCuSessionKey(info?.sessionId);
+      if (sidKey && typeof info.params?.guiMode === 'string' && info.params.guiMode) {
+        modesMap.set(sidKey, info.params.guiMode);
+      }
+    },
+    modeChange({ sessionId, mode } = {}) {
+      const sidKey = normalizeCuSessionKey(sessionId);
+      if (sidKey && typeof mode === 'string' && mode) modesMap.set(sidKey, mode);
+    },
+    turnEnd(info) {
+      if (info?.tag?.automationRunId) return;
+      if (info && (info.outcome === 'stopped' || info.outcome === 'failed') && typeof info.sessionId === 'string' && info.sessionId) {
+        if (hasOtherLiveSlotForSession(info.sessionId, info.pid ?? info.runId ?? null, listProcesses)) return;
+        try { getService().handleTurnStopped(info.sessionId); } catch { /* ignore */ }
+      }
+    },
+    processEnded(info) {
+      if (!info || typeof info.sessionId !== 'string' || !info.sessionId) return;
+      if (info.reason === 'exit' || info.reason === 'aborted' || info.reason === 'start_failed') {
+        if (hasOtherLiveSlotForSession(info.sessionId, info.procId ?? null, listProcesses)) return;
+        try { getService().handleSessionEnded(info.sessionId); } catch { /* ignore */ }
+        const sidKey = normalizeCuSessionKey(info.sessionId);
+        if (sidKey) modesMap.delete(sidKey);
+      }
+    },
+  };
+}
+
 let hooksInstalled = false;
 /** 启动时装配(幂等):注入依赖给 cu-access 单例,并挂 processEnded / turnStart / turnEnd / modeChange 钩子。 */
 export function installComputerUseAccess() {
@@ -49,33 +100,7 @@ export function installComputerUseAccess() {
   setSessionGrantsProvider((sessionId) => getCuAccessService().getSessionGrantSummary(sessionId));
   if (hooksInstalled) return;
   hooksInstalled = true;
-  registerSessionRuntimeHooks({
-    turnStart(info) {
-      if (info?.tag?.automationRunId) return;
-      const sidKey = normalizeCuSessionKey(info?.sessionId);
-      if (sidKey && typeof info.params?.guiMode === 'string' && info.params.guiMode) {
-        recentModes.set(sidKey, info.params.guiMode);
-      }
-    },
-    modeChange({ sessionId, mode } = {}) {
-      const sidKey = normalizeCuSessionKey(sessionId);
-      if (sidKey && typeof mode === 'string' && mode) recentModes.set(sidKey, mode);
-    },
-    turnEnd(info) {
-      if (info?.tag?.automationRunId) return;
-      if (info && (info.outcome === 'stopped' || info.outcome === 'failed') && typeof info.sessionId === 'string' && info.sessionId) {
-        try { getCuAccessService().handleTurnStopped(info.sessionId); } catch { /* ignore */ }
-      }
-    },
-    processEnded(info) {
-      if (!info || typeof info.sessionId !== 'string' || !info.sessionId) return;
-      if (info.reason === 'exit' || info.reason === 'aborted' || info.reason === 'start_failed') {
-        try { getCuAccessService().handleSessionEnded(info.sessionId); } catch { /* ignore */ }
-        const sidKey = normalizeCuSessionKey(info.sessionId);
-        if (sidKey) recentModes.delete(sidKey);
-      }
-    },
-  });
+  registerSessionRuntimeHooks(createCuAccessLifecycleHooks());
 }
 
 function sendError(res, e) {

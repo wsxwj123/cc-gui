@@ -112,6 +112,7 @@ import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
 import { installComputerUseSession } from './computer-use/cu-session.js';
 import { startComputerUseControl } from './computer-use/cu-control.js';
+import { shutdownCuAccessSync } from './computer-use/cu-access.js';
 import {
   authMiddleware, isLocalReq, isAuthorized, parseCookies, verifyToken,
   hasPassword, setPassword, setDefaultRandomPassword, clearPassword, verifyPassword, issueToken, updateConfig, loadConfig,
@@ -554,11 +555,16 @@ app.use((req, res, next) => {
   }
   return next();
 });
-// r358: 将两条长挂起本机专属端点对本地回环携带反向代理转发头的拦截前置至 jsonParser 之前并记审计日志，
+// r358: 将两条长挂起本机专属端点对本地回环携带反向代理转发头或 CF 边缘标记头的拦截前置至 jsonParser 之前并记审计日志，
 // 防止畸形 JSON 抢先返 400 或缓冲 25 MiB 请求体；非回环与公网隧道流量继续走既有 authMiddleware 与 localOnlyAndScopeGateMiddleware。
 app.use((req, res, next) => {
   if (!isHeldLocalOnlyRequestEndpoint(req)) return next();
-  if (isLoopbackSocket(req) && !isAnyTunnelReq(req) && hasProxyForwardHeaders(req) && !isDirectLocalReq(req)) {
+  if (
+    isLoopbackSocket(req)
+    && !isAnyTunnelReq(req)
+    && (hasProxyForwardHeaders(req) || hasCfMarkerHeaders(req))
+    && !isDirectLocalReq(req)
+  ) {
     res.setHeader('Cache-Control', 'no-store');
     recordAuditEvent({
       event: 'local_only_blocked',
@@ -1704,6 +1710,7 @@ registerShutdownTask('skills-stage-cleanup', cleanupAllSkillStagesSync, { phase:
 registerShutdownTask('managed-browser-canvas-ws', shutdownManagedBrowserCanvasWs, { phase: 'release' });
 registerShutdownTask('managed-browser', shutdownManagedBrowser, { phase: 'kill' });
 registerShutdownTask('permissions-pending-kill', () => { dropAllPending('服务正在关闭'); }, { phase: 'kill' });
+registerShutdownTask('cu-access-pending', () => { shutdownCuAccessSync(); }, { phase: 'kill' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它

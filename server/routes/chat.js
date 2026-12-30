@@ -1254,6 +1254,7 @@ export function getActiveChatProcesses() {
       startedAt: slot.startedAt || null,
       finishedAt: slot.finishedAt || null,
       exitCode: slot.exitCode,
+      pumpEnded: !!slot.pumpEnded,
       attached: slot.attached,
       idle: !!slot.idle, // #26:回合间保活(非"正在跑"),agents/active 据此报 status idle
       // R25:本 slot 绑定的 canonical turn(clientTurnId 起的那一回合)是否仍在跑。
@@ -3806,10 +3807,14 @@ export function closePersistentForSession(sessionId) {
 
 // r228(方案 1.7、接口 3.2.5):本会话各进程起的命令行进程号。删会话时在关进程之前记下:closePersistentForSession 只等到消息泵收尾,
 // 命令行进程随后还会再活一会儿、进程登记也还在,删原生备份之前要等它们真正退出。
-export function sessionCliPids(sessionId) {
+export function sessionCliPids(sessionId, procs = activeProcesses) {
+  const targetSidKey = normalizeSessionKey(sessionId);
+  if (!targetSidKey) return [];
   const pids = [];
-  for (const s of activeProcesses.values()) {
-    if (s?.sessionId === sessionId && Number.isSafeInteger(s.cliPid) && s.cliPid > 0) pids.push(s.cliPid);
+  for (const s of procs.values()) {
+    if (normalizeSessionKey(s?.sessionId) === targetSidKey && Number.isSafeInteger(s.cliPid) && s.cliPid > 0) {
+      pids.push(s.cliPid);
+    }
   }
   return pids;
 }
