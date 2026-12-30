@@ -224,6 +224,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/SkinPanel.jsx', what: '皮肤导入与 AI 生成对话框 Esc 关闭(r359)', within: 'function SkinManagerDialog(', anchor: 'const onEsc = (e) =>', action: 'handleClose()' },
   { file: 'client/src/components/SubsessionProposalCard.jsx', what: '子会话建议批量启动汇总确认弹层 Esc 关闭(r366)', within: 'function BatchStartConfirmDialog(', anchor: 'const onEsc = (e) =>', action: 'onClose()' },
   { file: 'client/src/components/ForkChoiceModal.jsx', what: '分叉方式选择弹窗 Esc 关闭(r373)', within: 'export default function ForkChoiceModal(', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
+  { file: 'client/src/components/WorkspaceTrustDialog.jsx', what: '信任此工作区弹窗 Esc 关闭(r373)', within: 'export default function WorkspaceTrustDialog(', anchor: 'const onKey = (e) =>', action: 'close(false)' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

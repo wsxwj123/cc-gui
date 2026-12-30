@@ -3,7 +3,9 @@ import { dirname, resolve as pathResolve } from 'path';
 import { stat } from 'fs/promises';
 import {
   checkWorkspacePath,
+  realpathNative,
   resolveProjectDirName,
+  stripWin32LongPrefix,
 } from '../utils/safe-path.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import { gitIn } from '../services/launch-gate.js';
@@ -210,6 +212,12 @@ router.post('/worktree', async (req, res) => {
     if (pre.kind === 'not_git') {
       return res.status(400).json({ code: 'NOT_GIT_REPO', error: '当前目录不是 Git 仓库' });
     }
+    if (pre.kind === 'forbidden_workspace' || pre.forbiddenRoot === true) {
+      if (pre.forbiddenCode === 'WORKSPACE_TIMEOUT') {
+        return res.status(504).json({ ok: false, code: 'WORKSPACE_TIMEOUT', error: '解析所属主仓库路径超时，请稍后重试' });
+      }
+      return res.status(403).json({ ok: false, code: 'FORBIDDEN_WORKSPACE', error: '所属主仓库超出允许的工作区范围，已拒绝' });
+    }
     if (!pre.trusted || !pre.candidateRoot) {
       return sendNotTrusted(res, cwd);
     }
@@ -288,6 +296,29 @@ router.get('/worktree/session-summary', async (req, res) => {
           : {}),
       });
     }
+    if (pre.kind === 'forbidden_workspace' || pre.forbiddenRoot === true) {
+      return res.json({
+        ok: true,
+        isGitRepo: true,
+        isWorktree: pre.isWorktree,
+        trusted: false,
+        isManaged: false,
+        prunable: false,
+        root: null,
+        worktreePath: null,
+        branch: null,
+        ...(isForFork
+          ? {
+            canForkWorktree: false,
+            forkWorktreeDisabledReason: 'untrusted',
+            hasHead: null,
+            dirtyFileCount: null,
+            untrustedTarget: null,
+            canTrustInPlace: false,
+          }
+          : {}),
+      });
+    }
     if (pre.kind === 'untrusted_abnormal') {
       return res.json({
         ok: true,
@@ -350,33 +381,39 @@ router.get('/worktree/session-summary', async (req, res) => {
     const root = pre.candidateRoot;
     const probeTimeoutMs = isForFork ? 2500 : 10000;
 
-    // 主工作树或 Submodule / 非 Worktree 仓库
+    // 主工作树或 Submodule / 非 Worktree 仓库（R1 Judge-建议 1：并行探测使最坏耗时收敛在 <=2500ms）
     if (pre.kind === 'main_repo' || pre.kind === 'non_worktree_git') {
       const sourceWtRoot = pre.worktreeRoot || root;
-      let branch = null;
-      try {
-        const sym = await gitIn(sourceWtRoot, ['symbolic-ref', '--short', '-q', 'HEAD'], {
-          timeout: isForFork ? 2500 : 4000,
-          killTreeOnTimeout: isForFork,
-        });
-        branch = sym.stdout.trim() || null;
-      } catch {
-        branch = null;
-      }
-      let forkExtra = {};
       if (isForFork) {
-        const hasHeadVal = await hasGitHead(sourceWtRoot, { timeoutMs: 2500, killTreeOnTimeout: true });
-        const dirtyCountVal = hasHeadVal
-          ? await dirtyFiles(sourceWtRoot, { timeoutMs: 2500, killTreeOnTimeout: true })
-            .then((arr) => arr.filter((f) => f && f.origin !== true).length)
-            .catch(() => null)
+        const [branch, hasHeadVal, dirtyRaw] = await Promise.all([
+          gitIn(sourceWtRoot, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 2500, killTreeOnTimeout: true })
+            .then((sym) => sym.stdout.trim() || null)
+            .catch(() => null),
+          hasGitHead(sourceWtRoot, { timeoutMs: 2500, killTreeOnTimeout: true }),
+          dirtyFiles(sourceWtRoot, { timeoutMs: 2500, killTreeOnTimeout: true }).catch(() => null),
+        ]);
+        const dirtyCountVal = hasHeadVal && Array.isArray(dirtyRaw)
+          ? dirtyRaw.filter((f) => f && f.origin !== true).length
           : null;
-        forkExtra = {
+        return res.json({
+          ok: true,
+          isGitRepo: true,
+          isWorktree: false,
+          trusted: true,
+          root,
+          branch,
           canForkWorktree: hasHeadVal,
           forkWorktreeDisabledReason: hasHeadVal ? null : 'no_head',
           hasHead: hasHeadVal,
           dirtyFileCount: dirtyCountVal,
-        };
+        });
+      }
+      let branch = null;
+      try {
+        const sym = await gitIn(sourceWtRoot, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
+        branch = sym.stdout.trim() || null;
+      } catch {
+        branch = null;
       }
       return res.json({
         ok: true,
@@ -385,7 +422,6 @@ router.get('/worktree/session-summary', async (req, res) => {
         trusted: true,
         root,
         branch,
-        ...forkExtra,
       });
     }
 
@@ -466,26 +502,35 @@ router.get('/worktree/session-summary', async (req, res) => {
       }
     }
     if (!hit) {
-      let branch = null;
-      try {
-        const sym = await gitIn(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: isForFork ? 2500 : 4000, killTreeOnTimeout: isForFork });
-        branch = sym.stdout.trim() || null;
-      } catch {}
-      let forkExtra = {};
       if (isForFork) {
-        const hasHeadVal = await hasGitHead(root, { timeoutMs: 2500, killTreeOnTimeout: true });
-        const dirtyCountVal = hasHeadVal
-          ? await dirtyFiles(root, { timeoutMs: 2500, killTreeOnTimeout: true })
-            .then((arr) => arr.filter((f) => f && f.origin !== true).length)
-            .catch(() => null)
+        const [branch, hasHeadVal, dirtyRaw] = await Promise.all([
+          gitIn(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 2500, killTreeOnTimeout: true })
+            .then((sym) => sym.stdout.trim() || null)
+            .catch(() => null),
+          hasGitHead(root, { timeoutMs: 2500, killTreeOnTimeout: true }),
+          dirtyFiles(root, { timeoutMs: 2500, killTreeOnTimeout: true }).catch(() => null),
+        ]);
+        const dirtyCountVal = hasHeadVal && Array.isArray(dirtyRaw)
+          ? dirtyRaw.filter((f) => f && f.origin !== true).length
           : null;
-        forkExtra = {
+        return res.json({
+          ok: true,
+          isGitRepo: true,
+          isWorktree: false,
+          trusted: true,
+          root,
+          branch,
           canForkWorktree: hasHeadVal,
           forkWorktreeDisabledReason: hasHeadVal ? null : 'no_head',
           hasHead: hasHeadVal,
           dirtyFileCount: dirtyCountVal,
-        };
+        });
       }
+      let branch = null;
+      try {
+        const sym = await gitIn(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
+        branch = sym.stdout.trim() || null;
+      } catch {}
       return res.json({
         ok: true,
         isGitRepo: true,
@@ -493,7 +538,6 @@ router.get('/worktree/session-summary', async (req, res) => {
         trusted: true,
         root,
         branch,
-        ...forkExtra,
       });
     }
 
@@ -769,6 +813,12 @@ router.delete('/worktree', async (req, res) => {
     if (pre.kind === 'not_git') {
       return res.status(400).json({ code: 'NOT_GIT_REPO', error: '当前目录不是 Git 仓库' });
     }
+    if (pre.kind === 'forbidden_workspace' || pre.forbiddenRoot === true) {
+      if (pre.forbiddenCode === 'WORKSPACE_TIMEOUT') {
+        return res.status(504).json({ ok: false, code: 'WORKSPACE_TIMEOUT', error: '解析所属主仓库路径超时，请稍后重试' });
+      }
+      return res.status(403).json({ ok: false, code: 'FORBIDDEN_WORKSPACE', error: '所属主仓库超出允许的工作区范围，已拒绝' });
+    }
     if (!pre.trusted || !pre.candidateRoot) {
       return sendNotTrusted(res, cwd);
     }
@@ -832,6 +882,17 @@ router.delete('/worktree', async (req, res) => {
         await closeIdlePersistentProcessesInWorktree(listed.path);
       }
 
+      // R1 安全-建议 3：删目录前先解析 realWtPath 并立即撤销托管信任（防删后 ENOENT 漏清 realpath 键），删后再幂等清理
+      let realWtPath = listed.path;
+      try {
+        const resolved = await realpathNative(listed.path);
+        realWtPath = process.platform === 'win32' ? stripWin32LongPrefix(resolved) : resolved;
+      } catch {}
+      revokeTrustedManagedWorktree(realWtPath, { mainRootReal: root });
+      if (listed.path !== realWtPath) {
+        revokeTrustedManagedWorktree(listed.path, { mainRootReal: root });
+      }
+
       const out = await removeManagedWorktree({
         cwd: root,
         root,
@@ -841,8 +902,10 @@ router.delete('/worktree', async (req, res) => {
         force,
         deleteBranch: req.body?.deleteBranch === true,
       });
-      // r373: 清理成功后同步撤销内存托管信任映射（仅撤派生工作树，绝不动主仓）
-      revokeTrustedManagedWorktree(listed.path, { mainRootReal: root });
+      revokeTrustedManagedWorktree(realWtPath, { mainRootReal: root });
+      if (listed.path !== realWtPath) {
+        revokeTrustedManagedWorktree(listed.path, { mainRootReal: root });
+      }
       return { status: 200, body: out };
     });
     return res.status(result.status).json(result.body);

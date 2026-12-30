@@ -627,37 +627,66 @@ export default function ForkChoiceModal({
 }
 
 /**
- * 全局唯一挂载宿主：关闭时返回 null（零 DOM 占用），负责托管重新检测防连点与提交请求闭环。
+ * 全局唯一挂载宿主：关闭时返回 null（零 DOM 占用），负责托管重新检测防连点、鉴权降级自动收口与提交请求闭环。
  */
 export function ForkChoiceModalHost() {
   const [state, setState] = useState(null);
   const stateRef = useRef(null);
   stateRef.current = state;
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isOpen = Boolean(state);
+
+  const applyState = (next) => {
+    stateRef.current = next;
+    setState(next);
+  };
 
   useEffect(() => {
-    hostUpdater = (next) => {
+    const updater = (next) => {
       stateRef.current = next;
       setState(next);
     };
+    hostUpdater = updater;
     return () => {
-      if (hostUpdater) hostUpdater = null;
+      if (hostUpdater === updater) hostUpdater = null;
       abortActiveProbe();
     };
   }, []);
 
+  // R1 安全-重要 4：响应式监听 remoteAuth，进入未解析或公网受限态时立即中止在途探测并关闭弹窗
+  useEffect(() => {
+    if (isOpen && resolveForkAuthMode(remoteAuth) === 'disabled') {
+      abortActiveProbe();
+      probeSeq += 1;
+      stateRef.current = null;
+      setState(null);
+    }
+  }, [isOpen, remoteAuth]);
+
   const handleClose = () => {
     abortActiveProbe();
     probeSeq += 1;
-    stateRef.current = null;
-    setState(null);
+    applyState(null);
   };
 
   const handleReprobe = async () => {
+    if (resolveForkAuthMode(useStore.getState().remoteAuth) === 'disabled') {
+      handleClose();
+      return;
+    }
     const cur = stateRef.current;
     if (!cur || cur.reprobing || cur.submitting) return;
     const nextSeq = ++probeSeq;
-    setState((prev) => (prev ? { ...prev, seq: nextSeq, reprobing: true, submitError: '' } : null));
+    // R1 安全-重要 3：同步写入 stateRef.current，防同帧连点重入与快速返回导致 seq 失配卡死
+    const nextState = { ...cur, seq: nextSeq, reprobing: true, submitError: '' };
+    applyState(nextState);
+
     const probe = await probeForForkSummary(cur.cwd);
+
+    if (resolveForkAuthMode(useStore.getState().remoteAuth) === 'disabled') {
+      handleClose();
+      return;
+    }
 
     // 校验弹窗仍打开且代际号一致，静默丢弃过期或取消回调
     const latest = stateRef.current;
@@ -665,33 +694,35 @@ export function ForkChoiceModalHost() {
       return;
     }
 
-    // 重探确认为非 Git 目录：自动关闭弹窗并按原位分叉流程继续
+    // 重探确认为非 Git 目录：复核鉴权后自动关闭弹窗并按原位分叉流程继续
     if (probe.ok && probe.data?.ok === true && probe.data.isGitRepo === false) {
       const savedOptions = latest.options;
-      stateRef.current = null;
-      setState(null);
+      applyState(null);
+      if (resolveForkAuthMode(useStore.getState().remoteAuth) === 'disabled') return;
       await runInPlaceForkDirect(savedOptions);
       return;
     }
 
     const isReadyGit = probe.ok && probe.data?.ok === true && probe.data.isGitRepo === true;
-    setState((prev) => {
-      if (!prev || prev.seq !== nextSeq) return prev;
-      return {
-        ...prev,
-        reprobing: false,
-        probeStatus: isReadyGit ? 'ready' : 'error',
-        probeError: probe.timedOut
-          ? '检测仓库状态超时，你仍可选择原位分叉或点击重新检测。'
-          : (probe.error || '检测仓库状态失败，你仍可选择原位分叉或点击重新检测。'),
-        summary: isReadyGit ? probe.data : null,
-      };
+    applyState({
+      ...latest,
+      reprobing: false,
+      probeStatus: isReadyGit ? 'ready' : 'error',
+      probeError: probe.timedOut
+        ? '检测仓库状态超时，你仍可选择原位分叉或点击重新检测。'
+        : (probe.error || '检测仓库状态失败，你仍可选择原位分叉或点击重新检测。'),
+      summary: isReadyGit ? probe.data : null,
     });
   };
 
   const handleSubmit = async ({ mode, customName }) => {
+    if (resolveForkAuthMode(useStore.getState().remoteAuth) === 'disabled') {
+      handleClose();
+      return;
+    }
     const cur = stateRef.current;
     if (!cur || cur.submitting) return;
+    const submitSeq = cur.seq;
     const {
       session,
       anchor = null,
@@ -704,7 +735,8 @@ export function ForkChoiceModalHost() {
 
     if (!beginFork(session.sessionId)) return;
     onForkStart?.(session.sessionId);
-    setState((prev) => (prev ? { ...prev, submitting: true, submitError: '' } : null));
+    // R1 安全-重要 3：同步写入 stateRef.current，杜绝同帧二次提交
+    applyState({ ...cur, submitting: true, submitError: '' });
 
     try {
       const title = forkTitleFor(useStore.getState(), session);
@@ -732,17 +764,26 @@ export function ForkChoiceModalHost() {
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.newSessionId) {
-        setState((prev) => (prev ? {
-          ...prev,
-          submitting: false,
-          submitError: data.error || `分叉失败 (HTTP ${res.status})`,
-        } : null));
+
+      if (resolveForkAuthMode(useStore.getState().remoteAuth) === 'disabled') {
+        if (stateRef.current?.seq === submitSeq) applyState(null);
         return;
       }
 
-      stateRef.current = null;
-      setState(null);
+      if (!res.ok || !data.newSessionId) {
+        if (stateRef.current?.seq === submitSeq) {
+          applyState({
+            ...stateRef.current,
+            submitting: false,
+            submitError: data.error || `分叉失败 (HTTP ${res.status})`,
+          });
+        }
+        return;
+      }
+
+      if (stateRef.current?.seq === submitSeq) {
+        applyState(null);
+      }
       if (mode === 'worktree') {
         await onWorktreeSuccess?.({
           newSessionId: data.newSessionId,
@@ -755,11 +796,13 @@ export function ForkChoiceModalHost() {
         await onInPlaceSuccess?.({ newSessionId: data.newSessionId, title });
       }
     } catch (err) {
-      setState((prev) => (prev ? {
-        ...prev,
-        submitting: false,
-        submitError: `分叉失败：${String(err?.message || '网络异常')}`,
-      } : null));
+      if (stateRef.current?.seq === submitSeq) {
+        applyState({
+          ...stateRef.current,
+          submitting: false,
+          submitError: `分叉失败：${String(err?.message || '网络异常')}`,
+        });
+      }
     } finally {
       endFork(session.sessionId);
       onForkEnd?.();

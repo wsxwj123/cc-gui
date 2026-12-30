@@ -1,6 +1,7 @@
 // r249a「信任此工作区？」框。由 utils/workspaceTrust.js 的 ensureWorkspaceTrusted 打开;默认按钮是「取消」,Esc 等于取消。
 import React, { useEffect, useRef, useState } from 'react';
 import { registerTrustDialogOpener, registerTrustDialogCloser, postWorkspaceTrust, fetchWorkspaceTrust } from '../utils/workspaceTrust';
+import { isImeKeydown } from '../utils/imeGuard.js';
 
 const NATIVE_UNVERIFIED = '命令行未认这条信任记录。当前桌面应用内可用，命令行里仍会询问。';
 
@@ -37,9 +38,18 @@ export default function WorkspaceTrustDialog() {
   useEffect(() => registerTrustDialogCloser(closer), []);
   useEffect(() => {
     if (!state) return undefined;
-    const onKey = (e) => { const cur = stateRef.current; if (e.key === 'Escape' && cur && !cur.busy) { e.preventDefault(); close(false); } };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (isImeKeydown(e)) return;
+      const cur = stateRef.current;
+      if (cur && !cur.busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        close(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [state]);
 
   const onTrust = async () => {

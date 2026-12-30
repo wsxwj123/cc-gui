@@ -5,12 +5,14 @@ import { lstat, mkdir, readdir, realpath, rmdir, stat, unlink } from 'fs/promise
 import { liveRewindPointOf, cwdFromHead } from '../services/session-reader.js';
 import { REWIND_PENDING_CODE, REWIND_PENDING_ERROR } from '../services/rewind-points.js';
 import {
+  REALPATH_TIMED_OUT,
   SESSION_UUID_RE,
   checkWorkspacePath,
   isPathInside,
   isStrictChildPath,
   readSidecarCwd,
   realpathNative,
+  realpathWithinLimit,
   resolveProjectDirName,
   stripWin32LongPrefix,
 } from '../utils/safe-path.js';
@@ -155,20 +157,22 @@ export async function resolveTargetWorktreeProject(
   realProjectsDir,
   {
     platform = process.platform,
+    timeoutMs = 5000,
     resolveProjectDirNameFn = resolveProjectDirName,
     realpathNativeFn = realpathNative,
   } = {},
 ) {
   if (platform === 'win32') {
-    let targetCwd;
-    try {
-      targetCwd = stripWin32LongPrefix(await realpathNativeFn(wtPath));
-    } catch {
-      targetCwd = stripWin32LongPrefix(path.win32.resolve(String(wtPath)));
+    const realRes = await realpathWithinLimit(realpathNativeFn, wtPath, timeoutMs);
+    if (realRes === REALPATH_TIMED_OUT) {
+      throw Object.assign(new Error('resolve target worktree realpath timed out'), { code: 'WORKSPACE_TIMEOUT', status: 504 });
     }
+    const targetCwd = realRes
+      ? stripWin32LongPrefix(realRes)
+      : stripWin32LongPrefix(path.win32.resolve(String(wtPath)));
     const resolved = await resolveProjectDirNameFn(targetCwd, {
       platform,
-      timeoutMs: 5000,
+      timeoutMs,
       projectsDir: realProjectsDir,
     });
     if (resolved?.timedOut) {
@@ -179,7 +183,7 @@ export async function resolveTargetWorktreeProject(
 
   const resolved = await resolveProjectDirNameFn(wtPath, {
     platform,
-    timeoutMs: 5000,
+    timeoutMs,
     projectsDir: realProjectsDir,
   });
   if (resolved?.timedOut) {
@@ -837,6 +841,13 @@ router.post('/fork', async (req, res) => {
     return res.status(400).json({ ok: false, code: 'INVALID_CWD', error: '源会话工作目录不存在或已被移除' });
   }
 
+  if (pre.kind === 'forbidden_workspace' || pre.forbiddenRoot === true) {
+    if (pre.forbiddenCode === 'WORKSPACE_TIMEOUT') {
+      return res.status(504).json({ ok: false, code: 'WORKSPACE_TIMEOUT', error: '解析所属主仓库路径超时，请稍后重试' });
+    }
+    return res.status(403).json({ ok: false, code: 'FORBIDDEN_WORKSPACE', error: '所属主仓库超出允许的工作区范围，已拒绝' });
+  }
+
   if (pre.kind === 'untrusted_abnormal' || !pre.trusted || !pre.candidateRoot) {
     const body403 = await buildNotTrustedResponse(pre, gatedSourceCwd);
     return res.status(403).json(body403);
@@ -872,6 +883,15 @@ router.post('/fork', async (req, res) => {
 
   const mainRoot = pre.candidateRoot;
   const sourceWtRoot = pre.worktreeRoot || gatedSourceCwd;
+
+  // R1 安全-重要 1 双检：进入 Phase 1 建树前再次校验 mainRoot 处于允许工作区边界内（绝不回显越界路径）
+  const mainRootGate = await checkWorkspacePath(mainRoot, { requireCanonical: true, legacy: false, mustExist: true });
+  if (!mainRootGate.ok) {
+    if (mainRootGate.code === 'TIMEOUT') {
+      return res.status(504).json({ ok: false, code: 'WORKSPACE_TIMEOUT', error: '解析所属主仓库路径超时，请稍后重试' });
+    }
+    return res.status(403).json({ ok: false, code: 'FORBIDDEN_WORKSPACE', error: '所属主仓库超出允许的工作区范围，已拒绝' });
+  }
 
   // 检查 $HOME 内主仓的兄弟工作树容器不越出 $HOME
   const homeDir = homedir();

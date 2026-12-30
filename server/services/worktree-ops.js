@@ -282,6 +282,7 @@ export async function resolveWorktreeTrustPrecheck(
     platform = process.platform,
     isWorkspaceTrustedFn = isWorkspaceTrusted,
     isDirectoryDirectlyTrustedFn = null,
+    checkWorkspacePathFn = undefined,
     realpathFn = null,
   } = {},
 ) {
@@ -406,7 +407,7 @@ export async function resolveWorktreeTrustPrecheck(
             return failClosed(dir, true);
           }
 
-          // 双向指针校验（反向 gitdir 必须为普通文件且非软链）
+          // 双向指针校验（反向 gitdir 必须为普通文件且非软链；单向伪造 .git 绝不得归类为 linked_worktree）
           const backPtrFile = pathMod.join(realGitDir, 'gitdir');
           const backContent = await readSmallRegularFile(backPtrFile, DOT_GIT_FILE_MAX_BYTES);
           if (backContent !== null) {
@@ -419,6 +420,9 @@ export async function resolveWorktreeTrustPrecheck(
               ]);
               bidirectionalVerified = Boolean(normBack && normDotGit && normBack === normDotGit);
             }
+          }
+          if (!bidirectionalVerified) {
+            return failClosed(dir, true);
           }
 
           const container = worktreeContainerFor(mainRoot, platform);
@@ -505,6 +509,37 @@ export async function resolveWorktreeTrustPrecheck(
       untrustedTarget: null,
       canTrustInPlace: false,
     };
+  }
+
+  // Step A.5（R1 安全-重要 1）：在调用任何信任判定或探针之前，强制校验 candidateRoot 不越出允许工作区边界。
+  // 生产调用（未替换 isWorkspaceTrustedFn）默认严格走真实 checkWorkspacePath；单测可显式注入 checkWorkspacePathFn。
+  const effectiveCheckPathFn = checkWorkspacePathFn !== undefined
+    ? checkWorkspacePathFn
+    : (isWorkspaceTrustedFn === isWorkspaceTrusted ? checkWorkspacePath : null);
+  if (candidateRoot && typeof effectiveCheckPathFn === 'function') {
+    const rootGate = await effectiveCheckPathFn(candidateRoot, {
+      requireCanonical: true,
+      legacy: false,
+      mustExist: true,
+      platform,
+    });
+    if (!rootGate?.ok) {
+      return {
+        kind: 'forbidden_workspace',
+        isGitRepo: true,
+        isWorktree: kind === 'linked_worktree' || kind === 'prunable_candidate',
+        trusted: false,
+        rootTrusted: false,
+        forbiddenRoot: true,
+        forbiddenCode: rootGate?.code === 'TIMEOUT' ? 'WORKSPACE_TIMEOUT' : 'FORBIDDEN_WORKSPACE',
+        candidateRoot: null,
+        worktreeRoot: null,
+        bidirectionalVerified: false,
+        inManagedContainer: false,
+        untrustedTarget: null,
+        canTrustInPlace: false,
+      };
+    }
   }
 
   // Step B：统一三接口的信任语义，并同步返回 untrustedTarget 与 canTrustInPlace（防外部 Worktree 死循环解锁）
@@ -1425,12 +1460,6 @@ export async function createManagedWorktree({
   if (!root) {
     throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, 'not inside a git repo', { reason: 'not_git_repo' });
   }
-  if (requireHead) {
-    const hasHead = await hasGitHead(root, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout });
-    if (!hasHead) {
-      throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, '仓库尚无提交记录，请先创建至少一个提交', { reason: 'no_head' });
-    }
-  }
 
   let validatedBase = null;
   if (base !== null && base !== undefined && base !== '') {
@@ -1443,6 +1472,14 @@ export async function createManagedWorktree({
       throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, `未找到基线引用: ${raw}`, { reason: 'base_not_found' });
     }
     validatedBase = raw;
+  }
+
+  // 已显式传入并核验通过 40 位提交 SHA（如已有独立 Worktree 锚定自身 HEAD）时跳过主仓 HEAD 检查，避免主仓 --orphan 误拦截
+  if (requireHead && !(validatedBase && isValidCommitSha(validatedBase))) {
+    const hasHead = await hasGitHead(root, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout });
+    if (!hasHead) {
+      throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, '仓库尚无提交记录，请先创建至少一个提交', { reason: 'no_head' });
+    }
   }
 
   const container = worktreeContainerFor(root);

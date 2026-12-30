@@ -829,5 +829,286 @@ await check('10. 同仓并发自动命名避撞与 forFork=1 脏状态 2500ms �
   }
 });
 
+// ── 11. R1 安全-致命1：单向伪造 .git 指针拦截 ──────────────────────────────
+await check('11. R1 致命1：单向伪造 .git 指针文件（无反向 gitdir）必判 untrusted_abnormal 且 POST /api/fork 拒建树', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r373-oneway-')));
+  const origHome = process.env.HOME;
+  const origProfile = process.env.USERPROFILE;
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    const projectsDir = path.join(fakeHome, '.claude', 'projects');
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const victimMain = path.join(fakeHome, 'victim-main');
+    initRepo(victimMain);
+    await pretrustInProcess(victimMain);
+
+    // 在 victimMain/.git/worktrees/fake-entry 建管理目录但反向 gitdir 指向他处（非 attackerDir/.git）
+    const fakeAdminDir = path.join(victimMain, '.git', 'worktrees', 'fake-entry');
+    fs.mkdirSync(fakeAdminDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeAdminDir, 'gitdir'), `${path.join(fakeHome, 'other-wt', '.git')}\n`);
+
+    const attackerDir = path.join(fakeHome, 'attacker-dir');
+    fs.mkdirSync(attackerDir, { recursive: true });
+    fs.writeFileSync(path.join(attackerDir, '.git'), `gitdir: ${fakeAdminDir}\n`);
+
+    const pre = await resolveWorktreeTrustPrecheck(attackerDir);
+    assert.equal(pre.kind, 'untrusted_abnormal', '单向伪造 .git 必须归类为 untrusted_abnormal');
+    assert.equal(pre.candidateRoot, null, '单向伪造 .git 绝不得暴露他仓 candidateRoot');
+    assert.equal(pre.trusted, false);
+    assert.equal(pre.canTrustInPlace, false);
+
+    // 经 POST /api/fork 发起 worktree 分叉，必须被拒且不在 victimMain 旁建树
+    const atkHash = (await resolveProjectDirName(attackerDir, { projectsDir })).name;
+    const atkProjDir = path.join(projectsDir, atkHash);
+    const sid = randomUUID();
+    writeSeedSession(atkProjDir, sid, attackerDir);
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api', forkRouter);
+    const { srv, port } = await listenOnLoopback(app);
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/api/fork`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: sid, projectHash: atkHash, mode: 'worktree', worktree: { name: 'evil-wt' } }),
+      });
+      const j = await r.json();
+      assert.equal(r.status, 403);
+      assert.equal(j.code, 'WORKSPACE_NOT_TRUSTED');
+      assert.equal(j.trust?.canTrustInPlace, false);
+      assert.equal(JSON.stringify(j).includes(victimMain), false, '响应不得泄露受害主仓路径');
+      assert.equal(fs.existsSync(`${victimMain}-worktrees`), false, '绝不得在他仓旁建树');
+    } finally {
+      srv.close();
+    }
+  } finally {
+    process.env.HOME = origHome;
+    if (origProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origProfile;
+    _resetTrustStateForTest();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── 12. R1 安全-重要1：$HOME 内 .git 指向未登记越界主仓零探针 + 脱敏拦截 ─────
+await check('12. R1 重要1：指向未登记越界主仓时零调 isWorkspaceTrusted、/api/fork 返脱敏 403 FORBIDDEN_WORKSPACE、summary 脱敏', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r373-oob-root-')));
+  const origHome = process.env.HOME;
+  const origProfile = process.env.USERPROFILE;
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    const projectsDir = path.join(fakeHome, '.claude', 'projects');
+    fs.mkdirSync(projectsDir, { recursive: true });
+
+    // 未登记在 projects 且位于 $HOME 之外的主仓
+    const oobMain = path.join(tmp, 'outside-secret-repo');
+    initRepo(oobMain);
+    // 在 $HOME 内创建其真实双向互指 Worktree
+    const inHomeWt = path.join(fakeHome, 'in-home-linked-wt');
+    runGit(oobMain, ['worktree', 'add', '-q', '-b', 'ext/oob-wt', inHomeWt]);
+
+    // 1) resolveWorktreeTrustPrecheck（注入 checkWorkspacePath 验证）绝不调用 isWorkspaceTrustedFn
+    let trustProbeCalls = 0;
+    const { checkWorkspacePath: realCheckPath } = await import('../../server/utils/safe-path.js');
+    const preOob = await resolveWorktreeTrustPrecheck(inHomeWt, {
+      checkWorkspacePathFn: realCheckPath,
+      isWorkspaceTrustedFn: async () => {
+        trustProbeCalls += 1;
+        return true;
+      },
+    });
+    assert.equal(trustProbeCalls, 0, 'candidateRoot 越界时绝不得触发 isWorkspaceTrusted/probeNative');
+    assert.equal(preOob.kind, 'forbidden_workspace');
+    assert.equal(preOob.forbiddenRoot, true);
+    assert.equal(preOob.candidateRoot, null);
+    assert.equal(preOob.untrustedTarget, null);
+    assert.equal(preOob.canTrustInPlace, false);
+
+    // 2) POST /api/fork 返脱敏 403 FORBIDDEN_WORKSPACE，绝不回显越界主仓路径
+    const wtHash = (await resolveProjectDirName(inHomeWt, { projectsDir })).name;
+    const wtProjDir = path.join(projectsDir, wtHash);
+    const sid = randomUUID();
+    writeSeedSession(wtProjDir, sid, inHomeWt);
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api', forkRouter);
+    app.use('/api', worktreeRouter);
+    const { srv, port } = await listenOnLoopback(app);
+    try {
+      const rFork = await fetch(`http://127.0.0.1:${port}/api/fork`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: sid, projectHash: wtHash, mode: 'worktree' }),
+      });
+      const rawForkText = await rFork.text();
+      const jFork = JSON.parse(rawForkText);
+      assert.equal(rFork.status, 403);
+      assert.equal(jFork.code, 'FORBIDDEN_WORKSPACE');
+      assert.equal(rawForkText.includes(oobMain), false, 'fork 错误响应不得回显越界主仓路径');
+
+      // 3) GET /api/worktree/session-summary?forFork=1 脱敏不回显越界路径
+      const rSum = await fetch(
+        `http://127.0.0.1:${port}/api/worktree/session-summary?cwd=${encodeURIComponent(inHomeWt)}&forFork=1`,
+      );
+      const rawSumText = await rSum.text();
+      const jSum = JSON.parse(rawSumText);
+      assert.equal(rSum.status, 200);
+      assert.equal(jSum.trusted, false);
+      assert.equal(jSum.root, null);
+      assert.equal(jSum.worktreePath, null);
+      assert.equal(jSum.canForkWorktree, false);
+      assert.equal(jSum.forkWorktreeDisabledReason, 'untrusted');
+      assert.equal(jSum.untrustedTarget, null);
+      assert.equal(jSum.canTrustInPlace, false);
+      assert.equal(rawSumText.includes(oobMain), false, 'session-summary 响应不得回显越界主仓路径');
+    } finally {
+      srv.close();
+    }
+  } finally {
+    process.env.HOME = origHome;
+    if (origProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origProfile;
+    _resetTrustStateForTest();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── 13. R1 安全-重要2 & 建议4：Win32 realpath 超时 504 + 传有效 40 位 base 跳过主仓 HEAD 检查 ──
+await check('13. R1 重要2 & 建议4：Win32 resolveTargetWorktreeProject 超时抛 504 + 主仓 orphan 传有效 base SHA 正常建树', async () => {
+  // 13a: Windows 下慢 realpathNativeFn 命中 timeoutMs 抛 504 WORKSPACE_TIMEOUT
+  await assert.rejects(
+    () => resolveTargetWorktreeProject('C:\\Slow\\wt-1', 'C:\\Users\\u\\.claude\\projects', {
+      platform: 'win32',
+      timeoutMs: 80,
+      realpathNativeFn: () => new Promise((resolve) => setTimeout(() => resolve('C:\\Slow\\wt-1'), 600)),
+    }),
+    (err) => err?.code === 'WORKSPACE_TIMEOUT' && err?.status === 504,
+  );
+
+  // 13b: 主仓切 --orphan（无 HEAD），已有独立 Worktree 拥有有效提交，以该 40 位 base SHA 调 createManagedWorktree 仍成功建树
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r373-orphan-')));
+  const origHome = process.env.HOME;
+  const origProfile = process.env.USERPROFILE;
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    const repo = path.join(fakeHome, 'orphan-main');
+    initRepo(repo, { withCommit: true });
+    const validSha = runGit(repo, ['rev-parse', 'HEAD']);
+    // 将主仓切换到无提交的 orphan 分支（使主仓 HEAD^{commit} 解析失败）
+    runGit(repo, ['checkout', '--orphan', 'empty-orphan']);
+    runGit(repo, ['rm', '-rf', '-q', '.']);
+    await pretrustInProcess(repo);
+
+    const wt = await createManagedWorktree({
+      cwd: repo,
+      root: repo,
+      name: 'from-valid-sha',
+      base: validSha,
+      strictName: true,
+      requireHead: true,
+      disallowReuseBranch: true,
+    });
+    assert.equal(wt.baseHead, validSha, '已传有效 40 位 base SHA 时不应因主仓 orphan 被误拦');
+    assert.equal(fs.existsSync(wt.path), true);
+  } finally {
+    process.env.HOME = origHome;
+    if (origProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origProfile;
+    _resetTrustStateForTest();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── 14. R1 Judge-建议1 & 安全-建议3：forFork=1 并行探测总耗时收敛 <=2500ms + DELETE 删前撤信任 ──
+await check('14. R1 并行探测（symbolic-ref 与 status 同时慢 6s 总耗时仍 ~2500ms）与 DELETE /api/worktree 撤信任', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r373-parallel-')));
+  const origHome = process.env.HOME;
+  const origProfile = process.env.USERPROFILE;
+  const origPath = process.env.PATH;
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    const repo = path.join(fakeHome, 'par-repo');
+    initRepo(repo);
+    await pretrustInProcess(repo);
+    assert.equal(await isWorkspaceTrusted(repo), true);
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api', worktreeRouter);
+    const { srv, port } = await listenOnLoopback(app);
+    try {
+      // 14a: symbolic-ref 与 status 同时慢 6s，Promise.all 并行下总耗时应 ~2500ms（而非串行 5000ms）
+      if (process.platform !== 'win32') {
+        const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+        const shimDir = path.join(tmp, 'git-par-shim');
+        fs.mkdirSync(shimDir);
+        const shimPath = path.join(shimDir, 'git');
+        fs.writeFileSync(
+          shimPath,
+          `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "status" ] || [ "$a" = "symbolic-ref" ]; then\n    sleep 6\n    exit 0\n  fi\ndone\nexec "${realGit}" "$@"\n`,
+          { mode: 0o755 },
+        );
+        process.env.PATH = `${shimDir}:${origPath || ''}`;
+        const t0 = Date.now();
+        const r = await fetch(`http://127.0.0.1:${port}/api/worktree/session-summary?cwd=${encodeURIComponent(repo)}&forFork=1`);
+        const elapsed = Date.now() - t0;
+        const j = await r.json();
+        process.env.PATH = origPath;
+        assert.equal(r.status, 200);
+        assert.equal(j.hasHead, true);
+        assert.equal(j.canForkWorktree, true);
+        assert.equal(j.dirtyFileCount, null);
+        assert.ok(elapsed >= 2000 && elapsed < 3900, `并行探测应在 ~2500ms 内完成（非串行 5000ms），实测 ${elapsed}ms`);
+      }
+
+      // 14b: DELETE /api/worktree 删前解析 realWtPath 并撤销托管信任（不误撤主仓）
+      const wt = await createManagedWorktree({
+        cwd: repo,
+        root: repo,
+        name: 'del-trust-check',
+        strictName: true,
+        requireHead: true,
+      });
+      recordTrustedManagedWorktree(wt.path, repo);
+      assert.equal(isTrustedSync(wt.path), true);
+      const delRes = await fetch(`http://127.0.0.1:${port}/api/worktree`, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cwd: repo, path: wt.path, force: true, deleteBranch: true }),
+      });
+      assert.equal(delRes.status, 200);
+      assert.equal(fs.existsSync(wt.path), false);
+      assert.equal(isTrustedSync(repo), true, 'DELETE /api/worktree 绝不误撤主仓信任');
+    } finally {
+      srv.close();
+    }
+  } finally {
+    process.env.PATH = origPath;
+    process.env.HOME = origHome;
+    if (origProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origProfile;
+    _resetTrustStateForTest();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 console.log(`\ncheck-r373-fork-worktree: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
