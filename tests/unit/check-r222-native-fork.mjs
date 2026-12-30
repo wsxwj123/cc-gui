@@ -144,7 +144,8 @@ function legacyFork(src, dest, oldId, newId, anchor) {
   writeFileSync(dest, out.join('\n') + '\n');
   return matched;
 }
-const DROP = /^(uuid|parentUuid|logicalParentUuid|sessionId|timestamp|forkedFrom|sourceToolAssistantUUID|leafUuid|promptId)$/;
+// r365: session-reader 读历史对带 forkedFrom 的继承消息附 inherited / forkedFromUuid，以及按新 uuid 聚合 coveredUuids
+const DROP = /^(uuid|parentUuid|logicalParentUuid|sessionId|timestamp|forkedFrom|forkedFromUuid|inherited|coveredUuids|sourceToolAssistantUUID|leafUuid|promptId)$/;
 // 版式 C(0.2.479)起读历史会用时间戳差给没有 turn_duration 记录的回合推算 durationMs;分叉按 r222 设计把最后一条消息的
 // 时间记为分叉时刻,该回合由此派生的耗时与旧式复制不同(其余字段必须逐条相同),所以比较时豁免回合上的 durationMs。
 // 记录里的 turn_duration 是否照常读出由 sameAsLegacy 里 S1 whole 的专项断言钉住(不靠时间差,分叉文件里两样都在)。

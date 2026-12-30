@@ -106,12 +106,57 @@ function* jsonlLines(entries) {
   for (const entry of entries) yield JSON.stringify(entry) + '\n';
 }
 
+const CONVERSATION_ENTRY_TYPES = new Set(['user', 'assistant', 'attachment', 'system']);
+
+/**
+ * r373: 跨 Worktree 分叉时改写 SDK 生成的会话记录：
+ * 1. 移除全部 `type === 'relocated'` 记录（已实证无 UUID 链引用）；
+ * 2. 剩余记录凡含 `typeof entry.cwd === 'string'` 覆写为 `targetCwd`，凡含 `typeof entry.gitBranch === 'string'` 且 `targetGitBranch` 非空覆写为 `targetGitBranch`；
+ * 3. 若移除 `relocated` 后剩余记录全部缺失有效 `cwd`（历史纯 `relocated` 迁徙会话），为首条会话记录补写 `cwd`（及可选 `gitBranch`）。
+ */
+export function rewriteForkEntriesForWorktree(entries, { targetCwd, targetGitBranch = null } = {}) {
+  if (!Array.isArray(entries)) return [];
+  const hasCwdTarget = typeof targetCwd === 'string' && targetCwd.length > 0;
+  const hasBranchTarget = typeof targetGitBranch === 'string' && targetGitBranch.length > 0;
+  const out = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (entry.type === 'relocated') continue;
+    let next = entry;
+    const needCwd = hasCwdTarget && typeof entry.cwd === 'string';
+    const needBranch = hasBranchTarget && typeof entry.gitBranch === 'string';
+    if (needCwd || needBranch) {
+      next = { ...entry };
+      if (needCwd) next.cwd = targetCwd;
+      if (needBranch) next.gitBranch = targetGitBranch;
+    }
+    out.push(next);
+  }
+  if (hasCwdTarget && out.length > 0) {
+    const hasAnyCwd = out.some((r) => typeof r?.cwd === 'string' && r.cwd.length > 0);
+    if (!hasAnyCwd) {
+      let idx = out.findIndex((r) => r && CONVERSATION_ENTRY_TYPES.has(r.type));
+      if (idx < 0) idx = 0;
+      const base = out[idx];
+      const patched = { ...base, cwd: targetCwd };
+      if (hasBranchTarget && (typeof patched.gitBranch !== 'string' || !patched.gitBranch)) {
+        patched.gitBranch = targetGitBranch;
+      }
+      out[idx] = patched;
+    }
+  }
+  return out;
+}
+
 /**
  * 子进程内的分叉:读源文件一次 → 经 sessionStore 交给开发包(有锚点时先用同一份记录求当前分支、换算截断点)
  * → 契约断言 → 把开发包 append 的记录写进 tmpPath(wx、0600)。失败抛带 forkCode 的错误,不留 tmpPath。
  * sdk 参数只为让单测模拟「开发包忽略 sessionStore」,产品调用不传。
  */
-export async function forkCore({ srcFile, sessionId, upToUuid = null, exactCutoff = false, title, sentinelDir, tmpPath }, { sdk = defaultSdk } = {}) {
+export async function forkCore(
+  { srcFile, sessionId, upToUuid = null, exactCutoff = false, title, sentinelDir, tmpPath, rewriteCwd = null, rewriteGitBranch = null },
+  { sdk = defaultSdk } = {},
+) {
   let records;
   try {
     records = (await parseJsonl(srcFile, { regularOnly: true })).filter((r) => r && typeof r === 'object' && !Array.isArray(r));
@@ -180,6 +225,16 @@ export async function forkCore({ srcFile, sessionId, upToUuid = null, exactCutof
     throw forkError('FORK_SDK_CONTRACT', `unexpected fork result (appends=${appends.length})`);
   }
 
+  const finalEntries = (typeof rewriteCwd === 'string' && rewriteCwd)
+    ? rewriteForkEntriesForWorktree(written.entries, {
+      targetCwd: rewriteCwd,
+      targetGitBranch: typeof rewriteGitBranch === 'string' && rewriteGitBranch ? rewriteGitBranch : null,
+    })
+    : written.entries;
+  if (!finalEntries.length) {
+    throw forkError('FORK_SDK_CONTRACT', 'rewritten fork entries became empty');
+  }
+
   let fh;
   try {
     fh = await open(tmpPath, 'wx', 0o600);
@@ -188,13 +243,13 @@ export async function forkCore({ srcFile, sessionId, upToUuid = null, exactCutof
   }
   try {
     await fh.chmod(0o600).catch(() => {}); // 不受 umask 影响(Windows 上无效果)
-    await pipeline(Readable.from(jsonlLines(written.entries)), fh.createWriteStream({ encoding: 'utf8' }));
+    await pipeline(Readable.from(jsonlLines(finalEntries)), fh.createWriteStream({ encoding: 'utf8' }));
   } catch (e) {
     await fh.close().catch(() => {});
     await unlink(tmpPath).catch(() => {});
     throw forkError('FORK_WRITE_FAILED', e);
   }
-  return { newId, rows: written.entries.length, cutoff: cutoff ?? null, loads: loads.length };
+  return { newId, rows: finalEntries.length, cutoff: cutoff ?? null, loads: loads.length };
 }
 
 /**
@@ -330,38 +385,56 @@ async function moveIntoPlace(tmpPath, finalPath) {
 
 /**
  * 路由调用的完整分叉:排队 → 清过期临时文件 → 子进程生成临时文件 → 校验新编号 → 改名为 <新编号>.jsonl。
- * 返回 { ok: true, newSessionId } 或 { ok: false, code, detail, oom? };任何失败都不留新文件与临时文件。
+ * 返回 { ok: true, newSessionId, rows, forkTmpPath, createdJsonlPath } 或 { ok: false, code, detail, forkTmpPath, oom? };
+ * 任何失败都不留新文件与临时文件。
  * opts({ maxOldSpaceMb, timeoutMs })只供单测压低堆上限,路由不传。
  */
-export function runFork({ projectDir, srcFile, sessionId, upToUuid = null, exactCutoff = false, title }, opts = {}) {
+export function runFork(
+  { projectDir, targetProjectDir = null, srcFile, sessionId, upToUuid = null, exactCutoff = false, title, rewriteCwd = null, rewriteGitBranch = null },
+  opts = {},
+) {
   forkQueueDepth += 1;
   return serial(async () => {
     try {
-      await removeStaleForkTmpFiles(projectDir);
+      const destDir = targetProjectDir || projectDir;
+      await removeStaleForkTmpFiles(destDir);
       let sentinelDir;
       try {
         sentinelDir = await forkSentinelDir();
       } catch (e) {
-        return { ok: false, code: 'FORK_WRITE_FAILED', detail: 'sentinel: ' + e.message };
+        return { ok: false, code: 'FORK_WRITE_FAILED', detail: 'sentinel: ' + e.message, forkTmpPath: null };
       }
-      const tmpPath = join(projectDir, `.${randomUUID()}${FORK_TMP_SUFFIX}`);
-      const reply = await forkInChild({ srcFile, sessionId, upToUuid, exactCutoff: Boolean(exactCutoff), title, sentinelDir, tmpPath }, opts);
+      const tmpPath = join(destDir, `.${randomUUID()}${FORK_TMP_SUFFIX}`);
+      const childParams = {
+        srcFile,
+        sessionId,
+        upToUuid,
+        exactCutoff: Boolean(exactCutoff),
+        title,
+        sentinelDir,
+        tmpPath,
+        ...(typeof rewriteCwd === 'string' && rewriteCwd ? { rewriteCwd } : {}),
+        ...(typeof rewriteGitBranch === 'string' && rewriteGitBranch ? { rewriteGitBranch } : {}),
+      };
+      const reply = await forkInChild(childParams, opts);
       if (!reply?.ok) {
         await unlink(tmpPath).catch(() => {});
-        return reply?.code ? reply : { ok: false, code: 'FORK_CHILD_EXIT', detail: 'malformed child reply' };
+        const baseErr = reply?.code ? reply : { ok: false, code: 'FORK_CHILD_EXIT', detail: 'malformed child reply' };
+        return { ...baseErr, forkTmpPath: tmpPath };
       }
       const newId = String(reply.newId || '');
       if (!SESSION_UUID_RE.test(newId) || newId.toLowerCase() === String(sessionId).toLowerCase()) {
         await unlink(tmpPath).catch(() => {});
-        return { ok: false, code: 'FORK_SDK_CONTRACT', detail: 'child returned a malformed session id' };
+        return { ok: false, code: 'FORK_SDK_CONTRACT', detail: 'child returned a malformed session id', forkTmpPath: tmpPath };
       }
+      const finalPath = join(destDir, `${newId}.jsonl`);
       try {
-        await moveIntoPlace(tmpPath, join(projectDir, `${newId}.jsonl`));
+        await moveIntoPlace(tmpPath, finalPath);
       } catch (e) {
         await unlink(tmpPath).catch(() => {});
-        return { ok: false, code: 'FORK_WRITE_FAILED', detail: e?.message || String(e) };
+        return { ok: false, code: 'FORK_WRITE_FAILED', detail: e?.message || String(e), forkTmpPath: tmpPath };
       }
-      return { ok: true, newSessionId: newId, rows: reply.rows };
+      return { ok: true, newSessionId: newId, rows: reply.rows, forkTmpPath: tmpPath, createdJsonlPath: finalPath };
     } finally {
       forkQueueDepth = Math.max(0, forkQueueDepth - 1);
     }

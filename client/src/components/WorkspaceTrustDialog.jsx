@@ -1,6 +1,7 @@
 // r249a「信任此工作区？」框。由 utils/workspaceTrust.js 的 ensureWorkspaceTrusted 打开;默认按钮是「取消」,Esc 等于取消。
 import React, { useEffect, useRef, useState } from 'react';
 import { registerTrustDialogOpener, registerTrustDialogCloser, postWorkspaceTrust, fetchWorkspaceTrust } from '../utils/workspaceTrust';
+import { isImeKeydown } from '../utils/imeGuard.js';
 
 const NATIVE_UNVERIFIED = '命令行未认这条信任记录。当前桌面应用内可用，命令行里仍会询问。';
 
@@ -37,9 +38,18 @@ export default function WorkspaceTrustDialog() {
   useEffect(() => registerTrustDialogCloser(closer), []);
   useEffect(() => {
     if (!state) return undefined;
-    const onKey = (e) => { const cur = stateRef.current; if (e.key === 'Escape' && cur && !cur.busy) { e.preventDefault(); close(false); } };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (isImeKeydown(e)) return;
+      const cur = stateRef.current;
+      if (cur) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!cur.busy) close(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [state]);
 
   const onTrust = async () => {
@@ -73,7 +83,7 @@ export default function WorkspaceTrustDialog() {
   return (
     <>
       {state && (
-        <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/40" onMouseDown={(e) => { if (e.target === e.currentTarget && !state.busy) close(false); }}>
+        <div data-cgui-trust-dialog="1" className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/40" onMouseDown={(e) => { if (e.target === e.currentTarget && !state.busy) close(false); }}>
           <div role="dialog" aria-modal="true" aria-labelledby="cgui-trust-title" className="w-[min(560px,calc(var(--app-w,100vw)*0.92))] rounded-panel bg-canvas p-5 shadow-popover border border-canvas-deep/60 font-body text-ink">
             <h2 id="cgui-trust-title" className="text-[0.9375rem] font-semibold mb-3">信任此工作区？</h2>
             <div className="text-[0.8125rem] font-mono break-all rounded-md bg-canvas-warm px-2.5 py-1.5 mb-3">{info.directory}</div>
