@@ -13,6 +13,7 @@ import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
 import { officeMediaKind } from '../utils/officeMedia.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import { buildInlineMediaUrl, loadInlineMediaBlob } from '../utils/chatInlineMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
@@ -1211,6 +1212,19 @@ function PreviewBody({
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState(null);
   const lastEditAt = useRef(0);
+  const {
+    canReveal,
+    revealing,
+    triggerReveal: handleReveal,
+  } = useRevealFile(preview?.path || null, {
+    onError: async (msg) => {
+      const { confirmDialog } = await import('../utils/confirmDialog.jsx');
+      await confirmDialog(msg || '定位文件失败', {
+        confirmText: '知道了',
+        cancelText: '关闭',
+      });
+    },
+  });
 
   const value = hist.stack[hist.ptr];
   const dirty = editing && value !== savedValue;
@@ -1345,8 +1359,26 @@ function PreviewBody({
   }
   if (preview.error) {
     return (
-      <div className="relative flex-1 flex items-center justify-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-red-600 gap-1.5">
-        <AlertCircle size={14} />{preview.error}{closeBtn}
+      <div className="relative flex-1 flex flex-col items-center justify-center gap-2 p-4 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-red-600">
+        <div className="flex items-center justify-center gap-1.5 text-center break-words">
+          <AlertCircle size={14} className="shrink-0" />
+          <span>{preview.error}</span>
+        </div>
+        {canReveal && (
+          <button
+            type="button"
+            data-testid="file-preview-reveal-btn"
+            disabled={revealing}
+            onClick={() => void handleReveal()}
+            aria-label="打开所在路径"
+            title="打开所在路径（在系统文件管理器中定位并选中此文件）"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[length:var(--fs-meta)] leading-[1.2] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep disabled:opacity-40 transition-colors"
+          >
+            <FolderOpen size={14} />
+            <span>打开所在路径</span>
+          </button>
+        )}
+        {closeBtn}
       </div>
     );
   }
@@ -1449,6 +1481,19 @@ function PreviewBody({
             >
               <ExternalLink size={14} /><span className="max-md:hidden">用默认App打开</span>
             </button>
+            {canReveal && (
+              <button
+                type="button"
+                data-testid="file-preview-reveal-btn"
+                disabled={revealing}
+                onClick={() => void handleReveal()}
+                aria-label="打开所在路径"
+                className="flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep disabled:opacity-40 transition-colors shrink-0"
+                title="打开所在路径（在系统文件管理器中定位并选中此文件）"
+              >
+                <FolderOpen size={14} /><span className="max-md:hidden">打开所在路径</span>
+              </button>
+            )}
             {/* 删除只留红色垃圾桶图标(语义在 title/aria-label),不占横排宽度。非当前工作区 inline 媒体隐藏删除按钮。 */}
             {onDelete && !isOutsideInlineMedia && (
               <button
@@ -1562,6 +1607,7 @@ function PreviewBody({
               lang={artifactLang}
               code={preview.content || ''}
               coexist
+              hideRevealButton
               filePath={preview.path}
               rootPath={rootPath}
               sessionId={sessionId}

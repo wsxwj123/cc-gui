@@ -45,6 +45,8 @@ import { Splitter, useResizable } from '../hooks/useResizable.jsx';
 import { getLayoutDim, setLayoutDim } from '../hooks/useBoundaryDrag.js';
 import { copyText } from '../utils/clipboard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { canRevealLocalPath } from '../utils/revealFile.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { fileBaseName, officeMediaKind } from '../utils/officeMedia.js';
 import { isTauri } from '../utils/pickDirectory.js';
@@ -403,6 +405,7 @@ function CodeLinesView({ code, ...commentProps }) {
 
 export function ArtifactsPanel() {
   const selectedSession = useStore((s) => s.selectedSession);
+  const remoteAuth = useStore((s) => s.remoteAuth);
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const paneMessages = useStore((s) => s.paneMessages);
@@ -1648,28 +1651,33 @@ export function ArtifactsPanel() {
   // 盘面计划文件（~/.claude/plans/*.md|*.mdx）不开放「文件树」跳转，避免误编辑/删除原生计划文件
   const canOpenInFiles = Boolean(filePathOnDisk && activeArtifact?.category !== 'plan');
 
-  const handleRevealFile = useCallback(async () => {
-    if (!filePathOnDisk) return;
-    try {
-      const res = await fetch('/api/files/reveal', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: filePathOnDisk }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
-        await confirmDialog(`定位文件失败：${data?.error || `HTTP ${res.status}`}`, {
-          confirmText: '知道了',
-          cancelText: '关闭',
-        });
-      }
-    } catch (err) {
-      await confirmDialog(`定位文件失败：${err?.message || '网络异常'}`, {
+  const {
+    canReveal: canRevealArtifact,
+    revealing: revealingArtifact,
+    triggerReveal: handleRevealFile,
+  } = useRevealFile(filePathOnDisk, {
+    enabled: canRevealLocalPath(filePathOnDisk, remoteAuth),
+    onError: (msg) => {
+      void confirmDialog(msg || '定位文件失败', {
         confirmText: '知道了',
         cancelText: '关闭',
       });
-    }
-  }, [filePathOnDisk]);
+    },
+  });
+
+  const {
+    canReveal: canRevealLocalPreview,
+    revealing: revealingLocalPreview,
+    triggerReveal: handleRevealLocalPreview,
+  } = useRevealFile(localPreview?.path || null, {
+    enabled: canRevealLocalPath(localPreview?.path, remoteAuth),
+    onError: (msg) => {
+      void confirmDialog(msg || '定位文件失败', {
+        confirmText: '知道了',
+        cancelText: '关闭',
+      });
+    },
+  });
 
   const handleOpenExternal = useCallback(async () => {
     if (!filePathOnDisk) return;
@@ -1938,15 +1946,31 @@ export function ArtifactsPanel() {
                 {localPreview.name}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => handleOpenLocalDefaultApp(localPreview.path)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep shrink-0"
-              title="用系统默认应用打开"
-            >
-              <ExternalLink size={14} />
-              <span>用默认App打开</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {canRevealLocalPreview && (
+                <button
+                  type="button"
+                  data-testid="artifacts-local-preview-reveal-btn"
+                  disabled={revealingLocalPreview}
+                  onClick={() => void handleRevealLocalPreview()}
+                  aria-label="打开所在路径"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-40 shrink-0"
+                  title="打开所在路径（在系统文件管理器中定位并选中此文件）"
+                >
+                  <FolderOpen size={14} />
+                  <span>打开所在路径</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => handleOpenLocalDefaultApp(localPreview.path)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep shrink-0"
+                title="用系统默认应用打开"
+              >
+                <ExternalLink size={14} />
+                <span>用默认App打开</span>
+              </button>
+            </div>
           </div>
           <Suspense
             fallback={(
@@ -2217,16 +2241,20 @@ export function ArtifactsPanel() {
 
                     {filePathOnDisk && (
                       <>
-                        <button
-                          type="button"
-                          data-testid="artifact-action-reveal"
-                          onClick={handleRevealFile}
-                          title="在系统文件管理器中定位"
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
-                        >
-                          <FolderOpen size={14} />
-                          <span>定位文件</span>
-                        </button>
+                        {canRevealArtifact && (
+                          <button
+                            type="button"
+                            data-testid="artifact-action-reveal"
+                            disabled={revealingArtifact}
+                            onClick={() => void handleRevealFile()}
+                            aria-label="打开所在路径"
+                            title="打开所在路径（在系统文件管理器中定位并选中此文件）"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep disabled:opacity-40 transition-colors"
+                          >
+                            <FolderOpen size={14} />
+                            <span>打开所在路径</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           data-testid="artifact-action-open-external"

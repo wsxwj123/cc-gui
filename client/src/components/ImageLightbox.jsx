@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, ExternalLink, ChevronLeft, ChevronRight, Download, Plus, Minus, RotateCcw, Copy, Check, CornerLeftUp } from './Icon.jsx';
+import { X, ExternalLink, FolderOpen, ChevronLeft, ChevronRight, Download, Plus, Minus, RotateCcw, Copy, Check, CornerLeftUp } from './Icon.jsx';
+import { useStore } from '../stores/sessionStore.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { copyText } from '../utils/clipboard.js';
 import { buildStaticSvgDataUrl } from '../utils/svgSanitize.js';
+import { isRevealAllowed, isTempUploadAttachmentPath } from '../utils/revealFile.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 3.0;
@@ -276,9 +279,14 @@ export function ImageLightbox({
   onQuoteToComposer = null,
   canQuote = true,
   isRestricted = false,
+  onReveal = null,
+  allowReveal = true,
 }) {
   const open = !!src;
   const nav = !!(onPrev || onNext); // 这个调用方接了导航吗 —— 方向键是否归本模态所有的唯一判据
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const effectiveRestricted = Boolean(isRestricted || !isRevealAllowed(remoteAuth));
+  const blockedTempUpload = !onReveal && isTempUploadAttachmentPath(path);
   const [zoomScale, setZoomScale] = useState(1);
   const [localActualSize, setLocalActualSize] = useState(false);
   const [naturalDim, setNaturalDim] = useState(null);
@@ -394,6 +402,23 @@ export function ImageLightbox({
     e.stopPropagation();
     setZoomScale((prev) => (prev === 1 ? 2 : 1));
   }, []);
+
+  const {
+    canReveal,
+    revealing,
+    triggerReveal,
+  } = useRevealFile(path, {
+    enabled: open && !effectiveRestricted && !blockedTempUpload,
+    allowReveal,
+    customReveal: onReveal,
+    onSuccess: () => flashNotice('已在文件管理器中定位文件'),
+    onError: (msg) => flashNotice(msg || '定位文件失败'),
+  });
+
+  const handleReveal = useCallback((e) => {
+    e.stopPropagation();
+    void triggerReveal();
+  }, [triggerReveal]);
 
   if (!src) return null;
   const navBtnCls = 'absolute top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors';
@@ -544,6 +569,20 @@ export function ImageLightbox({
             title="用默认 App 打开"
           >
             <ExternalLink size={14} /> 用默认 App 打开
+          </button>
+        )}
+        {canReveal && (
+          <button
+            type="button"
+            data-testid="lightbox-reveal-btn"
+            disabled={revealing}
+            onClick={handleReveal}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-[0.8125rem] font-body transition-colors"
+            title="打开所在路径"
+            aria-label="打开所在路径"
+          >
+            <FolderOpen size={14} />
+            <span>打开所在路径</span>
           </button>
         )}
         <button

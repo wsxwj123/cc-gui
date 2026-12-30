@@ -2,9 +2,10 @@ import React, { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, us
 import { createPortal } from 'react-dom';
 import {
   Copy, Check, Code2, Eye, AlertTriangle, Maximize2, X, PanelRight,
-  RefreshCw, Layers, Play, Loader2, ShieldAlert, Square, Target, ExternalLink,
+  RefreshCw, Layers, Play, Loader2, ShieldAlert, Square, Target, ExternalLink, FolderOpen,
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import { ThemedCopyButton } from './ThemedCopyButton.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { focusedComposerKey } from '../utils/steerQueue.js';
@@ -1628,6 +1629,7 @@ export function ArtifactPreview({
   lang,
   code,
   coexist = false,
+  hideRevealButton = false,
   dockKey,
   filePath = null,
   rootPath = '',
@@ -1735,6 +1737,12 @@ export function ArtifactPreview({
       setOpeningBrowser(false);
     }
   }, [canOpenLocalInBrowser, openingBrowser, filePath, rootPath, resolvedDisplayName]);
+  const {
+    canReveal: canRevealFile,
+    revealing,
+    revealError,
+    triggerReveal: handleRevealFile,
+  } = useRevealFile(filePath, { enabled: !hideRevealButton });
   const foldInline = isDocked && !coexist; // 会话内代码块停靠才折叠;文件浏览器停靠(coexist)不折叠
 
   // BH-1b: 桌面端点"停靠"开右侧 dock(全局单 dock);移动端无横向空间走全屏遮罩。
@@ -1836,6 +1844,20 @@ export function ArtifactPreview({
             <span>在浏览器中打开</span>
           </button>
         )}
+        {canRevealFile && (
+          <button
+            type="button"
+            data-testid="artifact-preview-reveal-btn"
+            disabled={revealing}
+            onClick={() => void handleRevealFile()}
+            title="打开所在路径"
+            aria-label="打开所在路径"
+            className="flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors disabled:opacity-50"
+          >
+            <FolderOpen size={11} />
+            <span>打开所在路径</span>
+          </button>
+        )}
         <CopyButton text={code} />
         {inModal ? (
           <button
@@ -1873,6 +1895,11 @@ export function ArtifactPreview({
         {openBrowserError && (
           <div role="alert" className="px-3 py-1 bg-amber-950/70 border-b border-amber-500/40 text-[0.75rem] text-amber-200 font-body">
             {openBrowserError}
+          </div>
+        )}
+        {revealError && (
+          <div role="alert" className="px-3 py-1 bg-amber-950/70 border-b border-amber-500/40 text-[0.75rem] text-amber-200 font-body">
+            {revealError}
           </div>
         )}
         {isHtml && !externalInlineComments && (
@@ -1934,6 +1961,11 @@ export function ArtifactPreview({
             onClick={(e) => e.stopPropagation()}
           >
             {toolbar(true)}
+            {revealError && (
+              <div role="alert" className="px-3 py-1 bg-amber-950/70 border-b border-amber-500/40 text-[0.75rem] text-amber-200 font-body">
+                {revealError}
+              </div>
+            )}
             {isHtml && (
               <InlineCommentSummaryBar
                 comments={activeInlineComments.comments}
@@ -2077,6 +2109,12 @@ export function ArtifactDock() {
   useEffect(() => {
     setAnnotateEnabled(false);
   }, [artifactDock?.artifactId, artifactDock?.filePath]);
+  const {
+    canReveal: canRevealDock,
+    revealing,
+    revealError,
+    triggerReveal: handleRevealDockFile,
+  } = useRevealFile(dockFilePath);
   const dockLangFamily = artifactDock?.langFamily || normalizeFenceLangFamily(language) || null;
   const dockContentHash = useMemo(
     () => (artifactDock && artifactDock.code === debounced && artifactDock.contentHash
@@ -2215,6 +2253,20 @@ export function ArtifactDock() {
             <span>在浏览器中打开</span>
           </button>
         )}
+        {canRevealDock && (
+          <button
+            type="button"
+            data-testid="artifact-preview-reveal-btn"
+            disabled={revealing}
+            onClick={() => void handleRevealDockFile()}
+            title="打开所在路径"
+            aria-label="打开所在路径"
+            className="flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors whitespace-nowrap disabled:opacity-50"
+          >
+            <FolderOpen size={11} />
+            <span>打开所在路径</span>
+          </button>
+        )}
         {matchedArtifact && !inModal && (
           <button
             type="button"
@@ -2265,6 +2317,11 @@ export function ArtifactDock() {
         className="shrink-0 flex flex-col overflow-hidden bg-[#1a1714]"  /* Layout C:左缘单线分隔由左侧 Splitter 唯一承担,去双边框 */
       >
         {toolbar(false)}
+        {revealError && (
+          <div role="alert" className="px-3 py-1 bg-amber-950/70 border-b border-amber-500/40 text-[0.75rem] text-amber-200 font-body">
+            {revealError}
+          </div>
+        )}
         {isHtml && (
           <InlineCommentSummaryBar
             comments={dockInlineComments.comments}
@@ -2312,6 +2369,11 @@ export function ArtifactDock() {
             onClick={(e) => e.stopPropagation()}
           >
             {toolbar(true)}
+            {revealError && (
+              <div role="alert" className="px-3 py-1 bg-amber-950/70 border-b border-amber-500/40 text-[0.75rem] text-amber-200 font-body">
+                {revealError}
+              </div>
+            )}
             {isHtml && (
               <InlineCommentSummaryBar
                 comments={dockInlineComments.comments}

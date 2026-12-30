@@ -11,6 +11,7 @@ import {
   ClipboardCopy,
   ExternalLink,
   Film,
+  FolderOpen,
   Image as ImageIcon,
   Loader2,
   Music,
@@ -19,6 +20,7 @@ import {
 import { copyText } from '../utils/clipboard.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
+import { useRevealFile } from '../hooks/useRevealFile.js';
 import {
   buildRawFileUrl,
   colIndexToLabel,
@@ -49,7 +51,14 @@ function alignTextClass(align) {
   return 'text-left';
 }
 
-function ErrorFallbackCard({ fileName, title, reason, onRetry, onOpenDefaultApp }) {
+function ErrorFallbackCard({ filePath, fileName, title, reason, onRetry, onOpenDefaultApp }) {
+  const {
+    canReveal,
+    revealing,
+    revealError,
+    triggerReveal,
+  } = useRevealFile(filePath);
+
   return (
     <div
       data-testid="office-media-error-card"
@@ -92,7 +101,26 @@ function ErrorFallbackCard({ fileName, title, reason, onRetry, onOpenDefaultApp 
             <span>用默认App打开</span>
           </button>
         )}
+        {canReveal && (
+          <button
+            type="button"
+            data-testid="office-error-reveal-btn"
+            disabled={revealing}
+            onClick={() => void triggerReveal()}
+            aria-label="打开所在路径"
+            title="打开所在路径"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[0.75rem] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep disabled:opacity-40 transition-colors"
+          >
+            <FolderOpen size={11} />
+            <span>打开所在路径</span>
+          </button>
+        )}
       </div>
+      {revealError && (
+        <div role="alert" className="text-[0.75rem] text-error font-body break-words">
+          {revealError}
+        </div>
+      )}
     </div>
   );
 }
@@ -365,6 +393,7 @@ export function DocxPreview({ path: filePath, name, onOpenDefaultApp }) {
   if (error) {
     return (
       <ErrorFallbackCard
+        filePath={filePath}
         fileName={displayName}
         title="无法离线预览该 Word 文档"
         reason={error.message}
@@ -552,6 +581,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
   if (error) {
     return (
       <ErrorFallbackCard
+        filePath={filePath}
         fileName={displayName}
         title="无法离线预览该 Excel 工作簿"
         reason={error.message}
@@ -872,6 +902,7 @@ export function MediaPreview({ path: filePath, name, kind, srcOverride = '', onO
   if (mediaErr) {
     return (
       <ErrorFallbackCard
+        filePath={filePath}
         fileName={displayName}
         title="无法播放该媒体文件"
         reason={mediaErr}
@@ -954,6 +985,7 @@ export function OfficeMediaPreview({ path: filePath, name, kind: explicitKind, s
   }
   return (
     <ErrorFallbackCard
+      filePath={filePath}
       fileName={name || fileBaseName(filePath)}
       title="暂不支持内置预览该文件类型"
       reason="仅支持离线预览 .docx、.xlsx 及常见音视频格式，请用系统默认应用打开。"
