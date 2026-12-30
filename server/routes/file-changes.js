@@ -27,6 +27,7 @@ const claudeConfigDir = () => join(homedir(), '.claude');
 
 export const MAX_BACKUP_READ_BYTES = 2 * 1024 * 1024;
 const O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+const O_NONBLOCK = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 // 内部元数据映射：保存每个 Write 条目的完整新内容与旧内容解析状态，避免向返回对象注入额外字段破坏契约。
 const writeMetaByChange = new WeakMap();
 
@@ -46,6 +47,19 @@ function normalizePosixSlashes(p) {
   return norm;
 }
 
+// macOS 上 /tmp -> /private/tmp 与 /var -> /private/var 为系统软链别名，
+// 仅做轻量字面规范化（零 I/O），使带/不带 /private 的路径可互相匹配。
+function normalizeDarwinAlias(normPath, platform) {
+  if (platform !== 'darwin' || typeof normPath !== 'string') return normPath;
+  if (normPath === '/private/tmp' || normPath.startsWith('/private/tmp/')) {
+    return normPath.slice('/private'.length);
+  }
+  if (normPath === '/private/var' || normPath.startsWith('/private/var/')) {
+    return normPath.slice('/private'.length);
+  }
+  return normPath;
+}
+
 // 跨平台路径归一化键：反斜杠统一为 '/'，macOS/Windows 或 Windows 路径形态按大小写无关折叠。
 function normalizeFileKey(filePath, { platform = process.platform, foldCase = null } = {}) {
   if (typeof filePath !== 'string' || !filePath) return '';
@@ -53,7 +67,8 @@ function normalizeFileKey(filePath, { platform = process.platform, foldCase = nu
   const shouldFold = typeof foldCase === 'boolean'
     ? foldCase
     : (platform === 'darwin' || platform === 'win32' || isWindowsPathShape(filePath));
-  return shouldFold ? norm.toLowerCase() : norm;
+  const cased = shouldFold ? norm.toLowerCase() : norm;
+  return normalizeDarwinAlias(cased, platform);
 }
 
 function normalizeRelPath(relPath, foldCase) {
@@ -75,10 +90,11 @@ function baseNameAnyPlatform(p) {
 
 // projectHash / sessionId arrive from the request and get concatenated into an
 // fs path under PROJECTS_DIR. A crafted `../../` would escape it. Real values
-// have no slashes / dots-dots. (Mirrors safeId in sessions.js.)
+// have no slashes / dots-dots / colons / single-dot. (Mirrors safeId in sessions.js.)
 function safeId(s) {
   if (typeof s !== 'string' || !s) return false;
-  return !(s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0'));
+  if (s === '.' || s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0') || s.includes(':')) return false;
+  return true;
 }
 
 /**
@@ -107,8 +123,20 @@ function snapshotMessageIdOf(record) {
   return typeof id === 'string' && id ? id : null;
 }
 
+// 判断 toolUseResult 是否携带明显 Edit/MultiEdit 特征，避免被误绑定到 Write。
+function isNonWriteToolUseResult(tur) {
+  if (!tur || typeof tur !== 'object' || Array.isArray(tur)) return false;
+  if (tur.type === 'create' || tur.type === 'update') return false;
+  return Boolean(
+    tur.structuredPatch !== undefined
+    || tur.oldString !== undefined
+    || Array.isArray(tur.edits)
+  );
+}
+
 // 预扫 assistant 中的 tool_use 与 user 中的 toolUseResult：
-// 支持单条 user 记录内多个 tool_result 块按显式 tool_use_id / filePath / Write 唯一性精准配对。
+// 支持单条 user 记录内多个 tool_result 块按显式 tool_use_id / filePath / Write 唯一性精准配对，
+// 并严格拦截 Edit/MultiEdit 结果及不同文件路径结果的跨工具/跨文件误绑定。
 function indexWriteToolResults(records, platform) {
   const toolUseById = new Map();
   for (const record of records) {
@@ -117,7 +145,9 @@ function indexWriteToolResults(records, platform) {
     if (!Array.isArray(content)) continue;
     for (const block of content) {
       if (block?.type !== 'tool_use' || typeof block.id !== 'string' || !block.id) continue;
-      const fp = typeof block.input?.file_path === 'string' ? block.input.file_path : '';
+      const fp = typeof block.input?.file_path === 'string'
+        ? block.input.file_path
+        : (typeof block.input?.notebook_path === 'string' ? block.input.notebook_path : '');
       toolUseById.set(block.id, {
         name: block.name,
         filePath: fp,
@@ -132,6 +162,8 @@ function indexWriteToolResults(records, platform) {
 
   const applyTur = (tid, tur) => {
     if (typeof tid !== 'string' || !tid || !tur || typeof tur !== 'object' || Array.isArray(tur)) return;
+    if (isNonWriteToolUseResult(tur)) return;
+    if (toolUseById.has(tid) && toolUseById.get(tid).name !== 'Write') return;
     if (tur.type === 'create' || tur.type === 'update') {
       writeIsNew.set(tid, tur.type === 'create');
     }
@@ -140,27 +172,86 @@ function indexWriteToolResults(records, platform) {
     }
   };
 
-  const resolveTargetId = (tur, resultBlocks, usedIds) => {
+  const resolveTargetId = (tur, resultBlocks, usedIds, { arrayItem = false, idxBlock = null } = {}) => {
     const explicitId = typeof tur.tool_use_id === 'string' && tur.tool_use_id
       ? tur.tool_use_id
       : (typeof tur.toolUseId === 'string' && tur.toolUseId ? tur.toolUseId : null);
-    if (explicitId) return explicitId;
+    if (explicitId) {
+      if (isNonWriteToolUseResult(tur) || (toolUseById.has(explicitId) && toolUseById.get(explicitId).name !== 'Write')) {
+        usedIds.add(explicitId);
+        return null;
+      }
+      return explicitId;
+    }
 
     const available = resultBlocks.filter((b) => !usedIds.has(b.tool_use_id));
     if (!available.length) return null;
 
-    if (typeof tur.filePath === 'string' && tur.filePath) {
-      const targetKey = normalizeFileKey(tur.filePath, { platform });
-      const byPath = available.find((b) => {
+    const hasFilePath = typeof tur.filePath === 'string' && tur.filePath.length > 0;
+    const targetKey = hasFilePath ? normalizeFileKey(tur.filePath, { platform }) : '';
+
+    // 明显属于 Edit/MultiEdit 的结果绝不绑定到 Write；在数组场景下消费对应的非 Write 块防位置错位。
+    if (isNonWriteToolUseResult(tur)) {
+      if (arrayItem) {
+        let nonWriteMatch = null;
+        if (hasFilePath) {
+          nonWriteMatch = available.find((b) => {
+            const meta = toolUseById.get(b.tool_use_id);
+            return meta && meta.name !== 'Write' && meta.fileKey === targetKey;
+          }) || null;
+        }
+        if (!nonWriteMatch && idxBlock && !usedIds.has(idxBlock.tool_use_id)) {
+          const idxMeta = toolUseById.get(idxBlock.tool_use_id);
+          if (idxMeta && idxMeta.name !== 'Write') nonWriteMatch = idxBlock;
+        }
+        if (!nonWriteMatch) {
+          const nonWriteBlocks = available.filter((b) => {
+            const meta = toolUseById.get(b.tool_use_id);
+            return meta && meta.name !== 'Write';
+          });
+          if (nonWriteBlocks.length === 1) nonWriteMatch = nonWriteBlocks[0];
+        }
+        if (nonWriteMatch) usedIds.add(nonWriteMatch.tool_use_id);
+      }
+      return null;
+    }
+
+    if (hasFilePath) {
+      const writeByPath = available.find((b) => {
         const meta = toolUseById.get(b.tool_use_id);
         return meta?.name === 'Write' && meta.fileKey === targetKey;
       });
-      if (byPath) return byPath.tool_use_id;
+      if (writeByPath) return writeByPath.tool_use_id;
+
+      const nonWriteByPath = available.find((b) => {
+        const meta = toolUseById.get(b.tool_use_id);
+        return meta && meta.name !== 'Write' && meta.fileKey === targetKey;
+      });
+      if (nonWriteByPath) {
+        usedIds.add(nonWriteByPath.tool_use_id);
+        return null;
+      }
+
+      // 已知路径未命中任何 Write 时，若唯一剩余 Write 已有不同路径，严禁跨路径回落。
+      const writeBlocks = available.filter((b) => toolUseById.get(b.tool_use_id)?.name === 'Write');
+      if (writeBlocks.length === 1) {
+        const meta = toolUseById.get(writeBlocks[0].tool_use_id);
+        if (meta?.fileKey && meta.fileKey !== targetKey) return null;
+        if (!meta?.fileKey) return writeBlocks[0].tool_use_id;
+      }
+      // 无对应 assistant 记录的单块合成数据保留向后兼容
+      if (available.length === 1 && resultBlocks.length === 1 && !toolUseById.has(available[0].tool_use_id)) {
+        return available[0].tool_use_id;
+      }
+      return null;
     }
 
     const writeBlocks = available.filter((b) => toolUseById.get(b.tool_use_id)?.name === 'Write');
     if (writeBlocks.length === 1) return writeBlocks[0].tool_use_id;
-    if (available.length === 1 && resultBlocks.length === 1) return available[0].tool_use_id;
+    if (available.length === 1 && resultBlocks.length === 1) {
+      const meta = toolUseById.get(available[0].tool_use_id);
+      if (!meta || meta.name === 'Write') return available[0].tool_use_id;
+    }
     return null;
   };
 
@@ -186,9 +277,18 @@ function indexWriteToolResults(records, platform) {
       const usedIds = new Set(blockMatchedIds);
       tur.forEach((item, idx) => {
         if (!item || typeof item !== 'object' || Array.isArray(item)) return;
-        let tid = resolveTargetId(item, resultBlocks, usedIds);
-        if (!tid && tur.length === resultBlocks.length && resultBlocks[idx] && !usedIds.has(resultBlocks[idx].tool_use_id)) {
-          tid = resultBlocks[idx].tool_use_id;
+        const idxBlock = tur.length === resultBlocks.length ? resultBlocks[idx] : null;
+        let tid = resolveTargetId(item, resultBlocks, usedIds, { arrayItem: true, idxBlock });
+        const hasPath = typeof item.filePath === 'string' && item.filePath.length > 0;
+        if (
+          !tid
+          && !hasPath
+          && !isNonWriteToolUseResult(item)
+          && idxBlock
+          && !usedIds.has(idxBlock.tool_use_id)
+          && (!toolUseById.has(idxBlock.tool_use_id) || toolUseById.get(idxBlock.tool_use_id).name === 'Write')
+        ) {
+          tid = idxBlock.tool_use_id;
         }
         if (tid) {
           usedIds.add(tid);
@@ -196,12 +296,29 @@ function indexWriteToolResults(records, platform) {
         }
       });
     } else {
-      const tid = resolveTargetId(tur, resultBlocks, blockMatchedIds);
+      const tid = resolveTargetId(tur, resultBlocks, new Set(blockMatchedIds));
       if (tid) applyTur(tid, tur);
     }
   }
 
   return { writeIsNew, writeOriginalFile, failedToolUseIds };
+}
+
+// 在已缓存的同会话 Write 文本上按字面同步 Edit 替换（免疫 String.replace 的 $&/$$ 展开）。
+function applyCachedEdit(currentText, oldStr, newStr, replaceAll = false) {
+  if (typeof currentText !== 'string' || typeof oldStr !== 'string' || typeof newStr !== 'string') {
+    return null;
+  }
+  if (!oldStr.length) {
+    return currentText === '' ? newStr : null;
+  }
+  if (replaceAll) {
+    if (!currentText.includes(oldStr)) return null;
+    return currentText.split(oldStr).join(newStr);
+  }
+  const idx = currentText.indexOf(oldStr);
+  if (idx === -1) return null;
+  return `${currentText.slice(0, idx)}${newStr}${currentText.slice(idx + oldStr.length)}`;
 }
 
 export function extractFileChanges(records, options = {}) {
@@ -272,8 +389,25 @@ export function extractFileChanges(records, options = {}) {
             preview: input.new_string?.slice(0, 200) || '',
             oldPreview: input.old_string?.slice(0, 200) || '',
           });
+          // 同步更新同会话前序 Write 缓存（Write → Edit → Write 链路保持最新旧内容）
+          if (!toolUseId || !failedToolUseIds.has(toolUseId)) {
+            const fileKey = normalizeFileKey(input.file_path, { platform });
+            if (fileKey && lastWrittenContentByFile.has(fileKey)) {
+              const updated = applyCachedEdit(
+                lastWrittenContentByFile.get(fileKey),
+                input.old_string,
+                input.new_string,
+                input.replace_all === true,
+              );
+              if (updated !== null) lastWrittenContentByFile.set(fileKey, updated);
+            }
+          }
         }
       } else if (name === 'MultiEdit' && input?.file_path && Array.isArray(input.edits)) {
+        const fileKey = normalizeFileKey(input.file_path, { platform });
+        const canSyncCache = Boolean(fileKey && lastWrittenContentByFile.has(fileKey) && (!toolUseId || !failedToolUseIds.has(toolUseId)));
+        let cachedText = canSyncCache ? lastWrittenContentByFile.get(fileKey) : null;
+        let cacheUpdated = false;
         input.edits.forEach((edit, editIndex) => {
           const key = `multiedit:${toolUseId || record.uuid}:${input.file_path}:${editIndex}`;
           if (seen.has(key)) return;
@@ -295,7 +429,17 @@ export function extractFileChanges(records, options = {}) {
             preview: edit.new_string?.slice(0, 200) || '',
             oldPreview: edit.old_string?.slice(0, 200) || '',
           });
+          if (canSyncCache && typeof cachedText === 'string') {
+            const nextText = applyCachedEdit(cachedText, edit.old_string, edit.new_string, edit.replace_all === true);
+            if (nextText !== null) {
+              cachedText = nextText;
+              cacheUpdated = true;
+            }
+          }
         });
+        if (cacheUpdated && typeof cachedText === 'string') {
+          lastWrittenContentByFile.set(fileKey, cachedText);
+        }
       } else if (name === 'Write' && input?.file_path) {
         const key = `write:${toolUseId || record.uuid}:${input.file_path}:0`;
         if (!seen.has(key)) {
@@ -412,7 +556,7 @@ export function extractFileChanges(records, options = {}) {
   return changes;
 }
 
-// 在本轮 file-history 登记中查找与目标文件匹配的合法 backupFileName（兼容相对 cwd、绝对路径及 realParentDir）。
+// 在本轮 file-history 登记中查找与目标文件匹配的合法 backupFileName（兼容绝对/相对 targetFile、相对 cwd、realParentDir 及 macOS /private 别名）。
 function matchTrackedBackupName(registration, targetFile, headCwd, platform) {
   if (!registration || typeof targetFile !== 'string' || !targetFile || targetFile.includes('\0')) return null;
   if (isWindowsNetworkPath(targetFile, platform)) return null;
@@ -425,13 +569,22 @@ function matchTrackedBackupName(registration, targetFile, headCwd, platform) {
     || isWindowsPathShape(targetFile)
     || isWindowsPathShape(validHeadCwd);
 
-  const normTarget = normalizeFileKey(targetFile, { platform, foldCase });
   const normCwd = validHeadCwd ? normalizeFileKey(validHeadCwd, { platform, foldCase }) : '';
-  let normRelFromCwd = '';
-  if (normCwd) {
-    const prefix = normCwd.endsWith('/') ? normCwd : `${normCwd}/`;
-    if (normTarget.startsWith(prefix)) {
-      normRelFromCwd = normTarget.slice(prefix.length);
+  const targetIsAbs = isAbsoluteAnyPlatform(targetFile);
+  let normTargetAbs = '';
+  let normTargetRel = '';
+  if (targetIsAbs) {
+    normTargetAbs = normalizeFileKey(targetFile, { platform, foldCase });
+    if (normCwd) {
+      const prefix = normCwd.endsWith('/') ? normCwd : `${normCwd}/`;
+      if (normTargetAbs.startsWith(prefix)) {
+        normTargetRel = normTargetAbs.slice(prefix.length);
+      }
+    }
+  } else {
+    normTargetRel = normalizeRelPath(targetFile, foldCase);
+    if (normCwd) {
+      normTargetAbs = normalizeFileKey(`${normCwd}/${targetFile}`, { platform, foldCase });
     }
   }
 
@@ -441,25 +594,25 @@ function matchTrackedBackupName(registration, targetFile, headCwd, platform) {
     if (isWindowsNetworkPath(trackingPath, platform)) continue;
 
     if (isAbsoluteAnyPlatform(trackingPath)) {
-      if (normalizeFileKey(trackingPath, { platform, foldCase }) === normTarget) {
+      if (normTargetAbs && normalizeFileKey(trackingPath, { platform, foldCase }) === normTargetAbs) {
         return entry.backupFileName;
       }
       continue;
     }
 
     const normRelTp = normalizeRelPath(trackingPath, foldCase);
-    if (normRelFromCwd && normRelTp === normRelFromCwd) {
+    if (normTargetRel && normRelTp === normTargetRel) {
       return entry.backupFileName;
     }
-    if (normCwd) {
+    if (normCwd && normTargetAbs) {
       const joined = normalizeFileKey(`${normCwd}/${trackingPath}`, { platform, foldCase });
-      if (joined === normTarget) return entry.backupFileName;
+      if (joined === normTargetAbs) return entry.backupFileName;
     }
-    if (typeof entry.realParentDir === 'string' && entry.realParentDir && !isWindowsNetworkPath(entry.realParentDir, platform)) {
+    if (normTargetAbs && typeof entry.realParentDir === 'string' && entry.realParentDir && !isWindowsNetworkPath(entry.realParentDir, platform)) {
       const base = baseNameAnyPlatform(trackingPath);
       if (base) {
         const byRealParent = normalizeFileKey(`${entry.realParentDir}/${base}`, { platform, foldCase });
-        if (byRealParent === normTarget) return entry.backupFileName;
+        if (byRealParent === normTargetAbs) return entry.backupFileName;
       }
     }
   }
@@ -475,7 +628,8 @@ async function isNonSymlinkDir(dirPath) {
   }
 }
 
-// 安全读取原生备份文本：强校验 sessionId/backupFileName、逐级目录与目标文件 lstat 非软链、O_NOFOLLOW + fd.stat()、字节上限与二进制拦截。
+// 安全读取原生备份文本：强校验 sessionId/backupFileName、逐级目录与目标文件 lstat 非软链、
+// O_NOFOLLOW|O_NONBLOCK 打开 + fd.stat() 与 ino/dev TOCTOU 复核、字节上限与二进制拦截。
 async function readSafeNativeBackupText(sessionId, backupFileName, { maxBytes = MAX_BACKUP_READ_BYTES } = {}) {
   if (!safeId(sessionId) || typeof backupFileName !== 'string' || !BACKUP_NAME_RE.test(backupFileName)) {
     return null;
@@ -490,8 +644,9 @@ async function readSafeNativeBackupText(sessionId, backupFileName, { maxBytes = 
   if (!(await isNonSymlinkDir(historyRoot))) return null;
   if (!(await isNonSymlinkDir(sessionDir))) return null;
 
+  let lst;
   try {
-    const lst = await lstat(backupPath);
+    lst = await lstat(backupPath);
     if (lst.isSymbolicLink() || !lst.isFile() || lst.size > limit) return null;
   } catch {
     return null;
@@ -499,9 +654,12 @@ async function readSafeNativeBackupText(sessionId, backupFileName, { maxBytes = 
 
   let fh = null;
   try {
-    fh = await open(backupPath, fsConstants.O_RDONLY | O_NOFOLLOW);
+    fh = await open(backupPath, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     const fst = await fh.stat();
     if (!fst.isFile() || fst.size > limit) return null;
+    if (typeof lst.ino === 'number' && lst.ino > 0 && (fst.ino !== lst.ino || fst.dev !== lst.dev)) {
+      return null;
+    }
 
     const chunks = [];
     let total = 0;
