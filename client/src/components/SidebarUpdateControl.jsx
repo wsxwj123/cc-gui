@@ -99,7 +99,7 @@ function NpmUpgradeHint({ info }) {
   );
 }
 
-function renderSummaryIcon(icon, size = 12) {
+function renderSummaryIcon(icon, size = 14) {
   if (icon === 'spin') return <RefreshCw size={size} className="shrink-0 animate-spin" />;
   if (icon === 'alert') return <AlertCircle size={size} className="shrink-0" />;
   if (icon === 'restart') return <RotateCw size={size} className="shrink-0" />;

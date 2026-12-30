@@ -152,14 +152,14 @@ export default function CliInstallerCard({
           disabled={probing || isRunning}
           className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 shrink-0"
         >
-          <RefreshCw size={11} className={probing ? 'animate-spin' : ''} />
+          <RefreshCw size={14} className={probing ? 'animate-spin' : ''} />
           <span>{probing ? '测速中…' : '测速'}</span>
         </button>
       </div>
 
       {installerStatus?.rosettaWarning && (
         <div className="rounded-md border cg-tone-warn px-2.5 py-1.5 text-[0.75rem] font-body flex items-start gap-1.5">
-          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+          <AlertTriangle size={14} className="shrink-0 mt-0.5" />
           <span>检测到当前运行在 Apple Silicon Rosetta 转译环境下，将按当前进程架构安装对应版本。</span>
         </div>
       )}
@@ -193,7 +193,7 @@ export default function CliInstallerCard({
                 </span>
                 <span className="text-[0.75rem] font-mono tabular-nums shrink-0 text-ink-faint">
                   {opt.id === 'auto' ? (
-                    <Zap size={11} className="text-accent" />
+                    <Zap size={14} className="text-accent" />
                   ) : info?.reachable === true && Number.isFinite(info.latencyMs) ? (
                     <span className="text-success">{info.latencyMs}ms</span>
                   ) : info?.reachable === false ? (
@@ -365,7 +365,7 @@ export default function CliInstallerCard({
             onClick={() => startInstall({ source: selectedSource })}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-medium hover:bg-accent-hover disabled:opacity-50"
           >
-            <Download size={13} />
+            <Download size={14} />
             <span>{job?.status === 'done' ? '重新安装托管版' : '一键安装 Claude Code CLI'}</span>
           </button>
         ) : (
@@ -376,7 +376,7 @@ export default function CliInstallerCard({
             onClick={cancelInstall}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[0.8125rem] text-ink hover:border-error/50 hover:text-error disabled:opacity-50"
           >
-            <Square size={11} />
+            <Square size={14} />
             <span>{isCancelling ? '正在取消…' : isCritical ? '正在切换激活…' : '取消安装'}</span>
           </button>
         )}
@@ -390,8 +390,8 @@ export default function CliInstallerCard({
           onClick={() => setTerminalOpen((v) => !v)}
           className="inline-flex items-center gap-1 text-[0.75rem] text-ink-muted hover:text-ink font-body"
         >
-          {terminalOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          <Terminal size={11} />
+          {terminalOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <Terminal size={14} />
           <span>改用外部终端安装（兜底）</span>
         </button>
         {terminalOpen && (

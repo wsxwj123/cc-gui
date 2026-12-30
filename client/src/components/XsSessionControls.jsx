@@ -53,7 +53,7 @@ export const XsInboundNotice = React.memo(function XsInboundNotice({ sessionId =
         <span className="flex-1 min-w-0">{error}</span>
         <button onClick={() => clearXsInboundError(sessionId)} title="关闭这条提示"
           className="shrink-0 p-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-warm transition-colors">
-          <X size={11} />
+          <X size={14} />
         </button>
       </div>
     </div>

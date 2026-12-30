@@ -15,11 +15,8 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const clientSrc = path.join(root, 'client', 'src');
 
-const FROZEN_FILES = new Set([
-  path.join(clientSrc, 'components', 'UsagePanel.jsx'),
-  path.join(clientSrc, 'components', 'SkillsPanel.jsx'),
-  path.join(clientSrc, 'components', 'MarketPanel.jsx'),
-]);
+// r354 M1: 原 r353 冻结 3 文件（UsagePanel / SkillsPanel / MarketPanel）已清零全部 <12px 微字，全仓 100% 强制守卫。
+const FROZEN_FILES = new Set();
 
 function walkJsFiles(dir, out = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {

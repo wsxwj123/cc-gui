@@ -59,14 +59,14 @@ export function ProviderThinkingEditor({ value, onChange, models, inputCls }) {
 
   return (
     <div className="space-y-1.5 pt-0.5">
-      <div className="text-[0.75rem] text-ink-faint">
+      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">
         思考能力（可选）
         <span className="text-ink-faint/70 ml-1">
           为模型声明思考支持情况。未声明的模型按内置目录自动判定，目录内查不到的视为支持全部档位。强度选择器将按此只列支持的档位；关闭思考的模型不传思考参数。
         </span>
       </div>
       {catalogCount > 0 && (
-        <div className="rounded-lg border border-canvas-deep bg-canvas-warm/40 px-2.5 py-1.5 text-[0.75rem] text-ink-faint"
+        <div className="rounded-lg border border-canvas-deep bg-canvas-warm/40 px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint"
           title="服务端按模型目录与实测数据表自动判定，不占用手动声明；在下方添加同名模型的声明即可覆盖该判定">
           已按模型目录自动判定 {catalogCount} 个模型的思考能力（含不支持思考与档位受限的型号）。若需覆盖某个判定，在下方为该模型添加声明。
         </div>
@@ -78,25 +78,25 @@ export function ProviderThinkingEditor({ value, onChange, models, inputCls }) {
         return (
           <div key={id} className="rounded-lg border border-canvas-deep bg-canvas-warm/60 px-2.5 py-2 space-y-1.5">
             <div className="flex items-center gap-2">
-              <span className="flex-1 min-w-0 text-[0.8125rem] font-mono text-ink truncate" title={id}>{id}</span>
-              <label className="flex items-center gap-1 text-[0.75rem] text-ink-muted cursor-pointer shrink-0">
+              <span className="flex-1 min-w-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink truncate" title={id}>{id}</span>
+              <label className="flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted cursor-pointer shrink-0">
                 <input type="checkbox" checked={think} onChange={(e) => setThink(id, e.target.checked)} className="accent-[var(--color-accent)]" />
                 支持思考
               </label>
               <button onClick={() => removeRow(id)} title="移除声明(回到目录自动判定)"
-                className="p-1 text-ink-faint hover:text-error shrink-0"><Trash2 size={12} /></button>
+                className="p-1 text-ink-faint hover:text-error shrink-0"><Trash2 size={14} /></button>
             </div>
             {think && (
               <div className="flex items-center gap-2 flex-wrap">
                 {EFFORT_ORDER.map((e) => (
-                  <label key={e} className="flex items-center gap-1 text-[0.75rem] text-ink-muted cursor-pointer">
+                  <label key={e} className="flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted cursor-pointer">
                     <input type="checkbox" checked={efforts.includes(e)} onChange={() => toggleEffort(id, e)} className="accent-[var(--color-accent)]" />
                     {EFFORT_LABELS[e]}
                   </label>
                 ))}
                 {/* r26-F4:全不选的语义是「不限制任何档位」(回到全默认),不是「全禁」——
                     与直觉相反,必须明写;要禁用思考用「支持思考」开关。 */}
-                <span className="text-[0.75rem] text-ink-faint">全部不勾选 = 不限制任何档位；要禁用思考请用上方「支持思考」开关</span>
+                <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint">全部不勾选 = 不限制任何档位；要禁用思考请用上方「支持思考」开关</span>
               </div>
             )}
           </div>

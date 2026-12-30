@@ -112,7 +112,7 @@ function ForwardDialog({ initialBody, fromSessionId, onClose }) {
       >
         <div className="shrink-0 flex items-center gap-2 px-5 pt-4 pb-2">
           <Send size={14} className="text-ink-faint" />
-          <div className="flex-1 text-[0.8125rem] text-ink font-body font-medium">转发到其它会话</div>
+          <div className="flex-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body font-medium">转发到其它会话</div>
           <button type="button" onClick={onClose} className="p-1 rounded hover:bg-canvas-warm" title="关闭" aria-label="关闭">
             <X size={14} className="text-ink-faint" />
           </button>
@@ -126,10 +126,10 @@ function ForwardDialog({ initialBody, fromSessionId, onClose }) {
               onChange={(e) => setBody(e.target.value)}
               rows={6}
               aria-label="转发的内容"
-              className="w-full resize-y bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink font-body leading-relaxed focus:outline-none focus:border-accent/40"
+              className="w-full resize-y bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] text-ink font-body leading-relaxed focus:outline-none focus:border-accent/40"
             />
             <div className="mt-1 flex justify-end">
-              <span data-testid="xs-forward-size" className={`text-[0.75rem] font-mono ${tooLarge ? 'text-error' : 'text-ink-faint'}`}>
+              <span data-testid="xs-forward-size" className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono ${tooLarge ? 'text-error' : 'text-ink-faint'}`}>
                 {`${bytes} / ${XS_BODY_MAX_BYTES} 字节`}
               </span>
             </div>
@@ -143,29 +143,29 @@ function ForwardDialog({ initialBody, fromSessionId, onClose }) {
               maxLength={100}
               placeholder="按标题或目录名筛选会话"
               aria-label="筛选目标会话"
-              className="w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-1.5 text-[0.8125rem] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
+              className="w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
             />
-            <div className="mt-1.5 flex items-center gap-2 text-[0.75rem] font-body">
+            <div className="mt-1.5 flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
               <span className="text-ink-faint">{`已选 ${picked.length} / ${XS_MAX_TARGETS}`}</span>
               {limitHint && <span className="text-error">{`最多 ${XS_MAX_TARGETS} 个目标`}</span>}
             </div>
             {picked.length > 0 && (
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {picked.map((t) => (
-                  <span key={t.sessionId} className={`inline-flex items-center gap-1 max-w-full pl-2 pr-1 py-0.5 rounded-full border border-canvas-deep text-[0.75rem] font-body ${badIds && badIds.has(t.sessionId) ? 'text-error' : 'text-ink-muted'}`}>
+                  <span key={t.sessionId} className={`inline-flex items-center gap-1 max-w-full pl-2 pr-1 py-0.5 rounded-full border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] font-body ${badIds && badIds.has(t.sessionId) ? 'text-error' : 'text-ink-muted'}`}>
                     <span className="truncate max-w-[180px]">{t.title}</span>
                     <button type="button" onClick={() => toggleTarget(t)} disabled={sending} className="p-0.5 rounded hover:bg-canvas-warm" aria-label={`取消选择 ${t.title}`}>
-                      <X size={10} />
+                      <X size={14} />
                     </button>
                   </span>
                 ))}
               </div>
             )}
             <div className="mt-1.5 border border-canvas-deep rounded-lg divide-y divide-canvas-deep/60 max-h-56 overflow-y-auto">
-              {list === null && <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">正在读取会话列表…</div>}
-              {list !== null && listError && <div className="px-3 py-2 text-[0.75rem] text-error font-body">{listError}</div>}
+              {list === null && <div className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">正在读取会话列表…</div>}
+              {list !== null && listError && <div className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body">{listError}</div>}
               {list !== null && !listError && list.length === 0 && (
-                <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">没有可转发的会话</div>
+                <div className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">没有可转发的会话</div>
               )}
               {(list || []).map((s) => {
                 const on = picked.some((t) => t.sessionId === s.sessionId);
@@ -184,18 +184,18 @@ function ForwardDialog({ initialBody, fromSessionId, onClose }) {
                     className={`w-full flex items-center gap-2 px-3 py-2 text-left transition-colors ${on ? 'bg-accent/10' : 'hover:bg-canvas-warm'}`}
                   >
                     <span className={`shrink-0 w-3.5 h-3.5 rounded border flex items-center justify-center ${on ? 'bg-accent border-accent text-on-accent' : 'border-canvas-deep'}`}>
-                      {on && <Check size={10} />}
+                      {on && <Check size={14} />}
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5 min-w-0">
-                        <span className={`min-w-0 truncate text-[0.8125rem] font-body ${bad ? 'text-error' : 'text-ink'}`}>{s.title}</span>
+                        <span className={`min-w-0 truncate text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body ${bad ? 'text-error' : 'text-ink'}`}>{s.title}</span>
                         {projHidden && (
-                          <span data-testid="xs-forward-target-hidden" className="shrink-0 text-[0.75rem] text-ink-faint font-body">所在工作区已隐藏</span>
+                          <span data-testid="xs-forward-target-hidden" className="shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">所在工作区已隐藏</span>
                         )}
                       </span>
-                      <span className="block truncate text-[0.75rem] text-ink-faint font-body">{s.project}</span>
+                      <span className="block truncate text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">{s.project}</span>
                     </span>
-                    <span className="shrink-0 text-[0.75rem] text-ink-faint font-body">{STATE_TEXT[s.state] || ''}</span>
+                    <span className="shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">{STATE_TEXT[s.state] || ''}</span>
                   </button>
                 );
               })}
@@ -204,7 +204,7 @@ function ForwardDialog({ initialBody, fromSessionId, onClose }) {
         </div>
 
         {result && (
-          <div data-testid="xs-forward-result" role="status" className="shrink-0 max-h-40 overflow-y-auto px-5 py-2 border-t border-canvas-deep text-[0.75rem] font-body space-y-0.5">
+          <div data-testid="xs-forward-result" role="status" className="shrink-0 max-h-40 overflow-y-auto px-5 py-2 border-t border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body space-y-0.5">
             {result.ok ? result.rows.map((row, i) => (
               <div key={`${row.sessionId}-${i}`} className="text-ink">{`${row.title}：${DELIVERED_TEXT}`}</div>
             )) : (
@@ -218,7 +218,7 @@ function ForwardDialog({ initialBody, fromSessionId, onClose }) {
         )}
 
         <div className="shrink-0 flex justify-end gap-2 px-5 py-3 border-t border-canvas-deep">
-          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded-md text-[0.8125rem] text-ink-muted hover:bg-canvas-warm font-body transition-colors">
+          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:bg-canvas-warm font-body transition-colors">
             关闭
           </button>
           <button
@@ -226,7 +226,7 @@ function ForwardDialog({ initialBody, fromSessionId, onClose }) {
             data-testid="xs-forward-send"
             onClick={send}
             disabled={!canSend}
-            className="px-3 py-1.5 rounded-md text-[0.8125rem] font-body transition-colors bg-accent hover:bg-accent/90 text-on-accent disabled:opacity-50 disabled:cursor-not-allowed"
+            className="px-3 py-1.5 rounded-md text-[length:var(--fs-ui)] leading-[1.2] font-body transition-colors bg-accent hover:bg-accent/90 text-on-accent disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {sending ? '发送中…' : '发送'}
           </button>

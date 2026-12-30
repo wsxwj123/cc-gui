@@ -101,7 +101,7 @@ function SkinCard({ row, active, onChanged, isRemote = false }) {
           ? <img src={row.preview} alt="" className="w-7 h-7 rounded object-cover shrink-0" />
           : <span className="w-7 h-7 rounded shrink-0 border border-canvas-deep" style={{ background: swatchOf(row) }} />}
         <span className="text-[0.75rem] text-ink font-body truncate flex-1" title={row.name}>{row.name}</span>
-        {active && <Check size={12} className="text-accent shrink-0" />}
+        {active && <Check size={14} className="text-accent shrink-0" />}
       </div>
       <div className="flex items-center gap-1 text-[0.75rem] font-body">
         <span className="text-ink-faint mr-auto">{row.manifest?.tier === 2 ? '特效皮肤' : '配色皮肤'}</span>
@@ -115,7 +115,7 @@ function SkinCard({ row, active, onChanged, isRemote = false }) {
         )}
         {!isRemote && (
           <button type="button" onClick={remove} className="p-0.5 rounded hover:bg-canvas-deep/60" title="删除">
-            <Trash2 size={11} className="text-ink-faint" />
+            <Trash2 size={14} className="text-ink-faint" />
           </button>
         )}
       </div>
@@ -145,7 +145,7 @@ function BuiltinSkinCard({ row, active, devOn }) {
       <div className="flex items-center gap-1.5 min-w-0">
         <span className="w-7 h-7 rounded shrink-0 border border-canvas-deep" style={{ background: swatchOf(row) }} />
         <span className="text-[0.75rem] text-ink font-body truncate flex-1" title={row.name}>{row.name}</span>
-        {active && <Check size={12} className="text-accent shrink-0" />}
+        {active && <Check size={14} className="text-accent shrink-0" />}
       </div>
       {tagline && <div className="text-[0.75rem] text-ink-faint font-body leading-snug line-clamp-2" title={tagline}>{tagline}</div>}
       <div className="flex items-center gap-1 text-[0.75rem] font-body">
@@ -304,7 +304,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
         <div className="shrink-0 px-4 py-3 border-b border-canvas-deep/60 flex items-center gap-2">
           <Palette size={14} className="text-accent" />
           <span className="text-[0.8125rem] font-medium text-ink font-body flex-1">导入皮肤 / AI 生成</span>
-          <button type="button" onClick={onClose} className="p-1 rounded hover:bg-canvas-deep/60"><X size={13} className="text-ink-faint" /></button>
+          <button type="button" onClick={onClose} className="p-1 rounded hover:bg-canvas-deep/60"><X size={14} className="text-ink-faint" /></button>
         </div>
         {/* 正文(flex-1 滚动) */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
@@ -357,7 +357,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
             <div className="text-[0.75rem] text-ink-soft font-body leading-relaxed space-y-2">
               <p>一键生成完整提示词（内置变量白名单 {SKIN_TOKENS_CLIENT.length - SKIN_TOKENS_REJECTED_CLIENT.length} 项、图标语义名 {Object.keys(ICON_SEMANTICS).length} 项、页面锚点 {SKIN_ANCHORS.length} 项、skin.json 骨架、明暗规范与 {'{name}'} 说明），复制给任意 AI 即可产出可手动导入的 .cguiskin / .zip 皮肤包。</p>
               <button type="button" onClick={copyPrompt} className="btn-accent px-3 py-1.5 text-[0.8125rem] font-body flex items-center gap-1.5">
-                <Copy size={12} /> 复制完整提示词
+                <Copy size={14} /> 复制完整提示词
               </button>
               {/* 全文只读展示:不想复制走的人可以直接在这里读完整提示词 */}
               <pre className="bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-2 font-mono text-[0.75rem] text-ink-soft max-h-[260px] overflow-y-auto whitespace-pre-wrap break-words">{promptText}</pre>
@@ -435,7 +435,7 @@ export function SkinSection() {
   return (
     <div className="space-y-1.5" data-cgui-skin-section>
       <div className="flex items-center gap-2">
-        <Sparkles size={12} className="text-ink-muted" />
+        <Sparkles size={14} className="text-ink-muted" />
         <span className="text-[0.75rem] text-ink font-body font-medium flex-1">皮肤</span>
         {activeId && (
           <button type="button" onClick={() => deactivateSkin()} className="text-[0.75rem] text-ink-faint hover:text-ink font-body">停用</button>

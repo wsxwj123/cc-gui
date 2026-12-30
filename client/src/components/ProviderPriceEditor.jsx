@@ -50,14 +50,14 @@ export function ProviderPriceEditor({ value, onChange, models, inputCls }) {
 
   return (
     <div className="space-y-1.5 pt-0.5">
-      <div className="text-[0.75rem] text-ink-faint">
+      <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">
         计价（可选）
         <span className="text-ink-faint/70 ml-1">
           单位为人民币元 / 每百万 token。填写后该模型的费用按此单价计算，优先于内置官网价。
         </span>
       </div>
       {rows.length === 0 && (
-        <div className="text-[0.75rem] text-ink-faint/70 leading-relaxed">
+        <div className="text-[length:var(--fs-ui)] text-ink-faint/70 leading-relaxed">
           未填写任何模型单价。费用按内置官网价估算，并在费用提示中标注为估算。
           若经中转站接入或按套餐计费，则在此填写实付单价。
         </div>
@@ -67,26 +67,26 @@ export function ProviderPriceEditor({ value, onChange, models, inputCls }) {
         return (
           <div key={id} className="rounded-lg border border-canvas-deep bg-canvas-warm/60 px-2.5 py-2 space-y-1.5">
             <div className="flex items-center gap-2">
-              <span className="flex-1 text-[0.8125rem] font-mono text-ink truncate" title={id}>{id}</span>
-              <label className="flex items-center gap-1 text-[0.75rem] text-ink-muted cursor-pointer shrink-0"
+              <span className="flex-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink truncate" title={id}>{id}</span>
+              <label className="flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted cursor-pointer shrink-0"
                 title="若该模型按套餐或订阅计费，则勾选此项：费用栏只显示用量，不显示金额。">
                 <input type="checkbox" checked={!!row.plan} className="accent-[var(--color-accent)]"
                   onChange={(e) => patchRow(id, { plan: e.target.checked })} />
                 套餐包月
               </label>
               <button onClick={() => removeRow(id)} title="删除该模型的单价配置"
-                className="p-1 text-ink-faint hover:text-red-500 shrink-0"><Trash2 size={13} /></button>
+                className="p-1 text-ink-faint hover:text-red-500 shrink-0"><Trash2 size={14} /></button>
             </div>
             {row.plan ? (
-              <div className="text-[0.75rem] text-ink-faint/80">按套餐计费，费用栏只显示用量，不显示金额。</div>
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint/80">按套餐计费，费用栏只显示用量，不显示金额。</div>
             ) : (
               <div className="grid grid-cols-2 gap-1.5">
                 {FIELDS.map(([k, label, hint]) => (
                   <label key={k} className="flex items-center gap-1.5" title={hint}>
-                    <span className="text-[0.75rem] text-ink-faint shrink-0 w-11 text-right">{label}</span>
+                    <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 w-11 text-right">{label}</span>
                     <input value={row[k] || ''} inputMode="decimal" placeholder="¥"
                       onChange={(e) => patchRow(id, { [k]: clean(e.target.value) })}
-                      className={`${inputCls} font-mono !py-1 !text-[0.8125rem]`} />
+                      className={`${inputCls} font-mono !py-1 !text-[length:var(--fs-ui)] leading-[var(--lh-ui)]`} />
                   </label>
                 ))}
               </div>
@@ -95,14 +95,14 @@ export function ProviderPriceEditor({ value, onChange, models, inputCls }) {
         );
       })}
       {rows.length > 0 && (
-        <div className="text-[0.75rem] text-ink-faint/70 leading-relaxed">
+        <div className="text-[length:var(--fs-ui)] text-ink-faint/70 leading-relaxed">
           输入价或输出价留空，则该项回落内置官网价；缓存命中价与缓存写入价留空，则分别按输入价的
           0.1 倍与 1.25 倍计算。留空不等于 0。
         </div>
       )}
       <div className="flex items-center gap-1.5">
         <select value={pick} onChange={(e) => { addRow(e.target.value); setPick(''); }}
-          className={`${inputCls} flex-1 min-w-0 cursor-pointer font-mono !py-1.5 !text-[0.8125rem]`}
+          className={`${inputCls} flex-1 min-w-0 cursor-pointer font-mono !py-1.5 !text-[length:var(--fs-ui)] leading-[1.2]`}
           title="选一个模型为它填单价。选项来自上方「模型」框；不在列表里的 id 用右侧输入框手输。">
           <option value="">{unpriced.length ? '— 添加模型计价 —' : '— 模型均已配置 —'}</option>
           {unpriced.map((m) => (<option key={m} value={m}>{m}</option>))}
@@ -110,7 +110,7 @@ export function ProviderPriceEditor({ value, onChange, models, inputCls }) {
         <input value={manual} onChange={(e) => setManual(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) { e.preventDefault(); addRow(manual); setManual(''); } }}
           placeholder="或手输 model id"
-          className={`${inputCls} flex-1 min-w-0 font-mono !py-1.5 !text-[0.8125rem]`}
+          className={`${inputCls} flex-1 min-w-0 font-mono !py-1.5 !text-[length:var(--fs-ui)] leading-[1.2]`}
           title="计价按消息里的真实 model id 匹配。上游返回的 id 与「模型」框里填的不一致时，在此手输真实 id。" />
         <button onClick={() => { addRow(manual); setManual(''); }} disabled={!manual.trim()}
           className="p-1.5 text-accent disabled:opacity-40 shrink-0" title="添加该 model id 的单价行">

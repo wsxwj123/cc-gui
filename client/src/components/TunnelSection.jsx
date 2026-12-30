@@ -416,15 +416,15 @@ export default function TunnelSection() {
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           <Globe size={14} className="text-accent shrink-0" />
-          <span className="text-[13px] font-medium text-ink font-body">公网加密隧道（手机远程访问）</span>
+          <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">公网加密隧道（手机远程访问）</span>
           <span
             data-testid="tunnel-state-badge"
-            className={`text-[0.75rem] px-1.5 py-0.5 rounded font-body shrink-0 ${badge.cls}`}
+            className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-1.5 py-0.5 rounded font-body shrink-0 ${badge.cls}`}
           >
             {badge.text}
           </span>
         </div>
-        <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-faint font-body">
+        <div className="flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
           <span>
             {binAvailable
               ? `cloudflared ${status.binary.source === 'bundled' ? '内置' : '系统'}${status.binary.version ? ` v${status.binary.version}` : ''}`
@@ -436,18 +436,18 @@ export default function TunnelSection() {
             className="p-1 rounded hover:bg-canvas-warm text-ink-faint hover:text-ink"
             title="刷新状态"
           >
-            <RefreshCw size={11} />
+            <RefreshCw size={14} />
           </button>
         </div>
       </div>
 
-      <p className="text-[0.75rem] text-ink-muted font-body leading-relaxed">
+      <p className="text-[length:var(--fs-ui)] text-ink-muted font-body leading-relaxed">
         通过内置 Cloudflare 加密隧道直连本机回环端口（无需开启局域网全网卡暴露），支持扫码 HTTPS 访问、单会话踢下线与一键紧急熔断。
       </p>
 
       {/* 二进制缺失告警 */}
       {!binAvailable && (
-        <div className="flex items-start gap-2 text-[0.75rem] cg-tone-err border rounded-lg p-2.5 font-body leading-relaxed">
+        <div className="flex items-start gap-2 text-[length:var(--fs-ui)] cg-tone-err border rounded-lg p-2.5 font-body leading-relaxed">
           <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>未找到内置或系统 PATH 中的 cloudflared 客户端，无法开启公网隧道。</span>
         </div>
@@ -456,7 +456,7 @@ export default function TunnelSection() {
       {/* 强口令前置门槛 */}
       <div className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-1.5 text-[12px] font-body min-w-0">
+          <div className="flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body min-w-0">
             {readyForTunnel
               ? <ShieldCheck size={14} className="text-success shrink-0" />
               : <ShieldAlert size={14} className="text-error shrink-0" />}
@@ -470,15 +470,15 @@ export default function TunnelSection() {
               data-testid="tunnel-gen-password-btn"
               disabled={busy}
               onClick={generateRandomPassword}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink font-body disabled:opacity-50"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink font-body disabled:opacity-50"
             >
-              <KeyRound size={11} />
+              <KeyRound size={14} />
               一键生成强口令
             </button>
             <button
               type="button"
               onClick={() => setPwdOpen((v) => !v)}
-              className="px-2 py-1 rounded-md text-[0.75rem] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft font-body"
+              className="px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft font-body"
             >
               {pwdOpen ? '收起手动输入' : (readyForTunnel ? '修改强口令' : '手动设置')}
             </button>
@@ -488,25 +488,25 @@ export default function TunnelSection() {
         {generatedPwd && (
           <div
             data-testid="tunnel-generated-password-box"
-            className="flex items-center justify-between gap-2 flex-wrap rounded-md border cg-tone-warn px-2.5 py-2 text-[0.75rem] font-body"
+            className="flex items-center justify-between gap-2 flex-wrap rounded-md border cg-tone-warn px-2.5 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body"
           >
             <div className="min-w-0">
-              <div className="text-[0.75rem] opacity-85">随机强口令（仅显示这一次，请立即复制）：</div>
-              <div className="font-mono font-semibold text-[13px] select-all break-all">{generatedPwd}</div>
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] opacity-85">随机强口令（仅显示这一次，请立即复制）：</div>
+              <div className="font-mono font-semibold text-[length:var(--fs-ui)] leading-[1.2] select-all break-all">{generatedPwd}</div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => handleCopy(generatedPwd, 'gen-pwd')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-[0.75rem]"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-[length:var(--fs-ui)] leading-[1.2]"
               >
-                {copiedKey === 'gen-pwd' ? <Check size={11} /> : <Copy size={11} />}
+                {copiedKey === 'gen-pwd' ? <Check size={14} /> : <Copy size={14} />}
                 {copiedKey === 'gen-pwd' ? '已复制' : '复制'}
               </button>
               <button
                 type="button"
                 onClick={() => setGeneratedPwd(null)}
-                className="px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink-muted text-[0.75rem]"
+                className="px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink-muted text-[length:var(--fs-ui)] leading-[1.2]"
               >
                 隐藏
               </button>
@@ -532,7 +532,7 @@ export default function TunnelSection() {
                   }
                 }}
                 placeholder="输入 10–128 位强口令（字母+数字/符号）"
-                className="w-full px-2.5 py-1.5 pr-8 text-[12px] font-body border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                className="w-full px-2.5 py-1.5 pr-8 text-[length:var(--fs-ui)] leading-[1.2] font-body border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
               />
               <button
                 type="button"
@@ -540,7 +540,7 @@ export default function TunnelSection() {
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
                 title={showManualPwd ? '隐藏' : '显示'}
               >
-                {showManualPwd ? <EyeOff size={12} /> : <Eye size={12} />}
+                {showManualPwd ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             </div>
             <button
@@ -548,7 +548,7 @@ export default function TunnelSection() {
               data-testid="tunnel-save-password-btn"
               disabled={busy || !manualPwd.trim()}
               onClick={submitManualPassword}
-              className="btn-accent px-3 py-1.5 text-[0.75rem] font-body disabled:opacity-50 shrink-0"
+              className="btn-accent px-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body disabled:opacity-50 shrink-0"
             >
               保存强口令
             </button>
@@ -565,14 +565,14 @@ export default function TunnelSection() {
           {status.durationMinutes === null ? (
             <div
               data-testid="tunnel-unlimited-notice"
-              className="flex items-start gap-2 text-[0.75rem] cg-tone-warn border rounded-md p-2 font-body leading-relaxed"
+              className="flex items-start gap-2 text-[length:var(--fs-ui)] cg-tone-warn border rounded-md p-2 font-body leading-relaxed"
             >
-              <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
               <span>已设为不自动关闭（请用完及时手动停止；单次登录会话仍按 24 小时过期需重验）。</span>
             </div>
           ) : (
-            <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-soft font-body">
-              <Clock size={12} className="text-accent shrink-0" />
+            <div className="flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body">
+              <Clock size={14} className="text-accent shrink-0" />
               <span>自动关闭倒计时：</span>
               <span className="font-mono text-ink font-medium">{formatCountdown(liveRemainingSec)}</span>
             </div>
@@ -580,11 +580,11 @@ export default function TunnelSection() {
 
           {/* 公网 URL + 复制 */}
           <div className="space-y-1">
-            <div className="text-[0.75rem] text-ink-muted font-body">公网 HTTPS 访问地址（绝不含口令）：</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">公网 HTTPS 访问地址（绝不含口令）：</div>
             <div className="flex items-center gap-1.5 flex-wrap">
               <code
                 data-testid="tunnel-public-url"
-                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-md bg-canvas border border-canvas-deep text-[0.75rem] font-mono text-accent break-all select-all"
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-md bg-canvas border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-accent break-all select-all"
               >
                 {status.publicUrl}
               </code>
@@ -592,9 +592,9 @@ export default function TunnelSection() {
                 type="button"
                 data-testid="tunnel-copy-url-btn"
                 onClick={() => handleCopy(status.publicUrl, 'public-url')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[0.75rem] text-ink font-body shrink-0"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body shrink-0"
               >
-                {copiedKey === 'public-url' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedKey === 'public-url' ? <Check size={14} /> : <Copy size={14} />}
                 {copiedKey === 'public-url' ? '已复制' : '复制地址'}
               </button>
             </div>
@@ -623,13 +623,13 @@ export default function TunnelSection() {
             ) : (
               <div
                 data-testid="tunnel-qr-fallback"
-                className="flex items-center gap-1.5 text-[0.75rem] text-ink-muted bg-canvas border border-canvas-deep rounded-md px-3 py-2 font-body"
+                className="flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted bg-canvas border border-canvas-deep rounded-md px-3 py-2 font-body"
               >
-                <QrCode size={13} className="shrink-0" />
+                <QrCode size={14} className="shrink-0" />
                 <span>域名过长超出二维码容量，请直接点击上方「复制地址」发送至手机。</span>
               </div>
             )}
-            <span className="text-[0.75rem] text-ink-faint font-body text-center">
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body text-center">
               纯本地离线生成（零外网请求）· 手机扫码打开后输入强口令登录
             </span>
           </div>
@@ -639,9 +639,9 @@ export default function TunnelSection() {
               type="button"
               data-testid="tunnel-start-btn"
               disabled
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[12px] text-ink-faint font-body opacity-50 cursor-not-allowed"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body opacity-50 cursor-not-allowed"
             >
-              <Play size={11} />
+              <Play size={14} />
               开启公网隧道
             </button>
             <button
@@ -649,9 +649,9 @@ export default function TunnelSection() {
               data-testid="tunnel-stop-btn"
               disabled={busy}
               onClick={stopTunnel}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[12px] text-ink font-body disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body disabled:opacity-50"
             >
-              <Square size={11} />
+              <Square size={14} />
               关闭隧道
             </button>
             <button
@@ -659,9 +659,9 @@ export default function TunnelSection() {
               data-testid="tunnel-emergency-stop-btn"
               disabled={busy}
               onClick={emergencyStop}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-red-600 hover:bg-red-500 text-white text-[12px] font-body disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-red-600 hover:bg-red-500 text-white text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body disabled:opacity-50"
             >
-              <ShieldAlert size={12} />
+              <ShieldAlert size={14} />
               紧急关停并踢出全部设备
             </button>
           </footer>
@@ -670,16 +670,16 @@ export default function TunnelSection() {
 
       {/* 启动中允许紧急中止 */}
       {isStarting && (
-        <div className="flex items-center justify-between gap-2 flex-wrap rounded-lg border cg-tone-info p-2.5 text-[0.75rem] font-body">
+        <div className="flex items-center justify-between gap-2 flex-wrap rounded-lg border cg-tone-info p-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
           <div className="flex items-center gap-2">
-            <RefreshCw size={12} className="animate-spin shrink-0" />
+            <RefreshCw size={14} className="animate-spin shrink-0" />
             <span>正在建立加密隧道连接（最多等待 30 秒）…</span>
           </div>
           <button
             type="button"
             data-testid="tunnel-emergency-stop-btn"
             onClick={emergencyStop}
-            className="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-500 text-white text-[0.75rem]"
+            className="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-500 text-white text-[length:var(--fs-ui)] leading-[1.2]"
           >
             紧急中止
           </button>
@@ -691,13 +691,13 @@ export default function TunnelSection() {
         <fieldset className="space-y-3 border-0 p-0 m-0 min-w-0">
           {/* 模式切换 */}
           <div className="space-y-1.5">
-            <div className="text-[0.75rem] text-ink-soft font-body font-medium">隧道模式</div>
+            <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body font-medium">隧道模式</div>
             <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
                 data-testid="tunnel-mode-quick"
                 onClick={() => setMode('quick')}
-                className={`px-2.5 py-1 rounded-md text-[0.75rem] font-body border transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border transition-colors ${
                   mode === 'quick' ? 'bg-accent/15 text-accent border-accent/40' : 'border-canvas-deep text-ink-muted hover:text-ink'
                 }`}
               >
@@ -707,7 +707,7 @@ export default function TunnelSection() {
                 type="button"
                 data-testid="tunnel-mode-named"
                 onClick={() => setMode('named')}
-                className={`px-2.5 py-1 rounded-md text-[0.75rem] font-body border transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border transition-colors ${
                   mode === 'named' ? 'bg-accent/15 text-accent border-accent/40' : 'border-canvas-deep text-ink-muted hover:text-ink'
                 }`}
               >
@@ -719,14 +719,14 @@ export default function TunnelSection() {
           {/* Named Tunnel 配置卡片 */}
           {mode === 'named' && (
             <div className="rounded-lg border border-canvas-deep bg-canvas-warm/40 p-3 space-y-2">
-              <div className="text-[0.75rem] font-medium text-ink font-body">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">
                 自有域名与隧道令牌
                 {status?.namedConfig?.configured && (
-                  <span className="ml-2 text-[0.75rem] text-success font-normal">· 已配置（{status.namedConfig.hostname}）</span>
+                  <span className="ml-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-success font-normal">· 已配置（{status.namedConfig.hostname}）</span>
                 )}
               </div>
               {status?.namedConfig?.corrupted && (
-                <div className="text-[0.75rem] cg-tone-err border rounded-md p-2 font-body">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-err border rounded-md p-2 font-body">
                   配置文件 ~/.claude-gui/tunnel-config.json 已损坏；请同时填写新域名与令牌覆盖修复，或点击清除重置。
                 </div>
               )}
@@ -745,7 +745,7 @@ export default function TunnelSection() {
                     }
                   }}
                   placeholder="例如：chat.example.com"
-                  className="w-full px-2.5 py-1.5 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                  className="w-full px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
                 />
                 <div className="relative">
                   <input
@@ -763,14 +763,14 @@ export default function TunnelSection() {
                       }
                     }}
                     placeholder={status?.namedConfig?.hasToken ? '留空保持已保存令牌，或输入新令牌覆盖' : '粘贴 Cloudflare Tunnel Token'}
-                    className="w-full px-2.5 py-1.5 pr-8 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
+                    className="w-full px-2.5 py-1.5 pr-8 text-[length:var(--fs-ui)] leading-[1.2] font-mono border border-canvas-deep rounded-md bg-canvas text-ink focus:outline-none focus:border-accent"
                   />
                   <button
                     type="button"
                     onClick={() => setShowNamedToken((v) => !v)}
                     className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
                   >
-                    {showNamedToken ? <EyeOff size={12} /> : <Eye size={12} />}
+                    {showNamedToken ? <EyeOff size={14} /> : <Eye size={14} />}
                   </button>
                 </div>
               </div>
@@ -780,7 +780,7 @@ export default function TunnelSection() {
                   data-testid="tunnel-save-named-btn"
                   disabled={busy || !namedHost.trim()}
                   onClick={saveNamedConfig}
-                  className="btn-accent px-2.5 py-1 text-[0.75rem] font-body disabled:opacity-50"
+                  className="btn-accent px-2.5 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body disabled:opacity-50"
                 >
                   保存配置
                 </button>
@@ -790,7 +790,7 @@ export default function TunnelSection() {
                     data-testid="tunnel-clear-named-btn"
                     disabled={busy}
                     onClick={clearNamedConfig}
-                    className="px-2.5 py-1 rounded-md border border-canvas-deep text-[0.75rem] text-error hover:bg-canvas-warm font-body"
+                    className="px-2.5 py-1 rounded-md border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error hover:bg-canvas-warm font-body"
                   >
                     清除配置
                   </button>
@@ -801,7 +801,7 @@ export default function TunnelSection() {
 
           {/* 自动关闭时长 */}
           <div className="space-y-1.5">
-            <div className="text-[0.75rem] text-ink-soft font-body font-medium">自动关闭时长</div>
+            <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body font-medium">自动关闭时长</div>
             <div className="flex items-center gap-1.5 flex-wrap">
               {DURATION_PRESETS.map((p) => (
                 <button
@@ -809,7 +809,7 @@ export default function TunnelSection() {
                   type="button"
                   data-testid={`tunnel-duration-${p.key}`}
                   onClick={() => setDurationChoice(p.key)}
-                  className={`px-2 py-1 rounded-md text-[0.75rem] font-body border transition-colors ${
+                  className={`px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border transition-colors ${
                     durationChoice === p.key
                       ? 'bg-accent/15 text-accent border-accent/40'
                       : 'border-canvas-deep text-ink-muted hover:text-ink'
@@ -828,13 +828,13 @@ export default function TunnelSection() {
                   max={525600}
                   value={customMinutes}
                   onChange={(e) => setCustomMinutes(e.target.value)}
-                  className="w-28 px-2 py-1 text-[12px] font-mono border border-canvas-deep rounded-md bg-canvas text-ink"
+                  className="w-28 px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border border-canvas-deep rounded-md bg-canvas text-ink"
                 />
-                <span className="text-[0.75rem] text-ink-faint font-body">分钟（1–525600，最长 365 天）</span>
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">分钟（1–525600，最长 365 天）</span>
               </div>
             )}
             {durationChoice === 'unlimited' && (
-              <div className="text-[0.75rem] text-ink-muted font-body">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
                 选不限时长后不会自动关闭，请用完手动停止；单次登录会话仍固定 24 小时后需重新验证口令。
               </div>
             )}
@@ -842,7 +842,7 @@ export default function TunnelSection() {
 
           {/* 权限范围 */}
           <div className="space-y-1.5">
-            <div className="text-[0.75rem] text-ink-soft font-body font-medium">公网访问权限范围</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body font-medium">公网访问权限范围</div>
             <div className="space-y-1.5">
               {PROFILE_OPTIONS.map((opt) => (
                 <label
@@ -862,8 +862,8 @@ export default function TunnelSection() {
                     className="mt-0.5 shrink-0"
                   />
                   <div className="min-w-0">
-                    <div className="text-[12px] text-ink font-body font-medium">{opt.label}</div>
-                    <div className="text-[0.75rem] text-ink-faint font-body leading-relaxed">{opt.desc}</div>
+                    <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">{opt.label}</div>
+                    <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-relaxed">{opt.desc}</div>
                   </div>
                 </label>
               ))}
@@ -877,9 +877,9 @@ export default function TunnelSection() {
               data-testid="tunnel-start-btn"
               disabled={!canStart}
               onClick={startTunnel}
-              className="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-body disabled:opacity-50"
+              className="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body disabled:opacity-50"
             >
-              <Play size={12} />
+              <Play size={14} />
               开启公网隧道
             </button>
           </footer>
@@ -888,40 +888,40 @@ export default function TunnelSection() {
 
       {/* 状态错误与反馈 */}
       {status?.lastError && (
-        <div className="flex items-start gap-2 text-[0.75rem] cg-tone-err border rounded-md p-2 font-body break-all">
-          <AlertCircle size={13} className="mt-0.5 shrink-0" />
+        <div className="flex items-start gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-err border rounded-md p-2 font-body break-all">
+          <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>上次隧道错误：{status.lastError}</span>
         </div>
       )}
-      {err && <div className="text-[0.75rem] text-error font-body break-all">{err}</div>}
-      {msg && <div className="text-[0.75rem] text-success font-body">{msg}</div>}
+      {err && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body break-all">{err}</div>}
+      {msg && <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-success font-body">{msg}</div>}
 
       {/* 活跃远端会话 */}
       <div className="rounded-lg border border-canvas-deep p-2.5 space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[0.75rem] font-medium text-ink font-body">
-            <Smartphone size={12} className="text-ink-muted shrink-0" />
+          <div className="flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">
+            <Smartphone size={14} className="text-ink-muted shrink-0" />
             <span>活跃公网设备（{sessions.length}）</span>
           </div>
         </div>
         {sessions.length === 0 ? (
-          <div className="text-[0.75rem] text-ink-faint font-body">当前没有已登录的公网设备</div>
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">当前没有已登录的公网设备</div>
         ) : (
           <div className="divide-y divide-canvas-deep/60">
             {sessions.map((s) => (
               <div key={s.sid} className="py-1.5 flex items-center justify-between gap-2 flex-wrap">
-                <div className="min-w-0 text-[0.75rem] font-body">
+                <div className="min-w-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
                   <div className="text-ink font-medium truncate">
                     {s.uaSummary || '远端设备'} · <span className="font-mono">{s.maskedIp || '***'}</span>
                   </div>
-                  <div className="text-[0.75rem] text-ink-faint">
+                  <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint">
                     策略 {s.scope} · 最近活跃 {formatTime(s.lastSeenAt)} · 过期 {formatTime(s.expiresAt)}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => kickSession(s.sid)}
-                  className="px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-error hover:bg-canvas-warm shrink-0"
+                  className="px-2 py-0.5 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] text-error hover:bg-canvas-warm shrink-0"
                 >
                   踢下线
                 </button>
@@ -937,12 +937,12 @@ export default function TunnelSection() {
           <button
             type="button"
             onClick={() => setAuditOpen((v) => !v)}
-            className="inline-flex items-center gap-1 text-[0.75rem] font-medium text-ink font-body"
+            className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body"
           >
-            {auditOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            {auditOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
             <span>纯内存访问审计（{audit?.events?.length || 0} / {audit?.limit || 200}）</span>
           </button>
-          <div className="flex items-center gap-2 text-[0.75rem] text-ink-faint font-body flex-wrap">
+          <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body flex-wrap">
             <span>在线 {audit?.stats?.activeSessions ?? status?.stats?.activeSessions ?? 0}</span>
             <span>成功 {audit?.stats?.authSuccessCount ?? 0}</span>
             <span>失败 {audit?.stats?.authFailureCount ?? 0}</span>
@@ -953,13 +953,13 @@ export default function TunnelSection() {
               onClick={clearAuditLog}
               className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted hover:text-ink"
             >
-              <Trash2 size={10} />
+              <Trash2 size={14} />
               清空审计
             </button>
           </div>
         </div>
         {auditOpen && (
-          <div className="max-h-48 overflow-y-auto divide-y divide-canvas-deep/50 text-[0.75rem] font-body">
+          <div className="max-h-48 overflow-y-auto divide-y divide-canvas-deep/50 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
             {(!audit?.events || audit.events.length === 0) ? (
               <div className="py-2 text-ink-faint">暂无审计事件</div>
             ) : (
