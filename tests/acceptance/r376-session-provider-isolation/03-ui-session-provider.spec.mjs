@@ -129,7 +129,7 @@ test('T24 [§4] 分屏双窗格独立绑定互不影响', async ({ page }) => {
   const rowB = page.locator('[data-cgui="session-row"]').filter({ hasText: sessB.title }).first();
   await expect(rowB).toBeVisible({ timeout: 10_000 });
   await rowB.hover();
-  const moreBtn = rowB.locator('[data-testid="session-more-btn"], button[aria-label*="更多"]').first();
+  const moreBtn = rowB.locator('[data-testid="session-actions-btn"], button[aria-label*="会话操作"], [data-testid="session-more-btn"], button[aria-label*="更多"]').first();
   await expect(moreBtn).toBeVisible({ timeout: 8_000 });
   await moreBtn.click();
   const splitOpt = page.getByRole('button', { name: '分屏打开', exact: true })
@@ -244,20 +244,22 @@ test('T27 [§4] 摘要密钥损坏时提示排查密钥且不展示重置绑定�
 test('T28 [§4] 非本机公网受限态下切换控件隐藏或置为不可用', async ({ page }) => {
   const srv = await startIsolatedServer({ tag: 't28', enableFakeCloudflared: true });
   registerTeardown(page, () => srv.stop());
+  allowExpectedConsoleError(page, /Failed to load resource: the server responded with a status of 403/i);
   const ws = srv.createWorkspace('t28-ws');
   const sess = srv.seedSession(ws, { title: 'T28公网受限态' });
 
   for (const profile of ['standard', 'readonly-approve']) {
     const tun = await srv.startTunnelAndLogin(profile, `r376-ui-${profile}`);
     const proxy = await startTunnelEdgeProxy(srv.port, tun.hostname, { cfIp: tun.cfIp, cookie: tun.cookie });
+    const forbiddenPuts = [];
+    const forbiddenGets = [];
+    const onRequest = (req) => {
+      if (!/\/api\/sessions\/[^/]+\/provider/.test(req.url())) return;
+      if (req.method() === 'PUT') forbiddenPuts.push(req.url());
+      if (req.method() === 'GET') forbiddenGets.push(req.url());
+    };
+    page.on('request', onRequest);
     try {
-      const forbiddenPuts = [];
-      page.on('request', (req) => {
-        if (req.method() === 'PUT' && /\/api\/sessions\/[^/]+\/provider/.test(req.url())) {
-          forbiddenPuts.push(req.url());
-        }
-      });
-
       await bootApp(page, proxy.base, { cleanStorage: true });
       const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: ws.name }).first();
       if (await projRow.isVisible().catch(() => false)) {
@@ -272,7 +274,9 @@ test('T28 [§4] 非本机公网受限态下切换控件隐藏或置为不可用'
         expect(await isControlDisabled(trig), `[${profile}] 受限态切换控件必须不可用`).toBe(true);
       }
       expect(forbiddenPuts, `[${profile}] 受限态不得发出 PUT /api/sessions/:sid/provider`).toEqual([]);
+      expect(forbiddenGets, `[${profile}] 受限态不得发出 GET /api/sessions/:sid/provider`).toEqual([]);
     } finally {
+      page.off('request', onRequest);
       await proxy.close();
       await srv.api('POST', '/api/tunnel/stop').catch(() => {});
     }

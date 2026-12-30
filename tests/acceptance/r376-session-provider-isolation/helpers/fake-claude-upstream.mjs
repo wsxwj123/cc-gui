@@ -84,36 +84,151 @@ const sid = argOf('--session-id') || argOf('--resume') || crypto.randomUUID();
 let curModel = argOf('--model') || 'claude-sonnet-4-6';
 let curMode = argOf('--permission-mode') || 'default';
 
-const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-const authToken = process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY || '';
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
 
-// 只记录长度与指纹特征，严禁将真实凭据明文写日志
+function extractEnvMap(obj) {
+  const res = {};
+  if (!isPlainObject(obj)) return res;
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string') {
+      res[k] = v;
+    } else if (typeof v === 'number' || typeof v === 'boolean') {
+      res[k] = String(v);
+    }
+  }
+  return res;
+}
+
+function parseSettingsObject(raw, { allowFile = false } = {}) {
+  if (isPlainObject(raw)) return raw;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (isPlainObject(parsed)) return parsed;
+    } catch { /* 若允许文件路径则继续尝试按文件读取 */ }
+  }
+  if (!allowFile) return null;
+  const fromFile = readJson(trimmed, null);
+  return isPlainObject(fromFile) ? fromFile : null;
+}
+
+function parseCustomHeaders(raw) {
+  const out = {};
+  if (typeof raw !== 'string' || !raw.trim()) return out;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf(':');
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim();
+    if (!key || /[\r\n]/.test(key) || /[\r\n]/.test(val)) continue;
+    out[key.toLowerCase()] = val;
+  }
+  return out;
+}
+
+function shortHash(val) {
+  return val ? crypto.createHash('sha256').update(val).digest('hex').slice(0, 12) : '';
+}
+
+function safeOrigin(urlStr) {
+  if (!urlStr) return '';
+  try { return new URL(urlStr).origin; } catch { return 'invalid'; }
+}
+
+function redactArgv(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const item = String(args[i]);
+    if (item === '--settings' && i + 1 < args.length) {
+      const raw = String(args[i + 1]);
+      out.push('--settings', `<redacted-settings len=${raw.length} hash=${shortHash(raw)}>`);
+      i += 1;
+      continue;
+    }
+    if (item.startsWith('--settings=')) {
+      const raw = item.slice('--settings='.length);
+      out.push(`--settings=<redacted-settings len=${raw.length} hash=${shortHash(raw)}>`);
+      continue;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function summarizeEnv(envMap) {
+  const effBaseUrl = envMap.ANTHROPIC_BASE_URL || '';
+  const effAuthToken = envMap.ANTHROPIC_AUTH_TOKEN || '';
+  const effApiKey = envMap.ANTHROPIC_API_KEY || '';
+  const customHeaders = parseCustomHeaders(envMap.ANTHROPIC_CUSTOM_HEADERS || '');
+  return {
+    hasBaseUrl: Boolean(effBaseUrl),
+    baseUrlOrigin: safeOrigin(effBaseUrl),
+    hasAuthToken: Boolean(effAuthToken),
+    authTokenLen: effAuthToken.length,
+    tokenHash: shortHash(effAuthToken),
+    hasApiKey: Boolean(effApiKey),
+    apiKeyLen: effApiKey.length,
+    apiKeyHash: shortHash(effApiKey),
+    hasCustomHeaders: Object.keys(customHeaders).length > 0,
+    customHeaderKeys: Object.keys(customHeaders),
+  };
+}
+
+const cliSettingsArg = argOf('--settings');
+let initSettingsEnv = {};
+
+function resolveEffectiveEnv() {
+  // 公开 Claude Code CLI 优先级：process.env < ${CONFIG_DIR}/settings.json.env < --settings.env < initialize.request.settings.env
+  const merged = { ...extractEnvMap(process.env) };
+  const settingsFile = readJson(path.join(CONFIG_DIR, 'settings.json'), null);
+  if (settingsFile && isPlainObject(settingsFile.env)) {
+    Object.assign(merged, extractEnvMap(settingsFile.env));
+  }
+  const cliSettingsObj = parseSettingsObject(cliSettingsArg, { allowFile: true });
+  if (cliSettingsObj && isPlainObject(cliSettingsObj.env)) {
+    Object.assign(merged, extractEnvMap(cliSettingsObj.env));
+  }
+  if (isPlainObject(initSettingsEnv)) {
+    Object.assign(merged, initSettingsEnv);
+  }
+  return merged;
+}
+
+// 只记录布尔/长度/短哈希等脱敏特征，严禁将真实凭据明文写日志
 appendLog({
   kind: 'spawn',
   sid,
-  argv,
+  argv: redactArgv(argv),
   model: curModel,
-  hasBaseUrl: Boolean(baseUrl),
-  baseUrlOrigin: (() => { try { return baseUrl ? new URL(baseUrl).origin : ''; } catch { return 'invalid'; } })(),
-  hasAuthToken: Boolean(authToken),
-  authTokenLen: authToken.length,
-  tokenHash: authToken ? crypto.createHash('sha256').update(authToken).digest('hex').slice(0, 12) : '',
+  ...summarizeEnv(resolveEffectiveEnv()),
 });
 
 async function callUpstreamOnce(promptText) {
-  if (!baseUrl) {
+  const effEnv = resolveEffectiveEnv();
+  const effBaseUrl = effEnv.ANTHROPIC_BASE_URL || '';
+  const effAuthToken = effEnv.ANTHROPIC_AUTH_TOKEN || '';
+  const effApiKey = effEnv.ANTHROPIC_API_KEY || '';
+  if (!effBaseUrl) {
     return { status: 0, text: `NO_BASE_URL:${promptText}`, error: 'missing ANTHROPIC_BASE_URL' };
   }
-  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const cleanBase = effBaseUrl.replace(/\/+$/, '');
   const endpoint = cleanBase.endsWith('/v1') ? `${cleanBase}/messages` : `${cleanBase}/v1/messages`;
   const headers = {
     'content-type': 'application/json',
     'anthropic-version': '2023-06-01',
+    ...parseCustomHeaders(effEnv.ANTHROPIC_CUSTOM_HEADERS || ''),
   };
-  if (process.env.ANTHROPIC_AUTH_TOKEN) {
-    headers.authorization = `Bearer ${process.env.ANTHROPIC_AUTH_TOKEN}`;
-  } else if (process.env.ANTHROPIC_API_KEY) {
-    headers['x-api-key'] = process.env.ANTHROPIC_API_KEY;
+  if (effAuthToken) {
+    headers.authorization = `Bearer ${effAuthToken}`;
+  } else if (effApiKey) {
+    headers['x-api-key'] = effApiKey;
   }
   const res = await fetch(endpoint, {
     method: 'POST',
@@ -179,6 +294,17 @@ rl.on('line', async (line) => {
   if (msg.type === 'control_request') {
     const req = msg.request || {};
     if (req.subtype === 'initialize') {
+      const parsedInit = parseSettingsObject(req.settings, { allowFile: false });
+      if (parsedInit && isPlainObject(parsedInit.env)) {
+        initSettingsEnv = extractEnvMap(parsedInit.env);
+      }
+      appendLog({
+        kind: 'initialize',
+        sid,
+        hasSettings: Boolean(req.settings),
+        hasSettingsEnv: Boolean(parsedInit && isPlainObject(parsedInit.env)),
+        ...summarizeEnv(resolveEffectiveEnv()),
+      });
       out({
         type: 'control_response',
         response: {
