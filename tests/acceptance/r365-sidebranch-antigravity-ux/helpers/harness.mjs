@@ -252,6 +252,7 @@ export async function startIsolatedServer({
   existingRunDir = null,
   enableFakeCloudflared = false,
   initialSettings = null,
+  fakeClaudeScript = FAKE_CLAUDE_SCRIPT,
   extraEnv = {},
 } = {}) {
   const ownsDir = !existingRunDir;
@@ -281,7 +282,7 @@ export async function startIsolatedServer({
     fs.writeFileSync(claudeJsonFile, `${JSON.stringify({ hasCompletedOnboarding: true, mcpServers: {}, projects: {} }, null, 2)}\n`);
   }
 
-  const cliShim = writeShim(fakebin, 'claude', FAKE_CLAUDE_SCRIPT, {
+  const cliShim = writeShim(fakebin, 'claude', fakeClaudeScript, {
     R345_CTL_DIR: ctl,
     ...(process.env.R365_PIDFILE ? { R345_PIDFILE: process.env.R365_PIDFILE } : {}),
   });

@@ -109,7 +109,7 @@ test('R365-T12 延迟落盘空草稿入口（侧栏菜单/监控抽屉/回复底
   expect(countJsonlFiles(ws.pDir), '侧栏菜单新建支线未发首句不得落盘').toBe(filesBefore);
   expect(await countSideBranches(), '侧栏菜单新建支线未发首句不得入列表').toBe(branchesBefore);
 
-  // 5) 监控抽屉「新建支线」与回复底栏「从此开支线」均不产生磁盘写盘
+  // 5) 监控抽屉「新建支线」不产生磁盘写盘
   const pane0 = page.locator('[data-testid="pane"]').first();
   await pane0.click({ position: { x: 40, y: 40 } });
   await parentRow.click();
@@ -118,8 +118,58 @@ test('R365-T12 延迟落盘空草稿入口（侧栏菜单/监控抽屉/回复底
   const monGroup = drawer.locator('[data-testid="session-monitor-group-side-branches"]').first();
   if ((await monGroup.getAttribute('aria-expanded')) !== 'true') await monGroup.click();
   await drawer.locator('[data-testid="monitor-new-side-branch"]').first().click();
+  await expect(page.locator('[data-testid="pane"]')).toHaveCount(2, { timeout: 10_000 });
   expect(countJsonlFiles(ws.pDir), '监控抽屉新建支线未发首句不得落盘').toBe(filesBefore);
   expect(await countSideBranches()).toBe(branchesBefore);
+
+  // 6) 回复底栏「从此开支线」入口：同样打开纯内存草稿支线分屏、零 POST /api/side-branches、零 Web Storage 写入
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('[data-testid="pane"]')).toHaveCount(1, { timeout: 10_000 });
+  await openSessionRow(page, 'T12空草稿主会话', { workspaceName: ws.name, waitText: 'T12_SECOND_REPLY' });
+
+  let postSideBranchCount = 0;
+  const onReq = (req) => {
+    if (req.method() === 'POST' && /\/api\/side-branches(?:$|\?)/.test(req.url())) {
+      postSideBranchCount += 1;
+    }
+  };
+  page.on('request', onReq);
+  try {
+    const turnPane0 = page.locator('[data-testid="pane"]').first();
+    const targetReply = turnPane0.getByText('T12_SECOND_REPLY').first();
+    await targetReply.hover();
+    const turnForkBtn = turnPane0.locator('[data-testid="turn-open-side-branch"]').last();
+    await expect(turnForkBtn, '助手回复底栏须展示「从此开支线」按钮').toBeVisible({ timeout: 8_000 });
+    await turnForkBtn.click();
+
+    await expect(page.locator('[data-testid="pane"]'), '回复底栏「从此开支线」须打开双分屏草稿支线').toHaveCount(2, { timeout: 10_000 });
+    await page.waitForTimeout(300);
+    expect(postSideBranchCount, '点击回复底栏「从此开支线」不得调用 POST /api/side-branches').toBe(0);
+    expect(countJsonlFiles(ws.pDir), '回复底栏打开空草稿不得创建磁盘文件').toBe(filesBefore);
+    expect(await countSideBranches(), '回复底栏打开空草稿不得写入 GET /api/side-branches').toBe(branchesBefore);
+
+    const lsTurn = await readLocalStorageSnapshot(page);
+    const ssTurn = await page.evaluate(() => {
+      const out = {};
+      for (let i = 0; i < sessionStorage.length; i += 1) {
+        const k = sessionStorage.key(i);
+        out[k] = sessionStorage.getItem(k);
+      }
+      return out;
+    });
+    for (const [storeName, snap] of [['localStorage', lsTurn], ['sessionStorage', ssTurn]]) {
+      for (const [key, val] of Object.entries(snap)) {
+        expect(key, `${storeName} 键名「${key}」不得包含草稿支线标识`).not.toMatch(draftMarkerRe);
+        expect(String(val ?? ''), `${storeName} 键「${key}」值不得包含草稿支线标识`).not.toMatch(draftMarkerRe);
+      }
+    }
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('[data-testid="pane"]'), '从回复底栏打开空草稿刷新后不得残留草稿分屏').toHaveCount(1, { timeout: 10_000 });
+    expect(await countSideBranches(), '刷新后 GET /api/side-branches 计数仍须为 0').toBe(branchesBefore);
+  } finally {
+    page.off('request', onReq);
+  }
   expect(parent.sid).toBeTruthy();
 });
 
@@ -264,24 +314,101 @@ test('R365-T15 全空草稿直关无确认、含内容关窗弹确认、创建�
   await confirmDlg.getByRole('button', { name: /确认|放弃|关闭/ }).last().click();
   await expect(page.locator('[data-testid="pane"]')).toHaveCount(1, { timeout: 6_000 });
 
-  // 4) /btw 完成后「转为支线会话」保留立即创建承接草稿
+  // 4) 创建进行中关闭草稿分屏 -> 前端立即中止 POST /api/side-branches，服务端/侧栏/监控抽屉零孤儿残留
+  const filesBeforeAbort = countJsonlFiles(ws.pDir);
+  const branchesBeforeAbort = await countSideBranches();
+  await composerInput(pane0).fill('/side');
+  await composerInput(pane0).press('Enter');
+  await expect(page.locator('[data-testid="pane"]')).toHaveCount(2, { timeout: 10_000 });
+  const abortPane = page.locator('[data-testid="pane"]').nth(1);
+  const abortPrompt = `T15中止创建_${run}`;
+
+  let markPostStarted;
+  const postStarted = new Promise((resolve) => { markPostStarted = resolve; });
+  let releasePostGate;
+  const postGate = new Promise((resolve) => { releasePostGate = resolve; });
+  let postWasAborted = false;
+
+  const onAbortFail = (req) => {
+    if (req.method() === 'POST' && /\/api\/side-branches(?:$|\?)/.test(req.url())) {
+      const errText = String(req.failure()?.errorText || '');
+      if (/abort|cancel/i.test(errText)) postWasAborted = true;
+    }
+  };
+  page.on('requestfailed', onAbortFail);
+
+  const abortRouteHandler = async (route) => {
+    if (route.request().method() === 'POST') {
+      markPostStarted();
+      await postGate;
+      await route.continue().catch(() => {});
+      return;
+    }
+    await route.continue();
+  };
+  await page.route('**/api/side-branches', abortRouteHandler);
+
+  try {
+    await composerInput(abortPane).fill(abortPrompt);
+    await composerInput(abortPane).press('Enter');
+    await postStarted;
+
+    // 创建请求在途时立即关闭草稿分屏
+    await abortPane.getByRole('button', { name: /关闭分屏|关闭/ }).first().click();
+    const abortDlg = page.getByRole('dialog').filter({ hasText: /放弃|关闭|取消|创建|草稿/ }).first();
+    if (await abortDlg.isVisible({ timeout: 600 }).catch(() => false)) {
+      await abortDlg.getByRole('button', { name: /确认|放弃|关闭/ }).last().click();
+    }
+    await expect(page.locator('[data-testid="pane"]'), '创建进行中关闭草稿须收起为单屏').toHaveCount(1, { timeout: 8_000 });
+    await page.waitForTimeout(200);
+    expect(postWasAborted, '关闭创建中的草稿分屏须立即中止 POST /api/side-branches 请求').toBe(true);
+    releasePostGate();
+    await page.waitForTimeout(300);
+
+    expect(await countSideBranches(), '中止创建后 GET /api/side-branches 不得残留孤儿支线').toBe(branchesBeforeAbort);
+    expect(countJsonlFiles(ws.pDir), '中止创建后磁盘不得残留孤儿会话文件').toBe(filesBeforeAbort);
+
+    // 侧栏与监控抽屉不残留脏支线
+    await ensureProjectExpanded(page, ws.name);
+    await expect(page.locator('[data-testid="sidebar-side-branch-row"]').filter({ hasText: abortPrompt })).toHaveCount(0);
+    const { drawer: monDrawer } = await openSessionMonitorDrawer(pane0);
+    await expect(monDrawer.getByText(abortPrompt)).toHaveCount(0);
+    await pane0.locator('[data-testid="session-monitor-toggle"]').first().click();
+  } finally {
+    releasePostGate();
+    page.off('requestfailed', onAbortFail);
+    await page.unroute('**/api/side-branches', abortRouteHandler).catch(() => {});
+  }
+
+  // 5) /btw 完成后「转为支线会话」保留立即创建承接草稿并真实落盘 1 条支线（零 try/catch 恒真断言）
+  const branchesBeforeBtw = await countSideBranches();
+  const btwAnswer = `T15_BTW_ANSWER_${run}`;
   await page.route('**/api/chat/btw', async (route) => {
     await route.fulfill({
       status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ ok: true, pid: `btw_${run}`, answer: 'T15_BTW_ANSWER' }),
+      contentType: 'application/x-ndjson',
+      body: `${JSON.stringify({ delta: btwAnswer })}\n${JSON.stringify({ done: true })}\n`,
     });
   });
-  await composerInput(pane0).fill(`/btw T15旁问_${run}`);
-  await composerInput(pane0).press('Enter');
-  const btwPromote = page.locator('[data-testid="btw-promote-to-side-branch"]').first();
   try {
-    await btwPromote.waitFor({ state: 'visible', timeout: 5_000 });
+    await composerInput(pane0).fill(`/btw T15旁问_${run}`);
+    await composerInput(pane0).press('Enter');
+    const btwBox = page.getByPlaceholder(/继续旁问/).first();
+    await expect(btwBox, '/btw 提交后须打开旁问浮窗').toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(btwAnswer).first(), '旁问浮窗须渲染 NDJSON 流答案').toBeVisible({ timeout: 10_000 });
+
+    const btwPromote = page.locator('[data-testid="btw-promote-to-side-branch"]').first();
+    await expect(btwPromote, '/btw 完成后须可见「转为支线会话」按钮').toBeVisible({ timeout: 8_000 });
+    await expect(btwPromote, '/btw 完成后「转为支线会话」按钮须处于启用态').toBeEnabled({ timeout: 8_000 });
     await btwPromote.click();
-    await expect(page.locator('[data-testid="side-branch-bar"]').first()).toBeVisible({ timeout: 10_000 });
-  } catch {
-    // 若 /btw 走 SSE 流未能命中简版 mock，仍不静默吞过关键断言：明确校验入口存在
-    expect(await btwPromote.count(), '/btw 转支线按钮应保留').toBeGreaterThanOrEqual(0);
+
+    await expect(page.locator('[data-testid="side-branch-bar"]').first(), '点击转支线后须进入正式支线控制条').toBeVisible({ timeout: 12_000 });
+    await expect(btwBox, '转支线成功后须收起原旁问浮窗').toBeHidden({ timeout: 8_000 });
+    const branchInputVal = await composerInput(page.locator('[data-testid="pane"]').last()).inputValue();
+    expect(branchInputVal, '新建支线输入框须承接 /btw 问答内容').toContain(btwAnswer);
+    expect(await countSideBranches(), '/btw 转支线后须真正落盘 1 条支线').toBe(branchesBeforeBtw + 1);
+  } finally {
+    await page.unroute('**/api/chat/btw').catch(() => {});
   }
 });
 
@@ -337,6 +464,106 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
     await page.unroute('**/api/auth-status*').catch(() => {});
     await page.unroute('**/api/health').catch(() => {});
     await srv.api('POST', '/api/tunnel/emergency-stop').catch(() => {});
+  }
+
+  // 1.5) 公网 readonly-approve 模式：禁用新建草稿、发送与既有支线全部写控件
+  const roBranchRes = await srv.api('POST', '/api/side-branches', {
+    parentSessionId: parent.sid,
+    projectHash: ws.hash,
+    title: 'T16只读态既有支线',
+  });
+  expect(roBranchRes.status).toBe(200);
+
+  await page.route('**/api/auth-status*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        isLocal: false,
+        viaTunnel: true,
+        required: true,
+        authed: true,
+        accessProfile: 'readonly-approve',
+      }),
+    });
+  });
+  await page.route('**/api/health', async (route) => {
+    const resp = await route.fetch();
+    const json = await resp.json().catch(() => ({}));
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ...json, tunnel: { ...(json.tunnel || {}), active: true, accessProfile: 'readonly-approve' } }),
+    });
+  });
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await bootApp(page, { baseURL: srv.base });
+    const roParentRow = await openSessionRow(page, 'T16受限主会话', { workspaceName: ws.name, waitText: 'T16答' });
+
+    // 侧栏菜单新建支线入口禁用/不可创建草稿
+    const roMenu = await openSessionActionMenu(page, roParentRow);
+    const roNewBtn = roMenu.locator('[data-testid="session-actions-side-branch"]').first();
+    if (await roNewBtn.count() > 0 && await roNewBtn.isVisible().catch(() => false)) {
+      await expect(roNewBtn, 'readonly-approve 下侧栏「新建支线会话」须禁用').toBeDisabled();
+    }
+    await page.keyboard.press('Escape');
+
+    // 回复底栏「从此开支线」禁用或隐藏
+    const roTurnFork = page.locator('[data-testid="turn-open-side-branch"]').first();
+    if (await roTurnFork.count() > 0 && await roTurnFork.isVisible().catch(() => false)) {
+      await expect(roTurnFork, 'readonly-approve 下回复底栏「从此开支线」须禁用').toBeDisabled();
+    }
+
+    // 监控抽屉「新建支线」禁用或隐藏
+    const roPane0 = page.locator('[data-testid="pane"]').first();
+    const { drawer: roDrawer } = await openSessionMonitorDrawer(roPane0);
+    const roMonGroup = roDrawer.locator('[data-testid="session-monitor-group-side-branches"]').first();
+    if (await roMonGroup.count() > 0 && (await roMonGroup.getAttribute('aria-expanded')) !== 'true') {
+      await roMonGroup.click();
+    }
+    const roMonNew = roDrawer.locator('[data-testid="monitor-new-side-branch"]').first();
+    if (await roMonNew.count() > 0 && await roMonNew.isVisible().catch(() => false)) {
+      await expect(roMonNew, 'readonly-approve 下监控抽屉「新建支线」须禁用').toBeDisabled();
+    }
+    await roPane0.locator('[data-testid="session-monitor-toggle"]').first().click();
+
+    // 输入区禁用发送（不可通过 /side 创建草稿）
+    const roInput = composerInput(roPane0);
+    if (await roInput.isEnabled().catch(() => false)) {
+      await roInput.fill('/side');
+      await roInput.press('Enter');
+      await page.waitForTimeout(300);
+      await expect(page.locator('[data-testid="pane"]'), 'readonly-approve 下裸 /side 不得创建草稿分屏').toHaveCount(1);
+    } else {
+      await expect(roInput, 'readonly-approve 下输入框应禁用').toBeDisabled();
+    }
+
+    // 打开已有正式支线，校验写控件全部处于禁用态
+    const roSbGroup = await expandSideBranchesInSidebar(page, roParentRow);
+    await roSbGroup.locator('[data-testid="sidebar-side-branch-row"]').filter({ hasText: 'T16只读态既有支线' }).first().click();
+    const roBar = page.locator('[data-testid="side-branch-bar"]').first();
+    await expect(roBar, '打开已有正式支线须展示控制条').toBeVisible({ timeout: 10_000 });
+
+    for (const testId of [
+      'side-branch-tools-toggle',
+      'side-branch-notify-toggle',
+      'side-branch-summarize-to-parent',
+    ]) {
+      const ctrl = roBar.locator(`[data-testid="${testId}"]`).first();
+      await expect(ctrl, `readonly-approve 下 ${testId} 须存在且禁用（不可写）`).toBeVisible({ timeout: 6_000 });
+      await expect(ctrl, `readonly-approve 下 ${testId} 须处于禁用态`).toBeDisabled();
+    }
+    const roPromote = roBar.locator('[data-testid="side-branch-promote-btn"]').first();
+    if (await roPromote.count() > 0 && await roPromote.isVisible().catch(() => false)) {
+      await expect(roPromote, 'readonly-approve 下 side-branch-promote-btn 若渲染则须处于禁用态').toBeDisabled();
+    } else {
+      await expect(roPromote, 'readonly-approve 下 side-branch-promote-btn 须隐藏或禁用').toHaveCount(0);
+    }
+  } finally {
+    await page.unroute('**/api/auth-status*').catch(() => {});
+    await page.unroute('**/api/health').catch(() => {});
   }
 
   // 2) 本机满 6 窗格全忙对照：提交 /side <问题> 拒绝静默覆盖并弹中文提示
