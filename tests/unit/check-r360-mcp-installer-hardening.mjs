@@ -730,6 +730,38 @@ await check('4.2 resolveWinNativeCommand & normalizeWinStdioCommand & assertSafe
   assert.equal(rSysUv.file, sysUvxExe);
   assert.ok(rSysUv.args.includes('mcp<2'));
 
+  // W-A12 回归：detectUv 返回裸名 'uv' 且 where uv 首位为无扩展名 shim、次位为真实 uv.exe（仅次位目录含 uvx.exe）
+  const aliceUvxExe = 'C:\\Users\\Alice\\.local\\bin\\uvx.exe';
+  const rSysUvWhereMulti = await resolveWinNativeCommand('uvx', ['mcp<2'], {
+    platform: 'win32',
+    resolveBundledToolFn: () => null,
+    detectUvFn: async () => ({ installed: true, path: 'uv', via: 'PATH' }),
+    whereFn: async (bin) => {
+      assert.equal(bin, 'uv');
+      return ['C:\\Program Files\\Git\\usr\\bin\\uv', 'C:\\Users\\Alice\\.local\\bin\\uv.exe'];
+    },
+    existsSync: (p) => p === aliceUvxExe,
+  });
+  assert.equal(rSysUvWhereMulti.file, aliceUvxExe);
+  assert.equal(rSysUvWhereMulti.source, 'system-uv');
+  assert.equal(rSysUvWhereMulti.viaCmd, false);
+  assert.equal(rSysUvWhereMulti.rewritten, true);
+  assert.deepEqual(rSysUvWhereMulti.args, ['mcp<2']);
+
+  // W-A12 优先序守卫：双目录均存在 uvx.exe 时，.exe 命中行优先于排在前面的无扩展名 shim
+  const shimDirUvxExe = 'C:\\Program Files\\Git\\usr\\bin\\uvx.exe';
+  const rSysUvPreferExe = await resolveWinNativeCommand('uvx', ['mcp<2'], {
+    platform: 'win32',
+    resolveBundledToolFn: () => null,
+    detectUvFn: async () => ({ installed: true, path: 'uv', via: 'PATH' }),
+    whereFn: async () => ['C:\\Program Files\\Git\\usr\\bin\\uv', 'C:\\Users\\Alice\\.local\\bin\\uv.exe'],
+    existsSync: (p) => p === shimDirUvxExe || p === aliceUvxExe,
+  });
+  assert.equal(rSysUvPreferExe.file, aliceUvxExe);
+  assert.equal(rSysUvPreferExe.source, 'system-uv');
+  assert.equal(rSysUvPreferExe.viaCmd, false);
+  assert.equal(rSysUvPreferExe.rewritten, true);
+
   // 非 npx/npm/uvx/node 的裸名命令经 resolveMcpCommandWin 落点为 .cmd 时立即触发 assertSafeWinCmdArgs
   await assert.rejects(
     () => normalizeWinStdioCommand('custom-mcp', ['ok', 'D:\\R&D\\bad'], {

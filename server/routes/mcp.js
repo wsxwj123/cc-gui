@@ -267,16 +267,34 @@ export async function resolveWinNativeCommand(command, args = [], {
     try {
       const hit = await detectUvFn();
       if (hit?.installed && hit.path) {
-        let uvPath = hit.path;
-        if (!/[\\/]/.test(uvPath)) {
-          const hits = await runWhere('uv');
-          uvPath = hits[0] || '';
+        let uvCandidates = [];
+        if (/[\\/]/.test(hit.path)) {
+          uvCandidates = [hit.path];
+        } else {
+          const rawHits = await runWhere('uv');
+          const list = Array.isArray(rawHits) ? rawHits.map((s) => String(s || '').trim()).filter(Boolean) : [];
+          // W-A12: 按 .exe 优先排序（.exe 在前、其余在后，大小写不敏感去重），防止无扩展名 shim 遮蔽同目录真 uvx.exe
+          const exeHits = list.filter((h) => /\.exe$/i.test(h));
+          const otherHits = list.filter((h) => !/\.exe$/i.test(h));
+          const seen = new Set();
+          for (const h of [...exeHits, ...otherHits]) {
+            const key = h.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            uvCandidates.push(h);
+          }
         }
-        if (uvPath) {
-          const abs = winPath.join(winPath.dirname(uvPath), `${uvTool}.exe`);
-          if (exists(abs)) {
+        const checkedDirs = new Set();
+        for (const uvPath of uvCandidates) {
+          if (!/[\\/]/.test(uvPath)) continue;
+          const dir = winPath.dirname(uvPath);
+          const dirKey = dir.toLowerCase();
+          if (checkedDirs.has(dirKey)) continue;
+          checkedDirs.add(dirKey);
+          const candidate = winPath.join(dir, `${uvTool}.exe`);
+          if (exists(candidate)) {
             return {
-              file: abs,
+              file: candidate,
               prefixArgs: [],
               args: rawArgs,
               viaCmd: false,

@@ -88,7 +88,7 @@ function rawHttpRequest({ port, method = 'POST', rawPath, rawHeaders = [], body 
   });
 }
 
-console.log('r376-session-provider-isolation 白盒单测（§7.2 10 项 + R1/R2/R3 安全加固 12 项，共 22 项）');
+console.log('r376-session-provider-isolation 白盒单测（§7.2 10 项 + R1/R2/R3 安全加固 12 项 + 跨平台兼容 2 项，共 24 项）');
 
 try {
   // ── 维度 1：零全局污染 & 29 键单源受控覆写层 ──────────────────────────────────
@@ -1409,6 +1409,150 @@ try {
     assert.match(appSrc, /const winCacheKey = makeResolvedWindowKey\(currentModel,/, 'winSource 须经 makeResolvedWindowKey 构造会话键');
     assert.match(appSrc, /resolvedWindowMeta\.get\(winCacheKey\)/, 'winSource 须按 winCacheKey 读取元数据');
     assert.doesNotMatch(appSrc, /winSourceLabel\(currentModel \? resolvedWindowMeta\.get\(currentModel\)/, 'winSource 严禁裸读 resolvedWindowMeta.get(currentModel)');
+  });
+
+  // ── 维度 23（W-B9）：Windows 非 NTFS 卷硬链返回 EINVAL 时安全回退 wx 写入 32 字节密钥 ──
+  await check('23. [W-B9] loadOrCreateProviderFpKey 硬链抛 EINVAL 时回退 wx 单写并产出合法 32 字节密钥', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r376-fp-einval-'));
+    try {
+      const keyPath = path.join(tmpDir, 'provider-fp.key');
+      let linkCalls = 0;
+      const k1 = await sessionProviders.loadOrCreateProviderFpKey({
+        keyPath,
+        linkImpl: async () => {
+          linkCalls += 1;
+          const err = new Error('EINVAL: invalid argument, link');
+          err.code = 'EINVAL';
+          throw err;
+        },
+      });
+      assert.equal(linkCalls, 1, '应先尝试硬链原子创建');
+      assert.equal(Buffer.isBuffer(k1), true);
+      assert.equal(k1.length, 32, '回退 wx 写入后须返回合法 32 字节密钥');
+      const diskBytes = fs.readFileSync(keyPath);
+      assert.equal(diskBytes.length, 32);
+      assert.equal(Buffer.compare(k1, diskBytes), 0, '落盘字节须与返回密钥一致');
+      const k2 = await sessionProviders.loadOrCreateProviderFpKey({ keyPath });
+      assert.equal(Buffer.compare(k1, k2), 0, '再次读取须稳定返回同一 32 字节密钥');
+      const leftovers = fs.readdirSync(tmpDir).filter((n) => n.startsWith('.provider-fp.key.'));
+      assert.deepEqual(leftovers, [], '回退写入后不得残留临时文件');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ── 维度 24（G-15 / W-A12）：cc-switch.db 存在但 sqlite3 缺失时透传结构化根因并保持 409 SESSION_PROVIDER_UNAVAILABLE ──
+  await check('24. [G-15/W-A12] readCcSwitchRowsNonBlocking 区分 sqlite3 ENOENT 与读错误，上游透出明确原因且维持 409 SESSION_PROVIDER_UNAVAILABLE', async () => {
+    sessionProviders.resetSessionProvidersMemoryStateForTest();
+    const ccDir = path.join(TEST_HOME, '.cc-switch');
+    fs.mkdirSync(ccDir, { recursive: true });
+    const ccDbPath = path.join(ccDir, 'cc-switch.db');
+    const db = new DatabaseSync(ccDbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS providers (
+        id TEXT PRIMARY KEY,
+        app_type TEXT,
+        name TEXT,
+        category TEXT,
+        sort_index INTEGER DEFAULT 0,
+        settings_config TEXT,
+        is_current INTEGER DEFAULT 0
+      );
+      DELETE FROM providers;
+    `);
+    db.prepare('INSERT INTO providers (id, app_type, name, category, sort_index, settings_config, is_current) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('cc-w24-p1', 'claude', 'CC W24', 'third_party', 1, JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:19996', ANTHROPIC_AUTH_TOKEN: 'sk-cc-w24-1', ANTHROPIC_MODEL: 'm-cc-w24' },
+      }), 0);
+    db.close();
+
+    // 确保无 cc-switch-imported 标记，先在正常环境绑定一条已存在的 cc-switch 会话
+    const importedFlag = path.join(TEST_HOME, '.claude-gui', '.cc-switch-imported');
+    fs.rmSync(importedFlag, { force: true });
+    const guiDir = path.join(TEST_HOME, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true });
+    fs.writeFileSync(path.join(guiDir, 'custom-providers.json'), '[]', 'utf8');
+    sessionProviders.registerSessionSlotBridge({
+      isSessionBusy: () => false,
+      hasLiveOrIdleSlot: () => false,
+      closeIdleSlotsForSession: () => {},
+    });
+
+    const boundSid = 'sid-w24-cc-bound';
+    const bindOk = await sessionProviders.setSessionProviderBinding(boundSid, { providerId: 'cc-w24-p1' });
+    assert.equal(bindOk.ok, true);
+
+    // 1) 注入 ENOENT 验证 readCcSwitchRowsNonBlocking 立即返回 sqlite3_missing（不误归 read_error，不重试）
+    sessionProviders.resetSessionProvidersMemoryStateForTest();
+    let enoentCalls = 0;
+    const resMissing = await sessionProviders.readCcSwitchRowsNonBlocking(ccDbPath, {
+      execFileImpl: async () => {
+        enoentCalls += 1;
+        const err = new Error('spawn sqlite3 ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      },
+    });
+    assert.equal(enoentCalls, 1, 'ENOENT 应立即短路返回，不重复重试');
+    assert.equal(resMissing.ok, false);
+    assert.equal(resMissing.missing, false);
+    assert.equal(resMissing.reason, 'sqlite3_missing');
+
+    // 2) 注入锁超时/坏库错误验证归因 read_error
+    let lockedCalls = 0;
+    const resLocked = await sessionProviders.readCcSwitchRowsNonBlocking(ccDbPath, {
+      execFileImpl: async () => {
+        lockedCalls += 1;
+        const err = new Error('database is locked');
+        err.stderr = 'Error: database is locked';
+        throw err;
+      },
+    });
+    assert.equal(lockedCalls, 2, 'database is locked 须走原有一次重试');
+    assert.equal(resLocked.ok, false);
+    assert.equal(resLocked.missing, false);
+    assert.equal(resLocked.reason, 'read_error');
+
+    // 3) 真实无 sqlite3 PATH 下全链路复核：resolveProviderDescriptor / PUT / GET / resolveSessionRuntimeContext
+    const emptyPathDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r376-nopath-'));
+    const origPath = process.env.PATH;
+    try {
+      process.env.PATH = emptyPathDir;
+      sessionProviders.resetSessionProvidersMemoryStateForTest();
+
+      const descForced = await sessionProviders.resolveProviderDescriptor('cc-w24-p1', { forcedSource: 'cc-switch' });
+      assert.equal(descForced.found, true);
+      assert.equal(descForced.valid, false);
+      assert.equal(descForced.reason, 'sqlite3_missing');
+      assert.match(descForced.error, /sqlite3 命令不可用/);
+
+      const descAuto = await sessionProviders.resolveProviderDescriptor('cc-w24-p1');
+      assert.equal(descAuto.found, true);
+      assert.equal(descAuto.valid, false);
+      assert.equal(descAuto.reason, 'sqlite3_missing');
+      assert.match(descAuto.error, /sqlite3 命令不可用/);
+
+      // 新建绑定在 cc-switch.db 存在但 sqlite3 缺失时不误报 404 服务商不存在，而是返 409 SESSION_PROVIDER_UNAVAILABLE + 明确提示
+      await assert.rejects(
+        sessionProviders.setSessionProviderBinding('sid-w24-new-bind', { providerId: 'cc-w24-p1' }),
+        (e) => e?.status === 409 && e?.code === 'SESSION_PROVIDER_UNAVAILABLE' && /sqlite3 命令不可用/.test(String(e?.message || '')),
+      );
+
+      // 已绑定复检（GET）与运行时上下文解析（POST /api/chat）均透出 sqlite3 命令不可用且保持 409 SESSION_PROVIDER_UNAVAILABLE
+      const getRes = await sessionProviders.getSessionProviderBinding(boundSid);
+      assert.equal(getRes.mode, 'session');
+      assert.equal(getRes.effective.available, false);
+      assert.match(String(getRes.effective.unavailableReason || ''), /sqlite3 命令不可用/);
+
+      await assert.rejects(
+        sessionProviders.resolveSessionRuntimeContext({ sessionId: boundSid }),
+        (e) => e?.status === 409 && e?.code === 'SESSION_PROVIDER_UNAVAILABLE' && /sqlite3 命令不可用/.test(String(e?.message || '')),
+      );
+    } finally {
+      process.env.PATH = origPath;
+      fs.rmSync(emptyPathDir, { recursive: true, force: true });
+      sessionProviders.resetSessionProvidersMemoryStateForTest();
+    }
   });
 } finally {
   registry.resetProxyRouteRegistryForTest();
