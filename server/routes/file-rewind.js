@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseJsonl } from '../utils/jsonl-parser.js';
 import { isSessionIdShape, readCurrentBranch, wellFormedRewindPoint, cwdFromHead } from '../services/session-reader.js';
-import { branchFilter, isPromptLine } from '../utils/session-branch.js';
+import { branchFilter, isPromptLine, normUuid } from '../utils/session-branch.js';
 import { isRefId } from '../utils/message-anchor.js';
 import { withSessionOp } from '../services/session-op-lock.js';
 import { withSideRewind, isCheckpointMissingText, SIDE_REWIND_TIMEOUT_MS } from '../services/native-file-rewind.js';
@@ -102,10 +102,13 @@ async function readSessionView(sessionId, file) {
   return { records, view };
 }
 
-// 编号在视图里、第一次出现的那条是用户提问(不是子代理里的)
-function isPromptInView(view, messageUuid) {
-  const r = view.find((x) => x && typeof x === 'object' && x.uuid === messageUuid);
-  return !!r && r.isSidechain !== true && isPromptLine(r);
+// 编号在视图里、第一次出现的那条是用户提问(不是子代理里的) → 返回落盘原始 uuid，否则 null
+function findPromptDiskUuidInView(view, messageUuid) {
+  const want = normUuid(messageUuid);
+  if (!want) return null;
+  const r = view.find((x) => x && typeof x === 'object' && normUuid(x.uuid) === want);
+  if (!r || r.isSidechain === true || !isPromptLine(r)) return null;
+  return typeof r.uuid === 'string' && r.uuid ? r.uuid : null;
 }
 
 // ── 执行者选择(方案 1.2)────────────────────────────────────────────────────────────────────────────
@@ -210,9 +213,10 @@ async function rewindFilesLocked(d, { sessionId, file, messageUuid, dryRun, expe
     logOp('rewind-files', sessionId, 'FILE_REWIND_FAILED', ' reason=read');
     return rewindFailedHttp(READ_FAILED_REASON, false);
   }
-  if (!isPromptInView(read.view, messageUuid)) return errorHttp(MESSAGE_NOT_FOUND);
+  const diskUuid = findPromptDiskUuidInView(read.view, messageUuid);
+  if (!diskUuid) return errorHttp(MESSAGE_NOT_FOUND);
   const cwd = cwdFromHead(read.records);
-  const out = await withExecutor(d, { sessionId, messageUuid, cwd, records: read.records },
+  const out = await withExecutor(d, { sessionId, messageUuid: diskUuid, cwd, records: read.records },
     (exec, execCwd) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd: execCwd }));
   if (out.busy) {
     logOp('rewind-files', sessionId, REWIND_BUSY.code);
@@ -246,8 +250,9 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
     logOp('restore-file', sessionId, 'FILE_RESTORE_FAILED', ' reason=read');
     return restoreFailedHttp(READ_FAILED_REASON);
   }
-  if (!isPromptInView(read.view, messageUuid)) return errorHttp(MESSAGE_NOT_FOUND);
-  const planned = await planFileRestore({ records: read.records, sessionId, messageUuid, file: target, configDir: d.configDir() });
+  const diskUuid = findPromptDiskUuidInView(read.view, messageUuid);
+  if (!diskUuid) return errorHttp(MESSAGE_NOT_FOUND);
+  const planned = await planFileRestore({ records: read.records, sessionId, messageUuid: diskUuid, file: target, configDir: d.configDir() });
   if (!planned.ok) {
     logOp('restore-file', sessionId, planned.code, ` status=${planned.status}`);
     return errorHttp(planned);
@@ -257,7 +262,7 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
     logOp('restore-file', sessionId, 'FILE_RESTORE_REJECTED', ' status=403 reason=cu-runtime');
     return errorHttp({ status: 403, code: 'FILE_RESTORE_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
   }
-  const pv = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records), records: read.records }, restorePreviewFlow);
+  const pv = await withExecutor(d, { sessionId, messageUuid: diskUuid, cwd: cwdFromHead(read.records), records: read.records }, restorePreviewFlow);
   if (pv.http) return pv; // r249a:工作区未信任(403)
   if (pv.busy) {
     logOp('restore-file', sessionId, REWIND_BUSY.code);

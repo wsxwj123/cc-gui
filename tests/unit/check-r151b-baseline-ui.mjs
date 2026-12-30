@@ -215,8 +215,11 @@ const EXPECTED = {
   //      (净 +29 字节): input-idle 5198→5227、input-streaming 5842→5871;
   //   ② R355-03: SessionItem 悬停操作组改全行高贴右实底并移除淡入 transition-opacity(2 行 × -19 = -38 字节):
   //      sidebar 14644→14606; 其余 4 场景零字节变动,全部 7 场景 testid/cgui 集合完全不变。
+  // r361a 同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
+  //   P0-QUEUE-01: ChatInput 运行中工具行新增主次双操作按钮（composer-busy-primary-btn / composer-busy-secondary-btn），
+  //   支持默认「排队/并入」一键切换；其余 6 场景（turn-text/turn-tool/tool-group/input-idle/sidebar/sidebar-collapsed）零字节变动。
   'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5227, sha: '8ed1e551e7d27c67' },
-  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5871, sha: '124c6fde1acc68c0' },
+  'input-streaming': { testids: ['composer-busy-primary-btn', 'composer-busy-secondary-btn', 'composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 7010, sha: 'e841e5dc94b31041' },
   sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14606, sha: 'f43b7532cef66011' },
   'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8209, sha: '5124257735b1dcc6' },
 };

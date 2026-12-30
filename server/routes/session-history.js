@@ -27,7 +27,7 @@ import {
   PREV_PROMPT_UUID_FORMAT_ERROR, PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR,
 } from '../utils/message-anchor.js';
 import {
-  planNativeRewind, classifyRewindFailure, sdkDirOf, isBeforeLastSegment, leafUuidOf, sdkReadFailureOf, branchHasPrompt, isRewindPointLive,
+  planNativeRewind, classifyRewindFailure, sdkDirOf, isBeforeLastSegment, leafUuidOf, sdkReadFailureOf, branchHasPrompt, isRewindPointLive, normUuid, isPromptLine, isDroppedHostRecord,
 } from '../utils/session-branch.js';
 import {
   rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
@@ -57,6 +57,7 @@ const SESSION_INVALID_INPUT = 'SESSION_INVALID_INPUT';
 const SESSION_NOT_FOUND = 'SESSION_NOT_FOUND';
 const SESSION_RUNNING = 'SESSION_RUNNING';
 const SESSION_CHANGED = 'SESSION_CHANGED';
+const SESSION_MESSAGE_STARTED_UNPERSISTED = 'SESSION_MESSAGE_STARTED_UNPERSISTED';
 const SESSION_OPERATION_CONFLICT = 'SESSION_OPERATION_CONFLICT';
 const SESSION_PREVIEW_EXPIRED = 'SESSION_PREVIEW_EXPIRED';
 const SESSION_PREVIEW_BUSY = 'SESSION_PREVIEW_BUSY';
@@ -185,8 +186,14 @@ const anchorOf = (params) => (params.uuid ? { uuid: params.uuid }
 // 开发包读不到当前分支时用:锚点是否出现在会话记录里(在 → 不猜、回未确认;不在 → 照旧「本来就不在」或找不到)。
 function anchorInRecords(records, anchor) {
   if (anchor.uuid) {
-    return records.some((r) => r && (r.uuid === anchor.uuid
-      || (r.type === 'attachment' && r.attachment?.type === 'queued_command' && r.attachment.source_uuid === anchor.uuid)));
+    const want = normUuid(anchor.uuid);
+    if (!want) return false;
+    return records.some((r) => r && (
+      normUuid(r.uuid) === want
+      || (r.type === 'attachment' && r.attachment?.type === 'queued_command' && normUuid(r.attachment.source_uuid) === want)
+      || (Array.isArray(r.mergedSendUuids) && r.mergedSendUuids.some((u) => normUuid(u) === want))
+      || (Array.isArray(r.droppedPromptUuids) && r.droppedPromptUuids.some((u) => normUuid(u) === want))
+    ));
   }
   if (anchor.toolUseId) {
     return records.some((r) => r?.type === 'assistant' && Array.isArray(r.message?.content)
@@ -207,8 +214,10 @@ async function planRewind({ sid, projectHash, params }) {
   try { buf = await readFile(filePath); } catch { buf = null; }
   if (!buf) {
     // 会话文件读不到:请求编号在交付账本里属于本会话、或已登记撤回 → 按「本来就不在」继续(接口 3.1.2)
-    const st = anchor.uuid ? handoffStateOf(anchor.uuid) : null;
-    if (!st || !((st.known && st.sessionId === sid) || isMessageWithdrawn(anchor.uuid))) {
+    const rawU = typeof anchor.uuid === 'string' ? anchor.uuid.trim() : '';
+    const st = rawU ? handoffStateOf(rawU) : null;
+    const withdrawn = rawU ? (isMessageWithdrawn(rawU) || isMessageWithdrawn(rawU.toLowerCase())) : false;
+    if (!st || !((st.known && st.sessionId === sid) || withdrawn)) {
       return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话不存在' };
     }
   }
@@ -312,26 +321,35 @@ function rewindReport(op, params, plan, probed) {
     : params.uuid ? { kind: 'uuid', uuid: params.uuid } : { kind: 'timestamp', fromTimestamp: params.fromTimestamp };
   return {
     op, anchor, mode: 'native', target: plan.kind, ...(plan.kind === 'absent' ? { absent: true } : {}),
-    targetUuid: plan.targetUuid, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid,
+    targetUuid: plan.targetUuid, forkAtUuid: plan.forkAtUuid ?? null, dropsTurnUuid: plan.dropsTurnUuid,
     validated: plan.validated, droppedEntries: plan.droppedEntries, probed,
   };
 }
 
 // 「本来就不在」的提交(接口 3.1.3 第 4 步):按交付账本判,不查回合在跑、不关进程、不起校验进程。
-// 账本没有这条(a)→ withdrawUuids 在它的同步段里登记撤回;撤回成功(b)→ 登记;已开始(c)→ 409;
+// 账本没有这条(a)→ withdrawUuids 在它的同步段里登记撤回;撤回成功(b)→ 登记;已开始(c)→ 409 SESSION_MESSAGE_STARTED_UNPERSISTED;
 // 无终态且进程还活着(d)→ 原生撤回并等终态;无终态且进程已收尾(e)→ 没经过中止、或中止已满 10 秒才登记。
 // 从读账本到登记之间没有 await:发送接口的推入点也在同步段里先查登记,两边在同一个事件循环里互斥。
 async function settleAbsent(sid, uuid) {
-  const st = handoffStateOf(uuid);
-  if (st.known && st.sessionId === sid && !handoffVerdictOf(uuid) && !st.slotAlive) {
+  const raw = typeof uuid === 'string' ? uuid.trim() : '';
+  const low = raw.toLowerCase();
+  const st = handoffStateOf(raw);
+  if (st.known && st.sessionId === sid && !handoffVerdictOf(raw) && !st.slotAlive) {
     const quiet = st.endedAt !== null && (!st.endedByAbort || Date.now() - st.endedAt >= ABORTED_SLOT_SETTLE_MS);
     if (!quiet) return unconfirmedFailure();
-    markMessageWithdrawn(uuid);
+    if (!markMessageWithdrawn(raw) && low !== raw) markMessageWithdrawn(low);
     return { ok: true };
   }
-  const out = await withdrawUuids(sid, [uuid]);
+  const out = await withdrawUuids(sid, [raw]);
   if (out.beforeHandoff.length || out.cancelled.length) return { ok: true };
-  if (out.started.length) return { ok: false, status: 409, code: SESSION_CHANGED, error: '这条消息命令行已经开始处理,请重新预览再提交' };
+  if (out.started.length) {
+    return {
+      ok: false,
+      status: 409,
+      code: SESSION_MESSAGE_STARTED_UNPERSISTED,
+      error: '这条消息命令行已经开始处理，但尚未写入会话记录，请稍候重试',
+    };
+  }
   return unconfirmedFailure();
 }
 
@@ -365,6 +383,51 @@ async function recheckAfterClose(sid, projectHash, state) {
   const sdkMessages = await readCurrentBranch(sid, records, sessionFile(projectHash, sid));
   if (!sdkMessages || sdkReadFailureOf(records, sdkMessages) || leafUuidOf(sdkMessages) !== state.plan.leafUuid) return null;
   return raw;
+}
+
+const COMPACT_SEGMENT_QUEUED_ERROR = '已并入消息不支持分段摘要压缩，请选用所属主提问';
+const COMPACT_SEGMENT_DROPPED_ERROR = '已中断未落盘消息不支持分段摘要压缩，请选用有效提问锚点';
+const COMPACT_SEGMENT_NON_PROMPT_ERROR = '分段摘要压缩锚点必须为用户提问记录';
+
+function locateCompactSegmentAnchor(records, rawUuid) {
+  const want = normUuid(rawUuid);
+  if (!want) return { kind: 'missing' };
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    if (!r) continue;
+    if (r.type === 'attachment' && r.attachment?.type === 'queued_command'
+      && (normUuid(r.uuid) === want || normUuid(r.attachment.source_uuid) === want)) {
+      return { kind: 'queued', index: i, record: r };
+    }
+    if (isDroppedHostRecord(r)) {
+      if (normUuid(r.uuid) === want || r.droppedPromptUuids.some((u) => normUuid(u) === want)) {
+        return { kind: 'dropped', index: i, record: r };
+      }
+    }
+  }
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    if (r && normUuid(r.uuid) === want) {
+      if (r.isSidechain === true || !isPromptLine(r)) {
+        return { kind: 'non-prompt', index: i, record: r };
+      }
+      return { kind: 'record', index: i, record: r };
+    }
+  }
+  return { kind: 'missing' };
+}
+
+function compactSegmentAnchorFailure(hit) {
+  if (hit.kind === 'queued') {
+    return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_QUEUED_ERROR };
+  }
+  if (hit.kind === 'dropped') {
+    return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_DROPPED_ERROR };
+  }
+  if (hit.kind === 'non-prompt') {
+    return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_NON_PROMPT_ERROR };
+  }
+  return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
 }
 
 const OPS = {  trim: {
@@ -462,9 +525,8 @@ const OPS = {  trim: {
     needsSummary: true,
     apply(raw, params, extra = {}) {
       const records = parseJsonl(raw);
-      if (!records.some((o) => o?.uuid === params.uuid)) {
-        return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
-      }
+      const hit = locateCompactSegmentAnchor(records, params.uuid);
+      if (hit.kind !== 'record') return compactSegmentAnchorFailure(hit);
       const summary = extra.summary;
       if (!summary) {
         return { ok: false, status: 503, code: SESSION_OPERATION_TIMEOUT, error: '摘要未生成,请重新预览' };
@@ -472,11 +534,12 @@ const OPS = {  trim: {
       const summaryContent = params.direction === 'before'
         ? `此前的对话内容已被压缩为以下摘要(原始记录保留在会话文件中,不再计入上下文):\n\n${summary}`
         : `以下是本会话中已被回退移除的一段后续对话的摘要,供参考:\n\n${summary}`;
-      const result = compactSegmentJsonl(raw, params.uuid, params.direction, summaryContent);
+      const diskUuid = hit.record.uuid;
+      const result = compactSegmentJsonl(raw, diskUuid, params.direction, summaryContent);
       if (!result.ok) {
         return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: result.error || '该锚点不能作为压缩段边界' };
       }
-      const anchorIdx = records.findIndex((o) => o?.uuid === params.uuid);
+      const anchorIdx = hit.index;
       return {
         ok: true,
         changed: true,
@@ -486,7 +549,7 @@ const OPS = {  trim: {
         affectedRange: params.direction === 'before'
           ? { kind: 'lines', fromLine: 0, toLine: anchorIdx }
           : { kind: 'lines', fromLine: anchorIdx, toLine: records.length },
-        report: { op: 'compact-segment', direction: params.direction, anchorUuid: params.uuid },
+        report: { op: 'compact-segment', direction: params.direction, anchorUuid: diskUuid },
       };
     },
   },
@@ -702,7 +765,7 @@ async function createRewindPreview({ op, sid, projectHash, principal, params, pr
   }
   const baseVersion = versionOf(state.raw);
   let probed = false;
-  if (probe && (plan.kind === 'turn' || plan.kind === 'fold' || plan.kind === 'before-tool')) {
+  if (probe && (plan.kind === 'turn' || plan.kind === 'fold' || plan.kind === 'before-tool' || plan.kind === 'dropped')) {
     const rejected = await probeRewind(sid, state, plan, { version: baseVersion, signal });
     if (rejected) return rejected;
     probed = true;
@@ -817,7 +880,9 @@ async function createPreview({ op, sid, projectHash, principal, params, probe, s
   const extra = {};
   if (def.needsSummary) {
     const records = parseJsonl(raw);
-    const anchorIdx = records.findIndex((o) => o?.uuid === params.uuid);
+    const hit = locateCompactSegmentAnchor(records, params.uuid);
+    if (hit.kind !== 'record') return compactSegmentAnchorFailure(hit);
+    const anchorIdx = hit.index;
     const segment = params.direction === 'before' ? records.slice(0, anchorIdx) : records.slice(anchorIdx);
     const summary = await generateSegmentSummary(segment, safeModelArg(String(params.model || '').replace(/\[1m\]/i, '')));
     if (!summary || summary.length < 20 || /not logged in|please run|api key|unauthor|rate limit|error:|usage:/i.test(summary.slice(0, 200))) {

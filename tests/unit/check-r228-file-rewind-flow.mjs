@@ -314,10 +314,11 @@ for (const kind of ['both', 'edit', 'checkpoint']) {
   const { readFileSync } = await import('node:fs');
   const APP = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   const RB = APP.slice(APP.indexOf('const handleRollback = useCallback'), APP.indexOf('const restoreCheckpoint = useCallback'));
-  const iStop = RB.indexOf('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });');
+  const stopMatch = RB.match(/await stopTurnForRollback\(\{\s*pid: startPid,\s*ownerKey: rbKey,\s*sessionId: sel\?\.sessionId,\s*withdrawUuids: rbWithdrawUuids,\s*cancelQueued: cancelQueuedFor\(rbPreview\),\s*\}\);/);
+  const iStop = stopMatch ? stopMatch.index : -1;
   const iAbsent = RB.indexOf("if (!trimFailed && previewTargetAbsent(rbPreview)) return 'absent';");
   const iEnd = RB.indexOf('return !trimFailed;\n    };');
-  ok(iStop > 0 && iStop < iAbsent && iAbsent < iEnd, `handleRollback:预览通过、停回合之后,本来就不在 → 'absent'(${iStop} / ${iAbsent} / ${iEnd})`);
+  ok(iStop > 0 && iStop < iAbsent && iAbsent < iEnd, `handleRollback:预览通过、停回合分支之后,本来就不在 → 'absent'(${iStop} / ${iAbsent} / ${iEnd})`);
   ok(RB.includes('beforeRestore: prepareConversation, silent: softFiles,'), 'handleRollback:prepareConversation 仍是文件流程的 beforeRestore');
   const CP = APP.slice(APP.indexOf('const restoreCheckpoint = useCallback'), APP.indexOf('// r211:手机抽屉里的时间线'));
   const iFail = CP.indexOf("return 'failed';");

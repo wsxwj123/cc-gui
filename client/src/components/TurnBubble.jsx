@@ -616,6 +616,33 @@ function TimelineThinkingBlock({ content, live = false }) {
   );
 }
 
+// r361a (P0-THINK-01): 抽离 WorkGroup 内部时间线列表供底部 StreamingStatusLine 可展开兜底面板复用，零改变 WorkGroup DOM 结构。
+export function WorkTimelineItems({ items, liveBlock = null, onRetryTool = null }) {
+  const list = Array.isArray(items) ? items : [];
+  return (
+    <ToolTimelineVariantContext.Provider value="timeline">
+      <div className="cgui-work-timeline space-y-2" data-work-timeline="">
+        {list.map((b, i) => {
+          if (!b) return null;
+          if (b.type === 'thinking') {
+            return <TimelineThinkingBlock key={`th-${i}`} content={b.content} live={b === liveBlock} />;
+          }
+          const tc = b.toolCall;
+          if (!tc) return null;
+          const rich = renderRichToolCard(tc);
+          return (
+            <div key={tc.id || `t-${i}`} data-entry-state={entryStateOf(tc)}>
+              {rich
+                ? <ToolCallWithRetry toolCall={tc} onRetryTool={onRetryTool} hoverOnly>{rich}</ToolCallWithRetry>
+                : <ToolCallRow toolCall={tc} onRetryTool={onRetryTool} hoverOnly />}
+            </div>
+          );
+        })}
+      </div>
+    </ToolTimelineVariantContext.Provider>
+  );
+}
+
 // ─── Cowork WorkGroup (一段正文之前的思考+工具唯一合并折叠组)──────────
 // r352 M1 / r361b: 合并折叠 + 动作化聚合摘要 + 正文同字号(14px) + 零图标零箭头 + 展开左 1px 细竖线时间线 + 折叠态行末紧凑缩略条。
 function WorkGroup({ groupKey = '', items, expanded, onToggle, onRetryTool, movedIds = null, liveBlock = null, liveLabel = null, liveExtra = null, startedAt = null }) {
@@ -683,24 +710,7 @@ function WorkGroup({ groupKey = '', items, expanded, onToggle, onRetryTool, move
       </div>
       {expanded && (
         <div className="pl-3 pr-2 pt-1 pb-2 animate-fade-in">
-          <ToolTimelineVariantContext.Provider value="timeline">
-            <div className="cgui-work-timeline space-y-2" data-work-timeline="">
-              {items.map((b, i) => {
-                if (b.type === 'thinking') {
-                  return <TimelineThinkingBlock key={`th-${i}`} content={b.content} live={b === liveBlock} />;
-                }
-                const tc = b.toolCall;
-                const rich = renderRichToolCard(tc);
-                return (
-                  <div key={tc.id || `t-${i}`} data-entry-state={entryStateOf(tc)}>
-                    {rich
-                      ? <ToolCallWithRetry toolCall={tc} onRetryTool={onRetryTool} hoverOnly>{rich}</ToolCallWithRetry>
-                      : <ToolCallRow toolCall={tc} onRetryTool={onRetryTool} hoverOnly />}
-                  </div>
-                );
-              })}
-            </div>
-          </ToolTimelineVariantContext.Provider>
+          <WorkTimelineItems items={items} liveBlock={liveBlock} onRetryTool={onRetryTool} />
         </div>
       )}
     </div>

@@ -148,17 +148,18 @@ const STOP_FN = A.slice(STOP_FN_AT, A.indexOf('const handleRollback = useCallbac
 // (确认之后、真还原之前调);没走到那一步的在文件流程之后补调一次;提交在这之后。旧的「提交成功后才还原文件」整段已删。
 await t('3 回滚:预览 → 先停(等回话)→ 还原文件 → 提交(带重试)', async () => {
   const iPreview = RB.indexOf("await previewHistoryOp(sel.sessionId, 'trim', body)");
-  const iStop = RB.indexOf('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });');
+  const stopMatch = RB.match(/await stopTurnForRollback\(\{\s*pid: startPid,\s*ownerKey: rbKey,\s*sessionId: sel\?\.sessionId,\s*withdrawUuids: rbWithdrawUuids,\s*cancelQueued: cancelQueuedFor\(rbPreview\),\s*\}\);/);
+  const iStop = stopMatch ? stopMatch.index : -1;
   const iPrepare = RB.indexOf('const prepareConversation = async () => {');
   const iPrepareEnd = RB.indexOf('return !trimFailed;\n    };', iPrepare);
   const iFiles = RB.indexOf('beforeRestore: prepareConversation, silent: softFiles,');
   const iLate = RB.indexOf('if (!convPrepared) await prepareConversation();');
-  const iTrim = RB.indexOf("await runHistoryOpSettled(sel.sessionId, 'trim', body)");
+  const iTrim = RB.indexOf("await runHistoryOpSettled(sel.sessionId, 'trim', body");
   assert.ok(iPrepare > 0 && iPrepare < iPreview && iPreview < iStop && iStop < iPrepareEnd && iPrepareEnd < iFiles && iFiles < iLate && iLate < iTrim,
     `${iPrepare} / ${iPreview} / ${iStop} / ${iPrepareEnd} / ${iFiles} / ${iLate} / ${iTrim}`);
   assert.ok(!RB.includes('shouldRestoreFiles') && !RB.includes('/api/checkpoints'), 'r228:提交之后不再还原文件(旧的影子快照还原整段已删)');
-  assert.ok(RB.includes('if (!trimFailed && stillHere()) {\n      await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });'), '预览失败(或窗格已切走)不停回合');
-  assert.ok(/if \(!trimFailed && sel\?\.sessionId && projectHash\) \{\n\s*let tr = null;/.test(RB), '预览失败不提交');
+  assert.match(RB, /if \(!trimFailed && stillHere\(\) && !previewTargetAbsent\(rbPreview\)\) \{\s*turnStoppedForRb = true;\s*await stopTurnForRollback\(\{\s*pid: startPid,\s*ownerKey: rbKey,\s*sessionId: sel\?\.sessionId,\s*withdrawUuids: rbWithdrawUuids,\s*cancelQueued: cancelQueuedFor\(rbPreview\),\s*\}\);/, '预览失败(或窗格已切走 / 目标本就不在)不停回合');
+  assert.ok(/let tr = null;\n\s*if \(!trimFailed && sel\?\.sessionId && projectHash\) \{[\s\S]{0,600}tr = await runHistoryOpSettled\(sel\.sessionId, 'trim', body/.test(RB), '预览失败不提交');
   assert.ok(!/runHistoryOp\(sel\.sessionId, 'trim'/.test(RB), '回滚裁剪不许再走不重试的单次调用');
   // 共用段本身:身份取自 resolveStopOwner;中止本地流、记已停进程、同步清后台标记都在发停止之前;带身份硬停并等回话。
   assert.ok(STOP_FN_AT > 0 && STOP_FN_AT < A.indexOf('const handleRollback = useCallback'), '共用的停回合段要定义在 handleRollback 之前');
@@ -179,7 +180,8 @@ await t('3 回滚裁剪最终失败:不重发、不截界面,内容放回输入�
   const failBlk = RB.slice(iFail, RB.indexOf('return;', iFail) + 7);
   assert.ok(failBlk.includes('会话记录没有改动'));
   assert.ok(!failBlk.includes('resendReplacing') && !failBlk.includes('truncateUi'));
-  assert.ok(iFail < RB.indexOf('truncateUi();\n') && iFail < RB.indexOf('resendReplacing('), '失败分支在截界面与重发之前返回');
+  const iTrunc = RB.search(/truncateUi\([^)]*\);\n/);
+  assert.ok(iTrunc > 0 && iFail < iTrunc && iFail < RB.indexOf('resendReplacing('), '失败分支在截界面与重发之前返回');
   assert.ok(!A.includes("text: '会话记录裁剪失败,回退可能不完整"), '旧的「照样重发」提示已去掉');
 });
 await t('3 「回退进行中」标记:入队门、流收尾排空、后台轮询排空三处都看它;回滚各出口清', async () => {
@@ -225,8 +227,8 @@ await t('3 「正在停止」提示:两处显示都用常量 + 时长,回滚成�
   assert.equal(show(''), 0, '「正在停止」提示必须带会话键');
   const CLR = 'setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE ? null : cur));';
   assert.equal(A.split(CLR).length - 1, 3);
-  const iT = RB.indexOf('    truncateUi();\n');
-  assert.ok(iT > 0 && RB.indexOf(CLR, iT) - iT < 200, '截界面之后紧跟着撤');
+  const iT = RB.search(/    truncateUi\([^)]*\);\n/);
+  assert.ok(iT > 0 && RB.indexOf(CLR, iT) - iT < 220, '截界面之后紧跟着撤');
 });
 
 // r211:「Checkpoint 时间线」回到快照(SessionDetail 的 restoreCheckpoint,桌面 ⋮ 与手机抽屉两个入口共用)走回退同一套保护。

@@ -64,20 +64,42 @@ export const SEEN_UUIDS_MAX = 500;
 export const WITHDRAW_UUIDS_MAX = 64;
 const MSG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-/** m 是不是 target 这条消息:同一个对象、uuid 相同,或按消息编号相同(在途气泡的 messageUuid / 写进记录后 uuid 就是它)。 */
-function isSameMessage(m, target) {
+const SENTINEL_MSG_IDS = new Set(['reattach-tail', 'streaming']);
+const STREAMING_SENTINEL_RE = /^streaming-\d+$/;
+function collectNormIds(obj) {
+  const out = new Set();
+  if (!obj || typeof obj !== 'object') return out;
+  for (const raw of [obj.uuid, obj.messageUuid, obj.steerUuid]) {
+    if (typeof raw !== 'string') continue;
+    const k = raw.trim().toLowerCase();
+    if (!k || SENTINEL_MSG_IDS.has(k) || STREAMING_SENTINEL_RE.test(k)) continue;
+    out.add(k);
+  }
+  return out;
+}
+
+/** m 是不是 target 这条消息:同一个对象,或 uuid/messageUuid/steerUuid 归一化非空集合存在全等交集(排除渲染哨兵)。 */
+export function isSameMessage(m, target) {
   if (!m || !target) return false;
   if (m === target) return true;
-  if (typeof target.uuid === 'string' && target.uuid && m.uuid === target.uuid) return true;
-  const mu = target.messageUuid;
-  return typeof mu === 'string' && !!mu && (m.messageUuid === mu || m.uuid === mu);
+  const a = collectNormIds(m);
+  if (a.size === 0) return false;
+  const b = collectNormIds(target);
+  if (b.size === 0) return false;
+  for (const id of a) {
+    if (b.has(id)) return true;
+  }
+  return false;
 }
 
 /** 目标(steered 的并入气泡)在 steers 里的下标:按它的 uuid 或 steerUuid 与条目的 steerId 比(不分大小写);不是并入气泡或找不到 → -1。 */
 function liveSteerIndex(targetMsg, steers) {
   if (targetMsg?.steered !== true) return -1;
-  const targetIds = [targetMsg.uuid, targetMsg.steerUuid].filter((v) => typeof v === 'string' && v).map((v) => v.toLowerCase());
-  return steers.findIndex((s) => typeof s?.steerId === 'string' && targetIds.includes(s.steerId.toLowerCase()));
+  const targetIds = [targetMsg.uuid, targetMsg.steerUuid]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim().toLowerCase());
+  if (!targetIds.length) return -1;
+  return steers.findIndex((s) => typeof s?.steerId === 'string' && targetIds.includes(s.steerId.trim().toLowerCase()));
 }
 
 /**
@@ -110,10 +132,15 @@ export function seenUuidsFrom(targetMsg, localMessages, persistedMessages, liveS
     }
   }
   const ids = [];
+  const seenLower = new Set();
   for (const m of shown) {
     if (m?.type !== 'user') continue;
     const id = recordUuidOf(m);
-    if (isRefId(id) && !ids.includes(id)) ids.push(id);
+    const low = typeof id === 'string' ? id.toLowerCase() : '';
+    if (isRefId(id) && !seenLower.has(low)) {
+      seenLower.add(low);
+      ids.push(id);
+    }
   }
   return ids.length === 0 || ids.length > SEEN_UUIDS_MAX ? null : ids;
 }

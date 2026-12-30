@@ -28,11 +28,32 @@ function prune(now) {
   while (records.size > LEDGER_MAX) records.delete(records.keys().next().value);
 }
 
+function markWithdrawnCompat(uuid) {
+  if (typeof uuid !== 'string' || !uuid) return false;
+  if (markMessageWithdrawn(uuid)) return true;
+  const low = uuid.trim().toLowerCase();
+  return low !== uuid ? markMessageWithdrawn(low) : false;
+}
+
+function isWithdrawnCompat(uuid) {
+  if (typeof uuid !== 'string' || !uuid) return false;
+  if (isMessageWithdrawn(uuid)) return true;
+  const low = uuid.trim().toLowerCase();
+  return low !== uuid ? isMessageWithdrawn(low) : false;
+}
+
 function liveRecord(uuid, now = Date.now()) {
-  if (typeof uuid !== 'string') return null;
-  const rec = records.get(uuid);
+  if (typeof uuid !== 'string' || !uuid) return null;
+  let rec = records.get(uuid);
+  if (!rec) {
+    const want = uuid.trim().toLowerCase();
+    if (!want) return null;
+    for (const [k, v] of records) {
+      if (k.toLowerCase() === want) { rec = v; break; }
+    }
+  }
   if (!rec) return null;
-  if (now - rec.at >= LEDGER_TTL_MS) { records.delete(uuid); return null; }
+  if (now - rec.at >= LEDGER_TTL_MS) { records.delete(rec.uuid); return null; }
   return rec;
 }
 
@@ -54,9 +75,11 @@ function wake(rec) {
 
 /** 推入之前登记。这个编号已登记撤回 → 返回 false、不记(调用方回 409 CHAT_MESSAGE_WITHDRAWN、不推入)。priority 为推入消息带的优先级,不带传 null。 */
 export function beginHandoff(uuid, { sessionId = null, procId, priority = null } = {}) {
-  if (isMessageWithdrawn(uuid)) return false;
+  if (isWithdrawnCompat(uuid)) return false;
   if (!isRefId(uuid)) return true; // 记不了的编号(命令行也认不出)不进账本,推入照常
   const now = Date.now();
+  const prev = liveRecord(uuid, now);
+  if (prev) records.delete(prev.uuid);
   records.delete(uuid);
   records.set(uuid, {
     uuid, sessionId: sessionId || null, procId: key(procId), priority: typeof priority === 'string' && priority ? priority : null, states: [], at: now,
@@ -84,7 +107,12 @@ export function markLaterWithoutLifecycle(procId) {
 
 /** 推入抛错(消息没交给命令行):删掉这条账本记录。 */
 export function abortHandoff(uuid) {
-  if (typeof uuid === 'string') records.delete(uuid);
+  if (typeof uuid !== 'string' || !uuid) return;
+  if (records.delete(uuid)) return;
+  const want = uuid.trim().toLowerCase();
+  for (const k of records.keys()) {
+    if (k.toLowerCase() === want) { records.delete(k); return; }
+  }
 }
 
 /**
@@ -243,22 +271,30 @@ export function withdrawUuidsOfSlot(procId, uuids, { waitMs = WAIT_MS } = {}) {
 // 两个撤回入口的共用实现;belongs 判定账本记录是否属于这次请求的范围。同步段里处理完所有不用等的编号再进第一个 await。
 async function withdrawOwned(uuids, belongs, waitMs) {
   const out = { beforeHandoff: [], cancelled: [], started: [], unknown: [] };
-  const list = [...new Set((Array.isArray(uuids) ? uuids : []).filter((u) => typeof u === 'string' && u))];
+  const list = [];
+  const seenLow = new Set();
+  for (const u of (Array.isArray(uuids) ? uuids : [])) {
+    if (typeof u !== 'string' || !u) continue;
+    const low = u.trim().toLowerCase();
+    if (!low || seenLow.has(low)) continue;
+    seenLow.add(low);
+    list.push(u);
+  }
   prune(Date.now());
   const pending = [];
   for (const uuid of list) {
     const rec = liveRecord(uuid);
-    if (!rec) { markMessageWithdrawn(uuid); out.beforeHandoff.push(uuid); continue; }
+    if (!rec) { markWithdrawnCompat(uuid); out.beforeHandoff.push(uuid); continue; }
     if (!belongs(rec)) { out.unknown.push(uuid); continue; }
     const verdict = verdictOf(rec);
-    if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); continue; }
+    if (verdict === 'cancelled') { markWithdrawnCompat(rec.uuid); out.cancelled.push(uuid); continue; }
     if (verdict === 'started') { out.started.push(uuid); continue; }
     const slot = slots.get(rec.procId);
     if (!slotAlive(rec) || typeof slot?.cancel !== 'function') { out.unknown.push(uuid); continue; }
-    pending.push(cancelAndWait(rec, slot, waitMs).then((v) => [uuid, v]));
+    pending.push(cancelAndWait(rec, slot, waitMs).then((v) => [uuid, rec.uuid, v]));
   }
-  for (const [uuid, verdict] of await Promise.all(pending)) {
-    if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); }
+  for (const [uuid, recUuid, verdict] of await Promise.all(pending)) {
+    if (verdict === 'cancelled') { markWithdrawnCompat(recUuid); out.cancelled.push(uuid); }
     else if (verdict === 'started') out.started.push(uuid);
     else out.unknown.push(uuid);
   }
@@ -294,10 +330,12 @@ export async function withdrawPendingOfSlot(procId, { useInterrupt = false, wait
     let sent = null;
     try { sent = Promise.resolve(slot.interruptCancelQueued()); } catch { sent = null; }
     const got = sent ? await settleWithin(sent, left()) : { ok: false };
-    const listed = got.ok && Array.isArray(got.value?.cancelled) ? new Set(got.value.cancelled) : new Set();
+    const listed = got.ok && Array.isArray(got.value?.cancelled)
+      ? new Set(got.value.cancelled.filter((u) => typeof u === 'string' && u).map((u) => u.trim().toLowerCase()))
+      : new Set();
     for (const uuid of pending) {
       const rec = liveRecord(uuid);
-      if (rec && listed.has(uuid)) { rec.cancelConfirmed = true; wake(rec); }
+      if (rec && listed.has(rec.uuid.trim().toLowerCase())) { rec.cancelConfirmed = true; wake(rec); }
     }
   }
   // 还没有终态的逐条撤回(用剩下的时间;到点时 waitMs 为 0,撤回请求照发,结论按当时的状态)。
@@ -306,7 +344,7 @@ export async function withdrawPendingOfSlot(procId, { useInterrupt = false, wait
   for (const uuid of pending) {
     const rec = liveRecord(uuid);
     const verdict = rec ? verdictOf(rec) : null;
-    if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); }
+    if (verdict === 'cancelled') { markWithdrawnCompat(rec ? rec.uuid : uuid); out.cancelled.push(uuid); }
     else if (verdict === 'started') out.started.push(uuid);
     else out.unknown.push(uuid);
   }

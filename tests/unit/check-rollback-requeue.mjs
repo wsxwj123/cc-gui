@@ -90,10 +90,12 @@ assert.match(stopBlock, /if \(pid\) stoppedPidsRef\.current\.add\(String\(pid\)\
 // r188:停止挪到破坏性阶段开头、改为「按开始那一刻的 pid 发带身份的 hard 停止并等回话」(utils/historyOps.js 的
 // stopTurnAndWait,前台流与转后台两种形态同一个 pid 变量);切走那支不再重复发停止。原来数 3 处字面
 // hard:true,现改为钉:按 startPid 停、调用在裁剪之前、请求体恒带 hard:true。
-assert.match(rollbackBlock, /await stopTurnForRollback\(\{ pid: startPid, /, '回滚按开始那一刻记下的 pid 停(前台流或转后台)');
-const _stopAt = rollbackBlock.indexOf('await stopTurnForRollback({ pid: startPid,');
+const _stopMatch = rollbackBlock.match(/await stopTurnForRollback\(\{\s*pid: startPid,/);
+assert.ok(_stopMatch, '回滚按开始那一刻记下的 pid 停(前台流或转后台)');
+const _stopAt = _stopMatch.index;
 assert.ok(_stopAt !== -1 && stopBlock.includes('await stopTurnAndWait({ pid, owner, withdrawUuids, cancelQueued });'), '回滚必须真发停止并等回话');
-assert.ok(_stopAt < rollbackBlock.indexOf("runHistoryOpSettled(sel.sessionId, 'trim', body)"), '先停后裁');
+const _trimAt = rollbackBlock.indexOf("runHistoryOpSettled(sel.sessionId, 'trim', body");
+assert.ok(_trimAt !== -1 && _stopAt < _trimAt, '先停后裁');
 const ops = readFileSync(new URL('../../client/src/utils/historyOps.js', import.meta.url), 'utf8');
 const stopFn = ops.slice(ops.indexOf('export async function stopTurnAndWait'), ops.indexOf('export async function runHistoryOpSettled'));
 assert.match(stopFn, /owner \? \{ hard: true, owner \} : \{ hard: true \}/, '停止请求体恒带 hard:true');

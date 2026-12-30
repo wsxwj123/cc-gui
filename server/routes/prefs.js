@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { readFile, writeFile, mkdir, rename, appendFile, unlink } from 'fs/promises';
+import { readFile, writeFile, mkdir, rename, appendFile, unlink, open, chmod } from 'fs/promises';
 import { readFileSync, statSync } from 'fs';
 import { join, dirname, basename } from 'path';
 import { homedir } from 'os';
@@ -25,7 +25,7 @@ import { permissionClass } from '../services/xsession-policy.js';
 import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 import { atomicWriteJson } from '../utils/atomic-json.js';
-import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { isTunnelRestrictedRead, isTunnelRestrictedReq } from '../services/local-only-gate.js';
 
 // Server-side preferences that must be SHARED across devices (phone + Mac).
 // Today this is just the hidden-projects list: it used to live in each
@@ -34,12 +34,12 @@ import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
 // identical on every device. Device-local prefs (font, theme, pane widths)
 // intentionally stay in localStorage.
 const router = Router();
-const PREFS_PATH = join(homedir(), '.claude-gui', 'prefs.json');
+const prefsPath = () => join(homedir(), '.claude-gui', 'prefs.json');
 
 // 只读接口用:读不出 / 损坏回 {}(各 GET 回默认值)。写入路径("读 → 改 → 写")一律用 loadPrefsForWrite,
 // 否则读失败当成空、写回时把其它偏好整份抹掉(r151e ②)。
 export async function loadPrefs() {
-  try { return parsePrefsJson(await readFile(PREFS_PATH, 'utf-8')); }
+  try { return parsePrefsJson(await readFile(prefsPath(), 'utf-8')); }
   catch { return {}; }
 }
 
@@ -47,21 +47,21 @@ export async function loadPrefs() {
 // 同步是因为调用方都在同步路径上(cleanChildEnv、/chat 入口门控、审核状态组装)。
 // 文件不存在、损坏、键缺失或值不是布尔 true → false;只读,不改写文件。
 export function readThirdPartyAutoSync() {
-  try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.thirdPartyAuto === true; }
+  try { return parsePrefsJson(readFileSync(prefsPath(), 'utf-8'))?.thirdPartyAuto === true; }
   catch { return false; }
 }
 
 // r193:「发送时直接带上图片」开关 imageInline(默认开)的同步读取。/chat 与 /chat/steer 每次发送现读,改了立刻生效。
 // 只有盘上明确写着布尔 false 才算关;文件不存在、损坏、键缺失或其它值 → true(默认开)。只读,不改写文件。
 export function readImageInlineSync() {
-  try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.imageInline !== false; }
+  try { return parsePrefsJson(readFileSync(prefsPath(), 'utf-8'))?.imageInline !== false; }
   catch { return true; }
 }
 
 // r298:「允许联网获取同步歌词（lrclib.net）」开关 mediaLyricsEnabled(默认开)的同步读取。
 // 只有盘上明确写着布尔 false 才算关;文件不存在、损坏、键缺失或其它值 → true(默认开)。只读,不改写文件。
 export function readMediaLyricsEnabledSync() {
-  try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.mediaLyricsEnabled !== false; }
+  try { return parsePrefsJson(readFileSync(prefsPath(), 'utf-8'))?.mediaLyricsEnabled !== false; }
   catch { return true; }
 }
 
@@ -128,17 +128,25 @@ export function setSessionSyncPermissionBridge(bridge) {
 }
 let subagentApprovalCache = null; // { sig, value }
 let subagentApprovalLastGood = null; // 最近一次成功读取或写入的值，null 表示尚未成功读过（起步即损坏时 Fail-Closed 回退 true）
+let subagentApprovalLastGoodPath = null;
 export function readSubagentSpawnApprovalSync() {
+  const p = prefsPath();
+  if (subagentApprovalLastGoodPath !== null && subagentApprovalLastGoodPath !== p) {
+    subagentApprovalCache = null;
+    subagentApprovalLastGood = null;
+    subagentApprovalLastGoodPath = null;
+  }
   try {
-    const st = statSync(PREFS_PATH, { throwIfNoEntry: false });
+    const st = statSync(p, { throwIfNoEntry: false });
     if (!st) {
       subagentApprovalLastGood = SUBAGENT_SPAWN_APPROVAL_DEFAULT;
-      subagentApprovalCache = { sig: 'missing', value: SUBAGENT_SPAWN_APPROVAL_DEFAULT };
+      subagentApprovalLastGoodPath = p;
+      subagentApprovalCache = { sig: `${p}|missing`, value: SUBAGENT_SPAWN_APPROVAL_DEFAULT };
       return SUBAGENT_SPAWN_APPROVAL_DEFAULT;
     }
-    const sig = `${st.mtimeMs}:${st.size}:${st.ino}`;
+    const sig = `${p}|${st.mtimeMs}:${st.size}:${st.ino}`;
     if (subagentApprovalCache?.sig === sig) return subagentApprovalCache.value;
-    const raw = readFileSync(PREFS_PATH, 'utf-8');
+    const raw = readFileSync(p, 'utf-8');
     const parsed = parsePrefsJson(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       subagentApprovalCache = null;
@@ -146,12 +154,14 @@ export function readSubagentSpawnApprovalSync() {
     }
     const value = parsed.subagentSpawnApproval === true;
     subagentApprovalLastGood = value;
+    subagentApprovalLastGoodPath = p;
     subagentApprovalCache = { sig, value };
     return value;
   } catch (e) {
     if (e?.code === 'ENOENT') {
       subagentApprovalLastGood = SUBAGENT_SPAWN_APPROVAL_DEFAULT;
-      subagentApprovalCache = { sig: 'missing', value: SUBAGENT_SPAWN_APPROVAL_DEFAULT };
+      subagentApprovalLastGoodPath = p;
+      subagentApprovalCache = { sig: `${p}|missing`, value: SUBAGENT_SPAWN_APPROVAL_DEFAULT };
       return SUBAGENT_SPAWN_APPROVAL_DEFAULT;
     }
     subagentApprovalCache = null;
@@ -163,7 +173,7 @@ export function readSubagentSpawnApprovalSync() {
 // 文件不存在、损坏、键缺失或值不是布尔 true(含手写的 "true"、1)→ false;只读,不报错、不改写文件。
 // 同步是因为 /api/xsession/* 的开关闸门与 /chat 入口钩子都在请求路径上直接判。
 export function readXsEnabledSync() {
-  try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.xsEnabled === true; }
+  try { return parsePrefsJson(readFileSync(prefsPath(), 'utf-8'))?.xsEnabled === true; }
   catch { return false; }
 }
 
@@ -180,6 +190,17 @@ export function readKeepAliveIdleSync() {
   return normalizeKeepAliveIdle(readPrefsObjectSync().prefs?.keepAliveIdle);
 }
 
+// r361a:「AI 运行中发送消息默认方式」(busySendMode,默认 'queue')。
+// 文件不存在、损坏、键缺失或值不在枚举里 → 'queue';只读,不改写文件。
+export const BUSY_SEND_MODE_VALUES = Object.freeze(['queue', 'steer']);
+export const BUSY_SEND_MODE_DEFAULT = 'queue';
+export function normalizeBusySendMode(v) {
+  return typeof v === 'string' && BUSY_SEND_MODE_VALUES.includes(v) ? v : BUSY_SEND_MODE_DEFAULT;
+}
+export function readBusySendModeSync() {
+  return normalizeBusySendMode(readPrefsObjectSync().prefs?.busySendMode);
+}
+
 // r151s:静默看门狗的等待时长(stallTimeout,默认 5m;'never' = 到点只提示、不结束回合,仍按 5 分钟计时,毫秒映射见 chat.js 的
 // resolveStallMs)。看门狗每收到一条上游消息都重新计时并现读这个设置,所以读取带缓存:偏好文件的修改时间、大小(外加 inode)都没变
 // 就复用上次结果;本模块自己写盘(savePrefs)后清掉缓存。文件不存在、损坏、键缺失或值不在枚举里 → '5m';只读,不改写文件。
@@ -190,12 +211,19 @@ export function normalizeStallTimeout(v) {
 }
 let stallTimeoutCache = null; // { sig, value }
 let stallTimeoutLastGood = null; // r184:最近一次读成功(含文件不存在、坏 JSON)得到的值;null = 从没读成功过
+let stallTimeoutLastGoodPath = null;
 export function readStallTimeoutSync() {
+  const p = prefsPath();
+  if (stallTimeoutLastGoodPath !== null && stallTimeoutLastGoodPath !== p) {
+    stallTimeoutCache = null;
+    stallTimeoutLastGood = null;
+    stallTimeoutLastGoodPath = null;
+  }
   let sig = null; // null = 这次不缓存(stat 本身失败且不是"文件不存在",交给下面的读取去报)
   try {
     // 没设过设置时文件常年不存在:throwIfNoEntry:false 让 stat 直接回 undefined,不必每条上游消息都抛一次异常
-    const st = statSync(PREFS_PATH, { throwIfNoEntry: false });
-    sig = st ? `${st.mtimeMs}:${st.size}:${st.ino}` : 'missing';
+    const st = statSync(p, { throwIfNoEntry: false });
+    sig = st ? `${p}|${st.mtimeMs}:${st.size}:${st.ino}` : `${p}|missing`;
   } catch { /* 其它 stat 失败:sig 留 null */ }
   if (sig !== null && stallTimeoutCache?.sig === sig) return stallTimeoutCache.value;
   const { prefs, readFailed } = readPrefsObjectSync();
@@ -209,6 +237,7 @@ export function readStallTimeoutSync() {
   }
   const value = normalizeStallTimeout(prefs?.stallTimeout);
   stallTimeoutLastGood = value;
+  stallTimeoutLastGoodPath = p;
   stallTimeoutCache = sig === null ? null : { sig, value };
   return value;
 }
@@ -225,16 +254,17 @@ function warnPrefsSyncFailure(kind, what) {
   console.warn(`[prefs] prefs.json ${what},空闲回收、静默超时按默认值处理(同样的问题不再重复提示)`);
 }
 function readPrefsObjectSync() {
+  const p = prefsPath();
   let text;
-  try { text = readFileSync(PREFS_PATH, 'utf-8'); } catch (e) {
+  try { text = readFileSync(p, 'utf-8'); } catch (e) {
     if (e?.code === 'ENOENT') { lastPrefsSyncFailure = null; return { prefs: {}, readFailed: false }; }
-    warnPrefsSyncFailure(`read:${e?.code || 'unknown'}`, `读取失败(${e?.code || '未知错误'})`);
+    warnPrefsSyncFailure(`${p}|read:${e?.code || 'unknown'}`, `读取失败(${e?.code || '未知错误'})`);
     return { prefs: null, readFailed: true };
   }
   let v = null;
   try { v = parsePrefsJson(text); } catch { v = null; }
   if (!v || typeof v !== 'object' || Array.isArray(v)) {
-    warnPrefsSyncFailure('invalid', '不是合法的 JSON 对象');
+    warnPrefsSyncFailure(`${p}|invalid`, '不是合法的 JSON 对象');
     return { prefs: null, readFailed: false };
   }
   lastPrefsSyncFailure = null;
@@ -327,7 +357,7 @@ export function normalizeXsProfileWriteFailed(prefs) {
 export function readXsProfileWriteFailedSync() {
   let prefs = null;
   let readFailed = false;
-  try { prefs = parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8')); } catch (e) { readFailed = e?.code !== 'ENOENT'; }
+  try { prefs = parsePrefsJson(readFileSync(prefsPath(), 'utf-8')); } catch (e) { readFailed = e?.code !== 'ENOENT'; }
   return { ids: normalizeXsProfileWriteFailed(prefs), readFailed };
 }
 /**
@@ -337,7 +367,7 @@ export function readXsProfileWriteFailedSync() {
 export function readXsPrefsDetailedSync() {
   let prefs = null;
   let readFailed = false;
-  try { prefs = parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8')); } catch (e) { readFailed = e?.code !== 'ENOENT'; }
+  try { prefs = parsePrefsJson(readFileSync(prefsPath(), 'utf-8')); } catch (e) { readFailed = e?.code !== 'ENOENT'; }
   const normalized = normalizeXsPrefs(prefs);
   // r151q:读不出时 normalizeXsPrefs(null) 会按"没开过总开关"给 'auto',读失败的这一会儿列表与 list_sessions 就显示成自动处理。
   // 没单独设置过的会话的默认值是权限类设置,出错时落在更严的一档:读失败一律 'card'(readXsPrefsSync 也经这里)。
@@ -346,19 +376,44 @@ export function readXsPrefsDetailedSync() {
 }
 // 原子写:先写临时文件再 rename(rename 同目录原子)。此前 writeFile 直写,进程崩溃/
 // 断电写一半 → JSON 损坏 → loadPrefs 回落 {} → 下一次任何 PUT 把整份 prefs 静默重置。
+// r361a: 保留 prefs.json.tmp.<pid>.<seq> 临时文件名(兼容 check-r151f-saveprefs-tmp.mjs),
+// 补齐动态 prefsPath()、独占 open('wx', 0o600)、fsync、Windows rename 退避重试与 POSIX 0600 权限。
+const WIN_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 let tmpSeq = 0;
 async function savePrefs(obj) {
-  await mkdir(dirname(PREFS_PATH), { recursive: true });
-  const tmp = `${PREFS_PATH}.tmp.${process.pid}.${tmpSeq++}`;
+  const p = prefsPath();
+  await mkdir(dirname(p), { recursive: true, mode: 0o700 });
+  const tmp = `${p}.tmp.${process.pid}.${tmpSeq++}`;
+  let created = false;
+  let fh = null;
   try {
-    await writeFile(tmp, JSON.stringify(obj, null, 2));
-    await rename(tmp, PREFS_PATH);
+    fh = await open(tmp, 'wx', 0o600);
+    created = true;
+    await fh.writeFile(JSON.stringify(obj, null, 2), 'utf8');
+    await fh.sync();
+    await fh.close();
+    fh = null;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(tmp, p);
+        break;
+      } catch (err) {
+        if (process.platform === 'win32' && WIN_RENAME_RETRY_CODES.has(err?.code) && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 50));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (process.platform !== 'win32') {
+      await chmod(p, 0o600).catch(() => {});
+    }
     stallTimeoutCache = null; // r151s:自己刚写过,不靠修改时间判断(时间精度粗的文件系统上同大小的连续两次写会被当成没变)
     subagentApprovalCache = null; // r344:同步清子代理审批开关缓存
   } catch (e) {
-    // r151e 判官建议 1:最后一步覆盖原文件失败(Windows 上原文件被其它程序占用时 rename 抛 EPERM / EBUSY)或临时文件没写完 → 先删掉
-    // 本次的临时文件再把原错误抛回;否则恢复定时器每次重试都留下一个 prefs.json.tmp.*。删不掉(例如根本没建成)只忽略,不掩盖原错误。
-    await unlink(tmp).catch(() => {});
+    if (fh) { try { await fh.close(); } catch {} fh = null; }
+    // r151e 判官建议 1:仅在临时文件已创建时删除残留再把原错误抛回,目录不可写 open 失败时不触发多余 unlink。
+    if (created) await unlink(tmp).catch(() => {});
     throw e;
   }
 }
@@ -383,7 +438,7 @@ function withPrefsQueue(task) {
 // 开头的 UTF-8 BOM 先剥掉再解析(同 guarded-json r128:记事本 / PowerShell 存出的合法文件不算坏,写回时不带 BOM)。
 const PREFS_REREAD_DELAY_MS = 100;
 async function readPrefsBytes() {
-  try { return await readFile(PREFS_PATH); } catch (e) {
+  try { return await readFile(prefsPath()); } catch (e) {
     if (e?.code === 'ENOENT') return null;
     throw e;
   }
@@ -405,7 +460,7 @@ async function loadPrefsForWrite({ rebuildCorrupt = true } = {}) {
   prefs = parsePrefsObject(raw);
   if (prefs) return prefs;
   if (!rebuildCorrupt) throw Object.assign(new Error('偏好文件的内容不是 JSON 对象'), { code: 'PREFS_UNREADABLE' });
-  const backup = await ensureBackup(PREFS_PATH, raw);
+  const backup = await ensureBackup(prefsPath(), raw);
   console.warn(`[prefs] prefs.json 不是合法的 JSON 对象:原内容已另存为 ${basename(backup)},本次写入从空白重建`);
   return {};
 }
@@ -697,6 +752,7 @@ router.put('/prefs/subagent-spawn-approval', async (req, res) => {
       prefs.subagentSpawnApproval = enabled;
       await savePrefs(prefs);
       subagentApprovalLastGood = enabled;
+      subagentApprovalLastGoodPath = prefsPath();
       subagentApprovalCache = null;
     });
   } catch {
@@ -822,6 +878,40 @@ router.put('/prefs/stall-timeout', async (req, res) => {
     console.warn(`[prefs] 保存「静默超时」设置失败(${typeof e?.code === 'string' ? e.code : '未知错误'})`);
     return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
   }
+  res.json({ ok: true, value });
+});
+
+// r361a:「AI 运行中发送消息默认方式」(queue=排队 / steer=并入，默认 queue)。
+// 公网受限模式在中间件与路由入口双检返回 403 TUNNEL_SCOPE_RESTRICTED，GET 只读放行并带 no-store 头。
+router.get('/prefs/busy-send-mode', (_req, res) => {
+  setNoStoreHeaders(res);
+  res.json({ ok: true, value: readBusySendModeSync() });
+});
+router.put('/prefs/busy-send-mode', async (req, res) => {
+  setNoStoreHeaders(res);
+  if (isTunnelRestrictedReq(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式禁止修改此偏好设置',
+    });
+  }
+  const body = req.body;
+  const value = body && typeof body === 'object' && !Array.isArray(body) ? body.value : undefined;
+  if (!BUSY_SEND_MODE_VALUES.includes(value)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'BUSY_SEND_MODE_INVALID',
+      error: 'value 必须是 queue / steer 之一',
+    });
+  }
+  try {
+    await updatePrefs((prefs) => { prefs.busySendMode = value; });
+  } catch (e) {
+    console.warn(`[prefs] 保存「AI 运行中发送消息默认方式」失败(${typeof e?.code === 'string' ? e.code : '未知错误'})`);
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
+  }
+  broadcast({ type: 'busy-send-mode', value });
   res.json({ ok: true, value });
 });
 

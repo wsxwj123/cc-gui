@@ -223,10 +223,11 @@ const NET = { status: 0, body: null, networkError: true };
   ]);
   eq([...keys].sort(), [U1, U2, U3, 's9', 'u9'].sort(), 'D persistedSteerKeys:认合批行的 mergedUuids(转小写),只看用户消息');
 
-  for (const t of ['/compact', '/compact 保留代码', '  /clear  ', '/btw 问一下', '/rc', '/Remote-Control', 'remote-control']) {
+  // r361a(B11): 6 类本地专属斜杠命令升级为忽略大小写并纳入 /side，绝不并入也不交给原生队列。
+  for (const t of ['/compact', '/compact 保留代码', '/COMPACT', '  /clear  ', '/btw 问一下', '/side 临时支线', '/rc', '/Remote-Control', 'remote-control']) {
     ok(SQ.isLocalOnlyCommand(t), `D T0:留本地 ${JSON.stringify(t)}`);
   }
-  for (const t of ['/compactx', '/COMPACT', '/goal x', '/context', '/model sonnet', '普通消息', '/btwx']) {
+  for (const t of ['/compactx', '/goal x', '/context', '/model sonnet', '普通消息', '/btwx']) {
     ok(!SQ.isLocalOnlyCommand(t), `D T0:交给命令行 ${JSON.stringify(t)}`);
   }
   ok(!SQ.isDeliverableKind(L('   ')), 'D T0:空白文字不可交付');

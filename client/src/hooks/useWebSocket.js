@@ -402,6 +402,7 @@ export function useWebSocket() {
           void useStore.getState().hydratePinned?.({ includeMeta: true });
           void useStore.getState().hydrateSidebarView?.();
           void useStore.getState().hydrateSideBranches?.();
+          void useStore.getState().hydrateBusySendMode?.();
         }
         hadConnected = true;
       };
@@ -462,6 +463,9 @@ export function useWebSocket() {
               break;
             case 'third-party-auto':
               useStore.getState().setThirdPartyAutoEnabled?.(data.enabled);
+              break;
+            case 'busy-send-mode':
+              useStore.getState().applyRemoteBusySendMode?.(data.value);
               break;
             // r193:「发送时直接带上图片」开关被改了(可能是别的窗口)。设置页打开着就跟着变;没打开没人听,不做事。
             case 'image-inline':

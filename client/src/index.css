@@ -4034,6 +4034,16 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 /* === 会话页 [data-cgui="composer"] 底栏：保留全宽平滑收敛至 240px 极窄无溢出 === */
 [data-cgui="composer"] .cgui-composer-tools .cgui-model-icon { display: none; }
 [data-cgui="composer"] .cgui-composer-tools .cgui-model-label { max-width: 184px; }
+/* r361a: 窄窗格与桌面小分屏（<=540px）通过 rAF ResizeObserver 切换属性收起操作文字，零 CSS Containment 副作用 */
+[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools .cgui-action-label {
+  display: none;
+}
+[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-testid="composer-busy-primary-btn"],
+[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-testid="composer-busy-secondary-btn"],
+[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-cgui="stop-btn"] {
+  padding-inline: 0.5rem;
+  gap: 0;
+}
 @container cgui-composer-shell (max-width: 460px) {
   [data-cgui="composer"] .cgui-model-label { max-width: 96px; }
 }

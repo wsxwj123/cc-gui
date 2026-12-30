@@ -193,6 +193,7 @@ const SETTINGS_INDEX = [
   { id: 'set-memory', tab: 'memory', title: 'CLAUDE.md 记忆与项目指令', keys: '记忆 memory claude.md 指令 规则 上下文' },
   { id: 'set-genui', tab: 'memory', title: '生成式界面（cgui-ui）', keys: 'genui cgui-ui 生成式 界面 组件 渲染 图表 表单' },
   { id: 'set-restore-last', tab: 'memory', title: '启动时恢复上次会话', keys: '启动 恢复 上次 会话 Home 首页 restore' },
+  { id: 'set-busy-send-mode', tab: 'memory', title: 'AI 运行中发送消息默认方式', keys: '排队 并入 运行中 发送 消息 默认 steer queue enter' },
   { id: 'set-prompt-suggestions', tab: 'memory', title: '输入预测', keys: '预测 建议 suggestion 输入 自动 第三方 费用' },
   { id: 'set-image-inline', tab: 'memory', title: '发送时直接带上图片', keys: '图片 附件 看不到图 截图 上传 发送 256KB image attachment inline' },
   { id: 'set-subagent-spawn-approval', tab: 'memory', title: '派子代理前先询问我', keys: '子代理 审批 派出 确认 agent task subagent approval 模型 切换' },
@@ -251,7 +252,7 @@ const SHORTCUT_GROUPS_DATA = [
     ['Cmd/Ctrl + 5 … 9', '直达设置：5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 扩展·MCP · 9 扩展·技能'],
   ]],
   ['对话与输入', [
-    ['Enter / Shift + Enter', '发送消息 / 换行（Cmd/Ctrl + Enter 也可发送）'],
+    ['Enter / Cmd/Ctrl + Enter', '空闲态发送消息；运行中互为默认发送方式与临时切换（默认排队 / 并入，可在「记忆与会话」中调整）；Shift + Enter 换行'],
     ['Cmd/Ctrl + Z', '撤销输入'],
     ['↑（输入框为空）', '召回最近发送或入队的消息'],
     ['/ 或 @', '打开斜杠命令面板 / 引用文件与其他会话'],
@@ -2802,6 +2803,85 @@ function RestoreLastSessionToggle() {
   );
 }
 
+// r361a: AI 运行中发送消息默认方式（排队 queue / 并入 steer，默认 queue）。
+// 经 /api/prefs/busy-send-mode 持久保存并 WS 多端同步；位于 SessionTab RestrictedWriteFieldset 内，公网受限自动禁用。
+function BusySendModeSection() {
+  const busySendMode = useStore((s) => s.busySendMode || 'queue');
+  const setBusySendMode = useStore((s) => s.setBusySendMode);
+  const hydrateBusySendMode = useStore((s) => s.hydrateBusySendMode);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    void hydrateBusySendMode?.();
+  }, [hydrateBusySendMode]);
+
+  const handleSelect = async (next) => {
+    if (saving || next === busySendMode) return;
+    setErr('');
+    setSaving(true);
+    try {
+      const res = await setBusySendMode?.(next);
+      if (!res?.ok) {
+        setErr(res?.error || '保存失败，请重试');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const desc = busySendMode === 'steer'
+    ? '当前默认「并入」：AI 运行中按 Enter 立即并入当前回合，按 Cmd/Ctrl + Enter 临时加入排队。'
+    : '当前默认「排队」：AI 运行中按 Enter 加入排队等待本轮结束，按 Cmd/Ctrl + Enter 临时并入当前回合。';
+
+  return (
+    <div className="settings-group-card space-y-1.5">
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5">
+            AI 运行中发送消息默认方式
+            <span
+              className="inline-flex items-center px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body shrink-0"
+              title="切换后立即生效，对当前与后续运行中回合均有效"
+            >
+              立即生效
+            </span>
+          </div>
+          <div className="text-[length:var(--fs-meta)] leading-[1.35] text-ink-faint font-body mt-0.5">
+            {desc}
+          </div>
+        </div>
+        <div className="shrink-0 flex items-center gap-1" role="group" aria-label="AI 运行中发送消息默认方式">
+          {[
+            ['queue', '排队', 'busy-send-mode-queue'],
+            ['steer', '并入', 'busy-send-mode-steer'],
+          ].map(([v, label, testid]) => {
+            const active = busySendMode === v;
+            return (
+              <button
+                key={v}
+                type="button"
+                data-testid={testid}
+                aria-pressed={active ? 'true' : 'false'}
+                disabled={saving}
+                onClick={() => handleSelect(v)}
+                className={`px-2.5 py-1 text-[length:var(--fs-ui)] leading-[1.2] rounded-md font-body transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                  active
+                    ? 'bg-accent text-on-accent font-medium'
+                    : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      {err && <div className="text-[length:var(--fs-meta)] leading-[1.2] text-error font-body">{err}</div>}
+    </div>
+  );
+}
+
 // 输入预测(SDK promptSuggestions):回合结束后模型追发一条对下一步输入的预测,
 // 输入框上方显示为可点击建议。它是**一次独立的主模型调用**:整段上下文按缓存命中价
 // 重读 + ~450 token 未命中 + 少量输出,官方订阅制下无感,第三方按 token 计费则每回合
@@ -3387,6 +3467,7 @@ function SessionTab({ settings, onSave, onEnvPatch, saving }) {
     <div className="space-y-4">
       <section className="space-y-2.5">
         <SettingsGroupHeading>会话与交互</SettingsGroupHeading>
+        <div id="set-busy-send-mode"><BusySendModeSection /></div>
         <div id="set-genui"><GenuiSection /></div>
         <div id="set-restore-last"><RestoreLastSessionToggle /></div>
         <div id="set-prompt-suggestions"><PromptSuggestionsToggle /></div>

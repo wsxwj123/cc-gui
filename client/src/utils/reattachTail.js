@@ -14,12 +14,17 @@
 //     或收尾的重读已经结束(settled),整条尾巴退场。
 // 退场在渲染期计算(visibleTailBlocks),历史换上新内容与尾巴消失在同一帧。
 import { isInterruptMarker } from './localNotice.js';
+import { finalizePendingToolCalls } from './toolResult.js';
 
 const fpOf = (s) => String(s || '').replace(/\s+/g, '');
 
 function blockFp(type, content) {
   const fp = fpOf(content);
   return fp ? `${type}:${fp}` : '';
+}
+
+export function tailBlockFp(type, content) {
+  return blockFp(type, content);
 }
 
 const isInterruptEntry = isInterruptMarker; // r246:打断标记的判定统一在 localNotice.js
@@ -133,6 +138,7 @@ export function tailHistoryIndex(messages) {
 function buildHistoryIndex(list) {
   const uuids = new Set();
   const fps = new Set();
+  const toolIds = new Set();
   let roundStart = 0;
   for (let i = list.length - 1; i >= 0; i--) { if (isPromptEntry(list[i])) { roundStart = i + 1; break; } }
   for (let i = 0; i < list.length; i++) {
@@ -141,15 +147,23 @@ function buildHistoryIndex(list) {
     if (m.uuid) uuids.add(String(m.uuid));
     if (i < roundStart) continue;
     for (const b of (Array.isArray(m.blocks) ? m.blocks : [])) {
-      if (b?.type === 'text' || b?.type === 'thinking') { const k = blockFp(b.type, b.content); if (k) fps.add(k); }
+      if (b?.type === 'text' || b?.type === 'thinking') {
+        const k = blockFp(b.type, b.content);
+        if (k) fps.add(k);
+      } else if (b?.type === 'tool_use' && b.toolCall?.id != null && b.toolCall.id !== '') {
+        toolIds.add(String(b.toolCall.id));
+      }
+    }
+    for (const tc of (Array.isArray(m.toolCalls) ? m.toolCalls : [])) {
+      if (tc?.id != null && tc.id !== '') toolIds.add(String(tc.id));
     }
   }
-  return { uuids, fps };
+  return { uuids, fps, toolIds };
 }
 
 /**
  * 此刻要画的尾巴块(按到达顺序)。blocks = 直播缓冲(未收尾时)或定格的内容;messages = 本窗格的历史列表。
- * 返回 [{ orderIdx, type, content }];不画时返回空数组。
+ * 返回 [{ orderIdx, type, content } | { orderIdx, type: 'tool_use', toolCall }];不画时返回空数组。
  */
 export function visibleTailBlocks(tail, liveBlocks, messages) {
   if (!tail) return [];
@@ -163,8 +177,16 @@ export function visibleTailBlocks(tail, liveBlocks, messages) {
   const out = [];
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (!b || (b.type !== 'text' && b.type !== 'thinking') || !b.content || b.errorText) continue;
+    if (!b || b.errorText) continue;
     const m = tail.meta[i];
+    if (b.type === 'tool_use' && b.toolCall && typeof b.toolCall.name === 'string' && b.toolCall.name) {
+      const tid = b.toolCall.id != null && b.toolCall.id !== '' ? String(b.toolCall.id) : '';
+      if (tid && idx.toolIds.has(tid)) continue;
+      if (m?.uuid && idx.uuids.has(m.uuid)) continue;
+      out.push({ orderIdx: i, type: 'tool_use', toolCall: b.toolCall });
+      continue;
+    }
+    if ((b.type !== 'text' && b.type !== 'thinking') || !b.content) continue;
     if (m?.uuid && idx.uuids.has(m.uuid)) continue;
     const k = blockFp(b.type, b.content);
     if (k && idx.fps.has(k)) continue;
@@ -172,4 +194,42 @@ export function visibleTailBlocks(tail, liveBlocks, messages) {
     out.push({ orderIdx: i, type: b.type, content: b.content });
   }
   return out;
+}
+
+/**
+ * r361a:把 visibleTailBlocks 规范收口为留存副本(retainStreamCopy)载荷。
+ * 对未回执 tool_use 经 finalizePendingToolCalls 补合成中断终态(Task/Agent 按原规则不补 result),
+ * 同步输出 blocks / toolCalls / text / thinking,杜绝 { type: 'tool_use', content: undefined } 空壳脏块。
+ */
+export function materializeRetainedTail(tail, liveBlocks, messages, { turnAborted = true } = {}) {
+  const vis = visibleTailBlocks(tail, liveBlocks, messages);
+  if (!vis.length) return { blocks: [], toolCalls: [], text: [], thinking: [] };
+  const blocks = [];
+  const toolCalls = [];
+  const textParts = [];
+  const thinkingParts = [];
+  for (const b of vis) {
+    if (!b) continue;
+    if (b.type === 'tool_use') {
+      if (!b.toolCall || typeof b.toolCall.name !== 'string' || !b.toolCall.name) continue;
+      const [fin] = finalizePendingToolCalls([b.toolCall], turnAborted);
+      if (!fin) continue;
+      toolCalls.push(fin);
+      blocks.push({ type: 'tool_use', toolCall: fin });
+    } else if (b.type === 'text' && b.content) {
+      textParts.push(b.content);
+      blocks.push({ type: 'text', content: b.content });
+    } else if (b.type === 'thinking' && b.content) {
+      thinkingParts.push(b.content);
+      blocks.push({ type: 'thinking', content: b.content });
+    }
+  }
+  const textStr = textParts.join('');
+  const thinkingStr = thinkingParts.join('');
+  return {
+    blocks,
+    toolCalls,
+    text: textStr ? [textStr] : [],
+    thinking: thinkingStr ? [thinkingStr] : [],
+  };
 }
