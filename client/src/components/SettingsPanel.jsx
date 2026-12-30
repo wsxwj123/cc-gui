@@ -30,6 +30,7 @@ import { MCPPanel } from './MCPPanel.jsx';
 import { SkillsPanel } from './SkillsPanel.jsx';
 import { MarketPanel } from './MarketPanel.jsx';
 import { ComputerUseSettingsCard } from './ComputerUseSettingsCard.jsx';
+import { ControlFeedSettingsCard } from './ControlFeedSettingsCard.jsx';
 import { SettingsArchivedDataTab } from './SettingsArchivedDataTab.jsx';
 import { SettingsProjectsTab } from './SettingsProjectsTab.jsx';
 import {
@@ -187,6 +188,7 @@ const SETTINGS_INDEX = [
   { id: 'set-desktop-notify', tab: 'notifications', title: '桌面通知', keys: '通知 提醒 系统通知 notification 后台 等待' },
   { id: 'set-screenshot-hotkey', tab: 'notifications', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
   { id: 'set-media-lyrics', tab: 'notifications', title: '同步歌词与媒体桥（lrclib.net）', keys: '歌词 lrclib 音乐 媒体 滚动歌词 同步歌词 lyrics media music' },
+  { id: 'set-control-feed', tab: 'notifications', title: '推送更新与每日金句', keys: '推送 更新 金句 公告 feed control-feed 公钥 ed25519 安全更新 每日金句' },
   { id: 'set-shortcuts', tab: 'shortcuts', title: '键盘快捷键速查', keys: '快捷键 键盘 shortcut hotkey cmd ctrl esc 纯聊天 分屏' },
   { id: 'set-provider', tab: 'provider', title: 'Provider、密钥池与代理超时', keys: 'provider 服务商 api key 密钥池 代理 8788 8789 超时 300s 切换 中转' },
   { id: 'set-disable-response-compression', tab: 'provider', title: '禁用模型响应压缩', keys: '压缩 compression gzip 代理 截断 中转 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION' },
@@ -840,6 +842,7 @@ export function SettingsPanel({
             className="max-w-[760px]"
           >
             <div className="space-y-3">
+              <div id="set-control-feed"><ControlFeedSettingsCard /></div>
               <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
               <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
               <div id="set-media-lyrics"><MediaLyricsSection /></div>

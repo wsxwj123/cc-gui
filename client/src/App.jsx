@@ -221,6 +221,7 @@ import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab, inferExtension
 import { SettingsModalShell } from './components/SettingsModalShell.jsx';
 import { useBoundaryDrag, resetAllLayoutDims, getPaneWeightsDim, setPaneWeightsDim, showDragBadge, hideDragBadge, SplitPane } from './hooks/useBoundaryDrag.js';
 import { SidebarUpdateControl, MobileUpdateModalHost } from './components/SidebarUpdateControl.jsx';
+import { ControlFeedTopBanners } from './components/ControlFeedUpdateCard.jsx';
 import { PaneCountPicker } from './components/PaneCountPicker.jsx';
 import {
   usePinnedPanels,
@@ -2352,10 +2353,11 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
           </>
         )}
 
-        {/* 右纵列：主区独立通顶（融合顶栏 + 跨会话暂停条 + 主舞台/右面板 + ArtifactDock） */}
+        {/* 右纵列：主区独立通顶（融合顶栏 + 跨会话暂停条 + 总控推送公告/安全更新条 + 主舞台/右面板 + ArtifactDock） */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
           {renderDesktopTopbar ? renderDesktopTopbar({ collapsedControls: collapsedTopbarControls }) : null}
           <XsPausedBanner />
+          <ControlFeedTopBanners updateNotice={updateNotice} onOpenUpdatePopover={jumpToUpdate} />
           <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
             {/* r275: SplitMain 与 RightPanel 的共同父容器 mainStageRef（useLayoutBudget ResizeObserver 唯一宿主） */}
             <div
@@ -3820,6 +3822,8 @@ async function stopSessionBackground(sessionId) {
 // 写进该窗格自身(分屏下别的窗格不动)。
 function EmptyState({ tabIndex = 0 }) {
   const hasProject = useStore((s) => !!s.selectedProject);
+  const hideHomeUsage = useStore((s) => s.hideHomeUsage);
+  const sceneClock = useMemo(() => detectLocalSeasonAndTod(), []);
   const addProject = () => {
     // 「添加项目」流程(系统选择器/路径弹窗)在侧栏 ProjectList 内,经事件触达;
     // 侧栏收起时先展开,让 ProjectList 挂载后再派发。
@@ -3838,7 +3842,7 @@ function EmptyState({ tabIndex = 0 }) {
     st.setPaneMessages(tabIndex, []);
   };
   return (
-    <div className="mobile-empty-state flex-1 flex items-center justify-center glass-base m-3 rounded-panel relative animate-glass-rise">
+    <div className="mobile-empty-state flex-1 flex flex-col items-center justify-center glass-base m-3 rounded-panel relative animate-glass-rise px-4 py-6">
       <div className="text-center relative z-10">
         <div className="w-20 h-20 rounded-panel glass-thin flex items-center justify-center mx-auto mb-6">
           <Layers size={32} className="text-accent" />
@@ -3863,6 +3867,11 @@ function EmptyState({ tabIndex = 0 }) {
           </>
         )}
       </div>
+      <HomePoetryBar
+        season={sceneClock.season}
+        tod={sceneClock.tod}
+        hidden={hideHomeUsage}
+      />
     </div>
   );
 }
@@ -23078,6 +23087,7 @@ export default function App() {
         <GlobalBackgroundLayer />
         <MobileTopBar onMenu={toggleSidebar} onNew={startMobileNewChat} title={mobileTitle} />
         <XsPausedBanner />
+        <ControlFeedTopBanners updateNotice={updateNotice} onOpenUpdatePopover={jumpToUpdate} />
         <MainLayout
           sidebarCollapsed={sidebarCollapsed}
           selectedProject={selectedProject}

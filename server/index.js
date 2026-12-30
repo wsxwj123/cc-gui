@@ -48,6 +48,8 @@ import remoteControlRoutes from './routes/remote-control.js';
 import workspaceTrustRoutes from './routes/workspace-trust.js';
 import { ensureTrustInit } from './services/workspace-trust.js';
 import prefsRoutes, { readXsEnabledSync } from './routes/prefs.js';
+import controlFeedRoutes from './routes/control-feed.js';
+import { bootControlFeed, stopControlFeed } from './services/control-feed.js';
 import homeWeatherRoutes from './routes/home-weather.js';
 import mediaRoutes, { mediaBodyErrorHandler } from './routes/media.js';
 import cliCheckRoutes from './routes/cli-check.js';
@@ -620,6 +622,8 @@ app.use((req, res, next) => {
     || matchesApiPrefix(req, '/api/web-preview')
     || matchesApiPrefix(req, '/api/managed-browser')
     || matchesApiPrefix(req, '/api/prefs/browser')
+    || matchesApiPrefix(req, '/api/control-feed')
+    || matchesApiPrefix(req, '/api/prefs/control-feed')
     || (req.method === 'DELETE' && matchesApiPrefix(req, '/api/automations'))
     || matchesApiPrefix(req, '/api/side-branches')
   ) {
@@ -883,6 +887,7 @@ app.use('/api', filesRoutes);
 app.use('/api', remoteControlRoutes);
 app.use('/api', workspaceTrustRoutes); // r249a 信任此工作区
 app.use('/api', prefsRoutes);
+app.use('/api', controlFeedRoutes); // r377 总控推送更新与每日金句（路由级 16 KiB 严格 JSON 解析与 405 方法约束）
 app.use('/api', homeWeatherRoutes);
 app.use('/api', mediaRoutes);
 app.use('/api', cliCheckRoutes);
@@ -1759,6 +1764,7 @@ registerShutdownTask('managed-browser-canvas-ws', shutdownManagedBrowserCanvasWs
 registerShutdownTask('managed-browser', shutdownManagedBrowser, { phase: 'kill' });
 registerShutdownTask('permissions-pending-kill', () => { dropAllPending('服务正在关闭'); }, { phase: 'kill' });
 registerShutdownTask('cu-access-pending', () => { shutdownCuAccessSync(); }, { phase: 'kill' });
+registerShutdownTask('control-feed', stopControlFeed, { phase: 'kill' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
@@ -1843,6 +1849,8 @@ server.listen(PORT, HOST, () => {
   server.removeListener('error', onStartupListenError);
   // R20:官方价目目录装载磁盘缓存并在过期/首次时后台预热一次(应用关闭时不承诺定时更新)。
   try { bootPricingCatalog(); } catch (e) { console.error('[pricing] boot warmup failed:', e?.message || e); }
+  // r377: 总控推送更新与每日金句异步启动恢复（未配置/关闭时零网络请求、零定时器）。
+  bootControlFeed().catch((e) => console.warn('[control-feed] boot failed:', e?.code || e?.name || 'Error'));
   // r151b:跨会话收件箱启动恢复(遗留的 processing / claimed → pending + interrupted)。只在总开关开着时做;之后再打开,
   // 首次访问收件箱时同样会先恢复。
   // 关着时(r151b 复审建议 2;r151c 先修 7 改正这里原先"关着时不读不写"的说法):不做恢复、不写、不建目录,但会只读地看一眼
