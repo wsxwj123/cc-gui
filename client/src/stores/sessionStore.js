@@ -506,8 +506,8 @@ export { FONT_OPTIONS };
 
 // Helper: read JSON from localStorage with fallback.
 const readLs = (key, fallback) => {
-  if (typeof localStorage === 'undefined') return fallback;
   try {
+    if (typeof localStorage === 'undefined') return fallback;
     const raw = localStorage.getItem(key);
     if (raw === null) return fallback;
     return JSON.parse(raw);

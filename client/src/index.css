@@ -2692,12 +2692,15 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   font-family: var(--font-reading);
 }
 
-/* r374: Google Sans Flex 在非代码区关闭上下文连字，代码与内置终端维持 normal */
+/* r374: Google Sans Flex 在非代码区关闭上下文连字，代码与内置终端维持 normal；diff 自然语言批注槽保持 no-contextual */
 :root[data-cgui-reading-font="google-sans"] {
   font-variant-ligatures: no-contextual;
 }
-:root[data-cgui-reading-font="google-sans"] :where(code, pre, kbd, samp, .font-mono, .tc-mono, .tc-code, .xterm) {
+:root[data-cgui-reading-font="google-sans"] :where(code, pre, kbd, samp, .font-mono, .tc-mono, .tc-code, .tc-diff-rows, .xterm) {
   font-variant-ligatures: normal;
+}
+:root[data-cgui-reading-font="google-sans"] :where(.tc-diff-note-slot) {
+  font-variant-ligatures: no-contextual;
 }
 
 /* Hide the scrollbar but keep scrolling (mobile control strip chips). */

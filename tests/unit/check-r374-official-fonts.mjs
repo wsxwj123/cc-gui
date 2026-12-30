@@ -6,7 +6,7 @@
 // 4. 剥注释后校验 index.css 全部 36 段 @font-face（本地文件存在、无外链、font-display: swap、
 //    每个 (font-family, font-style) 分组末段含 U+0000-00FF、google-sans 连字抑制与等宽隔离、@theme --font-mono 未改）；
 // 5. 7 份 OFL-*.txt 含 SIL OPEN FONT LICENSE Version 1.1；
-// 6. 资产文件名、OFL-*.txt 与剥注释后 @font-face src/font-family 对 17 词专有禁用词零命中；
+// 6. 资产文件名、OFL-*.txt 与剥注释后 @font-face src/font-family 对 20 词专有禁用词零命中；
 // 7. index.html / index.css / systemFonts.js / App.jsx 非注释区零外部字体主机，index.html 仅 1 条默认 preload；
 // 8. skins.js APP_ATTRS 豁免 data-cgui-reading-font，main.jsx 与 sessionStore.js 复用存储纯函数；
 // 9. 默认执行零依赖 client/dist/；传 --check-dist 时额外校验 client/dist/fonts/ 全部 43 文件逐一对齐。
@@ -78,6 +78,7 @@ const BANNED_PROPRIETARY_TERMS = [
   'SF Pro', 'SFPro', 'SF Mono', 'SFMono',
   'Segoe UI', 'PingFang', 'Songti', 'YaHei',
   'Menlo', 'Consolas', 'Hiragino', 'Cascadia', 'Aptos',
+  'San Francisco', 'Product Sans', 'Tiempos',
 ];
 
 function sha256File(filePath) {
@@ -242,7 +243,7 @@ check('4. index.css 剥注释后 36 段 @font-face 完整合规、每组 latin �
     );
   }
 
-  // Google Sans Flex 连字抑制与等宽/终端隔离规则
+  // Google Sans Flex 连字抑制与等宽/终端隔离规则（含 .tc-diff-rows 并在 .tc-diff-note-slot 维持自然语言抑制）
   assert.match(
     css,
     /:root\[data-cgui-reading-font="google-sans"\]\s*\{[^}]*font-variant-ligatures\s*:\s*no-contextual\s*;/s,
@@ -250,8 +251,19 @@ check('4. index.css 剥注释后 36 段 @font-face 完整合规、每组 latin �
   );
   assert.match(
     css,
-    /:root\[data-cgui-reading-font="google-sans"\]\s+:where\(code,\s*pre,\s*kbd,\s*samp,\s*\.font-mono,\s*\.tc-mono,\s*\.tc-code,\s*\.xterm\)\s*\{[^}]*font-variant-ligatures\s*:\s*normal\s*;/s,
-    '缺少 google-sans 代码/终端容器连字恢复 normal 隔离规则',
+    /:root\[data-cgui-reading-font="google-sans"\]\s+:where\(code,\s*pre,\s*kbd,\s*samp,\s*\.font-mono,\s*\.tc-mono,\s*\.tc-code,\s*\.tc-diff-rows,\s*\.xterm\)\s*\{[^}]*font-variant-ligatures\s*:\s*normal\s*;/s,
+    '缺少 google-sans 代码/差异行/终端容器连字恢复 normal 隔离规则',
+  );
+  assert.match(
+    css,
+    /:root\[data-cgui-reading-font="google-sans"\]\s+:where\(\.tc-diff-note-slot\)\s*\{[^}]*font-variant-ligatures\s*:\s*no-contextual\s*;/s,
+    '缺少 .tc-diff-note-slot 自然语言批注槽上下文连字抑制规则',
+  );
+  const grepCardSrc = fs.readFileSync(path.join(root, 'client', 'src', 'components', 'tools', 'GrepGlobCard.jsx'), 'utf8');
+  assert.match(
+    grepCardSrc,
+    /tc-block\s+font-mono\b/,
+    'GrepGlobCard.jsx 的等宽结果容器须带 font-mono 类以保持正常代码连字',
   );
   // @theme --font-mono 未被修改
   assert.match(
@@ -261,7 +273,8 @@ check('4. index.css 剥注释后 36 段 @font-face 完整合规、每组 latin �
   );
 });
 
-check('5. 7 份 OFL-*.txt 含 SIL OFL 1.1 正文，且资产文件名/OFL/@font-face 零 17 词专有禁用词', () => {
+check('5. 7 份 OFL-*.txt 含 SIL OFL 1.1 正文，且资产文件名/OFL/@font-face 零 20 词专有禁用词', () => {
+  assert.equal(BANNED_PROPRIETARY_TERMS.length, 20, '专有禁用词清单应为 20 词');
   const hits = [];
   for (const f of dirEntries) {
     hits.push(...scanBannedTerms(f, `文件名(${f})`));
