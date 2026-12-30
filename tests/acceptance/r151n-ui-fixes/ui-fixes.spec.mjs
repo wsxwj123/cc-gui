@@ -31,12 +31,11 @@ function watchPageErrors(page) {
 }
 
 /**
- * 真实 DOM 上的分屏状态。主口径全部是可观察行为:
- *   - 真实窗格元素([data-testid="pane"],分屏修复前就有,不是这次新增的钩子)数量与可见性;
- *   - 消息操作按钮(按文本「重做/分叉」定位,修复前这些 span 还没有 .cgui-action-label 类)
- *     是否仍在、按钮本身是否可见;
- *   - 这些按钮里的「重做/分叉」文字标签的计算样式 display(用户实际看得到/看不到的东西)。
- * data-pane-count 与 .cgui-action-label 只作为辅助诊断字段返回,不参与主断言。
+ * 真实 DOM 上的分屏与底栏纯图标按钮状态（r354 新契约对齐）：
+ *   - 真实窗格元素([data-testid="pane"])数量与可见性;
+ *   - 全部宽度(1 窗格与 ≥2 窗格)下消息底栏「重做/分叉」操作按钮统一为全宽度纯图标方钮，
+ *     按 title / aria-label 定位，核验按钮可见、含图标、无可见文字标签、具备清晰中文无障碍名称。
+ * data-pane-count 只作为辅助诊断字段返回,不参与主断言。
  */
 async function paneFacts(page) {
   return page.evaluate(() => {
@@ -48,7 +47,7 @@ async function paneFacts(page) {
       return r.width > 0 && r.height > 0;
     };
     const split = document.querySelector('[data-testid="pane-split"]');
-    if (!split) return { found: false, panes: [], buttons: [], labels: [] };
+    if (!split) return { found: false, panes: [], buttons: [] };
 
     const panes = Array.from(split.querySelectorAll('[data-testid="pane"]')).map((el, i) => {
       const r = el.getBoundingClientRect();
@@ -63,30 +62,27 @@ async function paneFacts(page) {
     });
 
     const buttons = [];
-    const labels = [];
-    for (const btn of split.querySelectorAll('button')) {
-      const btnText = norm(btn.textContent);
-      if (!/^(重做|分叉)$/.test(btnText)) continue;
-      const spans = Array.from(btn.querySelectorAll('span'))
-        .filter((el) => /^(重做|分叉)$/.test(norm(el.textContent)));
+    for (const btn of split.querySelectorAll('[data-cgui="message-assistant"] button, [data-cgui="message-list"] button')) {
+      const title = (btn.getAttribute('title') || '').trim();
+      const ariaLabel = (btn.getAttribute('aria-label') || '').trim();
+      const labelSource = `${title} ${ariaLabel}`;
+      if (!/(重做|重新生成|分叉)/.test(labelSource)) continue;
       const r = btn.getBoundingClientRect();
-      buttons.push({
-        text: btnText,
-        visible: shown(btn),
-        width: Math.round(r.width),
-        height: Math.round(r.height),
+      const visibleText = norm(btn.innerText);
+      const hasVisibleSpanLabel = Array.from(btn.querySelectorAll('span')).some((el) => {
+        if (!/(重做|重新生成|分叉)/.test(norm(el.textContent))) return false;
+        return shown(el);
       });
-      for (const el of spans) {
-        const cs = getComputedStyle(el);
-        const sr = el.getBoundingClientRect();
-        labels.push({
-          text: norm(el.textContent),
-          display: cs.display,
-          visibility: cs.visibility,
-          rendered: sr.width > 0 && sr.height > 0,
-          classed: el.classList.contains('cgui-action-label'), // 辅助诊断,非主断言
-        });
-      }
+      buttons.push({
+        title,
+        ariaLabel,
+        visible: shown(btn),
+        width: Number(r.width.toFixed(1)),
+        height: Number(r.height.toFixed(1)),
+        hasSvg: Boolean(btn.querySelector('svg')),
+        pureIcon: visibleText === '' && !hasVisibleSpanLabel,
+        hasA11yName: title.length > 0 && ariaLabel.length > 0,
+      });
     }
 
     return {
@@ -98,11 +94,7 @@ async function paneFacts(page) {
       buttons,
       buttonCount: buttons.length,
       allButtonsVisible: buttons.length > 0 && buttons.every((b) => b.visible),
-      labels,
-      labelCount: labels.length,
-      allLabelsHidden: labels.length > 0 && labels.every((l) => l.display === 'none'),
-      allLabelsShown: labels.length > 0 && labels.every((l) => l.display !== 'none'),
-      allLabelsRendered: labels.length > 0 && labels.every((l) => l.rendered),
+      allButtonsPureIcon: buttons.length > 0 && buttons.every((b) => b.pureIcon && b.hasSvg && b.hasA11yName),
     };
   });
 }
@@ -184,67 +176,48 @@ const composerInput = (page) => page.locator(COMPOSER_INPUT);
 
 test.describe.configure({ timeout: 180_000 });
 
-test('S1 分屏 ≥2 窗格:真实两栏可见、消息操作按钮仍在且文字标签 display:none;切回 1 窗格恢复', async ({ page }) => {
+test('S1 分屏 1/2/1 窗格切换:真实窗格数正确、消息底栏「重做/分叉」全宽度保持纯图标形态与清晰 title/aria-label', async ({ page }) => {
   const errors = watchPageErrors(page);
   await boot(page);
   await openSessionBySearch(page, seed.firstText, seed.lastText);
   await expect(messageRows(page).first(), '种子会话应有已挂载消息行').toBeVisible({ timeout: 30_000 });
 
-  // 单屏基线(可观察行为):1 个真实窗格、可见;消息操作按钮在;文字标签未被隐藏。
+  // 单屏基线(r354 新契约):1 个真实窗格可见;消息底栏「重做/分叉」全宽度均为纯图标按钮(无可见文字标签,具备 title/aria-label 与 SVG 图标)。
   await expect.poll(async () => {
     const f = await paneFacts(page);
     return f.found && f.paneCount === 1 && f.allPanesVisible
-      && f.buttonCount > 0 && f.allButtonsVisible
-      && f.labelCount > 0 && f.allLabelsShown && f.allLabelsRendered;
+      && f.buttonCount > 0 && f.allButtonsVisible && f.allButtonsPureIcon;
   }, {
-    message: '单屏应只有 1 个可见真实窗格,且消息操作按钮/「重做/分叉」文字标签可见',
+    message: '单屏应只有 1 个可见真实窗格,且消息底栏「重做/分叉」按钮可见并保持纯图标契约',
     timeout: 20_000,
   }).toBe(true);
   const single = await paneFacts(page);
 
-  // 分屏数量入口常驻顶栏(版式 C 已移除旧 panel-dock-toggle),直接点击切换 2 窗格。
+  // 分屏数量入口常驻顶栏,直接点击切换 2 窗格。
   await expect(page.locator('[data-testid="pane-count"]'), '顶栏应有分屏数量入口').toBeVisible({ timeout: 10_000 });
   await page.locator('[data-testid="pane-count"]').click();
   await page.locator('[data-testid="pane-count-2"]').click();
 
-  // 条件等待,不 sleep:真实 pane 元素变成 2 个且都可见。
+  // 条件等待,不 sleep:真实 pane 元素变成 2 个且都可见,按钮仍可见且保持纯图标形态。
   await expect.poll(async () => {
     const f = await paneFacts(page);
-    return f.found && f.paneCount === 2 && f.allPanesVisible;
+    return f.found && f.paneCount === 2 && f.allPanesVisible
+      && f.buttonCount > 0 && f.allButtonsVisible && f.allButtonsPureIcon;
   }, {
-    message: '切换到 2 窗格后应出现 2 个真实 pane 元素且都可见(不靠 data-pane-count)',
-    timeout: 20_000,
-  }).toBe(true);
-
-  // 消息操作按钮仍在(用户仍能点重做/分叉),只是文字标签被隐藏。
-  await expect.poll(async () => {
-    const f = await paneFacts(page);
-    return f.buttonCount > 0 && f.allButtonsVisible;
-  }, {
-    message: '2 窗格时消息操作按钮应仍存在且可见(图标形态)',
-    timeout: 20_000,
-  }).toBe(true);
-
-  // 主断言:2 窗格时「重做/分叉」文字标签的计算样式 display:none(用户看不到文字)。
-  await expect.poll(async () => {
-    const f = await paneFacts(page);
-    return f.labelCount > 0 && f.allLabelsHidden;
-  }, {
-    message: '2 窗格时「重做/分叉」文字标签计算样式应为 display:none',
+    message: '切换到 2 窗格后应出现 2 个可见真实 pane 元素,且消息底栏「重做/分叉」按钮保持纯图标契约',
     timeout: 20_000,
   }).toBe(true);
   const split2 = await paneFacts(page);
 
-  // 切回 1 窗格:真实 pane 数回落为 1,文字标签恢复显示。
+  // 切回 1 窗格:真实 pane 数回落为 1,纯图标操作按钮持续可见。
   await page.locator('[data-testid="pane-count"]').click();
   await page.locator('[data-testid="pane-count-1"]').click();
   await expect.poll(async () => {
     const f = await paneFacts(page);
     return f.found && f.paneCount === 1 && f.allPanesVisible
-      && f.buttonCount > 0 && f.allButtonsVisible
-      && f.labelCount > 0 && f.allLabelsShown && f.allLabelsRendered;
+      && f.buttonCount > 0 && f.allButtonsVisible && f.allButtonsPureIcon;
   }, {
-    message: '切回 1 窗格后应回到 1 个可见窗格,且「重做/分叉」文字标签恢复显示',
+    message: '切回 1 窗格后应回到 1 个可见窗格,且消息底栏「重做/分叉」按钮保持纯图标契约',
     timeout: 20_000,
   }).toBe(true);
   const back1 = await paneFacts(page);
@@ -254,21 +227,17 @@ test('S1 分屏 ≥2 窗格:真实两栏可见、消息操作按钮仍在且文�
     singlePanesVisible: single.allPanesVisible,
     singleButtonCount: single.buttonCount,
     singleButtonsVisible: single.allButtonsVisible,
-    singleLabelCount: single.labelCount,
-    singleLabelsShown: single.allLabelsShown,
+    singleButtonsPureIcon: single.allButtonsPureIcon,
     splitPaneCount: split2.paneCount,
     splitPanesVisible: split2.allPanesVisible,
     splitButtonCount: split2.buttonCount,
     splitButtonsVisible: split2.allButtonsVisible,
-    splitLabelCount: split2.labelCount,
-    splitLabelsHidden: split2.allLabelsHidden,
-    splitLabelDisplays: split2.labels.map((l) => l.display),
+    splitButtonsPureIcon: split2.allButtonsPureIcon,
     backPaneCount: back1.paneCount,
     backPanesVisible: back1.allPanesVisible,
     backButtonCount: back1.buttonCount,
     backButtonsVisible: back1.allButtonsVisible,
-    backLabelCount: back1.labelCount,
-    backLabelsShown: back1.allLabelsShown,
+    backButtonsPureIcon: back1.allButtonsPureIcon,
     pageErrors: errors,
   };
   expect(facts, `分屏前后真实 DOM 事实:\n${JSON.stringify({ single, split2, back1, errors }, null, 2)}`).toEqual({
@@ -276,25 +245,21 @@ test('S1 分屏 ≥2 窗格:真实两栏可见、消息操作按钮仍在且文�
     singlePanesVisible: true,
     singleButtonCount: expect.any(Number),
     singleButtonsVisible: true,
-    singleLabelCount: expect.any(Number),
-    singleLabelsShown: true,
+    singleButtonsPureIcon: true,
     splitPaneCount: 2,
     splitPanesVisible: true,
     splitButtonCount: expect.any(Number),
     splitButtonsVisible: true,
-    splitLabelCount: expect.any(Number),
-    splitLabelsHidden: true,
-    splitLabelDisplays: expect.any(Array),
+    splitButtonsPureIcon: true,
     backPaneCount: 1,
     backPanesVisible: true,
     backButtonCount: expect.any(Number),
     backButtonsVisible: true,
-    backLabelCount: expect.any(Number),
-    backLabelsShown: true,
+    backButtonsPureIcon: true,
     pageErrors: [],
   });
   expect(facts.singleButtonCount, '单屏消息操作按钮应存在').toBeGreaterThan(0);
-  expect(facts.splitButtonCount, '分屏消息操作按钮应仍存在(只是文字隐藏)').toBeGreaterThan(0);
+  expect(facts.splitButtonCount, '分屏消息操作按钮应仍存在').toBeGreaterThan(0);
   expect(facts.backButtonCount, '切回单屏消息操作按钮应仍在').toBeGreaterThan(0);
 
   // 辅助(非主断言):实现钩子与可观察行为一致即可。
