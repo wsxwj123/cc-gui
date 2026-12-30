@@ -2426,13 +2426,22 @@ export async function prepareIsolatedSideTaskEnv({ sessionId = null, model = nul
     await rollback();
   };
 
+  const replaceTmpFile = (nextFile) => {
+    const prev = tmpFile;
+    tmpFile = nextFile || null;
+    if (prev && prev !== tmpFile) {
+      void removeTmpSettingsFileWithRetry(prev);
+    }
+  };
+
   return {
     mode: runtimeCtx.mode,
     runtimeCtx,
     extraArgs,
     envOverlay,
     routeId,
-    tmpFile,
+    get tmpFile() { return tmpFile; },
+    replaceTmpFile,
     taskHandle,
     isRevoked: () => aborted || taskHandle.isRevoked(),
     cleanup,
@@ -5880,24 +5889,7 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
       isolatedRouteReg = null;
     }
   };
-  if (sessionRuntimeCtx.mode === 'global') {
-    // 全局模式若 settings.json 明确指向本地回环代理且使用无害本地占位令牌（绝非真实上游 API 密钥），
-    // 将该回环代理地址与占位令牌同步对齐到 childEnv（与 settings.json 同值，零密钥风险，兼容纯标准 env 子进程）。
-    try {
-      const globalSt = readUserSettingsJsonSync();
-      const gEnv = globalSt?.env && typeof globalSt.env === 'object' ? globalSt.env : null;
-      const gBase = typeof gEnv?.ANTHROPIC_BASE_URL === 'string' ? gEnv.ANTHROPIC_BASE_URL.trim() : '';
-      const gTok = typeof gEnv?.ANTHROPIC_AUTH_TOKEN === 'string' ? gEnv.ANTHROPIC_AUTH_TOKEN.trim() : '';
-      if (gBase && /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/|$)/i.test(gBase)) {
-        const LOCAL_PLACEHOLDERS = new Set(['sk-openai-proxy', 'sk-anthropic-proxy', 'sk-cgui-anthropic-proxy', 'sk-gemini-proxy']);
-        if (!gTok || LOCAL_PLACEHOLDERS.has(gTok)) {
-          childEnv.ANTHROPIC_BASE_URL = gBase;
-          if (gTok) childEnv.ANTHROPIC_AUTH_TOKEN = gTok;
-          childEnv.ANTHROPIC_API_KEY = '';
-        }
-      }
-    } catch {}
-  } else if (sessionRuntimeCtx.mode === 'session') {
+  if (sessionRuntimeCtx.mode === 'session') {
     if (!sessionRuntimeCtx.isOfficial) {
       const started = await ensureProxyStarted(sessionRuntimeCtx.descriptor.protocol);
       if (!started.ok) {
@@ -5926,6 +5918,7 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         return res.status(reg.status).json({ ok: false, code: reg.code, error: reg.error });
       }
       isolatedRouteReg = reg;
+      // r376 安全铁律：单会话隔离路由（/p/<capToken> 与 reqSecret）严格经由 options.settings(initialize) 或 0o600 私有 --settings 文件传递，严禁写入 childEnv 或 argv
       providerEnvOverlay = buildSessionProviderEnvOverlay({
         runtimeCtx: sessionRuntimeCtx,
         proxyBaseUrl: reg.proxyBaseUrl,
@@ -5935,11 +5928,6 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         autoModeServer: childEnv.CLAUDE_CODE_AUTO_MODE_SERVER ?? null,
         autoModeModel: childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null,
       });
-      // 同时写入子进程 env（仅含本地回环代理 /p/<cap> 与单次 reqSecret，零真实上游密钥），与 initialize 帧保持一致
-      childEnv.ANTHROPIC_BASE_URL = reg.proxyBaseUrl;
-      childEnv.ANTHROPIC_AUTH_TOKEN = reg.reqSecret;
-      childEnv.ANTHROPIC_API_KEY = '';
-      if (model) childEnv.ANTHROPIC_MODEL = model;
     } else {
       providerEnvOverlay = buildSessionProviderEnvOverlay({
         runtimeCtx: sessionRuntimeCtx,
@@ -6363,7 +6351,7 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
     if (delivery.settingsDelivery === 'initialize') {
       options.settings = cliLayer;
       options.settingsDelivery = 'initialize';
-      requireSettingsApplied = Boolean(mcpjsonLayer || permissionsLayer);
+      requireSettingsApplied = Boolean(mcpjsonLayer || permissionsLayer || providerEnvOverlay !== null);
     } else if (providerEnvOverlay !== null) {
       try {
         sessionSettings.file = await writePrivateTmpSettingsFile(cliLayer);
@@ -10931,12 +10919,8 @@ router.post('/chat/btw', async (req, res) => {
   }
   try {
     const btwFinalArgs = btwSideEnv.extraArgs.length ? [...args, ...btwSideEnv.extraArgs] : args;
+    // r376: 旁路子进程隔离路由仅经 0o600 私有 --settings 文件传递，childEnv 零 /p/<capToken> 与 reqSecret
     const btwChildEnv = cleanChildEnv({ workspaceCwd: cwd });
-    if (btwSideEnv.envOverlay?.ANTHROPIC_BASE_URL) {
-      btwChildEnv.ANTHROPIC_BASE_URL = btwSideEnv.envOverlay.ANTHROPIC_BASE_URL;
-      btwChildEnv.ANTHROPIC_AUTH_TOKEN = btwSideEnv.envOverlay.ANTHROPIC_AUTH_TOKEN || '';
-      btwChildEnv.ANTHROPIC_API_KEY = '';
-    }
     proc = claudeSpawn(btwFinalArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: btwChildEnv });
     // r145 F9:CLI 先退出(没装好 / 秒崩 / 被杀)时,剩余 prompt 写进已关闭的管道 → stdin 以 'error' 事件抛 EPIPE
     // (异步,外面的 try 接不住),不监听就是未捕获异常。CLI 退了 close 照常收尾、回错误,这里吞掉即可。
@@ -11393,8 +11377,7 @@ router.get('/context/:sessionId', async (req, res) => {
       });
       try {
         const mergedFile = await writePrivateTmpSettingsFile(merged);
-        if (ctxSideEnv.tmpFile) void removeTmpSettingsFileWithRetry(ctxSideEnv.tmpFile);
-        ctxSideEnv.tmpFile = mergedFile;
+        ctxSideEnv.replaceTmpFile(mergedFile);
         ctxSideEnv.extraArgs = ['--settings', mergedFile];
       } catch {
         await ctxSideEnv.cleanup();
@@ -11407,12 +11390,8 @@ router.get('/context/:sessionId', async (req, res) => {
   if (ctxSideEnv.extraArgs.length) args.push(...ctxSideEnv.extraArgs);
   if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
   try {
+    // r376: 慢路径子进程隔离路由仅经 0o600 私有 --settings 文件传递，childEnv 零 /p/<capToken> 与 reqSecret
     const ctxChildEnv = cleanChildEnv({ workspaceCwd: cwd });
-    if (ctxSideEnv.envOverlay?.ANTHROPIC_BASE_URL) {
-      ctxChildEnv.ANTHROPIC_BASE_URL = ctxSideEnv.envOverlay.ANTHROPIC_BASE_URL;
-      ctxChildEnv.ANTHROPIC_AUTH_TOKEN = ctxSideEnv.envOverlay.ANTHROPIC_AUTH_TOKEN || '';
-      ctxChildEnv.ANTHROPIC_API_KEY = '';
-    }
     proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: ctxChildEnv, shell: false });
   } catch (e) {
     await ctxSideEnv.cleanup();

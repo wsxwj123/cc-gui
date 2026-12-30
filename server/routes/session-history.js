@@ -750,12 +750,8 @@ async function generateSegmentSummary(segment, model, sessionId = null) {
       if (model) args.push('--model', model);
       if (sideEnv.extraArgs.length) args.push(...sideEnv.extraArgs);
       mkdirSync(compactCwd, { recursive: true }); // 必须同步建目录:spawn 的 cwd 不存在 = 首次必失败
+      // r376: 压缩摘要子进程隔离路由仅经 0o600 私有 --settings 文件传递，env 零 /p/<capToken> 与 reqSecret
       const env = cleanChildEnv({ workspaceCwd: compactCwd });
-      if (sideEnv.envOverlay?.ANTHROPIC_BASE_URL) {
-        env.ANTHROPIC_BASE_URL = sideEnv.envOverlay.ANTHROPIC_BASE_URL;
-        env.ANTHROPIC_AUTH_TOKEN = sideEnv.envOverlay.ANTHROPIC_AUTH_TOKEN || '';
-        env.ANTHROPIC_API_KEY = '';
-      }
       proc = claudeSpawn(args, { cwd: compactCwd, stdio: ['pipe', 'pipe', 'pipe'], env });
       proc.stdin?.on('error', () => {});
       proc.stdin.write(prompt); proc.stdin.end();

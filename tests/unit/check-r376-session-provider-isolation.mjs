@@ -639,6 +639,93 @@ try {
     const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
     assert.match(chatSrc, /if \(opts\.windowsHide === undefined\) opts\.windowsHide = true;/, 'claudeSpawn 须默认 windowsHide: true');
   });
+
+  // ── 维度 11：childEnv/argv 零路由凭据暴露、0o600 私有 --settings 旁路隔离与 requireSettingsApplied Fail-Closed ──
+  await check('11. childEnv/argv 零 capToken/reqSecret 暴露、旁路 0o600 --settings 传递与 settings_applied Fail-Closed', async () => {
+    const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+    const histSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'session-history.js'), 'utf8');
+
+    // 主会话冷启与旁路任务禁止往任何子进程 env 写入 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY
+    assert.doesNotMatch(
+      chatSrc,
+      /\b(?:childEnv|btwChildEnv|ctxChildEnv)\s*\.\s*ANTHROPIC_(?:BASE_URL|AUTH_TOKEN|API_KEY)\s*=/,
+      'chat.js 严禁将代理路由或凭据写入子进程 childEnv',
+    );
+    assert.doesNotMatch(
+      histSrc,
+      /\benv\s*\.\s*ANTHROPIC_(?:BASE_URL|AUTH_TOKEN|API_KEY)\s*=/,
+      'session-history.js 严禁将代理路由或凭据写入子进程 env',
+    );
+
+    // requireSettingsApplied 必须覆盖 providerEnvOverlay !== null
+    assert.match(
+      chatSrc,
+      /requireSettingsApplied\s*=\s*Boolean\(\s*mcpjsonLayer\s*\|\|\s*permissionsLayer\s*\|\|\s*providerEnvOverlay\s*!==\s*null\s*\)/,
+      'chat.js 须将 providerEnvOverlay !== null 纳入 requireSettingsApplied Fail-Closed 守卫',
+    );
+
+    // 行为核验：verifyInitHandshake 在 requireSettingsApplied:true 且 CLI 未回执 settings_applied:true 时立即 Fail-Closed
+    const chatMod = await import('../../server/routes/chat.js');
+    let okCalled = false;
+    let errCaught = null;
+    await assert.rejects(
+      chatMod.verifyInitHandshake(Promise.resolve({ settings_applied: false }), {
+        requireSettingsApplied: true,
+        onOk: () => { okCalled = true; },
+        onErr: (e) => { errCaught = e; },
+      }),
+      /未确认加载会话安全设置层/,
+    );
+    assert.equal(okCalled, false, 'settings_applied !== true 时不得回调 onOk');
+    assert.ok(errCaught instanceof Error, 'settings_applied !== true 时必须同步触发 onErr');
+
+    let okCalled2 = false;
+    await assert.rejects(
+      chatMod.verifyInitHandshake(Promise.resolve({}), {
+        requireSettingsApplied: true,
+        onOk: () => { okCalled2 = true; },
+      }),
+      /未确认加载会话安全设置层/,
+    );
+    assert.equal(okCalled2, false);
+
+    let okCalled3 = false;
+    const initRes = await chatMod.verifyInitHandshake(Promise.resolve({ settings_applied: true }), {
+      requireSettingsApplied: true,
+      onOk: () => { okCalled3 = true; },
+    });
+    assert.equal(okCalled3, true);
+    assert.equal(initRes.settings_applied, true);
+
+    // 行为核验：composeSessionSettingsLayer 仅经 options.settings.env 携带隔离路由（不含于 childEnv）
+    const overlay = sessionProviders.buildSessionProviderEnvOverlay({
+      runtimeCtx: { mode: 'session', isOfficial: false, model: 'claude-test-1' },
+      proxyBaseUrl: 'http://127.0.0.1:8789/p/abcdef1234567890abcdef1234567890',
+      reqSecret: 'secret-req-token-check',
+      model: 'claude-test-1',
+      promptCacheOn: false,
+    });
+    const layer = chatMod.composeSessionSettingsLayer({ providerEnvOverlay: overlay });
+    assert.equal(layer.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:8789/p/abcdef1234567890abcdef1234567890');
+    assert.equal(layer.env.ANTHROPIC_AUTH_TOKEN, 'secret-req-token-check');
+    assert.equal(layer.env.ANTHROPIC_API_KEY, '');
+
+    // 行为核验：writePrivateTmpSettingsFile 以 0o600 落盘，路径本身零 capToken/reqSecret，清理后文件消失
+    const tmpFile = await sessionProviders.writePrivateTmpSettingsFile(layer);
+    try {
+      assert.ok(!tmpFile.includes('abcdef1234567890abcdef1234567890'), '临时设置文件路径不得含 capToken');
+      assert.ok(!tmpFile.includes('secret-req-token-check'), '临时设置文件路径不得含 reqSecret');
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(tmpFile).mode & 0o777, 0o600, '私有 --settings 临时文件必须为 0o600');
+      }
+      const parsed = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      assert.equal(parsed.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:8789/p/abcdef1234567890abcdef1234567890');
+      assert.equal(parsed.env.ANTHROPIC_AUTH_TOKEN, 'secret-req-token-check');
+    } finally {
+      await sessionProviders.removeTmpSettingsFileWithRetry(tmpFile);
+    }
+    assert.equal(fs.existsSync(tmpFile), false, '清理后私有临时设置文件须立即删除');
+  });
 } finally {
   registry.resetProxyRouteRegistryForTest();
   sessionProviders.resetSessionProvidersMemoryStateForTest();
