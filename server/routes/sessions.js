@@ -19,6 +19,7 @@ import { removeSessionFromPrefs, removeSessionsFromPrefs } from './prefs.js';
 import { dropSessionCheckpoints } from '../utils/checkpoint-paths.js';
 import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.js';
 import { detachChildrenOf, removeSideBranch } from '../services/side-branches.js';
+import { handleChildSessionDeleted, handleParentSessionDeleted } from '../services/subsession-proposals.js';
 import { deleteRewindPoint } from '../services/rewind-points.js';
 import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
 import { cancelSessionPredict, markSessionDeletedForPredict } from '../services/input-predict.js';
@@ -1129,10 +1130,20 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
     try { await forgetXsSession(sid); } catch (e) {
       console.warn(`[xsession] 删除会话时未能清理它的发送档案:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
+    let proposalExcludeIds = null;
+    try {
+      const propDel = await handleParentSessionDeleted(sid);
+      if (propDel?.excludeSessionIds?.size) proposalExcludeIds = propDel.excludeSessionIds;
+    } catch (e) {
+      console.warn(`[subsession-proposals] 删除母会话时清理提案失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    try { await handleChildSessionDeleted(sid); } catch (e) {
+      console.warn(`[subsession-proposals] 删除子会话时标记提案失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
     try { await removeSideBranch(sid); } catch (e) {
       console.warn(`[side-branches] 删除会话时清理支线映射失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
-    try { await detachChildrenOf(sid); } catch (e) {
+    try { await detachChildrenOf(sid, { excludeSessionIds: proposalExcludeIds }); } catch (e) {
       console.warn(`[side-branches] 删除父会话时解绑子支线失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
     await dropSessionCheckpoints(sid);

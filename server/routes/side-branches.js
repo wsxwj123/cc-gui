@@ -41,6 +41,8 @@ import {
   neutralizeSummaryTranscript,
   promoteSideBranch,
   registerSideBranch,
+  resolveBranchProjectHash,
+  resolveParentProjectHash,
   resolveRootParent,
   sanitizeBranchTitle,
   totalBranchCountSync,
@@ -664,7 +666,8 @@ router.post('/side-branches', tunnelGuard('create'), sideBranchJsonParser, async
     let flattenedToRoot = false;
 
     if (rootInfo.rootId && rootInfo.rootId !== directSourceSid) {
-      const rootProbe = await probeSessionFileStrict(rootInfo.rootId, projectHash);
+      const rootProjectHash = resolveParentProjectHash(directSourceBranch) || projectHash;
+      const rootProbe = await probeSessionFileStrict(rootInfo.rootId, rootProjectHash);
       if (rootProbe.status === 'io-error') {
         return res.status(500).json({ ok: false, code: 'FORK_READ_FAILED', error: '核验所属顶层主会话失败' });
       }
@@ -1084,7 +1087,7 @@ router.post('/side-branches/:sessionId/summarize', tunnelGuard('summarize'), sid
   }
 
   // 前置严格 lstat 核验所属主会话：仅明确 ENOENT 时解绑返 404；非 ENOENT I/O 错误拒绝且绝不删映射；已归档返 409 且绝不调用摘要模型
-  const parentProbe = await probeSessionFileStrict(branch.parentSessionId, branch.projectHash);
+  const parentProbe = await probeSessionFileStrict(branch.parentSessionId, resolveParentProjectHash(branch));
   if (parentProbe.status === 'io-error') {
     return res.status(500).json({ ok: false, code: 'SIDE_BRANCH_SUMMARY_FAILED', error: '核验所属主会话状态失败' });
   }

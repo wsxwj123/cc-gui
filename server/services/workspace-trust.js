@@ -270,6 +270,20 @@ export function recordTrustedManagedWorktree(wtReal, mainRootReal, platform = pr
   return true;
 }
 
+/**
+ * r366: 幂等撤销单个派生受管 Worktree 的进程内托管信任（绝不撤销主仓根，绝不写盘）。
+ */
+export function revokeTrustedManagedWorktree(wtReal, { mainRootReal = null, platform = process.platform } = {}) {
+  if (typeof wtReal !== 'string' || !wtReal) return false;
+  const wtKey = trustKey(wtReal, platform);
+  if (!wtKey) return false;
+  if (typeof mainRootReal === 'string' && mainRootReal) {
+    const mainKey = trustKey(mainRootReal, platform);
+    if (wtKey === mainKey) return false;
+  }
+  return managedWorktreeInternal.delete(wtKey);
+}
+
 /** 同步版(只看本次运行已知的结果:缓存、快照、家目录本次运行),给起进程的统一入口兜底用;不起子命令。 */
 export function isTrustedSync(cwd, { platform = process.platform, realpathSyncFn = fs.realpathSync.native } = {}) {
   if (skipJudgment(cwd, platform)) return false; // 网络共享形态与非绝对路径:不取真实路径
@@ -361,14 +375,13 @@ export async function isManagedWorktreeTrustedForInternal({
     return { trusted: false, reason };
   };
 
-  // 条件 1：真实路径前缀封闭（防软链逃逸 & 防多层目录穿越）
+  // 条件 1：真实路径前缀封闭（防软链逃逸 & 防多层目录穿越；同时兼容自动化 auto- 与子会话提案受管 sub- 前缀）
   const container = pathMod.resolve(mainRootReal, '..', `${pathMod.basename(mainRootReal)}-worktrees`);
-  const expectedPrefix = pathMod.join(container, 'auto-');
+  const allowedPrefixes = ['auto-', 'sub-'].map((p) => norm(pathMod.join(container, p)));
   const normWtReal = norm(wtReal);
   const normContainer = norm(container);
-  const normPrefix = norm(expectedPrefix);
   const normWtParent = norm(pathMod.dirname(wtReal));
-  if (!normWtReal.startsWith(normPrefix) || normWtParent !== normContainer) {
+  if (normWtParent !== normContainer || !allowedPrefixes.some((p) => normWtReal.startsWith(p))) {
     return reject('prefix_mismatch');
   }
 

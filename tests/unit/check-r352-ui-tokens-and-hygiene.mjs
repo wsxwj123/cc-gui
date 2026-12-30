@@ -157,6 +157,7 @@ check('7. 本轮新建/重构关键组件零裸 vw/vh/dvh', () => {
     'client/src/components/WorkBrowserPanel.jsx',
     'client/src/components/AnchoredPopover.jsx',
     'client/src/components/UiSelect.jsx',
+    'client/src/components/SubsessionProposalCard.jsx',
   ];
   const BARE_VIEWPORT_RE = /\b\d+(?:\.\d+)?(?:vw|vh|dvh)\b/g;
   const hits = [];

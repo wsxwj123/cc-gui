@@ -3,7 +3,7 @@
 // 1. 由服务端 DELETE /api/sessions/:id 统一停常驻/续接进程并删盘，失败绝不前置误杀运行中支线或假删；
 // 2. 维护 inFlightDeletes (Map<sid, Promise>) 复用同一在飞 Promise 不吞错 + cancelPendingUndo + 10s TTL recentlyDeletedIds 双向去重；
 // 3. 200 后执行全量本地收尾，并将占格窗格安全清出（回退父会话前检查父会话是否已在其他活跃分屏打开，避免双开冲突）。
-import { useStore } from '../stores/sessionStore.js';
+import { useStore, resolveParentProjectHash } from '../stores/sessionStore.js';
 import { sessionHistoryCache } from './sessionHistoryCache.js';
 import { useStreamProgressStore } from '../stores/streamProgressStore.js';
 import { removeInputHistory } from './inputHistory.js';
@@ -224,8 +224,10 @@ export function deleteSessionPermanently(session, options = {}) {
               }
             }
           }
-          const parentSessionObj = (fallbackToParent && parentKey && !parentAlreadyOpen && Array.isArray(updatedProjectSessions))
-            ? updatedProjectSessions.find((s) => normSid(s?.sessionId) === parentKey) || null
+          const parentProjectHash = resolveParentProjectHash(selfBranchMeta) || projectHash;
+          const parentProjectSessions = stAfterList?.sessionsByProject?.[parentProjectHash];
+          const parentSessionObj = (fallbackToParent && parentKey && !parentAlreadyOpen && Array.isArray(parentProjectSessions))
+            ? parentProjectSessions.find((s) => normSid(s?.sessionId) === parentKey) || null
             : null;
 
           let parentAssigned = false;

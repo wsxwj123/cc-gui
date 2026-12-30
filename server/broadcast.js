@@ -5,10 +5,16 @@
 // initialization)。把 broadcast 放这个无反向依赖的纯模块里,环即断开。
 export const clients = new Set();
 
+function isUnauthedTauriWs(client) {
+  const ctx = client?.__cguiCtx;
+  return Boolean(ctx && (ctx.pendingTauriAuth === true || ctx.tauriAuthLockedOut === true));
+}
+
 export function broadcast(data) {
   const msg = JSON.stringify(data);
   for (const client of clients) {
     if (client.readyState !== 1) continue;
+    if (isUnauthedTauriWs(client)) continue;
     // 单个坏客户端不能中断循环,否则排在其后的客户端全部收不到本条广播。
     // 但 send 同步抛异常≠死连接:buffer 满/短暂 IO 错也会抛。以广播连续性优先 ——
     // 抛错后 readyState 仍 OPEN 的保留(下条广播自愈),真已非 OPEN 的才删;
@@ -22,6 +28,7 @@ export function broadcastLocalOnly(data) {
   const msg = JSON.stringify(data);
   for (const client of clients) {
     if (client.readyState !== 1) continue;
+    if (isUnauthedTauriWs(client)) continue;
     if (client.__cguiCtx?.isLocal !== true) continue;
     try { client.send(msg); } catch { if (client.readyState !== 1) clients.delete(client); }
   }
@@ -33,9 +40,27 @@ export function broadcastScoped(fullData, restrictedData) {
   const restrictedMsg = JSON.stringify(restrictedData);
   for (const client of clients) {
     if (client.readyState !== 1) continue;
+    if (isUnauthedTauriWs(client)) continue;
     const isRestricted = client.__cguiCtx?.isTunnelRestricted !== false;
     try {
       client.send(isRestricted ? restrictedMsg : fullMsg);
+    } catch {
+      if (client.readyState !== 1) clients.delete(client);
+    }
+  }
+}
+
+/** 按连接上下文精准分流广播：builder(client) 返回非空对象时发送，null/undefined 跳过。 */
+export function broadcastFiltered(builder) {
+  if (typeof builder !== 'function') return;
+  for (const client of clients) {
+    if (client.readyState !== 1) continue;
+    if (isUnauthedTauriWs(client)) continue;
+    let payload = null;
+    try { payload = builder(client); } catch { payload = null; }
+    if (!payload) continue;
+    try {
+      client.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
     } catch {
       if (client.readyState !== 1) clients.delete(client);
     }

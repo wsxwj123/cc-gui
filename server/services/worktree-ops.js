@@ -1047,7 +1047,7 @@ export const isValidCommitSha = (s) => typeof s === 'string' && COMMIT_SHA_RE.te
  * 向上查找所在仓库主工作树根；在 linked worktree 内调用时通过 --git-common-dir 归一至主仓根。
  * 子模块（.git/modules/<name>）与 --separate-git-dir 下 common-dir 末段并非 .git，直接返回当前工作树顶层目录。
  */
-export async function findGitRoot(start, { signal, timeoutMs = 5000 } = {}) {
+export async function findGitRoot(start, { signal, timeoutMs = 5000, killTreeOnTimeout = false } = {}) {
   let cwd = start;
   for (let i = 0; i < 24 && cwd; i += 1) {
     if (signal?.aborted) throw Object.assign(new Error('操作已中止'), { code: 'ABORT_ERR', name: 'AbortError' });
@@ -1059,7 +1059,7 @@ export async function findGitRoot(start, { signal, timeoutMs = 5000 } = {}) {
     if (hasDotGit) {
       if (signal?.aborted) throw Object.assign(new Error('操作已中止'), { code: 'ABORT_ERR', name: 'AbortError' });
       try {
-        const { stdout } = await gitIn(cwd, ['rev-parse', '--git-common-dir'], { timeout: timeoutMs, signal });
+        const { stdout } = await gitIn(cwd, ['rev-parse', '--git-common-dir'], { timeout: timeoutMs, signal, killTreeOnTimeout });
         const rawCommonDir = stdout.trim();
         if (rawCommonDir) {
           const commonDir = pathResolve(cwd, rawCommonDir);
@@ -1081,9 +1081,9 @@ export async function findGitRoot(start, { signal, timeoutMs = 5000 } = {}) {
 /**
  * 校验仓库是否存在至少一个提交（HEAD^{commit} 可解析）。
  */
-export async function hasGitHead(root, { signal, timeoutMs = 5000 } = {}) {
+export async function hasGitHead(root, { signal, timeoutMs = 5000, killTreeOnTimeout = false } = {}) {
   try {
-    const { stdout } = await gitIn(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { timeout: timeoutMs, signal });
+    const { stdout } = await gitIn(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { timeout: timeoutMs, signal, killTreeOnTimeout });
     return isValidCommitSha(stdout.trim());
   } catch {
     return false;
@@ -1093,13 +1093,13 @@ export async function hasGitHead(root, { signal, timeoutMs = 5000 } = {}) {
 /**
  * 校验可选基线 ref 是否存在并解析为有效提交。
  */
-export async function verifyBaseRef(root, baseRef, { signal, timeoutMs = 5000 } = {}) {
+export async function verifyBaseRef(root, baseRef, { signal, timeoutMs = 5000, killTreeOnTimeout = false } = {}) {
   if (!isValidBaseRef(baseRef)) return { ok: false, reason: 'invalid_syntax' };
   try {
     const { stdout } = await gitIn(
       root,
       ['rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`],
-      { timeout: timeoutMs, signal },
+      { timeout: timeoutMs, signal, killTreeOnTimeout },
     );
     const sha = stdout.trim();
     if (!isValidCommitSha(sha)) return { ok: false, reason: 'not_found' };
@@ -1112,8 +1112,8 @@ export async function verifyBaseRef(root, baseRef, { signal, timeoutMs = 5000 } 
 /**
  * 解析主仓的 `worktree list --porcelain` 输出。
  */
-export async function listWorktrees(root, { signal, timeoutMs = 10_000, platform = process.platform } = {}) {
-  const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: timeoutMs, signal });
+export async function listWorktrees(root, { signal, timeoutMs = 10_000, platform = process.platform, killTreeOnTimeout = false } = {}) {
+  const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: timeoutMs, signal, killTreeOnTimeout });
   const trees = [];
   let cur = null;
   for (const rawLine of out.stdout.split('\n')) {
@@ -1185,13 +1185,14 @@ export async function createManagedWorktree({
   signal,
   timeoutMs = 30_000,
   requireHead = false,
+  killTreeOnTimeout = false,
 } = {}) {
-  const root = givenRoot || await findGitRoot(cwd, { signal, timeoutMs: Math.min(timeoutMs, 5000) });
+  const root = givenRoot || await findGitRoot(cwd, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout });
   if (!root) {
     throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, 'not inside a git repo', { reason: 'not_git_repo' });
   }
   if (requireHead) {
-    const hasHead = await hasGitHead(root, { signal, timeoutMs: Math.min(timeoutMs, 5000) });
+    const hasHead = await hasGitHead(root, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout });
     if (!hasHead) {
       throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, '仓库尚无提交记录，请先创建至少一个提交', { reason: 'no_head' });
     }
@@ -1203,7 +1204,7 @@ export async function createManagedWorktree({
     if (!isValidBaseRef(raw)) {
       throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, `基线引用格式不合法: ${raw}`, { reason: 'invalid_base' });
     }
-    const check = await verifyBaseRef(root, raw, { signal, timeoutMs: Math.min(timeoutMs, 5000) });
+    const check = await verifyBaseRef(root, raw, { signal, timeoutMs: Math.min(timeoutMs, 5000), killTreeOnTimeout });
     if (!check.ok) {
       throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, `未找到基线引用: ${raw}`, { reason: 'base_not_found' });
     }
@@ -1268,12 +1269,13 @@ export async function createManagedWorktree({
     await gitIn(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], {
       timeout: Math.min(timeoutMs, 5000),
       signal,
+      killTreeOnTimeout,
     });
     branchExists = true;
   } catch {}
 
   if (branchExists && !recreateFromHead) {
-    const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000) });
+    const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000), killTreeOnTimeout });
     const inUse = trees.some((t) => !t.prunable && t.branch === branch);
     if (inUse) {
       throw makeOpError('WORKTREE_BRANCH_IN_USE', 409, `目标本地分支 ${branch} 已被其他工作树检出，请更换名称`, {
@@ -1289,15 +1291,15 @@ export async function createManagedWorktree({
         reason: 'unmanaged_branch',
       });
     }
-    try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000, signal }); } catch {}
-    const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000) });
+    try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000, signal, killTreeOnTimeout }); } catch {}
+    const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000), killTreeOnTimeout });
     const inUse = trees.some((t) => !t.prunable && t.branch === branch);
     if (inUse) {
       throw makeOpError('AUTO_WORKTREE_CREATE_FAILED', 409, `managed branch still checked out: ${branch}`, {
         reason: 'branch_in_use',
       });
     }
-    await gitIn(root, ['branch', '-D', '--', branch], { timeout: Math.min(timeoutMs, 10_000), signal });
+    await gitIn(root, ['branch', '-D', '--', branch], { timeout: Math.min(timeoutMs, 10_000), signal, killTreeOnTimeout });
     branchExists = false;
   }
 
@@ -1308,7 +1310,7 @@ export async function createManagedWorktree({
       : ['worktree', 'add', '-b', branch, '--', target, ...(validatedBase ? [validatedBase] : [])]);
 
   try {
-    await gitIn(root, addArgs, { timeout: timeoutMs, signal });
+    await gitIn(root, addArgs, { timeout: timeoutMs, signal, killTreeOnTimeout });
   } catch (err) {
     // 仅在新建前目标不存在、且目标严格位于 container 直接子目录且非符号链接时清理本次半成品
     if (!targetExistedBefore) {
@@ -1322,13 +1324,13 @@ export async function createManagedWorktree({
       } catch {}
       if (isDirectChild && !isSymlink) {
         if (existsNow) {
-          try { await gitIn(root, ['worktree', 'remove', '--force', '--', target], { timeout: 5000 }); } catch {}
+          try { await gitIn(root, ['worktree', 'remove', '--force', '--', target], { timeout: 5000, killTreeOnTimeout }); } catch {}
           try { await rm(target, { recursive: true, force: true }); } catch {}
         }
-        try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000 }); } catch {}
+        try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000, killTreeOnTimeout }); } catch {}
       }
       if (!branchExists) {
-        try { await gitIn(root, ['branch', '-D', '--', branch], { timeout: 5000 }); } catch {}
+        try { await gitIn(root, ['branch', '-D', '--', branch], { timeout: 5000, killTreeOnTimeout }); } catch {}
       }
     }
     throw err;
@@ -1336,7 +1338,7 @@ export async function createManagedWorktree({
 
   let baseHead = null;
   try {
-    const rev = await gitIn(target, ['rev-parse', 'HEAD'], { timeout: 5000, signal });
+    const rev = await gitIn(target, ['rev-parse', 'HEAD'], { timeout: 5000, signal, killTreeOnTimeout });
     const sha = rev.stdout.trim();
     if (isValidCommitSha(sha)) baseHead = sha;
   } catch {}
@@ -1401,8 +1403,9 @@ export async function removeManagedWorktree({
   mainBranch: givenMainBranch = null,
   signal,
   timeoutMs = 15_000,
+  killTreeOnTimeout = false,
 } = {}) {
-  const root = givenRoot || await findGitRoot(cwd, { signal, timeoutMs: 5000 });
+  const root = givenRoot || await findGitRoot(cwd, { signal, timeoutMs: 5000, killTreeOnTimeout });
   if (!root) {
     throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, 'not inside a git repo');
   }
@@ -1414,7 +1417,7 @@ export async function removeManagedWorktree({
   let mainBranch = givenMainBranch;
   if (!listed || mainBranch === null) {
     try {
-      const trees = await listWorktrees(root, { signal, timeoutMs: 10_000 });
+      const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000), killTreeOnTimeout });
       if (mainBranch === null) mainBranch = trees.find((t) => t.isMain)?.branch || null;
       if (!listed) {
         const canonWt = await canonicalizePathWithMissingTail(wtPath);
@@ -1441,10 +1444,10 @@ export async function removeManagedWorktree({
 
   try {
     if (listed && listed.prunable && !dirExists) {
-      await gitIn(root, ['worktree', 'prune'], { timeout: 10_000, signal, env: cLocaleEnv });
+      await gitIn(root, ['worktree', 'prune'], { timeout: Math.min(timeoutMs, 10_000), signal, env: cLocaleEnv, killTreeOnTimeout });
     } else if (listed || dirExists) {
       const args = ['worktree', 'remove', ...(force ? ['--force'] : []), '--', targetPath];
-      await gitIn(root, args, { timeout: timeoutMs, signal, env: cLocaleEnv });
+      await gitIn(root, args, { timeout: timeoutMs, signal, env: cLocaleEnv, killTreeOnTimeout });
     }
   } catch (err) {
     if (isPathBusyError(err)) {
@@ -1473,7 +1476,7 @@ export async function removeManagedWorktree({
         branchError = `refusing to delete unsafe branch ref: ${targetBranch}`;
       } else {
         try {
-          await gitIn(root, ['branch', flag, '--', targetBranch], { timeout: 10_000, signal, env: cLocaleEnv });
+          await gitIn(root, ['branch', flag, '--', targetBranch], { timeout: Math.min(timeoutMs, 10_000), signal, env: cLocaleEnv, killTreeOnTimeout });
           branchDeleted = true;
         } catch (e) {
           branchError = e.stderr || e.message;

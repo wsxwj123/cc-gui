@@ -101,6 +101,14 @@ export function installWindowGate(app) {
       if (typeof req.path === 'string' && req.path) candidates.push(req.path);
       const apiHits = candidates.filter((p) => isApiPath(p));
       if (apiHits.length === 0) return next();
+      // r366: /api/subsession-proposals 自带比 window-gate 更严格的三域门禁（仅认原生 X-CGUI-Grant-Token 头、
+      // 禁 Cookie/query 降级）且需对外返回契约错误码 PROPOSAL_ORIGIN_DENIED，此处放行由其自身门禁裁决。
+      if (req.hasDotDotSegment !== true && apiHits.every((p) => {
+        const np = normalizePathname(p);
+        return np === '/api/subsession-proposals' || np.startsWith('/api/subsession-proposals/');
+      })) {
+        return next();
+      }
       if (req.hasDotDotSegment !== true && apiHits.every((p) => isAuthExemptPath(p))) return next();
       if (windowCredentialOk(req)) return next();
       if (windowLoginCookieOk(req)) return next();
