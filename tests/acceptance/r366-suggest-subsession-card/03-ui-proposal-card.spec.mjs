@@ -351,8 +351,6 @@ test('R366-T27 桌面宿主运行期无令牌普通浏览器静默展示占位�
     // 不转发会话历史正文（/api/sessions/<id>），且 /api/subsession-proposals* 绝不携带令牌，真实走后端 403 门禁
     const deskTok = await desk.getGrantToken();
     const SHELL_LIST_RE = /^\/api\/(?:projects|sessions)\/?$|^\/api\/projects\/[^/]+\/sessions\/?$/;
-    let propStatus = null;
-    let propCode = null;
     let propSentToken = false;
     await page.route('**/api/**', async (route) => {
       const req = route.request();
@@ -371,18 +369,21 @@ test('R366-T27 桌面宿主运行期无令牌普通浏览器静默展示占位�
         propSentToken = true;
       }
     });
-    page.on('response', async (resp) => {
-      const u = new URL(resp.url());
-      if (u.pathname === '/api/subsession-proposals') {
-        propStatus = resp.status();
-        try { propCode = (await resp.json())?.code ?? null; } catch { /* 忽略 */ }
-      }
-    });
+    // 在 bootApp 前挂 waitForResponse，避免 page.on('response', async) 中 await resp.json() 晚于同步断言的竞态
+    const propRespPromise = page.waitForResponse(
+      (resp) => new URL(resp.url()).pathname === '/api/subsession-proposals',
+      { timeout: 15_000 },
+    );
+    // 防止前置步骤提前抛错时触发 unhandledRejection；后续仍直接 await propRespPromise
+    propRespPromise.catch(() => {});
 
     await bootApp(page, { baseURL: desk.base });
     await openSessionRow(page, dParent.title, { workspaceName: dWs.name });
 
     await expect(page.getByText('桌面客户端运行中，请在桌面窗口查看与操作')).toBeVisible({ timeout: 15_000 });
+    const propResp = await propRespPromise;
+    const propStatus = propResp.status();
+    const propCode = (await propResp.json())?.code ?? null;
     expect(propSentToken, '普通浏览器访问 /api/subsession-proposals 绝不得携带 X-CGUI-Grant-Token').toBe(false);
     expect(propStatus, '普通浏览器无令牌访问 /api/subsession-proposals 须真实被后端拒绝为 403').toBe(403);
     expect(propCode, '错误码须为 PROPOSAL_ORIGIN_DENIED').toBe('PROPOSAL_ORIGIN_DENIED');
