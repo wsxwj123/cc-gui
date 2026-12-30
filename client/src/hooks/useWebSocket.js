@@ -646,11 +646,39 @@ export function useWebSocket() {
               // 分开:那个事件在客户端会调 finalizeAgent,这里只写金额不动状态。
               window.dispatchEvent(new CustomEvent('cgui:subagent-usage-bg', { detail: data }));
               break;
-            case 'prompt-suggestion-bg':
-              // 输入预测兜底(批K K2):建议在 result 后由 SDK 另起一次调用生成,慢于关流
-              // 等待窗时 SSE 已关,服务端改走全局 WS 送来。落点与 SSE 路径同一个 store map,
-              // 按 sessionId 入位;两条路径都到时内容相等,setPromptSuggestionFor 自去重。
+            case 'prompt-suggestion-bg': {
+              // 输入预测兜底(批K K2) + r372 异步旁路建议：按 data.sessionId（大小写无关）守卫删除态与活跃流式态，防迟到建议污染。
+              const sugSid = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+              if (!sugSid) break;
+              const sugLow = sugSid.toLowerCase();
+              const stSug = useStore.getState();
+              if (stSug.isSessionPendingDelete?.(sugSid) || isRecentlyDeleted(sugSid)) break;
+              let isSidRunning = false;
+              if (stSug.runningSessionIds instanceof Set) {
+                for (const rid of stSug.runningSessionIds) {
+                  if (typeof rid === 'string' && rid.trim().toLowerCase() === sugLow) {
+                    isSidRunning = true;
+                    break;
+                  }
+                }
+              }
+              if (!isSidRunning && stSug.sdkSessionStateBySid && typeof stSug.sdkSessionStateBySid === 'object') {
+                for (const [k, v] of Object.entries(stSug.sdkSessionStateBySid)) {
+                  if (k.trim().toLowerCase() !== sugLow) continue;
+                  const stateStr = typeof v === 'string' ? v : v?.state;
+                  if (stateStr === 'running' || stateStr === 'requires_action') {
+                    isSidRunning = true;
+                  }
+                  break;
+                }
+              }
+              if (isSidRunning) break;
               useStore.getState().setPromptSuggestionFor(data.sessionId, data.suggestion);
+              break;
+            }
+            case 'input-predict-prefs':
+              // r372: 输入预测增强偏好跨窗口实时同步。
+              window.dispatchEvent(new CustomEvent('cgui:input-predict-prefs', { detail: data }));
               break;
             case 'workflow-progress-bg':
               // r114:工作流跨回合在后台跑时(回合的 SSE 已关),CLI 仍每 ~10s 往父流推

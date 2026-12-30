@@ -177,6 +177,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/McpForm.jsx', what: 'MCP Filesystem 目录绝对路径手动输入框(r360)', anchor: 'data-testid="mcp-fs-dir-input"', action: 'addManualFsDir()' },
   { file: 'client/src/components/ChatInput.jsx', what: '对话主输入框(composer-input, r361a)', within: 'function ChatInput(', anchor: 'const handleKeyDown = (e) =>', mode: 'fn', action: 'handleSend({' },
   { file: 'client/src/components/UiSelect.jsx', what: '全站统一下拉控件键盘交互(r370)', within: 'export function UiSelect(', anchor: 'const handleKeyDown = (e) =>', mode: 'fn', action: 'commitSelect(' },
+  { file: 'client/src/components/SettingsPanel.jsx', what: '输入预测增强自定义轻量模型输入框(r372)', anchor: 'data-testid="input-predict-model-input"', action: 'commitModel()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

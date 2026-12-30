@@ -33,6 +33,7 @@ import {
   rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
 } from '../services/rewind-points.js';
 import { createProbeGate, PROBE_RUNNING_MAX } from '../services/rewind-probe.js';
+import { cancelSessionPredict } from '../services/input-predict.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { handoffStateOf, handoffVerdictOf, withdrawUuids, pendingHandoffs } from '../services/handoff-ledger.js';
 import {
@@ -1181,6 +1182,7 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
     previewToken: body.previewToken, baseVersion: body.baseVersion,
   });
   if (!out.ok) return failOp(out.status, out.code, out.error, out.detail, out.trust);
+  try { cancelSessionPredict(sid); } catch {}
   return res.json(out.result);
 }
 

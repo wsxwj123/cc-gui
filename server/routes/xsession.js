@@ -4,7 +4,8 @@ import { Router } from 'express';
 import { broadcast } from '../broadcast.js';
 import { isAuthorized } from '../services/auth.js';
 import { inboundModeOf, loadPrefs, readXsEnabledSync, readXsPrefsSync, updatePrefs } from './prefs.js';
-import { getActiveChatProcesses } from './chat.js';
+import { getActiveChatProcesses, settingsProviderIsOfficial } from './chat.js';
+import { cancelAllPredicts } from '../services/input-predict.js';
 import { listProjects, listSessions, isSessionIdShape } from '../services/session-reader.js';
 import { XS_LIMITS, XsStorageError, countUnfinishedXsMessages, pendingCountsBySession, readXsProfiles } from '../services/xsession-store.js';
 import {
@@ -313,6 +314,9 @@ router.put('/xsession/send-settings', (req, res) => {
     return xsError(res, 400, 'XS_INVALID_INPUT', SEND_SETTINGS_INVALID_TEXT);
   }
   setXsSendSettings(uiId, v);
+  if (v.promptSuggestions === false || (v.promptSuggestions === 'auto' && !settingsProviderIsOfficial())) {
+    try { cancelAllPredicts({ resetCircuit: false, clearCache: false }); } catch {}
+  }
   res.json({ ok: true });
 });
 

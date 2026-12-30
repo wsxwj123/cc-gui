@@ -113,6 +113,39 @@ import {
   strictestPermissionMode,
 } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT, denialKind } from '../utils/cli-strings.js';
+import {
+  cancelSessionPredict,
+  configureInputPredictBridge,
+  decideTurnPromptSuggest,
+  triggerInputPredict,
+} from '../services/input-predict.js';
+import { isValidDialogueText } from '../utils/input-predict-sanitize.js';
+
+const RECENT_DIALOGUE_MAX = 6;
+function pushSlotRecentDialogue(slot, role, rawText, { uuid = null, messageId = null } = {}) {
+  if (!slot || (role !== 'user' && role !== 'assistant')) return;
+  const text = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!isValidDialogueText(role, text)) return;
+  if (!Array.isArray(slot.recentDialogue)) slot.recentDialogue = [];
+  const arr = slot.recentDialogue;
+  if (role === 'assistant' && messageId && arr.length > 0 && arr[arr.length - 1].messageId === messageId) {
+    arr[arr.length - 1] = { role, text, uuid, messageId };
+  } else {
+    arr.push({ role, text, uuid, messageId });
+  }
+  if (arr.length > RECENT_DIALOGUE_MAX) {
+    arr.splice(0, arr.length - RECENT_DIALOGUE_MAX);
+  }
+}
+
+configureInputPredictBridge({
+  isSessionBusy: (sid) => {
+    if (!sid) return false;
+    const hit = findBusySlot(activeProcesses, sid);
+    return Boolean(hit && !hit.slot.normalFinishClose);
+  },
+  getPendingUserCardCount: (sid) => pendingUserCardCount(sid),
+});
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
 import { setSessionOpChecks, withSessionOp } from '../services/session-op-lock.js';
@@ -4551,6 +4584,9 @@ async function handleChatPostInner(req, res, contCtx) {
     genui,
   } = req.body;
   const prompt = typeof rawPrompt === 'string' ? rawPrompt : '';
+  if (sessionId) {
+    try { cancelSessionPredict(sessionId); } catch {}
+  }
   const autoContinueDenialId = typeof req.body?.autoContinueDenialId === 'string' && req.body.autoContinueDenialId.trim()
     ? req.body.autoContinueDenialId.trim()
     : null;
@@ -5281,6 +5317,9 @@ async function handleChatPostInner(req, res, contCtx) {
           if (contCtx.state) contCtx.state.bound = true;
           if (!s.metricsTracker) s.metricsTracker = new TurnMetricsTracker();
           s.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
+          s.lastPromptSuggestionsPref = promptSuggestions;
+          s.isManualCompactTurn = isManualCompactPrompt(turnPrompt);
+          pushSlotRecentDialogue(s, 'user', turnPrompt, { uuid: messageUuid });
           // R13:复用同一进程开新回合 —— 记录绑到本回合的 turnEpoch 上(旧回合的记录早已
           // 在它自己的收尾点结算,pid→record 的映射换成这一回合,停止才不会停错回合)。
           if (turnRecord) bindTurnRecord(turnRecord, alivePid, s);
@@ -5703,7 +5742,11 @@ async function handleChatPostInner(req, res, contCtx) {
     sdkSessionState: null,
     lastBroadcastStateSid: null,
     metricsTracker: new TurnMetricsTracker(),
+    recentDialogue: [],
+    lastPromptSuggestionsPref: promptSuggestions,
+    isManualCompactTurn: isManualCompactPrompt(turnPrompt),
   };
+  pushSlotRecentDialogue(slot, 'user', turnPrompt, { uuid: messageUuid });
   slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
   activeProcesses.set(procId, slot);
   registerLedgerSlot(procId, slot); // r217:向交付账本登记本进程的原生撤回
@@ -5858,10 +5901,8 @@ async function handleChatPostInner(req, res, contCtx) {
   if (disallowedMcpTools.length) options.disallowedTools = disallowedMcpTools;
   // r225 安全:全局可读 = 只读允许规则(会话级,命令行参数来源),不放宽写。复用键里的 gr 照旧区分开关两种进程。
   if (globalRead) options.allowedTools = [GLOBAL_READ_ALLOW_RULE];
-  // 输入预测:每回合末 SDK 发一条 prompt_suggestion(在 result 之后,蹭父回合缓存;
-  // 首轮/plan 模式/API 错误后 SDK 自己不发)。开启时消息泵的关流时序对应放宽。
-  // 三态:用户显式 true/false 直接用,'auto' 按 provider 类别(第三方关、官方开)。
-  const suggestOn = resolvePromptSuggestions(promptSuggestions);
+  // 输入预测:统一真值表决定是否走原生 SDK promptSuggestions（旁路增强接管或第三方熔断时 suggestOn=false，零双倍计费与 4s 窗）。
+  const suggestOn = decideTurnPromptSuggest(promptSuggestions).suggestOn;
   if (suggestOn) options.promptSuggestions = true;
   // --agent 仅新会话首轮(会话级设定,resume 时传会被拒)。
   if (typeof agent === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(agent) && !sessionId) options.agent = agent;
@@ -6325,6 +6366,9 @@ async function handleChatPostInner(req, res, contCtx) {
         const prevQueueMark = slot.queueMark;
         const queuePush = trackQueueLifecycle(slot, procId, m, lifecycle);
         if (queuePush) broadcast(queuePush.state === 'cancelled' && releasingForShutdown.has(queuePush.uuid) ? { ...queuePush, closing: true } : queuePush);
+        if (m.type === 'command_lifecycle' && m.state === 'started' && slot.sessionId) {
+          try { cancelSessionPredict(slot.sessionId); } catch {}
+        }
         if (slot.metricsTracker) {
           const metricsNow = Date.now();
           const queueKind = m.type === 'command_lifecycle' ? queueStartKind(prevQueueMark, m).kind : null;
@@ -6399,6 +6443,20 @@ async function handleChatPostInner(req, res, contCtx) {
           }
         }
         if (m.type === 'assistant' && Array.isArray(m.message?.content)) {
+          if (m.parent_tool_use_id == null) {
+            const assistantTextParts = [];
+            for (const b of m.message.content) {
+              if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+                assistantTextParts.push(b.text.trim());
+              }
+            }
+            if (assistantTextParts.length > 0) {
+              pushSlotRecentDialogue(slot, 'assistant', assistantTextParts.join('\n'), {
+                uuid: typeof m.uuid === 'string' ? m.uuid : null,
+                messageId: typeof m.message?.id === 'string' ? m.message.id : null,
+              });
+            }
+          }
           const mainToolBlocks = m.parent_tool_use_id == null
             ? m.message.content.filter((b) => b?.type === 'tool_use' && b.id)
             : [];
@@ -6577,6 +6635,10 @@ async function handleChatPostInner(req, res, contCtx) {
         try { applyBackgroundSignals(slot, m); } catch (e) { console.warn('[bg] 转到后台簿记异常:', e?.message || e); }
         // r217(接口 3.3):带回退点启动的进程在 system/init 之前给出错误结果 → 删回退点,先发 cgui_rewind_cleared,再照常发这条结果。
         if (rewindStartPending && m.type === 'result' && m.is_error) await clearRewindOnStartFailure(m.errors?.[0] ?? m.result);
+        // r372: 本回合未启用原生建议时（总闸关/增强旁路接管/第三方熔断），忽略非预期的原生 prompt_suggestion。
+        if (m.type === 'prompt_suggestion' && !suggestOn) {
+          continue;
+        }
         deliverLine(slot, line);
         // r214:后台任务簿记消息(task_* / background_tasks_changed)之后查一次:常驻关、只为后台任务留着的空闲进程,手上不再有
         // 新鲜活后台任务就挂上关输入前的收尾宽限(见 armBgTaskCloseGrace;常驻开、不空闲、已在关闭中的一律不碰)。
@@ -6845,6 +6907,7 @@ async function handleChatPostInner(req, res, contCtx) {
           // 收尾窗只为子代理去抖与等输入预测,对它没用,却会让命令行随后自己的续跑(后台命令跑完的通知回合)落进窗里、被当成这一轮
           // 的尾巴,续跑静默满 4 秒就提前收尾(流收到 done、会话报空闲,续跑其实还在跑)。立即收尾后续跑走上面的复活守卫:记新段、
           // 等它自己的结果才收尾。要比段号、不能只看停止请求:停止标记到下一个用户回合才清,只看它会让续跑自己的结果也不等输入预测。
+          const wasClosingBeforeFinalize = Boolean(slot.closing);
           const resultOfStoppedSegment = slot.turnStopRequested && slot.stoppedSegment === activitySegment(slot);
           const delay = resultOfStoppedSegment ? 0 : (slot.turnSubagentSeen || suggestOn) ? 4000 : 0;
           closeDelayMs = delay;
@@ -6852,6 +6915,20 @@ async function handleChatPostInner(req, res, contCtx) {
           else finalize({ keepStopTimer: resultOfStoppedSegment }); // r199-1:被停那一段立即收尾时保留停止兜底(见 finalize 清兜底处)
           // r151c:收尾窗只为等输入预测(不是子代理去抖窗)→ 跨会话判定把本会话当空闲(只读标记,不改收尾时序)
           slot.suggestWaitSince = delay && suggestOn && !slot.turnSubagentSeen ? Date.now() : 0;
+          // r372: 回合正常收尾后异步旁路预测（fire-and-forget，绝不阻断或拖慢收尾）
+          if (slot.sessionId) {
+            void triggerInputPredict({
+              sessionId: slot.sessionId,
+              recentDialogue: Array.isArray(slot.recentDialogue) ? [...slot.recentDialogue] : [],
+              promptSuggestions: slot.lastPromptSuggestionsPref,
+              headless: slot.headless === true,
+              turnSource: slot.turnSource,
+              isCompact: slot.isManualCompactTurn === true,
+              isError: Boolean(m.is_error),
+              turnStopRequested: Boolean(slot.turnStopRequested || resultOfStoppedSegment),
+              slotClosing: wasClosingBeforeFinalize,
+            }).catch(() => {});
+          }
         } else if (m.type === 'prompt_suggestion') {
           // 建议是本回合最后一条消息:result 已到(closeTimer 在挂)就立即收尾,
           // 不能走下面的 cancelClose 分支——那会把关闭取消掉、进程挂死等不到下一条。
@@ -8160,6 +8237,9 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     if (finalHit && !checkActiveSlotStandardScope(req, res, finalHit.slot)) return;
     if (finalHit && !(await checkActiveSlotSideBranchCompat(req, res, finalHit.slot))) return;
     const result = acceptSteer(procs, { ...request, pushContent: content });
+    if (result.status === 200 && request.sessionId) {
+      try { cancelSessionPredict(request.sessionId); } catch {}
+    }
     res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
   } catch {
     console.warn('[steer] 并入处理异常,回结果不明');
@@ -9060,6 +9140,9 @@ function stopTimeoutResult(pid, owner) {
 // 停止的实际动作(硬/选择性两条路径的时序与改动前逐字节一致)。flags = {hard, allTasks},
 // 只认显式 true(路由层已归一)。返回值 = 该请求的 JSON 响应体。
 export function applyStop(slot, pid, flags) { // export 仅为可单测(check-stop-timing-behavior.mjs)
+  if (slot?.sessionId) {
+    try { cancelSessionPredict(slot.sessionId); } catch {}
+  }
   slot.retryWaitUntil = 0;
   // SDK:interrupt 让当前回合优雅停;abort 兜底强停;close input 让 generator 收尾。
   // **不能 await interrupt**(用户实报"按停止后子代理继续跑到完"的根因):回合正在跑

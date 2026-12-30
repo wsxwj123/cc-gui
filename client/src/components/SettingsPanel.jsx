@@ -2900,27 +2900,235 @@ function BusySendModeSection() {
   );
 }
 
-// 输入预测(SDK promptSuggestions):回合结束后模型追发一条对下一步输入的预测,
-// 输入框上方显示为可点击建议。它是**一次独立的主模型调用**:整段上下文按缓存命中价
-// 重读 + ~450 token 未命中 + 少量输出,官方订阅制下无感,第三方按 token 计费则每回合
-// 都在花钱 —— 故三态默认 'auto' = 官方开、第三方关(server 的 resolvePromptSuggestions
-// 按 settings.json 的 provider 类别判(isOfficialAnthropic))。关闭后回合结束即收流,不再有建议等待窗。
+const INPUT_PREDICT_TONE_OPTIONS = [
+  { value: 'natural', label: '活人自然（适度 Emoji）' },
+  { value: 'concise', label: '简洁克制（无 Emoji）' },
+];
+
+const INPUT_PREDICT_CHANNEL_LABELS = {
+  proxy: '本地代理旁路',
+  direct: '直连 HTTPS 旁路',
+  native: '官方订阅原生',
+  unavailable: '当前通道暂不支持旁路',
+};
+
+// 输入预测(SDK promptSuggestions) + r372 轻量异步旁路增强:
+// 主开关三态 'auto' | true | false（第三方 'auto' 严格零请求防隐式扣费）；
+// 增强配置经 /api/prefs/input-predict 持久化并经 WS input-predict-prefs 实时同步，
+// 显式订阅 remoteAuth 在鉴权未解析与公网受限态执行双重 Fail-Closed 禁用且零模型明细外露。
 function PromptSuggestionsToggle() {
   const val = useStore((s) => s.promptSuggestions); // 'auto' | true | false
   const setVal = useStore((s) => s.setPromptSuggestions);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestricted = remoteAuth?.resolved !== true || remoteAuth?.isLocal !== true;
+
+  const toneSelectId = useId();
+  const modelInputId = useId();
+  const [enhanced, setEnhanced] = useState(true);
+  const [tone, setTone] = useState('natural');
+  const [model, setModel] = useState('');
+  const [modelDraft, setModelDraft] = useState('');
+  const [runtime, setRuntime] = useState({ channel: 'native', effectiveModel: '', circuitOpen: false });
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+
+  const applyServerSnapshot = (d, restrictedNow) => {
+    if (!d || typeof d !== 'object') return;
+    if (typeof d.enhanced === 'boolean') setEnhanced(d.enhanced);
+    if (d.tone === 'natural' || d.tone === 'concise') setTone(d.tone);
+    const nextModel = restrictedNow ? '' : (typeof d.model === 'string' ? d.model : '');
+    setModel(nextModel);
+    setModelDraft(nextModel);
+    if (d.runtime && typeof d.runtime === 'object') {
+      setRuntime({
+        channel: typeof d.runtime.channel === 'string' ? d.runtime.channel : 'unavailable',
+        effectiveModel: restrictedNow ? '' : (typeof d.runtime.effectiveModel === 'string' ? d.runtime.effectiveModel : ''),
+        circuitOpen: d.runtime.circuitOpen === true,
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (remoteAuth?.resolved !== true) {
+      setModel('');
+      setModelDraft('');
+      setRuntime((prev) => ({ ...prev, effectiveModel: '' }));
+      return undefined;
+    }
+    let cancelled = false;
+    const restrictedNow = remoteAuth.isLocal !== true;
+    const load = async () => {
+      try {
+        const res = await fetch('/api/prefs/input-predict', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled) applyServerSnapshot(data, restrictedNow);
+      } catch { /* 静默容错 */ }
+    };
+    void load();
+    const onProviderChange = () => { void load(); };
+    window.addEventListener('cgui:provider-change', onProviderChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('cgui:provider-change', onProviderChange);
+    };
+  }, [remoteAuth?.resolved, remoteAuth?.isLocal, remoteAuth?.accessProfile]);
+
+  useEffect(() => {
+    const onWsPrefs = (ev) => {
+      const d = ev?.detail;
+      if (!d || typeof d !== 'object') return;
+      if (typeof d.enhanced === 'boolean') setEnhanced(d.enhanced);
+      if (d.tone === 'natural' || d.tone === 'concise') setTone(d.tone);
+      if (!isRestricted && typeof d.model === 'string') {
+        setModel(d.model);
+        setModelDraft(d.model);
+      } else if (isRestricted) {
+        setModel('');
+        setModelDraft('');
+      }
+    };
+    window.addEventListener('cgui:input-predict-prefs', onWsPrefs);
+    return () => window.removeEventListener('cgui:input-predict-prefs', onWsPrefs);
+  }, [isRestricted]);
+
+  const savePatch = async (patch) => {
+    if (isRestricted || saving) return;
+    setErr('');
+    setSaving(true);
+    try {
+      const res = await fetch('/api/prefs/input-predict', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErr(data?.error || `保存失败 (HTTP ${res.status})`);
+        return;
+      }
+      applyServerSnapshot(data, false);
+    } catch {
+      setErr('保存失败，请重试');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const commitModel = () => {
+    if (isRestricted || saving) return;
+    const trimmed = modelDraft.trim();
+    if (trimmed === model) {
+      if (modelDraft !== trimmed) setModelDraft(trimmed);
+      return;
+    }
+    void savePatch({ model: trimmed });
+  };
+
+  const channelLabel = INPUT_PREDICT_CHANNEL_LABELS[runtime.channel] || INPUT_PREDICT_CHANNEL_LABELS.unavailable;
+
   return (
-    <div className="settings-group-card flex items-center gap-3">
-      <div className="min-w-0 flex-1">
-        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5">输入预测<EffectBadge level="immediate" /></div>
-        <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">回合后预测下一步输入（「自动」仅官方开启）。</div>
+    <div className="settings-group-card space-y-3">
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5">输入预测<EffectBadge level="immediate" /></div>
+          <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">回合后预测下一步输入（「自动」仅官方开启）。</div>
+        </div>
+        <div className="shrink-0 flex items-center gap-1">
+          {[['auto', '自动'], [true, '开'], [false, '关']].map(([v, label]) => (
+            <button key={String(v)} type="button" onClick={() => setVal(v)}
+              className={`px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] rounded-md font-body transition-colors ${val === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
-      <div className="shrink-0 flex items-center gap-1">
-        {[['auto', '自动'], [true, '开'], [false, '关']].map(([v, label]) => (
-          <button key={String(v)} onClick={() => setVal(v)}
-            className={`px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] rounded-md font-body transition-colors ${val === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
-            {label}
+
+      <div className="pt-2.5 border-t border-canvas-deep/50 space-y-2.5">
+        <div className="flex items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">输入预测增强</div>
+            <div className="text-[length:var(--fs-meta)] leading-[1.3] text-ink-faint font-body">
+              使用轻量模型异步生成贴合对话口吻的下一步输入建议，不拖慢主回合收尾。
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="输入预测增强"
+            aria-checked={enhanced ? 'true' : 'false'}
+            disabled={isRestricted || saving}
+            onClick={() => void savePatch({ enhanced: !enhanced })}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+              enhanced ? 'bg-accent border-accent' : 'bg-canvas-warm border-canvas-deep'
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 rounded-full bg-canvas shadow-sm transition-transform ${
+                enhanced ? 'translate-x-4' : 'translate-x-0.5'
+              }`}
+            />
           </button>
-        ))}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="space-y-1">
+            <label htmlFor={toneSelectId} className="block text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body">
+              建议风格
+            </label>
+            <UiSelect
+              id={toneSelectId}
+              ariaLabel="输入预测建议风格"
+              value={tone}
+              options={INPUT_PREDICT_TONE_OPTIONS}
+              disabled={isRestricted || saving}
+              onChange={(nextTone) => {
+                if (nextTone !== tone) void savePatch({ tone: nextTone });
+              }}
+              size="sm"
+              className="w-full"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor={modelInputId} className="block text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body">
+              轻量模型（留空自动跟随）
+            </label>
+            <input
+              id={modelInputId}
+              type="text"
+              data-testid="input-predict-model-input"
+              value={isRestricted ? '' : modelDraft}
+              disabled={isRestricted || saving}
+              readOnly={isRestricted}
+              placeholder="留空自动选择轻量模型"
+              onChange={(e) => setModelDraft(e.target.value)}
+              onBlur={commitModel}
+              onKeyDown={(e) => {
+                if (isImeReactKeydown(e)) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitModel();
+                }
+              }}
+              className="w-full px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[length:var(--fs-ui)] leading-[1.2] text-ink font-mono placeholder:text-ink-faint focus:outline-none focus:border-accent disabled:opacity-50 disabled:cursor-not-allowed"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[length:var(--fs-meta)] leading-[1.3] text-ink-faint font-body">
+          <span>通道：{channelLabel}</span>
+          {!isRestricted && runtime.effectiveModel && (
+            <span>当前模型：<span className="font-mono text-ink-muted">{runtime.effectiveModel}</span></span>
+          )}
+          {runtime.circuitOpen && (
+            <span className="text-amber-600">上游异常已暂时熔断，稍后自动试探或更换模型即可复位</span>
+          )}
+        </div>
+
+        {err && (
+          <div className="text-[length:var(--fs-meta)] leading-[1.2] text-error font-body">{err}</div>
+        )}
       </div>
     </div>
   );

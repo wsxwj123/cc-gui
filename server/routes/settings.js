@@ -19,6 +19,7 @@ import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js'
 import { createConnection } from 'node:net';
 import { startOpenAIProxy, setOpenAIUpstream, getProxyPort, resolveConfiguredOpenAIProxyPort } from '../services/openai-proxy.js';
 import { startAnthropicProxy, setAnthropicUpstream, getAnthropicProxyPort, resolveConfiguredAnthropicProxyPort } from '../services/anthropic-proxy.js';
+import { cancelAllPredicts } from '../services/input-predict.js';
 import {
   startGeminiProxy, setGeminiUpstream, getGeminiProxyPort, resolveConfiguredGeminiProxyPort,
   fetchGeminiWithAuthFallback, invalidateGeminiAuthCache,
@@ -2463,6 +2464,8 @@ router.post('/provider/switch', (req, res) => serializeProviderOp(async () => {
         // r316: 切换 provider 后立即全局吊销未消费单次放行授权、未核销续跑票据并撤除挂起的事后拦截卡。
         try { revokeAllAutoDenialState(); } catch {}
         try { dropAllAutoDenials('服务商已切换'); } catch {}
+        // r372: 切换 provider 后立即中止在途旁路预测并复位熔断与缓存。
+        try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
         await broadcastAutoAuditStatus();
       }
       sendJson(held.body);

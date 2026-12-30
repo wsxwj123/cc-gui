@@ -285,6 +285,7 @@ const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/agents/active',
   '/api/prefs/display-name',
   '/api/prefs/busy-send-mode',
+  '/api/prefs/input-predict',
 ]);
 
 const READONLY_APPROVE_READ_PREFIXES = [
