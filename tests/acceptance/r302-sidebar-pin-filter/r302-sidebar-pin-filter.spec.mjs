@@ -206,6 +206,7 @@ async function dismissOverlays(page) {
 }
 
 async function bootApp(page, { skipWaitRow = false } = {}) {
+  await api('POST', '/api/onboarding/dismiss', { mode: 'dismiss' }).catch(() => {});
   await page.goto('/', { waitUntil: 'domcontentloaded' });
   if (!skipWaitRow) {
     await expect(page.locator('[data-cgui="project-row"]').first(), '侧栏应渲染工作区列表').toBeVisible({ timeout: 20_000 });
@@ -743,15 +744,15 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
       .toContainText(M.wt.name, { timeout: 10_000 });
   });
 
-  // ── T15 [类别 4 · B13] ──
-  test('T15 [B13] 批量多选模式：同一会话在置顶项目子列表、置顶单会话区与下方主列表三处勾选同步，全选/计数仅计 1 次', async ({ page }) => {
+  // ── T15 [类别 4 · B13，已对齐 r359 P1-PINNED-DEDUPE-01 已置顶单会话全局去重契约] ──
+  test('T15 [B13] 批量多选模式：已置顶单会话唯一展示，置顶项目与主列表共享会话双处勾选同步，全选/计数去重仅计 1 次', async ({ page }) => {
     const M = getM();
     const s5 = M.beta.sessions.s5;
     await api('PUT', '/api/prefs/pinned', { kind: 'project', id: M.beta.hash, pinned: true });
     await api('PUT', '/api/prefs/pinned', { kind: 'session', id: s5.sid, pinned: true, projectHash: M.beta.hash });
     await bootApp(page);
 
-    // 展开顶部置顶项目 Beta 以及下方主列表 Beta，使 S5 同时出现在 3 处
+    // 展开顶部置顶项目 Beta 以及下方主列表 Beta
     const betaProjRows = sidebar(page).locator('[data-cgui="project-row"]').filter({ hasText: M.beta.name });
     await expect(betaProjRows).toHaveCount(2, { timeout: 10_000 });
     for (let i = 0; i < 2; i += 1) {
@@ -760,22 +761,27 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
       }
     }
 
+    // r359 P1-PINNED-DEDUPE-01：已单独置顶的 S5 仅在顶部「置顶」单会话区出现 1 处（不再在置顶项目子列表与主列表重复）
     const s5Instances = sidebar(page).locator('[data-cgui="session-row"], [role="button"]').filter({ hasText: 'R302-BETA-S5' });
-    await expect(s5Instances, '同一会话 S5 应同时出现在置顶项目子列表、置顶单会话区与下方主列表共 3 处').toHaveCount(3, { timeout: 10_000 });
+    await expect(s5Instances, '已单独置顶的会话 S5 应仅在顶部置顶单会话区唯一展示 1 处').toHaveCount(1, { timeout: 10_000 });
 
-    // 进入批量多选模式并勾选第 1 处 S5
+    // 未单独置顶的 S1 仍同时出现在顶部置顶项目 Beta 子列表与下方主列表 Beta 子列表共 2 处
+    const s1Instances = sidebar(page).locator('[data-cgui="session-row"], [role="button"]').filter({ hasText: 'R302-BETA-S1' });
+    await expect(s1Instances, '未单独置顶的会话 S1 应同时出现在置顶项目子列表与下方主列表共 2 处').toHaveCount(2, { timeout: 10_000 });
+
+    // 进入批量多选模式并勾选第 1 处 S1
     await page.getByTestId('sidebar-batch-delete-toggle').click();
-    await s5Instances.first().click();
+    await s1Instances.first().click();
 
-    // 断言选中计数仅计 1 条，且三处勾选态同步
-    await expect(sidebar(page), '同一会话三处重复渲染时已选计数应仅计 1 条').toContainText(/已选\s*1|删除所选\s*\(?\s*1\s*\)?/, { timeout: 5_000 });
-    const checkedStates = await s5Instances.evaluateAll((els) => els.map((el) => {
+    // 断言选中计数仅计 1 条，且两处勾选态同步
+    await expect(sidebar(page), '同一会话双处重复渲染时已选计数应仅计 1 条').toContainText(/已选\s*1|删除所选\s*\(?\s*1\s*\)?/, { timeout: 5_000 });
+    const checkedStates = await s1Instances.evaluateAll((els) => els.map((el) => {
       const cb = el.querySelector('input[type="checkbox"]');
       return cb ? cb.checked : el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true';
     }));
-    expect(checkedStates, '三处 S5 勾选状态必须同步为选中').toEqual([true, true, true]);
+    expect(checkedStates, '两处 S1 勾选状态必须同步为选中').toEqual([true, true]);
 
-    // 点击「全选」与「取消全选」：对 Beta 内的重复 S5 仅计一次
+    // 点击「全选」与「取消全选」：对 Beta 内的重复会话及单独置顶的 S5 去重仅计一次
     const selectAllBtn = sidebar(page).getByRole('button', { name: /全选/ }).first();
     await expect(selectAllBtn, '批量工具条应提供「全选」按钮').toBeVisible({ timeout: 5_000 });
     await selectAllBtn.click();
