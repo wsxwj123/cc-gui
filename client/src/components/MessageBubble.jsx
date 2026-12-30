@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useContext } from 'react';
 import { createPortal } from 'react-dom';
 import { User, Brain, Copy, Check, RotateCcw, Pencil, GitBranch, Archive, Scissors, AlertTriangle, FileDiff } from './Icon.jsx';
 import {
@@ -19,7 +19,7 @@ const COLLAPSED_MAX_PX = 240; // ≈ 10 lines at 15px / leading-relaxed
 import { Linkify } from '../utils/linkify.jsx';
 import { imageAttachmentSrc, imageAttachmentSequence } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
-import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
+import { MediaSessionIdContext, TurnInlineMediaHost, pickUuidSessionId } from './ChatInlineMedia.jsx';
 import { MessageContextCards } from './MessageContextCards.jsx';
 import { parseContextEnvelope, stripGuardLeadingZwsp } from '../utils/contextChipEnvelope.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
@@ -637,6 +637,8 @@ export function MessageBubble({ message, onRollback, onFork }) {
   const isUser = message.role === 'user';
   const showChatAvatar = useStore((s) => s.showChatAvatar);
   const chatMode = useStore((s) => s.chatMode);
+  const ctxMediaSessionId = useContext(MediaSessionIdContext);
+  const effMediaSessionId = pickUuidSessionId(message.sessionId, ctxMediaSessionId);
   const footerScopeRef = useRef(null);
   useTurnFooterSubpixelGuard(footerScopeRef);
   const [showThinking, setShowThinking] = useState(false);
@@ -852,7 +854,12 @@ export function MessageBubble({ message, onRollback, onFork }) {
             </div>
           )}
 
-          <TurnInlineMediaHost turn={message} fullText={message.text || ''} isLive={false}>
+          <TurnInlineMediaHost
+            turn={message}
+            fullText={message.text || ''}
+            isLive={false}
+            sessionId={effMediaSessionId}
+          >
             {message.text && <MarkdownRenderer content={message.text} dockKeyPrefix={message.uuid} />}
 
             {message.toolCalls?.length > 0 && (

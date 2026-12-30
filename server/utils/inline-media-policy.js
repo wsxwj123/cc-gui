@@ -155,6 +155,131 @@ function expandMacAliases(norm, plat) {
   return out;
 }
 
+export function expandMacPathAliasesPolicy(norm, plat = process.platform) {
+  return expandMacAliases(norm, plat);
+}
+
+/** 原始路径中是否包含精确的 `..` 相对跳转段（不误伤 `..foo.png` 或 `a..b.png`）。 */
+export function hasDotDotRawSegment(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  const stripped = stripLocalWinLongPrefix(rawPath).path;
+  const segs = stripped.split(/[/\\]+/);
+  for (let i = 0; i < segs.length; i += 1) {
+    if (segs[i] === '..') return true;
+  }
+  return false;
+}
+
+/**
+ * 规范化真实路径用于跨平台精确匹配（去 Windows 长前缀、统一分隔符、去尾斜杠、NFC、大小写按平台规则）。
+ */
+export function normalizeRealPathForMatch(rawPath, plat = process.platform) {
+  if (typeof rawPath !== 'string' || !rawPath) return '';
+  const stripped = stripLocalWinLongPrefix(rawPath).path;
+  const clean = plat === 'win32' ? stripWin32LongPrefix(stripped) : stripped;
+  const pathMod = plat === 'win32' ? path.win32 : path.posix;
+  const resolved = pathMod.resolve(clean).replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  const nfc = resolved.normalize('NFC');
+  const segs = nfc.split('/').map((seg, i) => {
+    if (seg === '' || seg === '.' || seg === '..' || (i === 0 && /^[A-Za-z]:$/.test(seg))) return seg;
+    return plat === 'win32' ? seg.replace(/[. ]+$/g, '') : seg;
+  });
+  const joined = segs.join('/') || '/';
+  return plat === 'linux' ? joined : joined.toLowerCase();
+}
+
+/** 计算路径深度（用于多临时目录根按深度降序匹配）。 */
+export function getPathDepth(p, plat = process.platform) {
+  const norm = normalizeRealPathForMatch(p, plat);
+  if (!norm || norm === '/') return 0;
+  const trimmed = norm.replace(/^[a-z]:/i, '').replace(/^\/+/, '');
+  if (!trimmed) return 0;
+  return trimmed.split('/').filter(Boolean).length;
+}
+
+/** 按真实路径深度降序排列允许根（深度相同按规范路径长度降序，确保最深独立根优先命中）。 */
+export function sortRootsByDepthDesc(roots, plat = process.platform) {
+  if (!Array.isArray(roots)) return [];
+  return [...roots].sort((a, b) => {
+    const pA = typeof a === 'string' ? a : (a?.real || a?.raw || '');
+    const pB = typeof b === 'string' ? b : (b?.real || b?.raw || '');
+    const dA = getPathDepth(pA, plat);
+    const dB = getPathDepth(pB, plat);
+    if (dB !== dA) return dB - dA;
+    const nA = normalizeRealPathForMatch(pA, plat);
+    const nB = normalizeRealPathForMatch(pB, plat);
+    return nB.length - nA.length;
+  });
+}
+
+/**
+ * 动态收集本机系统临时目录原始候选根（零同步 FS 调用；剥离尾斜杠、直接丢弃文件系统根目录、按深度降序排列）。
+ */
+export function collectLocalTmpdirRoots({
+  platform: plat = process.platform,
+  tmpdir = undefined,
+} = {}) {
+  const isWin = plat === 'win32';
+  const rawList = [];
+  const add = (p) => {
+    if (typeof p !== 'string') return;
+    const t = p.trim();
+    if (!t) return;
+    const stripped = isWin ? stripWin32LongPrefix(stripLocalWinLongPrefix(t).path) : t;
+    const isAbs = isWin ? /^[A-Za-z]:[\\/]/.test(stripped) : stripped.startsWith('/');
+    if (!isAbs) return;
+    if (isFilesystemRootPath(stripped, plat)) return;
+    const trimmed = stripped.replace(/[/\\]+$/, '');
+    if (!trimmed || isFilesystemRootPath(trimmed, plat)) return;
+    const key = normalizeRealPathForMatch(trimmed, plat);
+    if (!key) return;
+    if (!rawList.some((x) => normalizeRealPathForMatch(x, plat) === key)) {
+      rawList.push(trimmed);
+    }
+  };
+  let osTmp = tmpdir;
+  if (osTmp === undefined) {
+    try { osTmp = os.tmpdir(); } catch { osTmp = ''; }
+  }
+  add(osTmp);
+  if (plat === 'darwin') {
+    add('/tmp');
+    add('/private/tmp');
+  } else if (plat === 'linux') {
+    add('/tmp');
+  }
+  return sortRootsByDepthDesc(rawList, plat);
+}
+
+/**
+ * 公网受限模式阶段 1 前置拦截：仅针对以 `~/` 或 `~\` 开头的字面家目录路径，
+ * 将前导 `~/` 分别替换为 `home` 与 `homeReal` 并执行平台词法 `resolve` 折叠，
+ * 再对照双根 6 类敏感目录/文件前缀（.ssh/.gnupg/.aws/.claude/.claude-gui/.claude.json）。
+ */
+export function isLiteralHomeTildeSensitivePath(rawPath, {
+  home = os.homedir(),
+  homeReal = null,
+  platform: plat = process.platform,
+} = {}) {
+  if (typeof rawPath !== 'string' || !/^~[\\/]/.test(rawPath)) return false;
+  const isWin = plat === 'win32';
+  const pathMod = isWin ? path.win32 : path.posix;
+  const rawRest = rawPath.slice(2);
+  // POSIX 上收到 `~\.SSH\id.png` 等混合反斜杠变形时，统一转 `/` 后折叠，确保跨平台敏感拦截无死角
+  const rest = isWin ? rawRest : rawRest.replace(/\\/g, '/');
+  const roots = [];
+  if (typeof home === 'string' && home) roots.push(home);
+  if (typeof homeReal === 'string' && homeReal && !roots.includes(homeReal)) roots.push(homeReal);
+  for (const r of roots) {
+    const cleanRoot = isWin ? stripWin32LongPrefix(stripLocalWinLongPrefix(r).path) : r;
+    const folded = pathMod.resolve(cleanRoot, rest);
+    if (isProtectedInlineMediaPath(folded, { home, homeReal, platform: plat })) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeComparablePath(rawPath, plat = process.platform) {
   if (typeof rawPath !== 'string' || !rawPath) return '';
   const stripped = stripLocalWinLongPrefix(rawPath).path;
@@ -321,7 +446,7 @@ export function isProtectedInlineMediaPath(candidatePath, {
       const segs = rel.split('/');
       const first = segs[0].toLowerCase();
       if (PROTECTED_HOME_TOP_DIRS.has(first)) return true;
-      if (segs.length === 1 && PROTECTED_HOME_TOP_FILES.has(first)) return true;
+      if (PROTECTED_HOME_TOP_FILES.has(first)) return true;
     }
   }
   return false;

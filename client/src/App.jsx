@@ -196,6 +196,8 @@ import {
 import { useLayoutBudget } from './hooks/useLayoutBudget.js';
 import { PanelScopeProvider, RightPanelHeader } from './components/PanelScopeContext.jsx';
 import { ChatLinkPopoverHost, ChatWorkspaceProvider } from './components/ChatLinkPopover.jsx';
+import { MediaSessionIdContext, transferActiveLightboxToTurns } from './components/ChatInlineMedia.jsx';
+import { isUuidString } from './utils/chatInlineMedia.js';
 import { isBrowserOpenHandled } from './utils/chatLinks.js';
 
 // r339: 模块顶层加载期预注册唯一 cgui:open-in-browser 代理监听器（恒早于一切 React 组件 useEffect），
@@ -299,7 +301,7 @@ import { QUEUE_NOTICE, reviewEvidenceUuids } from './utils/nativeQueue.js';
 import { leaveSessionNotice, mergeDraftText, takeSessionNotice, migrateNoticeOwner } from './utils/sessionNotice.js';
 import { imageAttachNoticeText } from './utils/imageAttachNotice.js';
 import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/sessionFlowIdentity.js';
-import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
+import { localTurnTakenOver, makeTurnIdentityIndex, turnFingerprint, TAKEOVER_TS_EPS_MS } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
 import { findRetryUserMessage, hasLocalWithdrawal, isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
@@ -369,7 +371,7 @@ import { modelFallbackNoticeOf } from './utils/modelFallback.js';
 import { ModelFallbackNotice } from './components/ModelFallbackNotice.jsx';
 import { isChatStartTimeoutResponse, isChatStartTimeoutEvent, makeChatStartTimeoutNotice, appendChatStartTimeoutNotice } from './utils/chatStartTimeout.js';
 import { notifyWaiting } from './utils/desktopNotify.js';
-import { BG_BANNER_DELAY_MS, backgroundTurnKey, computeRoundTailCheck, dropStreamSnapshot, extractCutoffSteeredItems, hasOtherActivePaneStream, histSig, isCurrentStreamTurn, isRoundTailLanded, isStoppedSegment, mergeLiveSteerItems, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
+import { BG_BANNER_DELAY_MS, backgroundTurnKey, computeRoundTailCheck, dropStreamSnapshot, extractCutoffSteeredItems, hasOtherActivePaneStream, hasStreamSnapshot, histSig, isCurrentStreamTurn, isRoundTailLanded, isStoppedSegment, mergeLiveSteerItems, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
 import { dropStashedUserBubble, dropUserStash, migrateUserStash, pickStashableUserBubbles, stashUserBubbles, takePendingUserBubbles } from './utils/localUserStash.js';
 import { addRetained, applyRetained, cutTsOf, dropRetained, dropRetainedSince, listRetainedFor, makeRetainedEntry, migrateRetained, removeRetained, retainKindOf, retainedVersion, subscribeRetained } from './utils/retainedCopies.js';
 import { dropStaleUserEchoes } from './utils/userEcho.js';
@@ -6624,6 +6626,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const [streamingBlocks, setStreamingBlocks] = useState([]);
   // CJ-4:本回合发起时间戳,驱动流式/connecting 的实时耗时计数(ElapsedTime)。
   const streamStartRef = useRef(null);
+  // r361b: 流式槽位每次从空闲转入全新活跃发送（非 reattach）时单调递增的不可变运行号，驱动跨回合零残影同步重置
+  const streamRunIdRef = useRef(0);
   // r141:本流收到过的 assistant 事件 uuid —— 判据①(uuid 精确对账)的输入,见
   // utils/turnIdentity.js。生命周期 = 一条流(或一条可继承的会话链,复位见 handleSend);
   // 跨会话残留无害:uuid 全局唯一,判据只与【本会话已渲染的 turn】比对。存数组进 state 前
@@ -6728,12 +6732,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   //             把收尾时刚清空的流式内容又写回界面。
   const streamCommitFlushRef = useRef(null);
   const streamCommitCancelRef = useRef(null);
+  // r361b: 在 detachStream()（含跨 768px 布局重挂卸载 / 切会话）里同步落入直播快照，
+  // 消除旧流异步 finally 慢于新挂组件 auto-reattach 导致 takeStreamSnapshot 扑空退化为无快照重接的竞态。
+  const flushStreamSnapshotRef = useRef(null);
+  const unmountedRef = useRef(false);
   // 只做「断开本端 SSE」这一件事:abort 客户端 fetch → 服务端 req.on('close') → slot.attached=false,
   // 后续行落 earlyLines 等重连回放(detach-don't-abort,进程不死、jsonl 继续落盘)。
   // 切会话与关窗格共用,避免两条路径漂移 —— 关窗格漏 abort 正是「关掉分屏再打开该会话,
   // 历史全空、只剩后台横幅」的根因(僵尸 SSE 让服务端 slot.attached 恒 true,新窗格 attach 吃 409)。
   // 不做任何 setState:卸载路径会调它,组件此时正在拆除。
   const detachStream = useCallback(() => {
+    flushStreamSnapshotRef.current?.();
+    flushStreamSnapshotRef.current = null;
     releasePaneStreamReg();
     if (abortRef.current) { try { abortRef.current.abort(); } catch {} abortRef.current = null; }
     if (attachRetryTimerRef.current) { clearTimeout(attachRetryTimerRef.current); attachRetryTimerRef.current = null; }
@@ -6748,7 +6758,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 卸载即 detach。关窗格(closePane splice paneIds)只让本 pane 的 SessionDetail 卸载,
   // 兄弟窗格 key 稳定不受影响;abortRef 为 null 时是纯 no-op,故 StrictMode 的
   // mount→cleanup→mount 双跑无害。
-  useEffect(() => detachStream, [detachStream]);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      detachStream();
+    };
+  }, [detachStream]);
   // killedRef:本回合的 abort 是否【真杀了服务端进程】(POST /chat/:pid/stop)。用户主动停止/加速/
   // 编辑重发才置 true;后台化(backgroundify)与切会话(detach)只 abort 客户端流、进程继续跑,保持
   // false。供 finally 区分:真杀进程才把后台化子代理(taskManaged)收 stopped,否则留 working 等
@@ -7148,7 +7164,44 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 本地副本,历史那份仍在,不会少画。纯函数单测 check-user-echo-dedupe。
   // r182:这是叠加留存副本之前的本地段;叠加后的 renderChat 定义在 mountedMessages 旁边。
   const renderChatBase = useMemo(() => {
-    const kept = visibleChat.filter((m) => !localTurnTakenOver(m, renderedTurnIdentity));
+    const kept = [];
+    for (const m of visibleChat) {
+      if (localTurnTakenOver(m, renderedTurnIdentity)) {
+        // r361b 第 2 段灯箱交接：本地定稿副本被历史回合接管前，将活跃/未消费灯箱桥接至真实历史 turn.uuid
+        if (m?.type === 'turn' && m.uuid) {
+          const targetUuids = [];
+          if (Array.isArray(m.srcUuids)) {
+            for (const u of m.srcUuids) {
+              if (u) targetUuids.push(String(u));
+            }
+          }
+          const fp = turnFingerprint(m);
+          const start = Number.isFinite(m.roundStartTs) ? m.roundStartTs : null;
+          const localTs = Date.parse(m?.timestamp);
+          for (const hm of finalizedMessages || []) {
+            if (hm?.type !== 'turn' || !hm.uuid) continue;
+            const hu = String(hm.uuid);
+            if (targetUuids.includes(hu)) continue;
+            const hfp = turnFingerprint(hm);
+            if (fp && hfp && hfp === fp) {
+              targetUuids.push(hu);
+              continue;
+            }
+            if (fp && start !== null && Number.isFinite(localTs)) {
+              const hts = Date.parse(hm?.timestamp);
+              if (Number.isFinite(hts) && hts >= start && hts <= localTs + TAKEOVER_TS_EPS_MS && hfp.length >= fp.length) {
+                targetUuids.push(hu);
+              }
+            }
+          }
+          if (targetUuids.length > 0) {
+            transferActiveLightboxToTurns(String(m.uuid), targetUuids);
+          }
+        }
+        continue;
+      }
+      kept.push(m);
+    }
     // r208:已显示的历史里已有本轮那次压缩的分隔线(没有快照的重接 / 截断作废时历史是展示来源,重读会带进来),
     // 本地直播那条不再画;历史还没有时照画。判据见 utils/liveCompactDivider.js。
     return dropStaleUserEchoes(dropLiveCompactCoveredByHistory(kept, finalizedMessages), finalizedMessages, msgTextOf);
@@ -8495,7 +8548,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r68:有快照时用快照里的原始起流时刻,耗时严格接续(比 detach 时刻更准)。
     // r141:uuid 集合按【一条流】一个生命周期。普通发送(新回合)无条件复位;seeded reattach 是
     // 同一回合的续挂 —— 复位会把原流已收到的 uuid 丢掉,那个回合的判据① 静默失效、退化到 ②③。
-    if (!reattachPid) roundUuidsRef.current = new Set();
+    if (!reattachPid) {
+      roundUuidsRef.current = new Set();
+      streamRunIdRef.current += 1;
+    }
     // r251:速率缓存只记本流新收到的 uuid(重接不清 roundUuidsRef,不能拿它整批写缓存,否则历史回合被覆写成同一速率)
     const streamOwnUuids = new Set();
     streamStartRef.current = seed?.streamStart
@@ -8814,6 +8870,32 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r146 R2:本流是否真的接上过服务端的流(attach 2xx)。POST 窗口里就切走的流(下面
     // 「孤儿流复判」直接 return)一个字都没收过,不代表任何直播内容 —— 它不能写直播快照。
     let streamAttached = false;
+    // r361b: 幂等直播快照写入闭包 —— detachStream() 卸载/切会话时同步触发，finally 兜底幂等调用
+    let streamSnapshotFlushed = false;
+    const flushStreamSnapshotOnce = () => {
+      if (streamSnapshotFlushed) return;
+      if (!streamSid || streamEndMirror === 'done' || killedRef.current) return;
+      streamSnapshotFlushed = true;
+      if (streamEndMirror === 'takeover') {
+        dropStreamSnapshot(streamSid);
+      } else if (streamAttached && (!reattachPid || seeded)) {
+        putStreamSnapshot(streamSid, {
+          text: accumulatedText,
+          thinking: accumulatedThinking,
+          toolCalls: currentToolCalls,
+          orderedBlocks,
+          blockIndexMap: blocksMirror ? { ...blocksMirror } : null,
+          steerAnchors: { ...steerAnchorRef.current },
+          absorbedSteers: streamAbsorbedSteers.length ? [...streamAbsorbedSteers] : [],
+          cutoff: seed?.cutoff || { sinceTs: turnStreamStart, keepUser: true },
+          streamStart: turnStreamStart,
+        });
+      } else if (!streamAttached && reattachPid && seeded && seed) {
+        // r361b: 本次 reattach 在 attach 握手完成前就被切走/卸载，归还刚取出的 seed，防连续切屏丢失直播快照
+        putStreamSnapshot(streamSid, seed);
+      }
+    };
+    flushStreamSnapshotRef.current = flushStreamSnapshotOnce;
     // r217(接口 3.2、3.3):带回退点冷启动的命令行没有按回退点续接,服务端已删掉回退点 —— 这条消息没有发出。两条来路共用这一份:
     // 发送流里的 cgui_rewind_cleared(system/init 之前出错),以及 POST /api/chat 直接回 500 CHAT_START_FAILED 且带 rewindCleared
     // (进程在吐出任何事件之前就退出,页面接不上发送流)。撤掉乐观气泡,文字放回发送时那个会话的输入框(合进已有草稿),黄字说明,
@@ -9315,7 +9397,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         recoverAttach();
         return; // 本 return 照样走 finally,finalizeInFlightRef 的 ±1 配对不破
       }
-      streamAttached = true; // r146 R2:见声明处
       // attach 成功 = 三振那条 sticky 失败横幅已经过时,清掉。sticky 不自动过期,不清就
       // 一直挂着,恢复之后还在报错。函数式更新避开闭包陈旧值。
       // 注意这里【不】清失败计数:计数在收到 done(本流真的跑完)时才清,见循环之后。
@@ -9334,6 +9415,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       accumulatedThinking = seed?.thinking || '';
       currentToolCalls = seed?.toolCalls ? [...seed.toolCalls] : [];
       orderedBlocks = seed?.orderedBlocks ? [...seed.orderedBlocks] : [];
+      streamAttached = true; // r146 R2 / r361b: 待 seed 缓冲恢复完毕后再置位，防止半初始化窗口写入空快照
       // Did we already render a visible error turn? Guards the empty-output
       // fallback below so we don't double-report.
       let sawError = false;
@@ -11114,12 +11196,23 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ...(sawApiErrorMessage && apiErrorUi?.hints?.length ? { errorHints: apiErrorUi.hints } : {}),
         };
         const finalTurnUuid = 'chat-assistant-' + Date.now();
-        // r352 M1: 在触发历史/chatMessages 状态更新之前同步迁入 200 LRU 展开态表，确保首帧无损继承
-        commitLiveWorkGroupBucketToTurns(streamSid || initialWorkBucketKey, [
+        const lbTargetUuids = [
           finalTurnUuid,
           ...streamOwnUuids,
           ...resultAssistantUuids,
-        ]);
+        ];
+        // r352 M1: 在触发历史/chatMessages 状态更新之前同步迁入 200 LRU 展开态表，确保首帧无损继承
+        commitLiveWorkGroupBucketToTurns(streamSid || initialWorkBucketKey, lbTargetUuids);
+        // r361b 第 1 段灯箱交接：流式气泡 → 本地定稿副本 / 已知真实 assistant uuid
+        const lbSourceKeys = new Set([
+          streamSid || initialWorkBucketKey,
+          initialWorkBucketKey,
+          streamOwnerKeyRef.current,
+          'streaming',
+        ].filter(Boolean));
+        for (const sk of lbSourceKeys) {
+          transferActiveLightboxToTurns(String(sk), lbTargetUuids);
+        }
         const finalDurationMs = resultDurationMs || (firstOutputAt ? (Date.now() - firstOutputAt) : (turnStreamStart ? (Date.now() - turnStreamStart) : 0));
         const finalOutputTok = resultUsage?.output_tokens || liveOutputTokens || 0;
         const finalTokensPerSec = computeTokenRate(finalOutputTok, finalDurationMs);
@@ -11136,6 +11229,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           const retainedCalls = finalizePendingToolCalls(currentToolCalls, true);
           retainStreamCopy(retainKind, {
             uuid: finalTurnUuid, type: 'turn',
+            sessionId: (isUuidString(streamSid) ? streamSid : (isUuidString(selectedSession?.sessionId) ? selectedSession.sessionId : null)),
             ownerKey: streamSid || sessionQueueKey,
             timestamp: new Date().toISOString(), model: streamingModel,
             text: accumulatedText ? [accumulatedText] : [],
@@ -11152,6 +11246,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           });
         } else if (!reattachPid || seeded) startTransition(() => setChatMessages((prev) => (localCopiesCleared ? prev : [...prev, {
           uuid: finalTurnUuid, type: 'turn',
+          sessionId: (isUuidString(streamSid) ? streamSid : (isUuidString(selectedSession?.sessionId) ? selectedSession.sessionId : null)),
           ownerKey: streamSid || sessionQueueKey,
           timestamp: new Date().toISOString(), model: streamingModel,
           text: accumulatedText ? [accumulatedText] : [],
@@ -11533,6 +11628,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         };
         let peekedHasMore = false;     // r207:这一次 peek 的页左边还有没有更早的(roundLanded 换算回合数用)
         for (let i = 0; i < 12; i++) {
+          // Bail if the component unmounted (e.g. viewport crossed mobile breakpoint) or navigated away.
+          if (unmountedRef.current) break;
           // Bail if the user navigated THIS pane to another session mid-finalize:
           // otherwise we'd fetch the old session into the now-current tab and clear
           // the wrong session's local messages.
@@ -11662,22 +11759,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       //      连旧快照一并清掉,让下一次 attach 老老实实退回今天的行为(宁空窗不丢字)。
       // r146 R2:④ 本流根本没接上过(POST 窗口里切走)→ 不写。快照的起点 / 截断口径用本流自己的
       //   turnStreamStart,不读窗格级 streamStartRef(此刻可能已是别的会话的流)。
-      if (streamSid && streamEndMirror !== 'done' && !killedRef.current) {
-        if (streamEndMirror === 'takeover') dropStreamSnapshot(streamSid);
-        else if (streamAttached && (!reattachPid || seeded)) putStreamSnapshot(streamSid, {
-          text: accumulatedText,
-          thinking: accumulatedThinking,
-          toolCalls: currentToolCalls,
-          orderedBlocks,
-          blockIndexMap: blocksMirror ? { ...blocksMirror } : null,
-          steerAnchors: { ...steerAnchorRef.current },
-          absorbedSteers: streamAbsorbedSteers.length ? [...streamAbsorbedSteers] : [],
-          // 本流用的历史截断口径(普通发送=本次起流时刻;种回=一路继承的原始起流时刻)。
-          // 它必须跟着快照走:种回时用 afterLastUser 之类的替代口径会切错位置(⚡引导折叠)。
-          cutoff: seed?.cutoff || { sinceTs: turnStreamStart, keepUser: true },
-          streamStart: turnStreamStart,
-        });
+      if (flushStreamSnapshotRef.current === flushStreamSnapshotOnce) {
+        flushStreamSnapshotRef.current = null;
       }
+      flushStreamSnapshotOnce();
       // 复位只归当前 generation 所有:上面的 finalize 轮询含 await(最长 ~2.4s),这期间
       // 新回合会在任何异步准备前同步抢占 token。旧 finally 即使看到新回合尚未拿到 pid，
       // 也不能再清它的截断/reattach 标记。
@@ -13861,6 +13946,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 // 段已经定型,拿到 streaming-<i> 就不再转圈。
                 // r352 M14: 直播态不写伪服务端 timestamp，由已固化的 startedAt 严格代表客户端时钟域
                 uuid: si === segs.length - 1 ? 'streaming' : `streaming-${si}`, type: 'turn', timestamp: null, model: streamingModel,
+                sessionId: isUuidString(selectedSession?.sessionId)
+                  ? selectedSession.sessionId
+                  : (isUuidString(streamOwnerKeyRef.current) ? streamOwnerKeyRef.current : null),
+                _streamRunId: streamRunIdRef.current,
                 ownerKey: streamOwnerKeyRef.current || sessionQueueKey,
                 // legacy 三件套只属于第一段:不发 partial stream_event 的 provider
                 // 没有 blocks 可切,内容全在这里,复制到每段就是重复渲染。
@@ -13885,7 +13974,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         </React.Fragment>
       );
     }),
-    [streamingBlocks, streamingText, streamingThinking, streamingToolCalls, liveSteerSegments, streamingModel, liveSubUsageTurn, liveTurnUserAttachments, isSessionReadOnly],
+    [streamingBlocks, streamingText, streamingThinking, streamingToolCalls, liveSteerSegments, streamingModel, liveSubUsageTurn, liveTurnUserAttachments, isSessionReadOnly, selectedSession?.sessionId],
   );
   // r157:流式气泡外的「实时状态行宿主」context(值变了只重渲订阅它的 CoworkBlocks,不打穿上面的记忆化)。
   // 是否由工作组头行承载走唯一判定 isLiveLineHostedByGroup;blocks 取最后一段(新内容只追加到它,
@@ -13927,11 +14016,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   ), [reattachEntries, reattachStreamToolIds, stopping, liveCompacting, liveChatMode]);
   // r307:定位当前运行中的重接回合(不限折叠头承载,含聊天模式/末段正文/停止中/压缩中/带尾巴),
   // 供 TurnBubble 隐藏未完成回合的中间态用量与重做按钮。
-  const reattachActiveUuid = useMemo(() => (
-    reattachEntries
-      ? pickReattachActiveTurn(reattachEntries, { streamToolIds: reattachStreamToolIds })
-      : null
-  ), [reattachEntries, reattachStreamToolIds]);
+  // r361b: 当本窗格刚经跨断点重挂且存在待认领直播快照（auto-reattach 即将种回）时，
+  // 将最新一轮未中断历史回合短暂标为运行中，避免首帧空窗误弹底部终态画廊。
+  const reattachActiveUuid = useMemo(() => {
+    if (reattachEntries) {
+      const picked = pickReattachActiveTurn(reattachEntries, { streamToolIds: reattachStreamToolIds });
+      if (picked) return picked;
+    }
+    if (!isStreaming && hasStreamSnapshot(selectedSession?.sessionId)) {
+      const list = peerPlacement.list || [];
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (!m) continue;
+        if (m.type === 'turn') return (m.uuid && !m.interrupted) ? m.uuid : null;
+        if (m.type === 'user' || m.type === 'task-notice' || m.type === 'peer-message' || m.type === 'compact') break;
+      }
+    }
+    return null;
+  }, [reattachEntries, reattachStreamToolIds, isStreaming, selectedSession?.sessionId, peerPlacement.list]);
   // 词取自重新接上的流(与原来底部那行同源同函数);流里还什么都没有(「连接中」)时不给词,
   // 由头行按历史里这一组的 blocks 取词 —— 历史已经证明这一轮有产出,头行写「连接中」不对。
   const reattachLabel = reattachHostUuid ? streamingLineLabel({
@@ -14906,6 +15008,7 @@ ${statsScopeLabel}`;
 
   return (
     <ChatWorkspaceProvider workspaceRoot={paneChatWorkspaceValue.workspaceRoot} baseDir={paneChatWorkspaceValue.baseDir}>
+    <MediaSessionIdContext.Provider value={isUuidString(selectedSession?.sessionId) ? selectedSession.sessionId : null}>
     {splitPaneHeader}
     <div
       ref={setMergedPaneShellRef}
@@ -15599,6 +15702,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         isWorktreeSession={Boolean(branchSummary?.isWorktree || selectedSession?.isWorktree)}
       />
     </div>
+    </MediaSessionIdContext.Provider>
     </ChatWorkspaceProvider>
   );
 });

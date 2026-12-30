@@ -11,6 +11,7 @@ import {
 import { buildStaticSvgDataUrl } from './svgSanitize.js';
 import { extractToolResultImages } from './toolResult.js';
 import { isValidRetryUserMessage } from './messageAnchor.js';
+import { groupCoworkBlocks } from './streamStatus.js';
 
 export const IMAGE_MEDIA_EXTS = Object.freeze(new Set([
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg',
@@ -49,9 +50,83 @@ export const EXPLICIT_DELIVERY_TOOLS = Object.freeze(new Set([
   'SendUserFile', 'present_files',
 ]));
 
+export const SESSION_MEDIA_WHITELIST_TOOLS = Object.freeze(new Set([
+  'Write', 'Edit', 'MultiEdit', 'SendUserFile', 'present_files',
+]));
+
 export const HIGH_CONFIDENCE_ONLY_TOOLS = Object.freeze(new Set([
   'Agent', 'Task', 'Skill',
 ]));
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function isUuidString(value) {
+  return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
+const SENSITIVE_HOME_TOP_SET = new Set([
+  '.ssh', '.gnupg', '.aws', '.claude', '.claude-gui', '.claude.json',
+]);
+
+// 严格仅用于前端 Bash 命令与 stdout 提取层的未展开 Shell/模板占位符与通配符拦截
+// （绝不用于后端，绝不用于结构化工具如 Write/SendUserFile，避免误伤真实 price_$100.png 与 Windows {GUID} 目录）
+const SHELL_VAR_DOLLAR_RE = /\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])/;
+const SHELL_VAR_BRACE_RE = /\$\{[^}\r\n]*\}/;
+const SHELL_SUBCMD_RE = /\$\([^)\r\n]*\)/;
+const SHELL_BACKTICK_RE = /`[^`\r\n]+`/;
+const WIN_PERCENT_VAR_RE = /%[A-Za-z_][A-Za-z0-9_]*%/;
+const WIN_DELAYED_VAR_RE = /![A-Za-z_][A-Za-z0-9_]*!/;
+const TEMPLATE_BRACE_RE = /\{[^{}\r\n]+\}/;
+const GLOB_WILDCARD_RE = /[*?]/;
+const LEADING_TILDE_RE = /^~[\\/]/;
+
+export function hasUnexpandedShellPlaceholder(raw) {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s) return false;
+  if (LEADING_TILDE_RE.test(s)) return true;
+  if (SHELL_VAR_BRACE_RE.test(s)) return true;
+  if (SHELL_SUBCMD_RE.test(s)) return true;
+  if (SHELL_VAR_DOLLAR_RE.test(s)) return true;
+  if (SHELL_BACKTICK_RE.test(s)) return true;
+  if (WIN_PERCENT_VAR_RE.test(s)) return true;
+  if (WIN_DELAYED_VAR_RE.test(s)) return true;
+  if (TEMPLATE_BRACE_RE.test(s)) return true;
+  if (GLOB_WILDCARD_RE.test(s)) return true;
+  return false;
+}
+
+/**
+ * 判定原始目标是否命中 6 类敏感家目录字面 `~/` / `~\` 路径变形（含 `./`、`..` 折叠与大小写变形）。
+ * 供公网受限模式前端静默抑制且零网络请求。
+ */
+export function isSensitiveTildeMediaPath(raw) {
+  if (typeof raw !== 'string') return false;
+  let s = raw.trim();
+  if (s.startsWith('<') && s.endsWith('>') && s.length >= 2) s = s.slice(1, -1).trim();
+  if (!LEADING_TILDE_RE.test(s)) return false;
+  const rest = s.slice(2).replace(/\\/g, '/');
+  const segs = rest.split('/');
+  const stack = [];
+  let leadingUp = 0;
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      else leadingUp += 1;
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (stack.length === 0) return false;
+  if (leadingUp === 0) {
+    return SENSITIVE_HOME_TOP_SET.has(stack[0].toLowerCase());
+  }
+  // 兼容 ~/../<user>/.ssh/id.png 等向上一级再重新进入同级家目录的折叠变形
+  if (leadingUp === 1 && stack.length >= 2) {
+    return SENSITIVE_HOME_TOP_SET.has(stack[1].toLowerCase());
+  }
+  return false;
+}
 
 const UPLOAD_DIR_SEGMENT_RE = /(?:^|\/)\.claude-gui\/uploads(?:\/|$)/i;
 
@@ -315,13 +390,15 @@ export function isPathStrictlyInside(child, parent) {
   return normC.startsWith(prefix);
 }
 
-/** 构造同源安全媒体流 URL。 */
-export function buildInlineMediaUrl(absPath, withinRoot = '') {
-  const base = `/api/files/inline-media?path=${encodeURIComponent(absPath)}`;
-  return withinRoot ? `${base}&within=${encodeURIComponent(withinRoot)}` : base;
+/** 构造同源安全媒体流 URL（仅合法 UUID 格式才透传 sessionId，受限态由调用方传空串）。 */
+export function buildInlineMediaUrl(absPath, withinRoot = '', sessionId = '') {
+  let url = `/api/files/inline-media?path=${encodeURIComponent(absPath)}`;
+  if (withinRoot) url += `&within=${encodeURIComponent(withinRoot)}`;
+  if (isUuidString(sessionId)) url += `&sessionId=${encodeURIComponent(sessionId.trim())}`;
+  return url;
 }
 
-/** 跨平台路径去重键（统一斜杠、折叠 `.`/`..`、Windows 大小写归一）。 */
+/** 跨平台路径去重键（统一斜杠、折叠 `.`/`..`、macOS /private/tmp↔/tmp & /private/var↔/var 与 Windows 大小写归一）。 */
 export function normalizeMediaDedupeKey(rawPath, { workspaceRoot = '' } = {}) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
   let p = rawPath.trim();
@@ -336,9 +413,15 @@ export function normalizeMediaDedupeKey(rawPath, { workspaceRoot = '' } = {}) {
   }
   const collapsed = collapseAbsolutePath(p);
   if (!collapsed.ok) return p.replace(/\\/g, '/');
-  const out = collapsed.path.replace(/\/+$/, '') || collapsed.path;
+  let out = collapsed.path.replace(/\/+$/, '') || collapsed.path;
   const isWin = WIN_DRIVE_ABS_RE.test(out);
-  return isWin ? out.toLowerCase() : out;
+  if (isWin) return out.toLowerCase();
+  if (out === '/private/tmp' || out.startsWith('/private/tmp/')) {
+    out = out.slice('/private'.length);
+  } else if (out === '/private/var' || out.startsWith('/private/var/')) {
+    out = out.slice('/private'.length);
+  }
+  return out;
 }
 
 function decodeBase64ToUtf8(b64) {
@@ -497,6 +580,8 @@ function parseFileUriToLocalPath(rawUri) {
 export function parseChatMediaTarget(rawSrc, {
   workspaceRoot = '',
   baseDir = '',
+  sessionId = '',
+  isRestricted = false,
   currentOrigin = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin : '',
   sanitizeSvg = buildStaticSvgDataUrl,
 } = {}) {
@@ -615,6 +700,11 @@ export function parseChatMediaTarget(rawSrc, {
     }
   }
 
+  // 步骤 5b：公网受限模式对字面 `~/` / `~\` 命中 6 类敏感目录前缀直接静默阻断（零网络请求）
+  if (isRestricted && isSensitiveTildeMediaPath(s)) {
+    return { kind: 'blocked', reason: 'sensitive-tilde' };
+  }
+
   // 步骤 6：本地媒体路径
   let localRaw = '';
   if (/^file:/i.test(s)) {
@@ -684,6 +774,7 @@ export function parseChatMediaTarget(rawSrc, {
   }
 
   const withinRoot = typeof workspaceRoot === 'string' && workspaceRoot.trim() ? workspaceRoot.trim() : '';
+  const effSessionId = !isRestricted && isUuidString(sessionId) ? sessionId.trim() : '';
   return {
     kind: 'local',
     mediaKind,
@@ -691,7 +782,7 @@ export function parseChatMediaTarget(rawSrc, {
     path: absPath,
     fileName: fileBaseName(absPath),
     workspaceRoot: withinRoot,
-    streamUrl: buildInlineMediaUrl(absPath, withinRoot),
+    streamUrl: buildInlineMediaUrl(absPath, withinRoot, effSessionId),
     dedupeKey: normalizeMediaDedupeKey(absPath),
   };
 }
@@ -743,24 +834,61 @@ export function preprocessChatInlineMedia(md, isStreaming = false) {
 }
 
 /** 静态单趟提取 AI 正文中已内联呈现的本地媒体去重键集合（跳过围栏、缩进块与行内代码）。 */
-export function collectMarkdownInlineMediaKeys(fullText, { workspaceRoot = '', baseDir = '' } = {}) {
+export function collectMarkdownInlineMediaKeys(fullText, { workspaceRoot = '', baseDir = '', sessionId = '', isRestricted = false } = {}) {
   const keys = new Set();
-  if (typeof fullText !== 'string' || !fullText) return keys;
+  const cands = collectMarkdownBodyMediaCandidates(fullText, { workspaceRoot, baseDir, sessionId, isRestricted });
+  for (const c of cands) {
+    if (c.kind === 'local' && c.dedupeKey) keys.add(c.dedupeKey);
+  }
+  return keys;
+}
+
+/**
+ * r361b: 提取正文中全部将渲染为 MarkdownInlineMedia 的交付候选列表（与 MarkdownRenderer 渲染口径严格一致：
+ * 跳过围栏代码块、缩进代码块与行内反引号；跳过 blocked / unsupported / 超限 data: / 公网敏感 `~/`）。
+ * 供 TurnInlineMediaHost 建立交付 settle 状态表（等待结算后再决定压制或释放 Read 自查图）。
+ */
+export function collectMarkdownBodyMediaCandidates(fullText, {
+  workspaceRoot = '',
+  baseDir = '',
+  sessionId = '',
+  isRestricted = false,
+} = {}) {
+  const list = [];
+  if (typeof fullText !== 'string' || !fullText) return list;
   const prepared = preprocessChatInlineMedia(preprocessImages(fullText, false), false);
+  let seq = 0;
   const scanPlain = (chunk) => {
-    // 匹配 ![alt](<target>) 或 ![alt](target)
     const re = /!\[[^\]]*\]\((<[^>\n]+>|[^)\s\n]+)(?:\s+["'][^"'\n]*["'])?\)/g;
     let m;
     while ((m = re.exec(chunk)) !== null) {
       const rawTarget = m[1];
-      const parsed = parseChatMediaTarget(rawTarget, { workspaceRoot, baseDir });
+      const parsed = parseChatMediaTarget(rawTarget, { workspaceRoot, baseDir, sessionId, isRestricted });
       if (parsed.kind === 'local' && parsed.dedupeKey) {
-        keys.add(parsed.dedupeKey);
+        list.push({
+          candidateKey: `body-local:${parsed.dedupeKey}`,
+          kind: 'local',
+          mediaKind: parsed.mediaKind,
+          dedupeKey: parsed.dedupeKey,
+          streamUrl: parsed.streamUrl,
+        });
+      } else if (parsed.kind === 'data-image' && !parsed.oversized) {
+        list.push({
+          candidateKey: `body-data:${seq += 1}`,
+          kind: 'data-image',
+          mediaKind: 'image',
+        });
+      } else if (parsed.kind === 'remote' && parsed.remoteKind === 'image') {
+        list.push({
+          candidateKey: `body-remote:${parsed.url}`,
+          kind: 'remote',
+          mediaKind: 'image',
+          url: parsed.url,
+        });
       }
     }
   };
   mapLinesOutsideFences(prepared, (line) => {
-    // 按 CommonMark 行内代码反引号剥离后再扫描
     let i = 0;
     let plainStart = 0;
     while (i < line.length) {
@@ -784,7 +912,7 @@ export function collectMarkdownInlineMediaKeys(fullText, { workspaceRoot = '', b
     scanPlain(line.slice(plainStart));
     return line;
   });
-  return keys;
+  return list;
 }
 
 // ── 来源 2：工具调用直接返回的图像内容块（中段采样去重指纹） ─────────────────────────
@@ -1208,12 +1336,14 @@ export function analyzeBashCommand(cmd) {
   let m;
   SCRIPT_SAVE_LITERAL_RE.lastIndex = 0;
   while ((m = SCRIPT_SAVE_LITERAL_RE.exec(clipped)) !== null) {
-    if (m[1] && mediaKindOfPath(m[1])) {
+    if (m[1] && mediaKindOfPath(m[1]) && !hasUnexpandedShellPlaceholder(m[1])) {
       outputs.push(m[1]);
     }
   }
 
-  return { skipAll: false, outputs, inputs };
+  // r361b: 前端 Bash 提取层彻底过滤未展开 Shell/模板占位符与通配符（$var/${...}/$(...)/`...`/%VAR%/!VAR!/{...}/*/?/~/）
+  const filteredOutputs = outputs.filter((o) => !hasUnexpandedShellPlaceholder(o));
+  return { skipAll: false, outputs: filteredOutputs, inputs };
 }
 
 const JSON_MEDIA_PATH_KEYS = new Set([
@@ -1336,11 +1466,12 @@ function extractLeadingMediaToken(rest) {
   return mediaKindOfPath(cand) ? cand : '';
 }
 
-function extractPathsFromOutputText(rawText) {
+function extractPathsFromOutputText(rawText, { filterShellPlaceholders = false } = {}) {
   const text = String(rawText || '').slice(0, MAX_TOOL_TEXT_SCAN_CHARS);
   if (!text) return { p4: [], p5: [] };
   const p4 = [];
   const p5 = [];
+  const accept = (cand) => Boolean(cand && mediaKindOfPath(cand) && (!filterShellPlaceholders || !hasUnexpandedShellPlaceholder(cand)));
 
   // P4：紧跟生成语义词后的媒体路径（支持引号含空格与裸路径，严格线性扫描防 ReDoS）
   const lines = text.split('\n');
@@ -1356,11 +1487,11 @@ function extractPathsFromOutputText(rawText) {
         const end = rest.indexOf(q, 1);
         if (end > 1 && end - 1 <= INLINE_MEDIA_MAX_PATH_LEN) {
           const cand = rest.slice(1, end).trim();
-          if (mediaKindOfPath(cand)) p4.push(cand);
+          if (accept(cand)) p4.push(cand);
         }
       } else {
         const cand = extractLeadingMediaToken(rest);
-        if (cand && mediaKindOfPath(cand)) p4.push(cand);
+        if (accept(cand)) p4.push(cand);
       }
     }
 
@@ -1373,7 +1504,7 @@ function extractPathsFromOutputText(rawText) {
       if (
         unquoted
         && (unquoted.startsWith('/') || WIN_DRIVE_ABS_RE.test(unquoted) || /^file:\/\//i.test(unquoted) || /^\.\.?[/\\]/.test(unquoted))
-        && mediaKindOfPath(unquoted)
+        && accept(unquoted)
       ) {
         p5.push(unquoted);
       }
@@ -1384,7 +1515,7 @@ function extractPathsFromOutputText(rawText) {
     let qm;
     while ((qm = QUOTED_MEDIA_PATH_RE.exec(line)) !== null) {
       const cand = qm[1].trim();
-      if (cand && mediaKindOfPath(cand)) p5.push(cand);
+      if (accept(cand)) p5.push(cand);
     }
   }
 
@@ -1424,6 +1555,8 @@ function collectTurnToolCalls(turn) {
  */
 export function extractTurnGalleryItems(turn, {
   workspaceRoot = '',
+  sessionId = '',
+  isRestricted = false,
   bodyMediaKeys = null,
   userAttachmentPaths = null,
   turnStartedAtMs = undefined,
@@ -1432,6 +1565,7 @@ export function extractTurnGalleryItems(turn, {
 } = {}) {
   const toolCalls = collectTurnToolCalls(turn);
   if (toolCalls.length === 0) return [];
+  const effSessionId = !isRestricted && isUuidString(sessionId) ? sessionId.trim() : '';
 
   const bodyKeys = bodyMediaKeys instanceof Set ? bodyMediaKeys : new Set();
   const userAttachmentKeys = new Set();
@@ -1489,6 +1623,8 @@ export function extractTurnGalleryItems(turn, {
     const isReadTool = name === 'Read';
     const isExplicitDelivery = EXPLICIT_DELIVERY_TOOLS.has(name);
     const isHighConfOnly = HIGH_CONFIDENCE_ONLY_TOOLS.has(name);
+    const isBashTool = name === 'Bash';
+    const isWhitelistDeliveryTool = SESSION_MEDIA_WHITELIST_TOOLS.has(name);
 
     // Read 工具先检查是否读取了用户本轮上传原图或 UPLOAD_DIR，命中则整条跳过防重复回贴
     if (isReadTool) {
@@ -1588,14 +1724,16 @@ export function extractTurnGalleryItems(turn, {
       if (typeof fp === 'string' && mediaKindOfPath(fp)) {
         addCand(fp, 1);
       }
-    } else if (name === 'Bash') {
+    } else if (isBashTool) {
+      // r361b: 关闭 Bash P5 自由文本泛扫，仅保留明确输出位、结构化 JSON 与 P4 明确生成语义，并全面拦截未展开占位符
+      allowP5 = false;
       const cmd = typeof tc.input?.command === 'string' ? tc.input.command : '';
       const analyzed = analyzeBashCommand(cmd);
       if (analyzed.skipAll) {
         skipStdout = true;
       } else {
         for (const inp of analyzed.inputs) {
-          const parsedInp = parseChatMediaTarget(inp, { workspaceRoot });
+          const parsedInp = parseChatMediaTarget(inp, { workspaceRoot, sessionId: effSessionId, isRestricted });
           if (parsedInp.kind === 'local' && parsedInp.dedupeKey) {
             inputExcludeKeys.add(parsedInp.dedupeKey);
           } else {
@@ -1604,7 +1742,7 @@ export function extractTurnGalleryItems(turn, {
           }
         }
         for (const outp of analyzed.outputs) {
-          addCand(outp, 3);
+          if (!hasUnexpandedShellPlaceholder(outp)) addCand(outp, 3);
         }
       }
     } else {
@@ -1623,12 +1761,12 @@ export function extractTurnGalleryItems(turn, {
     }
 
     if (!skipStdout && typeof res.content === 'string' && res.content) {
-      if (name === 'Bash') {
+      if (isBashTool) {
         for (const jp of extractPathsFromStructuredJson(res.content)) {
-          addCand(jp, 2);
+          if (!hasUnexpandedShellPlaceholder(jp)) addCand(jp, 2);
         }
       }
-      const { p4, p5 } = extractPathsFromOutputText(res.content);
+      const { p4, p5 } = extractPathsFromOutputText(res.content, { filterShellPlaceholders: isBashTool });
       for (const p of p4) addCand(p, 4);
       if (allowP5) {
         for (const p of p5) addCand(p, 5);
@@ -1638,7 +1776,8 @@ export function extractTurnGalleryItems(turn, {
     // 解析并按本工具内部去重（保留最高置信度）
     const tcLocalByKey = new Map();
     for (const { raw, priority } of tcRawPaths) {
-      const parsed = parseChatMediaTarget(raw, { workspaceRoot });
+      if (isBashTool && hasUnexpandedShellPlaceholder(raw)) continue;
+      const parsed = parseChatMediaTarget(raw, { workspaceRoot, sessionId: effSessionId, isRestricted });
       if (parsed.kind !== 'local') continue;
       if (inputExcludeKeys.has(parsed.dedupeKey)) continue;
       if (isReadTool && isUserUploadedMediaPath(parsed.path, userAttachmentKeys, workspaceRoot)) continue;
@@ -1654,7 +1793,11 @@ export function extractTurnGalleryItems(turn, {
           streamUrl: parsed.streamUrl,
           dedupeKey: parsed.dedupeKey,
           priority,
+          toolName: name,
           fromReadTool: isReadTool,
+          fromBashHeuristic: isBashTool,
+          isWhitelistDeliveryTool,
+          isDeliveryCandidate: !isReadTool,
           turnHasWriteOrGenTool,
           turnStartedAtMs: timeAnchor.turnStartedAtMs,
           turnStartedSource: timeAnchor.turnStartedSource,
@@ -1713,6 +1856,166 @@ export function extractTurnGalleryItems(turn, {
   return merged;
 }
 
+// ── r361b: 公共工作组分组纯函数与折叠行末缩略图提取（TurnInlineMediaHost 与 TurnBubble 单源共用） ──
+
+/**
+ * 与 TurnBubble CoworkBlocks 严格同源的工作组切分纯函数：
+ * 返回每个 `kind === 'group'` 工作组的 `{ groupKey, segKey, items, toolCallIds }`。
+ */
+export function resolveTurnWorkGroups(turn) {
+  const list = Array.isArray(turn?.blocks) ? turn.blocks : [];
+  if (list.length === 0) return [];
+  const segs = groupCoworkBlocks(list);
+  const groups = [];
+  for (const seg of segs) {
+    if (seg.kind !== 'group') continue;
+    const toolCallIds = [];
+    for (const b of seg.items) {
+      if (b?.type === 'tool_use' && b.toolCall?.id) {
+        toolCallIds.push(b.toolCall.id);
+      }
+    }
+    groups.push({
+      groupKey: String(seg.key),
+      segKey: seg.key,
+      items: seg.items,
+      toolCallIds,
+    });
+  }
+  return groups;
+}
+
+/**
+ * 提取单个工作组内**已完成且非错/非中断**工具产出的图片候选列表（不含音视频，按产出先后保序去重）。
+ */
+export function extractWorkGroupMediaItems(groupItems, {
+  workspaceRoot = '',
+  sessionId = '',
+  isRestricted = false,
+  userAttachmentPaths = null,
+  turnStartedAtMs = undefined,
+  turnStartedSource = undefined,
+  sanitizeSvg = buildStaticSvgDataUrl,
+} = {}) {
+  if (!Array.isArray(groupItems) || groupItems.length === 0) return [];
+  const completedBlocks = [];
+  for (const b of groupItems) {
+    if (!b || b.type !== 'tool_use' || !b.toolCall) continue;
+    const res = b.toolCall.result;
+    if (!res || res.isError === true || res.interrupted === true) continue;
+    completedBlocks.push(b);
+  }
+  if (completedBlocks.length === 0) return [];
+  // 复用 extractTurnGalleryItems 全部安全/去重/绑定规则，但不过滤正文 bodyMediaKeys（由行末条终态按 promotedMediaKeys 动态扣除）
+  const rawItems = extractTurnGalleryItems(
+    { blocks: completedBlocks },
+    {
+      workspaceRoot,
+      sessionId,
+      isRestricted,
+      bodyMediaKeys: null,
+      userAttachmentPaths,
+      turnStartedAtMs,
+      turnStartedSource,
+      sanitizeSvg,
+    },
+  );
+  // 折叠行末缩略条仅展示图片（不含音视频），按工具产出先后顺序排序以便最新 N 张准确取尾
+  const imagesOnly = rawItems.filter((it) => it && it.mediaKind === 'image');
+  imagesOnly.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  return imagesOnly;
+}
+
+// ── r361b: 无断层三段不放大自然比例贴宽公式与 512 项 LRU 尺寸缓存 ───────────────────
+
+export const ADAPTIVE_ROW_HEIGHT_DEFAULT = 200;
+export const ADAPTIVE_ROW_HEIGHT_PORTRAIT = 224;
+export const ADAPTIVE_MIN_RATIO = 0.56;
+export const ADAPTIVE_MAX_RATIO = 2.20;
+export const ADAPTIVE_MIN_CARD_WIDTH = 112;
+export const ADAPTIVE_MAX_CARD_WIDTH = 440;
+export const ADAPTIVE_MIN_BOX_HEIGHT = 96;
+export const NATURAL_DIM_CACHE_MAX = 512;
+
+const naturalDimCache = new Map(); // key -> { nw, nh }
+
+export function getCachedNaturalDim(key) {
+  if (!key || !naturalDimCache.has(key)) return null;
+  const hit = naturalDimCache.get(key);
+  naturalDimCache.delete(key);
+  naturalDimCache.set(key, hit);
+  return hit;
+}
+
+export function setCachedNaturalDim(key, nw, nh) {
+  if (!key || !Number.isFinite(nw) || !Number.isFinite(nh) || nw <= 0 || nh <= 0) return;
+  naturalDimCache.delete(key);
+  naturalDimCache.set(key, { nw: Math.round(nw), nh: Math.round(nh) });
+  while (naturalDimCache.size > NATURAL_DIM_CACHE_MAX) {
+    naturalDimCache.delete(naturalDimCache.keys().next().value);
+  }
+}
+
+/** 根据同组已加载可见图片的自然尺寸判定多图目标行高：全竖图（rawRatio < 0.85）取 224px，否则 200px。 */
+export function resolveGalleryRowHeight(dimsList) {
+  if (!Array.isArray(dimsList) || dimsList.length === 0) return ADAPTIVE_ROW_HEIGHT_DEFAULT;
+  let validCount = 0;
+  for (const d of dimsList) {
+    if (!d || !Number.isFinite(d.nw) || !Number.isFinite(d.nh) || d.nw <= 0 || d.nh <= 0) continue;
+    validCount += 1;
+    if ((d.nw / d.nh) >= 0.85) return ADAPTIVE_ROW_HEIGHT_DEFAULT;
+  }
+  return validCount > 0 ? ADAPTIVE_ROW_HEIGHT_PORTRAIT : ADAPTIVE_ROW_HEIGHT_DEFAULT;
+}
+
+/**
+ * 无断层三段不放大自然比例贴宽尺寸公式：
+ * - 加载前缺失自然尺寸：中性占位 200×150 防折行抖动；
+ * - 段 1（中小图原尺寸不放大）：nw <= targetW && nh <= rowH → cardW = clamp(nw, 112, 440), boxH = clamp(nh, 96, rowH), fit='natural-contain'；
+ * - 段 2（单边超盒短边不足极端细条）：超宽细条收敛 boxH = clamp(round(cardW / rawRatio), 96, rowH)，高瘦细条收敛 cardW = clamp(round(rowH * rawRatio), 112, targetW)，fit='contain'；
+ * - 段 3（常规高清图 & 双边足量极端高清图）：cardW = targetW, boxH = rowH，常规 fit='exact'，极端竖图 fit='cover-top'，极端横图 fit='cover-center'。
+ */
+export function computeAdaptiveImageCardSize(nw, nh, { rowH = ADAPTIVE_ROW_HEIGHT_DEFAULT } = {}) {
+  const effRowH = Number.isFinite(rowH) && rowH > 0 ? rowH : ADAPTIVE_ROW_HEIGHT_DEFAULT;
+  if (!Number.isFinite(nw) || !Number.isFinite(nh) || nw <= 0 || nh <= 0) {
+    return { cardW: 200, boxH: 150, fit: 'loading', rawRatio: 4 / 3 };
+  }
+  const rawRatio = nw / nh;
+  const clampedRatio = Math.max(ADAPTIVE_MIN_RATIO, Math.min(ADAPTIVE_MAX_RATIO, rawRatio));
+  const targetW = Math.max(ADAPTIVE_MIN_CARD_WIDTH, Math.min(ADAPTIVE_MAX_CARD_WIDTH, Math.round(effRowH * clampedRatio)));
+
+  // 段 1：中小图原尺寸不放大
+  if (nw <= targetW && nh <= effRowH) {
+    const cardW = Math.max(ADAPTIVE_MIN_CARD_WIDTH, Math.min(ADAPTIVE_MAX_CARD_WIDTH, Math.round(nw)));
+    const boxH = Math.max(ADAPTIVE_MIN_BOX_HEIGHT, Math.min(effRowH, Math.round(nh)));
+    return { cardW, boxH, fit: 'natural-contain', rawRatio };
+  }
+
+  // 段 2：单边超盒短边不足极端细条（严禁 object-cover 放大短边）
+  const isExtremeRatio = rawRatio < ADAPTIVE_MIN_RATIO || rawRatio > ADAPTIVE_MAX_RATIO;
+  if (isExtremeRatio && ((nw > targetW && nh < effRowH) || (nh > effRowH && nw < targetW))) {
+    if (nw > targetW && nh < effRowH) {
+      const cardW = targetW;
+      const boxH = Math.max(ADAPTIVE_MIN_BOX_HEIGHT, Math.min(effRowH, Math.round(cardW / rawRatio)));
+      return { cardW, boxH, fit: 'contain', rawRatio };
+    }
+    const cardW = Math.max(ADAPTIVE_MIN_CARD_WIDTH, Math.min(targetW, Math.round(effRowH * rawRatio)));
+    const boxH = effRowH;
+    return { cardW, boxH, fit: 'contain', rawRatio };
+  }
+
+  // 段 3：常规高清图与双边足量极端高清图
+  if (!isExtremeRatio) {
+    return { cardW: targetW, boxH: effRowH, fit: 'exact', rawRatio };
+  }
+  return {
+    cardW: targetW,
+    boxH: effRowH,
+    fit: rawRatio < ADAPTIVE_MIN_RATIO ? 'cover-top' : 'cover-center',
+    rawRatio,
+  };
+}
+
 // ── 前端 4 槽 HEAD 探测队列（200 项 30s LRU + 按 dedupeKey 精准订阅失效）与 4 槽 GET 并发加载池 ──
 
 const PROBE_CONCURRENCY = 4;
@@ -1722,15 +2025,78 @@ const PROBE_CACHE_TTL_MS = 30_000;
 const BLOB_CONCURRENCY = 4;
 export const SVG_CACHE_MAX = 200;
 export const LIVE_INVALIDATE_DEDUPE_MAX = 500;
+export const BLOB_REVOKE_GRACE_MS = 3000;
 const RETRY_DELAYS_MS = [250, 700, 1500];
 const MAX_RETRY_AFTER_MS = 3000;
 
-const probeCache = new Map(); // streamUrl -> { at, result }
-let probeInFlightByFetch = new WeakMap(); // fetchFn -> Map<streamUrl, { controller, promise, subscribers, settled }>
-const svgDataUrlCache = new Map(); // streamUrl -> dataUrl
+let currentAuthScopeKey = 'default';
+const probeCache = new Map(); // `${scopeKey}\0${streamUrl}` -> { at, result }
+let probeInFlightByFetch = new WeakMap(); // fetchFn -> Map<`${scopeKey}\0${streamUrl}`, { controller, promise, subscribers, settled }>
+const activeProbeControllers = new Set();
+const svgDataUrlCache = new Map(); // `${scopeKey}\0${streamUrl}` -> dataUrl
+// 引用计数 blob 池：`${scopeKey}\0${streamUrl}` -> { refCount, status, promise, controller, src, isSvg, isObjectUrl, revokeTimer, scopeKey }
+const blobRefPool = new Map();
 const keyListeners = new Map(); // dedupeKey -> Set<fn>
 const keyVersionMap = new Map(); // dedupeKey -> number
 const liveInvalidateSeen = new Map(); // `${turnUuid}\0${toolUseId}\0${dedupeKey}` -> true (500 LRU)
+
+function scopedCacheKey(streamUrl, scopeOverride) {
+  const scope = typeof scopeOverride === 'string' && scopeOverride ? scopeOverride : currentAuthScopeKey;
+  return `${scope}\0${streamUrl}`;
+}
+
+function streamUrlFromScopedKey(scopedKey) {
+  const idx = String(scopedKey || '').indexOf('\0');
+  return idx >= 0 ? scopedKey.slice(idx + 1) : String(scopedKey || '');
+}
+
+function revokeAllBlobPoolEntriesSync(onlyScope = null) {
+  for (const [k, entry] of Array.from(blobRefPool.entries())) {
+    if (onlyScope && entry.scopeKey !== onlyScope) continue;
+    if (entry.revokeTimer) {
+      clearTimeout(entry.revokeTimer);
+      entry.revokeTimer = null;
+    }
+    if (entry.controller) {
+      try { entry.controller.abort(); } catch {}
+    }
+    if (entry.isObjectUrl && entry.src) {
+      try { URL.revokeObjectURL(entry.src); } catch {}
+    }
+    blobRefPool.delete(k);
+  }
+}
+
+let pageUnloadCleanupInstalled = false;
+function ensurePageUnloadBlobCleanup() {
+  if (pageUnloadCleanupInstalled || typeof window === 'undefined') return;
+  pageUnloadCleanupInstalled = true;
+  const cleanup = () => revokeAllBlobPoolEntriesSync(null);
+  window.addEventListener('pagehide', cleanup);
+  window.addEventListener('beforeunload', cleanup);
+}
+
+export function getInlineMediaAuthScope() {
+  return currentAuthScopeKey;
+}
+
+/**
+ * r361b: 按 remoteAuth 鉴权域同步隔离全部内存缓存：切域立即清空 probe/SVG 缓存、中止在途探测并同步吊销全部 blob: URL。
+ */
+export function syncInlineMediaAuthScope(nextScopeKey) {
+  const next = typeof nextScopeKey === 'string' && nextScopeKey ? nextScopeKey : 'default';
+  if (next === currentAuthScopeKey) return false;
+  currentAuthScopeKey = next;
+  probeCache.clear();
+  svgDataUrlCache.clear();
+  for (const ctrl of Array.from(activeProbeControllers)) {
+    try { ctrl.abort(); } catch {}
+  }
+  activeProbeControllers.clear();
+  probeInFlightByFetch = new WeakMap();
+  revokeAllBlobPoolEntriesSync(null);
+  return true;
+}
 
 export function appendMediaVersionParam(streamUrl, ver) {
   if (typeof streamUrl !== 'string' || !streamUrl || !ver) return streamUrl || '';
@@ -1789,13 +2155,21 @@ export function invalidateInlineMediaCache(keysOrPaths = [], workspaceRoot = '')
   }
   if (targetKeys.size === 0) return 0;
 
-  for (const url of Array.from(probeCache.keys())) {
-    const k = dedupeKeyFromStreamUrl(url);
-    if (k && targetKeys.has(k)) probeCache.delete(url);
+  for (const scopedKey of Array.from(probeCache.keys())) {
+    const k = dedupeKeyFromStreamUrl(streamUrlFromScopedKey(scopedKey));
+    if (k && targetKeys.has(k)) probeCache.delete(scopedKey);
   }
-  for (const url of Array.from(svgDataUrlCache.keys())) {
-    const k = dedupeKeyFromStreamUrl(url);
-    if (k && targetKeys.has(k)) svgDataUrlCache.delete(url);
+  for (const scopedKey of Array.from(svgDataUrlCache.keys())) {
+    const k = dedupeKeyFromStreamUrl(streamUrlFromScopedKey(scopedKey));
+    if (k && targetKeys.has(k)) svgDataUrlCache.delete(scopedKey);
+  }
+  for (const [scopedKey, entry] of Array.from(blobRefPool.entries())) {
+    const k = dedupeKeyFromStreamUrl(streamUrlFromScopedKey(scopedKey));
+    if (k && targetKeys.has(k) && entry.refCount <= 0) {
+      if (entry.revokeTimer) { clearTimeout(entry.revokeTimer); entry.revokeTimer = null; }
+      if (entry.isObjectUrl && entry.src) { try { URL.revokeObjectURL(entry.src); } catch {} }
+      blobRefPool.delete(scopedKey);
+    }
   }
 
   let notified = 0;
@@ -1897,51 +2271,60 @@ function waitWithAbort(ms, signal) {
   });
 }
 
-function getCachedProbe(streamUrl) {
-  const hit = probeCache.get(streamUrl);
+function getCachedProbe(streamUrl, scopeOverride) {
+  const key = scopedCacheKey(streamUrl, scopeOverride);
+  const hit = probeCache.get(key);
   if (!hit) return null;
   if (Date.now() - hit.at >= PROBE_CACHE_TTL_MS) {
-    probeCache.delete(streamUrl);
+    probeCache.delete(key);
     return null;
   }
-  probeCache.delete(streamUrl);
-  probeCache.set(streamUrl, hit);
+  probeCache.delete(key);
+  probeCache.set(key, hit);
   return hit.result;
 }
 
-function setCachedProbe(streamUrl, result) {
-  probeCache.delete(streamUrl);
-  probeCache.set(streamUrl, { at: Date.now(), result });
+function setCachedProbe(streamUrl, result, scopeOverride) {
+  const key = scopedCacheKey(streamUrl, scopeOverride);
+  probeCache.delete(key);
+  probeCache.set(key, { at: Date.now(), result });
   while (probeCache.size > PROBE_CACHE_MAX) {
     probeCache.delete(probeCache.keys().next().value);
   }
 }
 
-export function peekProbeInlineMediaCache(streamUrl) {
-  return getCachedProbe(streamUrl);
+export function peekProbeInlineMediaCache(streamUrl, { authScopeKey } = {}) {
+  return getCachedProbe(streamUrl, authScopeKey);
 }
 
 /**
- * 静默 HEAD 存在性探测（4 槽 FIFO 队列 + 256 项 30s 内存 LRU + 429 有界退避重试 + 引用计数共享）。
- * 底层共享探测持有独立 AbortController：单个订阅者卸载 abort 仅解除自身等待，绝不中断同 URL 其余挂载组件；
- * 仅当全部订阅者均 abort 时才中止底层 HEAD 请求。
+ * 静默 HEAD 存在性探测（4 槽 FIFO 队列 + 200 项 30s 内存 LRU + 429 有界退避重试 + 引用计数共享 + 鉴权域隔离）。
+ * 流式活跃期传 `cacheFailure: false` 时，非 200 探测结果不入缓存，避免瞬态失败污染终态。
  */
-export async function probeInlineMedia(streamUrl, { signal, fetchFn = globalThis.fetch } = {}) {
+export async function probeInlineMedia(streamUrl, {
+  signal,
+  fetchFn = globalThis.fetch,
+  cacheFailure = true,
+  authScopeKey = undefined,
+} = {}) {
   if (typeof streamUrl !== 'string' || !streamUrl) {
     return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH' };
   }
   if (signal?.aborted) {
     return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
   }
-  const cached = getCachedProbe(streamUrl);
-  if (cached) return cached;
+  const scope = typeof authScopeKey === 'string' && authScopeKey ? authScopeKey : currentAuthScopeKey;
+  const cached = getCachedProbe(streamUrl, scope);
+  if (cached && (cached.ok || cacheFailure)) return cached;
 
+  const flightKey = scopedCacheKey(streamUrl, scope);
   const inFlightMap = typeof fetchFn === 'function' ? getProbeInFlightMap(fetchFn) : null;
-  let entry = inFlightMap?.get(streamUrl) || null;
+  let entry = inFlightMap?.get(flightKey) || null;
 
   if (!entry) {
     const controller = new AbortController();
     const innerSignal = controller.signal;
+    activeProbeControllers.add(controller);
     const runProbe = async () => {
       for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
         if (innerSignal.aborted) {
@@ -1979,27 +2362,32 @@ export async function probeInlineMedia(streamUrl, { signal, fetchFn = globalThis
             status: resp.status,
             code: resp.headers?.get?.('X-CGUI-Error-Code') || '',
           };
-        if (!innerSignal.aborted && resp.status !== 429) {
-          setCachedProbe(streamUrl, result);
+        if (!innerSignal.aborted && resp.status !== 429 && (resp.ok || entry?.allowCacheFailure)) {
+          if (scope === currentAuthScopeKey) {
+            setCachedProbe(streamUrl, result, scope);
+          }
         }
         return result;
       }
       return { ok: false, status: 429, code: 'MEDIA_READ_BUSY' };
     };
 
+    entry = { controller, promise: null, subscribers: 0, settled: false, allowCacheFailure: Boolean(cacheFailure) };
     const promise = runProbe().catch((err) => {
       if (innerSignal.aborted || err?.name === 'AbortError') {
         return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
       }
       return { ok: false, status: 0, code: 'NETWORK_ERROR' };
     });
-
-    entry = { controller, promise, subscribers: 0, settled: false };
-    inFlightMap?.set(streamUrl, entry);
+    entry.promise = promise;
+    inFlightMap?.set(flightKey, entry);
     promise.finally(() => {
       entry.settled = true;
-      if (inFlightMap?.get(streamUrl) === entry) inFlightMap.delete(streamUrl);
+      activeProbeControllers.delete(controller);
+      if (inFlightMap?.get(flightKey) === entry) inFlightMap.delete(flightKey);
     });
+  } else if (cacheFailure) {
+    entry.allowCacheFailure = true;
   }
 
   entry.subscribers += 1;
@@ -2010,7 +2398,7 @@ export async function probeInlineMedia(streamUrl, { signal, fetchFn = globalThis
     entry.subscribers = Math.max(0, entry.subscribers - 1);
     if (fromAbort && entry.subscribers === 0 && !entry.settled) {
       entry.controller.abort();
-      if (inFlightMap?.get(streamUrl) === entry) inFlightMap.delete(streamUrl);
+      if (inFlightMap?.get(flightKey) === entry) inFlightMap.delete(flightKey);
     }
   };
 
@@ -2042,26 +2430,203 @@ export async function probeInlineMedia(streamUrl, { signal, fetchFn = globalThis
   });
 }
 
-function getCachedSvgDataUrl(streamUrl) {
-  const hit = svgDataUrlCache.get(streamUrl);
+function getCachedSvgDataUrl(streamUrl, scopeOverride) {
+  const key = scopedCacheKey(streamUrl, scopeOverride);
+  const hit = svgDataUrlCache.get(key);
   if (!hit) return null;
-  svgDataUrlCache.delete(streamUrl);
-  svgDataUrlCache.set(streamUrl, hit);
+  svgDataUrlCache.delete(key);
+  svgDataUrlCache.set(key, hit);
   return hit;
 }
 
-function setCachedSvgDataUrl(streamUrl, dataUrl) {
-  svgDataUrlCache.delete(streamUrl);
-  svgDataUrlCache.set(streamUrl, dataUrl);
+function setCachedSvgDataUrl(streamUrl, dataUrl, scopeOverride) {
+  const key = scopedCacheKey(streamUrl, scopeOverride);
+  svgDataUrlCache.delete(key);
+  svgDataUrlCache.set(key, dataUrl);
   while (svgDataUrlCache.size > SVG_CACHE_MAX) {
     svgDataUrlCache.delete(svgDataUrlCache.keys().next().value);
   }
 }
 
 /**
+ * r361b: 引用计数 blob: URL 池（并发单飞复用 + 归 0 后 3000ms 短宽限延迟回收防交接破图 + 切域/卸载立即同步 revoke）。
+ * SVG 走清洗后非同源 data: URL（永不建 blob: URL）。
+ */
+export function releaseInlineMediaBlob(streamUrl, { authScopeKey = undefined, graceMs = BLOB_REVOKE_GRACE_MS } = {}) {
+  if (typeof streamUrl !== 'string' || !streamUrl) return;
+  const scope = typeof authScopeKey === 'string' && authScopeKey ? authScopeKey : currentAuthScopeKey;
+  const key = scopedCacheKey(streamUrl, scope);
+  const entry = blobRefPool.get(key);
+  if (!entry) return;
+  entry.refCount = Math.max(0, entry.refCount - 1);
+  if (entry.refCount > 0) return;
+
+  if (entry.status === 'loading') {
+    if (entry.controller) {
+      try { entry.controller.abort(); } catch {}
+    }
+    blobRefPool.delete(key);
+    return;
+  }
+
+  if (entry.status !== 'ready' || !entry.isObjectUrl || !entry.src) {
+    blobRefPool.delete(key);
+    return;
+  }
+
+  if (entry.scopeKey !== currentAuthScopeKey || !(graceMs > 0)) {
+    if (entry.revokeTimer) { clearTimeout(entry.revokeTimer); entry.revokeTimer = null; }
+    try { URL.revokeObjectURL(entry.src); } catch {}
+    blobRefPool.delete(key);
+    return;
+  }
+
+  if (!entry.revokeTimer) {
+    entry.revokeTimer = setTimeout(() => {
+      entry.revokeTimer = null;
+      const cur = blobRefPool.get(key);
+      if (cur === entry && cur.refCount <= 0) {
+        if (cur.isObjectUrl && cur.src) {
+          try { URL.revokeObjectURL(cur.src); } catch {}
+        }
+        blobRefPool.delete(key);
+      }
+    }, graceMs);
+  }
+}
+
+export async function acquireInlineMediaBlob(streamUrl, {
+  isSvg = false,
+  signal,
+  fetchFn = globalThis.fetch,
+  sanitizeSvg = buildStaticSvgDataUrl,
+  createObjectURLFn = (blob) => URL.createObjectURL(blob),
+  authScopeKey = undefined,
+} = {}) {
+  ensurePageUnloadBlobCleanup();
+  if (typeof streamUrl !== 'string' || !streamUrl) {
+    return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH' };
+  }
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
+  }
+  const scope = typeof authScopeKey === 'string' && authScopeKey ? authScopeKey : currentAuthScopeKey;
+  if (isSvg) {
+    const cached = getCachedSvgDataUrl(streamUrl, scope);
+    if (cached) {
+      return { ok: true, src: cached, isSvg: true, isObjectUrl: false };
+    }
+  }
+
+  const key = scopedCacheKey(streamUrl, scope);
+  let entry = blobRefPool.get(key);
+  if (entry && entry.status === 'ready' && entry.src) {
+    if (entry.revokeTimer) {
+      clearTimeout(entry.revokeTimer);
+      entry.revokeTimer = null;
+    }
+    entry.refCount += 1;
+    return { ok: true, src: entry.src, isSvg: entry.isSvg, isObjectUrl: entry.isObjectUrl };
+  }
+
+  if (!entry || entry.status === 'failed') {
+    const controller = new AbortController();
+    entry = {
+      refCount: 0,
+      status: 'loading',
+      promise: null,
+      controller,
+      src: '',
+      isSvg: Boolean(isSvg),
+      isObjectUrl: false,
+      revokeTimer: null,
+      scopeKey: scope,
+    };
+    blobRefPool.set(key, entry);
+    entry.promise = loadInlineMediaBlob(streamUrl, {
+      isSvg,
+      signal: controller.signal,
+      fetchFn,
+      sanitizeSvg,
+      createObjectURLFn,
+      authScopeKey: scope,
+    }).then((res) => {
+      // 如果在途期间已切域或池条已被替换，立即撤销孤儿 blob URL
+      if (blobRefPool.get(key) !== entry || scope !== currentAuthScopeKey) {
+        if (res?.isObjectUrl && res.src) {
+          try { URL.revokeObjectURL(res.src); } catch {}
+        }
+        return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
+      }
+      if (res?.ok && res.src) {
+        entry.status = 'ready';
+        entry.src = res.src;
+        entry.isSvg = Boolean(res.isSvg);
+        entry.isObjectUrl = Boolean(res.isObjectUrl);
+        entry.controller = null;
+        if (entry.refCount <= 0) {
+          // 全部等待方均在加载完成前取消/释放：若位图立即排入宽限或回收
+          if (entry.isObjectUrl) {
+            releaseInlineMediaBlob(streamUrl, { authScopeKey: scope, graceMs: 0 });
+          } else {
+            blobRefPool.delete(key);
+          }
+        }
+        return res;
+      }
+      entry.status = 'failed';
+      entry.controller = null;
+      blobRefPool.delete(key);
+      return res || { ok: false, status: 0, code: 'NETWORK_ERROR' };
+    });
+  }
+
+  entry.refCount += 1;
+  let detached = false;
+  const onAbort = () => {
+    if (detached) return;
+    detached = true;
+    releaseInlineMediaBlob(streamUrl, { authScopeKey: scope });
+  };
+
+  if (!signal) {
+    const res = await entry.promise;
+    if (!res?.ok) {
+      if (!detached) {
+        detached = true;
+        releaseInlineMediaBlob(streamUrl, { authScopeKey: scope });
+      }
+    }
+    return res;
+  }
+
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      onAbort();
+      resolve({ ok: false, aborted: true, status: 0, code: 'ABORTED' });
+      return;
+    }
+    const abortHandler = () => {
+      onAbort();
+      resolve({ ok: false, aborted: true, status: 0, code: 'ABORTED' });
+    };
+    signal.addEventListener('abort', abortHandler, { once: true });
+    entry.promise.then((res) => {
+      signal.removeEventListener('abort', abortHandler);
+      if (detached) return;
+      if (!res?.ok) {
+        detached = true;
+        releaseInlineMediaBlob(streamUrl, { authScopeKey: scope });
+      }
+      resolve(res);
+    });
+  });
+}
+
+/**
  * 前端 4 槽并发 GET 加载池（供图片与 SVG 使用，自动处理 429 Retry-After / 有界退避重试）。
  * - 普通位图：转 objectURL 返回（由调用方卸载时 revokeObjectURL）；
- * - SVG：拉取文本经 buildStaticSvgDataUrl 清洗，返非同源 data: URL（永不建同源 blob:），入 32 项内存 LRU。
+ * - SVG：拉取文本经 buildStaticSvgDataUrl 清洗，返非同源 data: URL（永不建同源 blob:），入 200 项内存 LRU。
  */
 export async function loadInlineMediaBlob(streamUrl, {
   isSvg = false,
@@ -2069,12 +2634,14 @@ export async function loadInlineMediaBlob(streamUrl, {
   fetchFn = globalThis.fetch,
   sanitizeSvg = buildStaticSvgDataUrl,
   createObjectURLFn = (blob) => URL.createObjectURL(blob),
+  authScopeKey = undefined,
 } = {}) {
   if (typeof streamUrl !== 'string' || !streamUrl) {
     return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH' };
   }
+  const scope = typeof authScopeKey === 'string' && authScopeKey ? authScopeKey : currentAuthScopeKey;
   if (isSvg) {
-    const cached = getCachedSvgDataUrl(streamUrl);
+    const cached = getCachedSvgDataUrl(streamUrl, scope);
     if (cached) {
       return { ok: true, src: cached, isSvg: true, isObjectUrl: false };
     }
@@ -2105,7 +2672,9 @@ export async function loadInlineMediaBlob(streamUrl, {
           if (!cleanUrl) {
             return { ok: false, status: 415, code: 'MEDIA_CONTENT_MISMATCH' };
           }
-          setCachedSvgDataUrl(streamUrl, cleanUrl);
+          if (scope === currentAuthScopeKey) {
+            setCachedSvgDataUrl(streamUrl, cleanUrl, scope);
+          }
           return { ok: true, src: cleanUrl, isSvg: true, isObjectUrl: false };
         }
         const blob = await resp.blob();
@@ -2137,8 +2706,14 @@ export async function loadInlineMediaBlob(streamUrl, {
 
 export function clearInlineMediaCaches() {
   probeCache.clear();
+  for (const ctrl of Array.from(activeProbeControllers)) {
+    try { ctrl.abort(); } catch {}
+  }
+  activeProbeControllers.clear();
   probeInFlightByFetch = new WeakMap();
   svgDataUrlCache.clear();
+  revokeAllBlobPoolEntriesSync(null);
+  naturalDimCache.clear();
   keyListeners.clear();
   keyVersionMap.clear();
   liveInvalidateSeen.clear();

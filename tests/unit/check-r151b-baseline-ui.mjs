@@ -159,7 +159,10 @@ const EXPECTED = {
   //      (composer-status-pills) + 向上抽屉栈锚点(upward-drawer-stack),input-idle 4587→4982(+395)、input-streaming 5203→5598(+395);
   //   ③ M4: UnifiedSidebar 「工作区」标题与 4 枚纯 SVG 图标头行置搜索框上方、激活行迁 .cgui-cds-soft,
   //      sidebar 15212→14883、sidebar-collapsed 8921→8672,testid/cgui 集合完全不变。
-  'turn-tool': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3327, sha: '94d120cdd873b0d0' },
+  // r361b 同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
+  //   WorkGroup 根容器增挂 .cgui-wg-head-scope 容器查询作用域，头行改 flex 平级承载左侧标题按钮与兄弟行末缩略条；
+  //   turn-tool 3327→3419(+92)，其余 6 场景零字节变动，全部 7 场景 testid/cgui 集合完全不变。
+  'turn-tool': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3419, sha: 'b0db70d191078e20' },
   // r354 M1 同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
   //   ToolCallsGroup / ChatInput / UnifiedSidebar / SessionItem 升级语义字阶 text-[length:var(--fs-*)] + 显式 leading-*
   //   与图标收敛至 14/16px，全部 7 场景 testid/cgui 集合完全不变且零 xs-*/xsession-* 标识。

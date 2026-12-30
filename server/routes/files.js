@@ -4,7 +4,7 @@ import { watch as fsWatch } from 'fs';
 import { Readable } from 'node:stream';
 import { broadcast } from '../broadcast.js';
 import { basename, dirname, join, resolve, relative, extname, isAbsolute, posix, win32 } from 'path';
-import { homedir, platform } from 'os';
+import { homedir, platform, tmpdir } from 'os';
 import { execFile } from 'child_process';
 import { isLocalReq } from '../services/auth.js';
 import {
@@ -31,10 +31,13 @@ import {
 import {
   INLINE_MEDIA_MAX_PATH_LEN,
   SVG_MAX_BYTES,
+  collectLocalTmpdirRoots,
   collectProtectedRuntimeDirs,
+  expandMacPathAliasesPolicy,
   getInlineMediaSpec,
   hasControlChars as hasInlineMediaControlChars,
   hasDisallowedAdsOrColon,
+  hasDotDotRawSegment,
   hasEncodedPathSeparator,
   hasReservedWindowsDeviceName,
   hasUnsafeDoubleSlashOrDevicePrefix,
@@ -43,10 +46,19 @@ import {
   isFilesystemRootPath,
   isHomeOrAncestorRoot,
   isInsideDirStrict,
+  isLiteralHomeTildeSensitivePath,
   isProtectedInlineMediaPath,
   isProtectedRuntimeLexical,
   isSafeRegisteredRoot,
+  normalizeRealPathForMatch,
+  sortRootsByDepthDesc,
 } from '../utils/inline-media-policy.js';
+import {
+  awaitInFlightSessionMedia,
+  ensureSessionMediaHydrated,
+  hasSessionMediaExpectedReal,
+  isUuidSessionId,
+} from '../services/session-media-registry.js';
 import { readRegisteredImageSavePaths } from './image.js';
 import { getActiveSessionWorkspaces } from './chat.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
@@ -1457,6 +1469,7 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
   const leftMs = () => Math.max(0, deadline - Date.now());
   const lstatFn = options.lstatFn || lstat;
   const readlinkFn = options.readlinkFn || readlink;
+  const realpathOutcomeFn = options.realpathOutcomeFn || null;
 
   const rootReal = isWin ? stripWin32LongPrefix(root.real) : root.real;
   const rootRaw = isWin ? stripWin32LongPrefix(root.raw || root.real) : (root.raw || root.real);
@@ -1480,15 +1493,16 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
   const queue = matchedSuffix !== null ? matchedSuffix.slice() : pathParts.segs.slice();
   let hops = 0;
   let lastStat = null;
+  const hopsVisited = [];
 
   while (queue.length > 0) {
     const seg = queue.shift();
     if (!seg || seg === '.') continue;
 
     if (seg === '..') {
-      if (!inside(cur, rootReal)) return { status: 'outside' };
+      if (!inside(cur, rootReal)) return { status: 'outside', hopsVisited };
       const parent = pathMod.dirname(cur);
-      if (!inside(parent, rootReal)) return { status: 'outside' };
+      if (!inside(parent, rootReal)) return { status: 'outside', hopsVisited };
       cur = parent;
       lastStat = null;
       continue;
@@ -1501,52 +1515,53 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
       platform: plat,
       stuckKind: 'gate',
     });
-    if (lstRes.timedOut) return { status: 'timeout' };
+    if (lstRes.timedOut) return { status: 'timeout', hopsVisited };
 
     if (lstRes.error || !lstRes.stat) {
       const errCode = lstRes.error?.code;
       if (errCode === 'ENOTDIR') {
-        if (!inside(cur, rootReal) || !inside(next, rootReal)) return { status: 'outside' };
-        return { status: 'invalid', reason: 'not-dir' };
+        if (!inside(cur, rootReal) || !inside(next, rootReal)) return { status: 'outside', hopsVisited };
+        return { status: 'invalid', reason: 'not-dir', hopsVisited };
       }
       if (errCode === 'ENOENT') {
-        if (!onTrack(cur) || !onTrack(next)) return { status: 'outside' };
+        if (!onTrack(cur) || !onTrack(next)) return { status: 'outside', hopsVisited };
         let foldCur = next;
         for (const remSeg of queue) {
           if (!remSeg || remSeg === '.') continue;
           if (remSeg === '..') {
-            if (!inside(foldCur, rootReal)) return { status: 'outside' };
+            if (!inside(foldCur, rootReal)) return { status: 'outside', hopsVisited };
             const foldParent = pathMod.dirname(foldCur);
-            if (!inside(foldParent, rootReal)) return { status: 'outside' };
+            if (!inside(foldParent, rootReal)) return { status: 'outside', hopsVisited };
             foldCur = foldParent;
           } else {
             foldCur = pathMod.join(foldCur, remSeg);
           }
         }
-        if (!inside(foldCur, rootReal)) return { status: 'outside' };
-        return { status: 'enoent', resolvedTarget: foldCur, trailingDirHint };
+        if (!inside(foldCur, rootReal)) return { status: 'outside', resolvedTarget: foldCur, hopsVisited };
+        return { status: 'enoent', resolvedTarget: foldCur, trailingDirHint, hopsVisited };
       }
-      return { status: 'outside' };
+      return { status: 'outside', hopsVisited };
     }
 
     const st = lstRes.stat;
     if (st.isSymbolicLink()) {
       hops += 1;
-      if (hops > maxHops) return { status: 'outside' };
+      if (hops > maxHops) return { status: 'outside', hopsVisited };
+      hopsVisited.push(next);
       const rlRes = await readlinkWithin(readlinkFn, next, leftMs());
-      if (rlRes.timedOut) return { status: 'timeout' };
+      if (rlRes.timedOut) return { status: 'timeout', hopsVisited };
       if (rlRes.error || typeof rlRes.target !== 'string' || !rlRes.target) {
-        return { status: 'outside' };
+        return { status: 'outside', hopsVisited };
       }
       const linkTarget = rlRes.target;
       if (queue.length === 0 && hasTrailingDirIntent(linkTarget, isWin)) {
         trailingDirHint = true;
       }
       if (hasInlineMediaControlChars(linkTarget)) {
-        return { status: 'forbidden', reason: 'symlink-ctrl' };
+        return { status: 'forbidden', reason: 'symlink-ctrl', hopsVisited };
       }
       if (hasEncodedPathSeparator(linkTarget)) {
-        return { status: 'forbidden', reason: 'symlink-encoded-sep' };
+        return { status: 'forbidden', reason: 'symlink-encoded-sep', hopsVisited };
       }
 
       if (isWin) {
@@ -1555,44 +1570,51 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
         if (m1) {
           const rest = m1[2] || '';
           if (rest.includes(':') || hasReservedWindowsDeviceName(`${m1[1]}:${rest}`)) {
-            return { status: 'forbidden', reason: 'symlink-win-illegal' };
+            return { status: 'forbidden', reason: 'symlink-win-illegal', hopsVisited };
           }
+          const targetFull = `${m1[1]}:${rest}`;
+          hopsVisited.push(pathMod.resolve(targetFull));
           cur = `${m1[1]}:\\`;
           queue.unshift(...rest.split(/[\\/]+/).filter(Boolean));
         } else if (/^(?:\\\\\?\\UNC\\|\\\?\?\\UNC\\|[/\\]{2}|\\\\\?\\|\\\?\?\\|\\\\\.\\|[/\\]\?\?[/\\]|[/\\]device[/\\])/i.test(linkTarget)) {
-          return { status: 'forbidden', reason: 'symlink-network-or-device' };
+          return { status: 'forbidden', reason: 'symlink-network-or-device', hopsVisited };
         } else {
           const m2 = /^([A-Za-z]):[\\/]([\s\S]*)$/.exec(linkTarget);
           if (m2) {
             const rest = m2[2] || '';
             if (rest.includes(':') || hasReservedWindowsDeviceName(`${m2[1]}:${rest}`)) {
-              return { status: 'forbidden', reason: 'symlink-win-illegal' };
+              return { status: 'forbidden', reason: 'symlink-win-illegal', hopsVisited };
             }
+            hopsVisited.push(pathMod.resolve(linkTarget));
             cur = `${m2[1]}:\\`;
             queue.unshift(...rest.split(/[\\/]+/).filter(Boolean));
           } else if (/^[\\/](?![\\/])/.test(linkTarget)) {
             if (linkTarget.includes(':') || hasReservedWindowsDeviceName(linkTarget)) {
-              return { status: 'forbidden', reason: 'symlink-win-illegal' };
+              return { status: 'forbidden', reason: 'symlink-win-illegal', hopsVisited };
             }
             const dm = /^([A-Za-z]):/.exec(cur);
-            if (!dm) return { status: 'forbidden', reason: 'symlink-no-drive' };
+            if (!dm) return { status: 'forbidden', reason: 'symlink-no-drive', hopsVisited };
+            hopsVisited.push(pathMod.resolve(`${dm[1]}:${linkTarget}`));
             cur = `${dm[1]}:\\`;
             queue.unshift(...linkTarget.slice(1).split(/[\\/]+/).filter(Boolean));
           } else {
             if (/^[\\/]/.test(linkTarget) || linkTarget.includes(':') || hasReservedWindowsDeviceName(linkTarget)) {
-              return { status: 'forbidden', reason: 'symlink-win-illegal' };
+              return { status: 'forbidden', reason: 'symlink-win-illegal', hopsVisited };
             }
+            hopsVisited.push(pathMod.resolve(cur, linkTarget));
             queue.unshift(...linkTarget.split(/[\\/]+/).filter(Boolean));
           }
         }
       } else {
         if (hasUnsafeDoubleSlashOrDevicePrefix(linkTarget) || hasReservedWindowsDeviceName(linkTarget) || hasDisallowedAdsOrColon(linkTarget, plat)) {
-          return { status: 'forbidden', reason: 'symlink-posix-illegal' };
+          return { status: 'forbidden', reason: 'symlink-posix-illegal', hopsVisited };
         }
         if (linkTarget.startsWith('/')) {
+          hopsVisited.push(pathMod.resolve(linkTarget));
           cur = '/';
           queue.unshift(...linkTarget.slice(1).split(/\/+/).filter(Boolean));
         } else {
+          hopsVisited.push(pathMod.resolve(cur, linkTarget));
           queue.unshift(...linkTarget.split(/\/+/).filter(Boolean));
         }
       }
@@ -1600,15 +1622,404 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
       continue;
     }
 
+    // Windows 8.3 短路径规范长名还原（非软链目录段经异步限时 realpath 消除短名差异）
+    let resolvedNext = next;
+    if (isWin && st.isDirectory() && realpathOutcomeFn) {
+      const rpRes = await realpathOutcomeFn(next, { timeoutMs: leftMs(), platform: plat, stuckKind: 'gate' });
+      if (rpRes?.timedOut) return { status: 'timeout', hopsVisited };
+      if (typeof rpRes?.real === 'string' && rpRes.real) {
+        resolvedNext = stripWin32LongPrefix(rpRes.real);
+      }
+    }
+
     // 实体目录/文件若既不在 rootReal 内也不是 rootReal 祖先，则已跳出轨道（杜绝经外部目录再折回工作区）
-    if (!onTrack(next)) {
-      return { status: 'outside' };
+    if (!onTrack(resolvedNext)) {
+      return { status: 'outside', resolvedReal: resolvedNext, hopsVisited };
     }
     if (queue.length > 0 && !st.isDirectory()) {
-      if (!inside(next, rootReal)) return { status: 'outside' };
-      return { status: 'invalid', reason: 'not-dir' };
+      if (!inside(resolvedNext, rootReal)) return { status: 'outside', resolvedReal: resolvedNext, hopsVisited };
+      return { status: 'invalid', reason: 'not-dir', hopsVisited };
+    }
+    cur = resolvedNext;
+    lastStat = st;
+  }
+
+  if (!lastStat) {
+    const endRes = await statWithin(cur, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (endRes.timedOut) return { status: 'timeout', hopsVisited };
+    if (endRes.error || !endRes.stat) {
+      if (!inside(cur, rootReal)) return { status: 'outside', resolvedTarget: cur, hopsVisited };
+      if (endRes.error?.code === 'ENOENT') {
+        return { status: 'enoent', resolvedTarget: cur, trailingDirHint, hopsVisited };
+      }
+      return { status: 'outside', resolvedTarget: cur, hopsVisited };
+    }
+    lastStat = endRes.stat;
+  }
+
+  if (!inside(cur, rootReal)) return { status: 'outside', resolvedReal: cur, hopsVisited };
+  return { status: 'found', real: cur, resolvedReal: cur, stat: lastStat, trailingDirHint, hopsVisited };
+}
+
+/**
+ * r361b: 解析软链目标并推进 (cur, queue) 的跨平台公共步骤。
+ */
+function applySymlinkTargetToWalker(linkTarget, cur, queue, { isWin, plat, pathMod }) {
+  if (hasInlineMediaControlChars(linkTarget)) {
+    return { ok: false, reason: 'symlink-ctrl' };
+  }
+  if (hasEncodedPathSeparator(linkTarget)) {
+    return { ok: false, reason: 'symlink-encoded-sep' };
+  }
+  if (isWin) {
+    const m1 = /^(?:\\\\\?|\\\?\?)\\([A-Za-z]):([\\/][\s\S]*)$/.exec(linkTarget);
+    if (m1) {
+      const rest = m1[2] || '';
+      if (rest.includes(':') || hasReservedWindowsDeviceName(`${m1[1]}:${rest}`)) {
+        return { ok: false, reason: 'symlink-win-illegal' };
+      }
+      const nextCur = `${m1[1]}:\\`;
+      const added = rest.split(/[\\/]+/).filter(Boolean);
+      queue.unshift(...added);
+      return { ok: true, cur: nextCur, targetFull: pathMod.resolve(`${m1[1]}:${rest}`) };
+    }
+    if (/^(?:\\\\\?\\UNC\\|\\\?\?\\UNC\\|[/\\]{2}|\\\\\?\\|\\\?\?\\|\\\\\.\\|[/\\]\?\?[/\\]|[/\\]device[/\\])/i.test(linkTarget)) {
+      return { ok: false, reason: 'symlink-network-or-device' };
+    }
+    const m2 = /^([A-Za-z]):[\\/]([\s\S]*)$/.exec(linkTarget);
+    if (m2) {
+      const rest = m2[2] || '';
+      if (rest.includes(':') || hasReservedWindowsDeviceName(`${m2[1]}:${rest}`)) {
+        return { ok: false, reason: 'symlink-win-illegal' };
+      }
+      const nextCur = `${m2[1]}:\\`;
+      const added = rest.split(/[\\/]+/).filter(Boolean);
+      queue.unshift(...added);
+      return { ok: true, cur: nextCur, targetFull: pathMod.resolve(linkTarget) };
+    }
+    if (/^[\\/](?![\\/])/.test(linkTarget)) {
+      if (linkTarget.includes(':') || hasReservedWindowsDeviceName(linkTarget)) {
+        return { ok: false, reason: 'symlink-win-illegal' };
+      }
+      const dm = /^([A-Za-z]):/.exec(cur);
+      if (!dm) return { ok: false, reason: 'symlink-no-drive' };
+      const nextCur = `${dm[1]}:\\`;
+      const added = linkTarget.slice(1).split(/[\\/]+/).filter(Boolean);
+      queue.unshift(...added);
+      return { ok: true, cur: nextCur, targetFull: pathMod.resolve(`${dm[1]}:${linkTarget}`) };
+    }
+    if (/^[\\/]/.test(linkTarget) || linkTarget.includes(':') || hasReservedWindowsDeviceName(linkTarget)) {
+      return { ok: false, reason: 'symlink-win-illegal' };
+    }
+    const added = linkTarget.split(/[\\/]+/).filter(Boolean);
+    queue.unshift(...added);
+    return { ok: true, cur, targetFull: pathMod.resolve(cur, linkTarget) };
+  }
+  if (hasUnsafeDoubleSlashOrDevicePrefix(linkTarget) || hasReservedWindowsDeviceName(linkTarget) || hasDisallowedAdsOrColon(linkTarget, plat)) {
+    return { ok: false, reason: 'symlink-posix-illegal' };
+  }
+  if (linkTarget.startsWith('/')) {
+    const added = linkTarget.slice(1).split(/\/+/).filter(Boolean);
+    queue.unshift(...added);
+    return { ok: true, cur: '/', targetFull: pathMod.resolve(linkTarget) };
+  }
+  const added = linkTarget.split(/\/+/).filter(Boolean);
+  queue.unshift(...added);
+  return { ok: true, cur, targetFull: pathMod.resolve(cur, linkTarget) };
+}
+
+/**
+ * r361b: 公网受限模式阶段 1 逐段展开敏感路径复核（6 类敏感目录全变形：绝对路径、双根 homeReal、
+ * Windows 8.3 短名、软链中间跳点与悬空终值、ENOENT/ENOTDIR 无条件拼接剩余段词法折叠）。
+ */
+async function checkRemoteSensitiveStepwise(rawTarget, {
+  home,
+  homeReal,
+  platform: plat,
+  timeoutMs,
+  lstatFn,
+  readlinkFn,
+  realpathOutcomeFn,
+}) {
+  const isWin = plat === 'win32';
+  const pathMod = isWin ? win32 : posix;
+  const deadline = Date.now() + timeoutMs;
+  const leftMs = () => Math.max(0, deadline - Date.now());
+  const isSensitive = (p) => (
+    typeof p === 'string' && p.length > 0
+    && isProtectedInlineMediaPath(p, { home, homeReal, platform: plat })
+  );
+  const foldAndCheck = (baseCur, remQueue) => {
+    if (isSensitive(baseCur)) return true;
+    let foldCur = baseCur;
+    for (let i = 0; i < remQueue.length; i += 1) {
+      const s = remQueue[i];
+      if (!s || s === '.') continue;
+      if (s === '..') {
+        foldCur = pathMod.dirname(foldCur);
+      } else {
+        foldCur = pathMod.join(foldCur, s);
+      }
+      if (isSensitive(foldCur)) return true;
+    }
+    return false;
+  };
+
+  if (isSensitive(rawTarget)) return true;
+  const parts = splitRawPreservingDotDot(rawTarget, isWin);
+  let cur = parts.root;
+  const queue = parts.segs.slice();
+  if (foldAndCheck(cur, queue)) return true;
+
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      cur = pathMod.dirname(cur);
+      if (isSensitive(cur) || foldAndCheck(cur, queue)) return true;
+      continue;
+    }
+    const next = pathMod.join(cur, seg);
+    if (isSensitive(next)) return true;
+
+    const lstRes = await statWithin(next, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (lstRes.timedOut) return true; // Fail-Closed
+    if (lstRes.error || !lstRes.stat) {
+      // ENOENT / ENOTDIR 或任意截断：无条件将已解析规范祖先 + 剩余未展开后缀词法折叠并比对双根 6 类敏感前缀
+      return foldAndCheck(next, queue);
+    }
+
+    const st = lstRes.stat;
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_WITHIN_SYMLINK_HOPS) return true; // Fail-Closed
+      const rlRes = await readlinkWithin(readlinkFn, next, leftMs());
+      if (rlRes.timedOut) return true;
+      if (rlRes.error || typeof rlRes.target !== 'string' || !rlRes.target) {
+        return foldAndCheck(next, queue);
+      }
+      const step = applySymlinkTargetToWalker(rlRes.target, cur, queue, { isWin, plat, pathMod });
+      if (!step.ok) return false;
+      cur = step.cur;
+      if (isSensitive(step.targetFull) || isSensitive(cur) || foldAndCheck(cur, queue)) {
+        return true;
+      }
+      continue;
+    }
+
+    if (isWin && st.isDirectory() && realpathOutcomeFn) {
+      const rpRes = await realpathOutcomeFn(next, { timeoutMs: leftMs(), platform: plat, stuckKind: 'gate' });
+      if (rpRes?.timedOut) return true;
+      if (typeof rpRes?.real === 'string' && rpRes.real) {
+        cur = stripWin32LongPrefix(rpRes.real);
+        if (isSensitive(cur) || foldAndCheck(cur, queue)) return true;
+        continue;
+      }
     }
     cur = next;
+  }
+  return isSensitive(cur);
+}
+
+/**
+ * r361b: 通道 ① 防工作区逃逸复活守卫 — 判定 rawPath 词法或全祖先逐段展开过程（展开前、软链每跳、
+ * 展开后及 Windows 8.3 短路径还原）是否途经 withinRoot。
+ */
+async function touchesWithinRootViaAncestors(rawPath, withinRoot, {
+  platform: plat,
+  timeoutMs,
+  lstatFn,
+  readlinkFn,
+  realpathOutcomeFn,
+}) {
+  const isWin = plat === 'win32';
+  const pathMod = isWin ? win32 : posix;
+  const deadline = Date.now() + timeoutMs;
+  const leftMs = () => Math.max(0, deadline - Date.now());
+
+  const rootNorms = [];
+  const addRootNorm = (p) => {
+    const n = normalizeRealPathForMatch(p, plat);
+    if (!n) return;
+    for (const a of expandMacPathAliasesPolicy(n, plat)) {
+      if (a && !rootNorms.includes(a)) rootNorms.push(a);
+    }
+  };
+  addRootNorm(withinRoot.raw);
+  addRootNorm(withinRoot.real);
+
+  const hitsWithin = (cand) => {
+    const n = normalizeRealPathForMatch(cand, plat);
+    if (!n) return false;
+    for (const a of expandMacPathAliasesPolicy(n, plat)) {
+      for (const r of rootNorms) {
+        if (a === r || a.startsWith(`${r}/`)) return true;
+      }
+    }
+    return false;
+  };
+
+  if (hitsWithin(rawPath)) return { touched: true, timedOut: false };
+  if (hasDotDotRawSegment(rawPath)) return { touched: true, timedOut: false };
+
+  const parts = splitRawPreservingDotDot(rawPath, isWin);
+  let cur = parts.root;
+  const queue = parts.segs.slice();
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return { touched: true, timedOut: false };
+
+    const next = pathMod.join(cur, seg);
+    if (hitsWithin(next)) return { touched: true, timedOut: false };
+
+    const lstRes = await statWithin(next, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (lstRes.timedOut) return { touched: false, timedOut: true };
+    if (lstRes.error || !lstRes.stat) {
+      return { touched: false, timedOut: false };
+    }
+
+    const st = lstRes.stat;
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_WITHIN_SYMLINK_HOPS) return { touched: false, timedOut: false };
+      const rlRes = await readlinkWithin(readlinkFn, next, leftMs());
+      if (rlRes.timedOut) return { touched: false, timedOut: true };
+      if (rlRes.error || typeof rlRes.target !== 'string' || !rlRes.target) {
+        return { touched: false, timedOut: false };
+      }
+      const step = applySymlinkTargetToWalker(rlRes.target, cur, queue, { isWin, plat, pathMod });
+      if (!step.ok) return { touched: false, timedOut: false };
+      if (hitsWithin(step.targetFull) || hitsWithin(step.cur)) {
+        return { touched: true, timedOut: false };
+      }
+      cur = step.cur;
+      continue;
+    }
+
+    let resolvedNext = next;
+    if (isWin && st.isDirectory() && realpathOutcomeFn) {
+      const rpRes = await realpathOutcomeFn(next, { timeoutMs: leftMs(), platform: plat, stuckKind: 'gate' });
+      if (rpRes?.timedOut) return { touched: false, timedOut: true };
+      if (typeof rpRes?.real === 'string' && rpRes.real) {
+        resolvedNext = stripWin32LongPrefix(rpRes.real);
+        if (hitsWithin(resolvedNext)) return { touched: true, timedOut: false };
+      }
+    }
+    cur = resolvedNext;
+  }
+  return { touched: hitsWithin(cur), timedOut: false };
+}
+
+/**
+ * r361b: 通道 ⑤ 单文件逐段展开（无统一根限制，严格拒 .. / 敏感目录 / 非法软链，还原 Windows 8.3 短名，
+ * 并精确区分「文件存在」与「父目录合法且末段 ENOENT」）。
+ */
+async function resolveSessionSingleFileStrict(rawPath, {
+  home,
+  homeReal,
+  platform: plat,
+  timeoutMs,
+  lstatFn,
+  readlinkFn,
+  realpathOutcomeFn,
+}) {
+  const isWin = plat === 'win32';
+  const pathMod = isWin ? win32 : posix;
+  const deadline = Date.now() + timeoutMs;
+  const leftMs = () => Math.max(0, deadline - Date.now());
+  const isBlocked = (p) => (
+    hasUnsafeDoubleSlashOrDevicePrefix(p)
+    || hasEncodedPathSeparator(p)
+    || hasReservedWindowsDeviceName(p)
+    || hasDisallowedAdsOrColon(p, plat)
+    || isProtectedInlineMediaPath(p, { home, homeReal, platform: plat })
+    || isProtectedRuntimeLexical(p, { home, homeReal, platform: plat })
+  );
+
+  let trailingDirHint = hasTrailingDirIntent(rawPath, isWin);
+  const parts = splitRawPreservingDotDot(rawPath, isWin);
+  let cur = parts.root;
+  const queue = parts.segs.slice();
+  let hops = 0;
+  let lastStat = null;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return { status: 'forbidden' };
+
+    const next = pathMod.join(cur, seg);
+    if (isBlocked(next)) return { status: 'forbidden' };
+
+    const lstRes = await statWithin(next, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (lstRes.timedOut) return { status: 'timeout' };
+
+    if (lstRes.error || !lstRes.stat) {
+      if (lstRes.error?.code === 'ENOENT' && queue.length === 0) {
+        return { status: 'leaf_enoent', parentReal: cur, baseName: seg, trailingDirHint };
+      }
+      if (lstRes.error?.code === 'ENOTDIR') {
+        return { status: 'invalid' };
+      }
+      return { status: 'forbidden' };
+    }
+
+    const st = lstRes.stat;
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_WITHIN_SYMLINK_HOPS) return { status: 'forbidden' };
+      const rlRes = await readlinkWithin(readlinkFn, next, leftMs());
+      if (rlRes.timedOut) return { status: 'timeout' };
+      if (rlRes.error || typeof rlRes.target !== 'string' || !rlRes.target) {
+        return { status: 'forbidden' };
+      }
+      if (queue.length === 0 && hasTrailingDirIntent(rlRes.target, isWin)) {
+        trailingDirHint = true;
+      }
+      const step = applySymlinkTargetToWalker(rlRes.target, cur, queue, { isWin, plat, pathMod });
+      if (!step.ok || isBlocked(step.targetFull)) return { status: 'forbidden' };
+      cur = step.cur;
+      lastStat = null;
+      continue;
+    }
+
+    let resolvedNext = next;
+    if (isWin && st.isDirectory() && realpathOutcomeFn) {
+      const rpRes = await realpathOutcomeFn(next, { timeoutMs: leftMs(), platform: plat, stuckKind: 'gate' });
+      if (rpRes?.timedOut) return { status: 'timeout' };
+      if (typeof rpRes?.real === 'string' && rpRes.real) {
+        resolvedNext = stripWin32LongPrefix(rpRes.real);
+        if (isBlocked(resolvedNext)) return { status: 'forbidden' };
+      }
+    }
+    if (queue.length > 0 && !st.isDirectory()) {
+      return { status: 'invalid' };
+    }
+    cur = resolvedNext;
     lastStat = st;
   }
 
@@ -1620,31 +2031,27 @@ export async function resolvePathWithinStrict(rawPath, root, options = {}) {
       stuckKind: 'gate',
     });
     if (endRes.timedOut) return { status: 'timeout' };
-    if (endRes.error || !endRes.stat) {
-      if (!inside(cur, rootReal)) return { status: 'outside' };
-      if (endRes.error?.code === 'ENOENT') {
-        return { status: 'enoent', resolvedTarget: cur, trailingDirHint };
-      }
-      return { status: 'outside' };
-    }
+    if (endRes.error || !endRes.stat) return { status: 'forbidden' };
     lastStat = endRes.stat;
   }
 
-  if (!inside(cur, rootReal)) return { status: 'outside' };
+  if (isBlocked(cur)) return { status: 'forbidden' };
   return { status: 'found', real: cur, stat: lastStat, trailingDirHint };
 }
 
 /**
- * r343: `/api/files/inline-media` 阶段 1–3 核心路径安全裁决（导出供白盒单测与路由共用）。
+ * r343/r361b: `/api/files/inline-media` 阶段 1–3 核心路径安全裁决（导出供白盒单测与路由共用）。
  * 返回 `{ ok: true, real, spec }` | `{ ok: false, status, code, error, isLocalOnly? }`。
  */
 export async function resolveInlineMediaRequest(rawPath, {
   hasWithin = false,
   rawWithin = undefined,
+  rawSessionId = undefined,
   isLocal = true,
   platform: plat = process.platform,
-  home = HOME,
+  home = homedir(),
   uploadDir = UPLOAD_DIR,
+  tmpdirFn = tmpdir,
   timeoutMs = PATH_GATE_TIMEOUT_MS,
   activeWorkspacesFn = getActiveSessionWorkspaces,
   savePathsFn = readRegisteredImageSavePaths,
@@ -1655,11 +2062,18 @@ export async function resolveInlineMediaRequest(rawPath, {
   lstatFn = lstat,
   statFn = stat,
   readlinkFn = readlink,
+  sessionMediaRegistry = null,
 } = {}) {
   const isWin = plat === 'win32';
   const pathMod = isWin ? win32 : posix;
+  const sessionReg = sessionMediaRegistry || {
+    awaitInFlightSessionMedia,
+    ensureSessionMediaHydrated,
+    hasSessionMediaExpectedReal,
+    isUuidSessionId,
+  };
 
-  // ── 阶段 1：基础参数 + 双斜杠/设备前缀优先 403 + 非本机敏感目录最先 403 LOCAL_ONLY + within 严检 ──
+  // ── 阶段 1：基础参数 + 双斜杠/设备前缀优先 403 + 非本机 6 类敏感目录全变形最先 403 LOCAL_ONLY + within 严检 ──
   if (
     typeof rawPath !== 'string'
     || !rawPath
@@ -1680,7 +2094,7 @@ export async function resolveInlineMediaRequest(rawPath, {
     return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '工作区范围参数无效' };
   }
 
-  // 优先拦截纯/混合双斜杠与设备/卷前缀、编码分隔符、双平台 5 步保留名与 ADS → 403 MEDIA_FORBIDDEN
+  // 优先拦截纯/混合双斜杠与设备/卷前缀 → 403 MEDIA_FORBIDDEN
   if (
     hasUnsafeDoubleSlashOrDevicePrefix(rawPath)
     || (hasWithin && hasUnsafeDoubleSlashOrDevicePrefix(rawWithin))
@@ -1689,7 +2103,8 @@ export async function resolveInlineMediaRequest(rawPath, {
   }
 
   // 预热 $HOME 真实路径缓存（仅平台与 home 同宿主时回退宿主缓存；超时返 504）
-  const useHostHomeCache = plat === process.platform && home === HOME;
+  const currentHostHome = homedir();
+  const useHostHomeCache = plat === process.platform && home === currentHostHome;
   const [homeStateA, homeStateB] = await Promise.all([
     useHostHomeCache ? ensureHomeRealCached().catch(() => null) : Promise.resolve(null),
     ensureHomeRealFn(home),
@@ -1699,18 +2114,32 @@ export async function resolveInlineMediaRequest(rawPath, {
   }
   const homeReal = homeStateB?.real || (useHostHomeCache && typeof homeStateA === 'string' ? homeStateA : null);
 
-  // ① 非本机敏感目录零磁盘 I/O 词法快速拦截（仅对平台绝对路径，避免相对路径 .ssh/a.png 误归 403 而非 400）
+  // ① 非本机 6 类敏感目录零磁盘 I/O 词法快速拦截：
+  //    a) 字面 `~/` / `~\` 双根替换折叠前置拦截（早于平台绝对路径 400 校验）
+  //    b) 平台绝对路径词法拦截（覆盖 .claude-gui / .ssh / .gnupg / .aws / .claude / .claude.json）
   if (!isLocal) {
     if (
+      isLiteralHomeTildeSensitivePath(rawPath, { home, homeReal, platform: plat })
+      || (hasWithin && isLiteralHomeTildeSensitivePath(rawWithin, { home, homeReal, platform: plat }))
+    ) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+    if (
       isStrictAbsoluteOfficePath(rawPath, plat)
-      && isRemoteSensitiveHomePathLexical(rawPath, { home, homeReal, platform: plat })
+      && (
+        isProtectedInlineMediaPath(rawPath, { home, homeReal, platform: plat })
+        || isRemoteSensitiveHomePathLexical(rawPath, { home, homeReal, platform: plat })
+      )
     ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
     if (
       hasWithin
       && isStrictAbsoluteOfficePath(rawWithin, plat)
-      && isRemoteSensitiveHomePathLexical(rawWithin, { home, homeReal, platform: plat })
+      && (
+        isProtectedInlineMediaPath(rawWithin, { home, homeReal, platform: plat })
+        || isRemoteSensitiveHomePathLexical(rawWithin, { home, homeReal, platform: plat })
+      )
     ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
@@ -1737,12 +2166,25 @@ export async function resolveInlineMediaRequest(rawPath, {
     return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '工作区范围必须为合法的平台绝对路径' };
   }
 
-  // ③ 对已通过格式与黑名单校验的合法绝对路径，异步复核软链是否指向四大敏感目录 → 403 LOCAL_ONLY
+  // ③ 对已通过格式与黑名单校验的合法绝对路径，逐段展开并复核 6 类敏感目录（含 Windows 8.3 短名、中间跳点、悬空终值与 ENOENT/ENOTDIR 折叠）→ 403 LOCAL_ONLY
   if (!isLocal) {
-    if (await isRemoteSensitiveFn(rawPath, null, { home, platform: plat })) {
+    if (
+      await checkRemoteSensitiveStepwise(rawPath, {
+        home, homeReal, platform: plat, timeoutMs, lstatFn, readlinkFn, realpathOutcomeFn,
+      })
+      || await isRemoteSensitiveFn(rawPath, null, { home, platform: plat })
+    ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
-    if (hasWithin && await isRemoteSensitiveFn(rawWithin, null, { home, platform: plat })) {
+    if (
+      hasWithin
+      && (
+        await checkRemoteSensitiveStepwise(rawWithin, {
+          home, homeReal, platform: plat, timeoutMs, lstatFn, readlinkFn, realpathOutcomeFn,
+        })
+        || await isRemoteSensitiveFn(rawWithin, null, { home, platform: plat })
+      )
+    ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
   }
@@ -1780,7 +2222,13 @@ export async function resolveInlineMediaRequest(rawPath, {
 
     const withinReal = isWin ? stripWin32LongPrefix(withinVerdict.real) : withinVerdict.real;
     const workspaceReal = isWin ? stripWin32LongPrefix(withinVerdict.workspaceReal) : withinVerdict.workspaceReal;
-    if (!isLocal && await isRemoteSensitiveFn(rawWithin, withinReal, { home, platform: plat })) {
+    if (
+      !isLocal
+      && (
+        isProtectedInlineMediaPath(withinReal, { home, homeReal, platform: plat })
+        || await isRemoteSensitiveFn(rawWithin, withinReal, { home, platform: plat })
+      )
+    ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
     if (
@@ -1795,7 +2243,7 @@ export async function resolveInlineMediaRequest(rawPath, {
     withinRoot = { raw: rawWithin, real: withinReal };
   }
 
-  // ── 阶段 2：目标静态黑名单 + 编码分隔符 + 尾斜杠拒绝 + 19 类词法扩展名白名单（纯词法、零同步 FS） ──
+  // ── 阶段 2：目标静态黑名单 + 尾斜杠拒绝（纯词法、零同步 FS） ──
   if (
     hasEncodedPathSeparator(rawPath)
     || hasReservedWindowsDeviceName(rawPath)
@@ -1809,14 +2257,6 @@ export async function resolveInlineMediaRequest(rawPath, {
   // 双平台统一拦截尾斜杠与尾目录意图（/、\、/.、\.）→ 400 MEDIA_INVALID_PATH
   if (hasTrailingDirIntent(rawPath, true) || hasTrailingDirIntent(rawPath, false)) {
     return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '媒体路径不得指向目录' };
-  }
-
-  // 带明确非媒体后缀的目标（如 evil.html、secret.env）在阶段 2 提前返回 403 MEDIA_UNSUPPORTED_TYPE（早于磁盘探测）；
-  // 无扩展名路径（如允许根内的目录 /ws/out）延后到阶段 3：越界仍返 403 MEDIA_FORBIDDEN，允许根内目录/非普通文件返 400 MEDIA_INVALID_PATH，普通无后缀文件返 403 MEDIA_UNSUPPORTED_TYPE。
-  const rawBaseName = rawPath.split(/[/\\]/).pop() || '';
-  const hasLexicalExt = rawBaseName.lastIndexOf('.') > 0 && rawBaseName.lastIndexOf('.') < rawBaseName.length - 1;
-  if (hasLexicalExt && !getInlineMediaSpec(rawPath)) {
-    return { ok: false, status: 403, code: 'MEDIA_UNSUPPORTED_TYPE', error: '不支持的媒体文件类型' };
   }
 
   // ── 阶段 3：按序惰性逐段软链校验 + ENOENT 立即短路 + 黑名单与 19 类扩展名双复核 ──
@@ -1868,7 +2308,13 @@ export async function resolveInlineMediaRequest(rawPath, {
   };
 
   const checkResolvedTargetSecurity = async (targetPath, { verifyDevIno = false } = {}) => {
-    if (!isLocal && await isRemoteSensitiveFn(targetPath, null, { home, platform: plat })) {
+    if (
+      !isLocal
+      && (
+        isProtectedInlineMediaPath(targetPath, { home, homeReal, platform: plat })
+        || await isRemoteSensitiveFn(targetPath, null, { home, platform: plat })
+      )
+    ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
     if (
@@ -1887,19 +2333,65 @@ export async function resolveInlineMediaRequest(rawPath, {
     return null;
   };
 
+  const homeNormAliases = [];
+  const addHomeNorm = (p) => {
+    const n = normalizeRealPathForMatch(p, plat);
+    if (!n) return;
+    for (const a of expandMacPathAliasesPolicy(n, plat)) {
+      if (a && !homeNormAliases.includes(a)) homeNormAliases.push(a);
+    }
+  };
+  addHomeNorm(home);
+  if (homeReal) addHomeNorm(homeReal);
+
+  const isPathUnderHome = (cand) => {
+    if (typeof cand !== 'string' || !cand) return false;
+    const n = normalizeRealPathForMatch(cand, plat);
+    if (!n) return false;
+    for (const a of expandMacPathAliasesPolicy(n, plat)) {
+      for (const hr of homeNormAliases) {
+        if (a === hr || a.startsWith(`${hr}/`)) return true;
+      }
+    }
+    return false;
+  };
+
+  const isRootSharedContainingHome = (rootRealPath) => {
+    const n = normalizeRealPathForMatch(rootRealPath, plat);
+    if (!n) return false;
+    for (const tr of expandMacPathAliasesPolicy(n, plat)) {
+      for (const hr of homeNormAliases) {
+        if (hr === tr || hr.startsWith(`${tr}/`)) return true;
+      }
+    }
+    return false;
+  };
+
   let hadTimeout = false;
 
-  const tryAllowRoot = async (rootObj) => {
+  const tryAllowRoot = async (rootObj, { rejectHomeSubtree = false } = {}) => {
     const r = await resolvePathWithinStrict(rawPath, rootObj, {
       platform: plat,
       maxHops: MAX_WITHIN_SYMLINK_HOPS,
       timeoutMs,
       lstatFn,
       readlinkFn,
+      realpathOutcomeFn,
     });
     if (r.status === 'timeout') {
       hadTimeout = true;
       return null;
+    }
+    // 共享临时根 $HOME 复核严格先于 MEDIA_UNSUPPORTED_TYPE 与 404/200
+    if (rejectHomeSubtree) {
+      if (
+        isPathUnderHome(r.real)
+        || isPathUnderHome(r.resolvedReal)
+        || isPathUnderHome(r.resolvedTarget)
+        || (Array.isArray(r.hopsVisited) && r.hopsVisited.some((hp) => isPathUnderHome(hp)))
+      ) {
+        return null;
+      }
     }
     if (r.status === 'outside') return null;
     if (r.status === 'forbidden') {
@@ -1935,10 +2427,21 @@ export async function resolveInlineMediaRequest(rawPath, {
     return null;
   };
 
-  // ① withinRoot（优先命中并短路，绝不因外置慢盘 savePath 拖慢工作区加载）
+  // ① withinRoot（优先命中并短路；若目标词法/全祖先逐段展开触及 withinRoot 或含 .. 段且越界逃逸，直接短路 403 绝不回落复活）
   if (withinRoot) {
+    const touchInfo = await touchesWithinRootViaAncestors(rawPath, withinRoot, {
+      platform: plat,
+      timeoutMs,
+      lstatFn,
+      readlinkFn,
+      realpathOutcomeFn,
+    });
+    if (touchInfo.timedOut) hadTimeout = true;
     const verdict = await tryAllowRoot(withinRoot);
     if (verdict) return verdict;
+    if (touchInfo.touched) {
+      return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径试图逃逸工作区范围，拒绝访问' };
+    }
   }
 
   // ② 本机上传附件目录 UPLOAD_DIR（命中存在或根内 ENOENT 立即短路）
@@ -1982,6 +2485,119 @@ export async function resolveInlineMediaRequest(rawPath, {
     }
   }
 
+  // ④ 纯本机系统临时目录 os.tmpdir() 通道（严格仅 isLocal === true，公网零信任关闭）
+  if (isLocal && !hasDotDotRawSegment(rawPath)) {
+    let rawTmpVal;
+    try { rawTmpVal = typeof tmpdirFn === 'function' ? tmpdirFn() : tmpdir(); } catch { rawTmpVal = ''; }
+    const rawTmpCandidates = collectLocalTmpdirRoots({ platform: plat, tmpdir: rawTmpVal });
+    const resolvedTmpRoots = [];
+    const seenTmpReal = new Set();
+    for (const cand of rawTmpCandidates) {
+      const rpRes = await realpathOutcomeFn(cand, { timeoutMs, platform: plat, stuckKind: 'probe' });
+      if (rpRes?.timedOut) {
+        hadTimeout = true;
+        continue;
+      }
+      if (!rpRes?.real) continue;
+      const realRoot = isWin ? stripWin32LongPrefix(rpRes.real) : rpRes.real;
+      if (isFilesystemRootPath(realRoot, plat)) continue;
+      if (
+        isProtectedInlineMediaPath(realRoot, { home, homeReal, platform: plat })
+        || isProtectedRuntimeLexical(realRoot, { home, homeReal, platform: plat })
+      ) {
+        continue;
+      }
+      const normReal = normalizeRealPathForMatch(realRoot, plat);
+      if (!normReal || seenTmpReal.has(normReal)) continue;
+      seenTmpReal.add(normReal);
+      resolvedTmpRoots.push({ raw: cand, real: realRoot });
+    }
+    const orderedTmpRoots = sortRootsByDepthDesc(resolvedTmpRoots, plat);
+
+    // 预解析父目录以消除 Windows 8.3 短名差异；若父目录 ENOENT 不提前拒 403，交由 resolvePathWithinStrict 判定 404/403
+    let parentReal = null;
+    const rawParent = pathMod.dirname(rawPath);
+    if (rawParent && rawParent !== rawPath) {
+      const pRes = await realpathOutcomeFn(rawParent, { timeoutMs, platform: plat, stuckKind: 'probe' });
+      if (pRes?.timedOut) {
+        hadTimeout = true;
+      } else if (typeof pRes?.real === 'string' && pRes.real) {
+        parentReal = isWin ? stripWin32LongPrefix(pRes.real) : pRes.real;
+      }
+    }
+
+    for (const tmpRoot of orderedTmpRoots) {
+      const isSharedContainingHome = isRootSharedContainingHome(tmpRoot.real);
+      if (isSharedContainingHome) {
+        if (isPathUnderHome(rawPath) || (parentReal && isPathUnderHome(parentReal))) {
+          continue;
+        }
+      }
+      const verdict = await tryAllowRoot(tmpRoot, { rejectHomeSubtree: isSharedContainingHome });
+      if (verdict) return verdict;
+    }
+  }
+
+  // ⑤ 纯本机本会话 5 工具白名单单文件授权表通道（严格仅 isLocal === true 且 sessionId 为标准 UUID）
+  if (isLocal && sessionReg.isUuidSessionId(rawSessionId) && !hasDotDotRawSegment(rawPath)) {
+    const single = await resolveSessionSingleFileStrict(rawPath, {
+      home,
+      homeReal,
+      platform: plat,
+      timeoutMs,
+      lstatFn,
+      readlinkFn,
+      realpathOutcomeFn,
+    });
+    if (single.status === 'timeout') {
+      hadTimeout = true;
+    } else if (single.status === 'invalid') {
+      return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '目标路径无效' };
+    } else if (single.status === 'found' || single.status === 'leaf_enoent') {
+      const matchTarget = single.status === 'found'
+        ? single.real
+        : pathMod.join(single.parentReal, single.baseName);
+      const matchNorm = normalizeRealPathForMatch(matchTarget, plat);
+      let authorized = sessionReg.hasSessionMediaExpectedReal(rawSessionId, matchNorm);
+      if (!authorized) {
+        await sessionReg.awaitInFlightSessionMedia(rawSessionId);
+        authorized = sessionReg.hasSessionMediaExpectedReal(rawSessionId, matchNorm);
+      }
+      if (!authorized) {
+        await sessionReg.ensureSessionMediaHydrated(rawSessionId, {
+          withinReal: withinRoot?.real || null,
+          platform: plat,
+          home,
+          timeoutMs,
+          realpathOutcomeFn,
+          lstatFn,
+        });
+        authorized = sessionReg.hasSessionMediaExpectedReal(rawSessionId, matchNorm);
+      }
+      if (authorized) {
+        if (single.status === 'leaf_enoent') {
+          if (!getInlineMediaSpec(matchTarget)) {
+            return { ok: false, status: 403, code: 'MEDIA_UNSUPPORTED_TYPE', error: '不支持的媒体文件类型' };
+          }
+          if (single.trailingDirHint) {
+            return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '媒体路径不得指向目录' };
+          }
+          return { ok: false, status: 404, code: 'MEDIA_NOT_FOUND', error: '目标媒体文件不存在' };
+        }
+        const secErr = await checkResolvedTargetSecurity(single.real, { verifyDevIno: true });
+        if (secErr) return secErr;
+        if (single.trailingDirHint || !single.stat?.isFile?.()) {
+          return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '目标不是普通媒体文件' };
+        }
+        const realSpec = getInlineMediaSpec(single.real);
+        if (!realSpec) {
+          return { ok: false, status: 403, code: 'MEDIA_UNSUPPORTED_TYPE', error: '不支持的媒体文件类型' };
+        }
+        return { ok: true, real: single.real, spec: realSpec };
+      }
+    }
+  }
+
   if (hadTimeout) {
     return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '解析媒体路径超时，请稍后重试' };
   }
@@ -1992,9 +2608,11 @@ async function handleInlineMedia(req, res) {
   try {
     const isLocal = isLocalReq(req);
     const hasWithin = Object.prototype.hasOwnProperty.call(req.query, 'within');
+    const rawSessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
     const resolved = await resolveInlineMediaRequest(req.query.path, {
       hasWithin,
       rawWithin: req.query.within,
+      rawSessionId,
       isLocal,
     });
     if (!resolved.ok) {

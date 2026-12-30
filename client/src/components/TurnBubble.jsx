@@ -45,7 +45,13 @@ import { Linkify } from '../utils/linkify.jsx';
 import ErrorPlainText from './ErrorPlainText.jsx';
 import { errorTextIndexes, markErrorTextBlocks } from '../utils/apiErrorActions.js';
 import { ToolResultImages } from './tools/ToolResultImages.jsx';
-import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
+import {
+  MediaSessionIdContext,
+  SubagentStreamKeyContext,
+  TurnInlineMediaHost,
+  WorkGroupMediaStrip,
+  pickUuidSessionId,
+} from './ChatInlineMedia.jsx';
 import { ChatWorkspaceContext, TurnFileRefsContext } from './ChatLinkPopover.jsx';
 import { TurnArtifactsBar } from './TurnArtifactsBar.jsx';
 import { TurnChangedFilesCard } from './TurnChangedFilesCard.jsx';
@@ -609,8 +615,8 @@ function TimelineThinkingBlock({ content, live = false }) {
 }
 
 // ─── Cowork WorkGroup (一段正文之前的思考+工具唯一合并折叠组)──────────
-// r352 M1: 合并折叠 + 动作化聚合摘要 + 正文同字号(14px) + 零图标零箭头 + 展开左 1px 细竖线时间线。
-function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, liveBlock = null, liveLabel = null, liveExtra = null, startedAt = null }) {
+// r352 M1 / r361b: 合并折叠 + 动作化聚合摘要 + 正文同字号(14px) + 零图标零箭头 + 展开左 1px 细竖线时间线 + 折叠态行末紧凑缩略条。
+function WorkGroup({ groupKey = '', items, expanded, onToggle, onRetryTool, movedIds = null, liveBlock = null, liveLabel = null, liveExtra = null, startedAt = null }) {
   const errorCount = items.reduce((n, b) => (
     n + (b.type === 'tool_use' && b.toolCall && entryStateOf(b.toolCall) === 'error' ? 1 : 0)
   ), 0);
@@ -625,31 +631,35 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
       data-work-group=""
       data-work-group-state={expanded ? 'open' : 'closed'}
       data-work-group-live={hosting ? 'true' : 'false'}
+      className="cgui-wg-head-scope"
     >
-      <button
-        type="button"
-        data-work-group-head=""
-        aria-expanded={expanded ? 'true' : 'false'}
-        onClick={onToggle}
-        className="cg-fold w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
-      >
-        {hosting
-          ? (liveExtra
-            ? <><LiveStatusLine label={liveLabel} startedAt={startedAt} className="min-w-0" />{liveExtra}<span className="flex-1" /></>
-            : <LiveStatusLine label={liveLabel} startedAt={startedAt} className="flex-1" />)
-          : (
-            <>
-              <span className="min-w-0 flex-1 overflow-hidden whitespace-nowrap cgui-fold-summary-fade text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body">
-                {groupSummary.text}
-              </span>
-              {showDiffStat && (
-                <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[length:var(--fs-meta)] leading-[1.2] tabular-nums">
-                  {groupSummary.additions > 0 && <span className="text-emerald-600 dark:text-emerald-400">+{groupSummary.additions}</span>}
-                  {groupSummary.deletions > 0 && <span className="text-red-500 dark:text-red-400">-{groupSummary.deletions}</span>}
+      <div className="w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-1.5 -ml-1.5 pr-1">
+        <button
+          type="button"
+          data-work-group-head=""
+          aria-expanded={expanded ? 'true' : 'false'}
+          onClick={onToggle}
+          className="cg-fold flex-1 min-w-0 flex items-center gap-2 pl-1.5 pr-2 py-1 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
+        >
+          {hosting
+            ? (liveExtra
+              ? <><LiveStatusLine label={liveLabel} startedAt={startedAt} className="min-w-0" />{liveExtra}<span className="flex-1" /></>
+              : <LiveStatusLine label={liveLabel} startedAt={startedAt} className="flex-1" />)
+            : (
+              <>
+                <span className="min-w-0 flex-1 overflow-hidden whitespace-nowrap cgui-fold-summary-fade text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body">
+                  {groupSummary.text}
                 </span>
-              )}
-            </>
-          )}
+                {showDiffStat && (
+                  <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[length:var(--fs-meta)] leading-[1.2] tabular-nums">
+                    {groupSummary.additions > 0 && <span className="text-emerald-600 dark:text-emerald-400">+{groupSummary.additions}</span>}
+                    {groupSummary.deletions > 0 && <span className="text-red-500 dark:text-red-400">-{groupSummary.deletions}</span>}
+                  </span>
+                )}
+              </>
+            )}
+        </button>
+        <WorkGroupMediaStrip groupKey={groupKey} expanded={expanded} />
         {moveTarget && <MoveToBgButton toolCall={moveTarget.toolCall} sessionId={moveTarget.sessionId} />}
         {/* 出错标记:只有红点、不带文字,数目在悬停提示里 */}
         {errorCount > 0 && (
@@ -661,7 +671,7 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
             className="shrink-0 w-1.5 h-1.5 rounded-full bg-error"
           />
         )}
-      </button>
+      </div>
       {expanded && (
         <div className="pl-3 pr-2 pt-1 pb-2 animate-fade-in">
           <ToolTimelineVariantContext.Provider value="timeline">
@@ -857,6 +867,7 @@ export function CoworkBlocks({
           const isHostingThis = Boolean(hostLabel && seg.key === activeKey);
           return (
             <WorkGroup
+              groupKey={String(seg.key)}
               items={seg.items}
               expanded={expanded}
               onToggle={() => {
@@ -1217,6 +1228,14 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     turnUuid: turn.uuid || null,
   }), [turn.ownerKey, stateSessionId, turn.uuid]);
 
+  // r361b: 从 MediaSessionIdContext 提取合法 UUID（绝不读 TurnStateSessionContext 中的 agent:...）
+  const ctxMediaSessionId = useContext(MediaSessionIdContext);
+  const subagentStreamKey = useContext(SubagentStreamKeyContext);
+  const effMediaSessionId = pickUuidSessionId(turn.sessionId, ctxMediaSessionId);
+  const lightboxTransferKey = isLiveStream
+    ? (turn.ownerKey || effMediaSessionId || turn.uuid)
+    : turn.uuid;
+
   // r352 M11: 本轮工具触达文件集合（写优先于读），供正文反引号短文件名消歧
   const turnTouchedFiles = useMemo(
     () => extractTurnTouchedFiles(turn, cwd),
@@ -1250,14 +1269,18 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
             </div>
           )}
 
-          {/* r349 M6 / r352 M14: AI 回复彻底无气泡底色外框（纯净文档流）+ 媒体作用域透传 */}
+          {/* r349 M6 / r352 M14 / r361b: AI 回复彻底无气泡底色外框（纯净文档流）+ 媒体作用域与流/重接态隔离透传 */}
           <TurnInlineMediaHost
             turn={turn}
             fullText={fullText}
             isLive={isLiveStream}
+            isLiveTurn={Boolean(isLiveTurn)}
             isLiveOrRecent={Boolean(isLiveOrRecent || isLiveStream)}
             userAttachmentPaths={userAttachmentPaths}
             isReadOnly={Boolean(isReadOnly)}
+            sessionId={effMediaSessionId}
+            lightboxTransferKey={lightboxTransferKey}
+            subagentStreamKey={subagentStreamKey}
           >
           {({ gallery }) => (
           <>
@@ -1356,7 +1379,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
             </>
           )}
           </div>
-          {gallery}
+          {!isTurnActive && gallery}
           {!isTurnActive && !chatMode && (
             <>
               <TurnArtifactsBar artifacts={turnArtifacts} sessionId={stateSessionId} />
