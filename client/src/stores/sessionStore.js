@@ -4964,14 +4964,16 @@ export const useStore = create((set, get) => ({
       if (!it || it.claimDraft || it.steerState === 'bg-sending') continue;
       if (anchorIdx >= 0 && i === anchorIdx) continue;
       if (anchorLow && itemHasAnyUuid(it, anchorSet)) continue;
-      // 同源 anchorItem.queuedAt 严格用 >（同毫秒由数组下标 i > anchorIdx 保序），绝不用负向容差误伤 1s 内先入队的前序消息；
-      // 跨源 anchorTs（如目标已离队）用 >= 覆盖紧随其后的排队项，同样不向前回溯。
-      const afterByTime = refTs > 0
-        ? (Number.isFinite(it.queuedAt)
-          ? (hasAnchorQueuedAt ? it.queuedAt > refTs : it.queuedAt >= refTs)
-          : !steerTarget)
-        : !steerTarget;
-      const inTail = itemHasAnyUuid(it, tailSet) || (anchorIdx >= 0 && i > anchorIdx) || afterByTime;
+      // 同源 anchorItem.queuedAt 存在且双方均有有效时间戳时，仅按时间严格保序（同毫秒用下标 i > anchorIdx），
+      // 严禁跨组排序（orderQueue: [...now, ...later, ...local]）下让 i > anchorIdx 越过更早入队的前序消息；
+      // 跨源 anchorTs 按 >= 覆盖后序；仅在无法比较有效时间戳时才回退下标判据。
+      const hasItemQueuedAt = Number.isFinite(it.queuedAt) && it.queuedAt > 0;
+      const inTailByOrder = (refTs > 0 && hasItemQueuedAt)
+        ? (hasAnchorQueuedAt
+          ? (it.queuedAt > refTs || (it.queuedAt === refTs && anchorIdx >= 0 && i > anchorIdx))
+          : it.queuedAt >= refTs)
+        : (anchorIdx >= 0 ? i > anchorIdx : !steerTarget);
+      const inTail = itemHasAnyUuid(it, tailSet) || inTailByOrder;
       if (!inTail) continue;
       if (isDelivered(it)) {
         deliveredTargets.push(it);

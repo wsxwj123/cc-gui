@@ -445,7 +445,7 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
           let clean = !pKey0 || !!cur;
           while (clean && cur) {
             const ck = normUuid(cur.uuid);
-            if (!ck || seenUp.has(ck) || isCompactBoundary(cur) || isConversation(cur) || isDroppedHostRecord(cur)) {
+            if (!ck || seenUp.has(ck) || isCompactBoundary(cur) || isConversation(cur) || isDroppedHostRecord(cur) || isQueuedAttachment(cur)) {
               clean = false;
               break;
             }
@@ -457,27 +457,16 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
           return clean;
         };
         const iDrop = hostKey ? L.findIndex((m) => normUuid(m.uuid) === hostKey) : -1;
-        if (iDrop >= 0) {
-          if (hPos < idx.segStart) {
-            if (idx.firstPromptPos >= 0 ? hPos < idx.firstPromptPos : isCleanHeadBeforePrompt()) {
-              kind = 'first'; targetUuid = hostRec.uuid; dStart = 0;
-            } else {
-              return fail(ERR_BEFORE_COMPACT);
-            }
-          } else {
-            kind = 'dropped'; target = hostRec; targetPos = hPos; targetUuid = hostRec.uuid; dStart = iDrop;
-          }
-        } else {
-          if (hPos >= idx.segStart) return fail(ERR_NOT_FOUND);
-          let isHeadOfMain = false;
-          if (idx.firstPromptPos < 0) {
-            isHeadOfMain = isCleanHeadBeforePrompt();
-          }
-          if (isHeadOfMain) {
+        if (hPos < idx.segStart) {
+          if ((idx.firstPromptPos < 0 || hPos < idx.firstPromptPos) && isCleanHeadBeforePrompt()) {
             kind = 'first'; targetUuid = hostRec.uuid; dStart = 0;
           } else {
             return fail(ERR_BEFORE_COMPACT);
           }
+        } else if (iDrop >= 0) {
+          kind = 'dropped'; target = hostRec; targetPos = hPos; targetUuid = hostRec.uuid; dStart = iDrop;
+        } else {
+          return fail(ERR_NOT_FOUND);
         }
       }
     }

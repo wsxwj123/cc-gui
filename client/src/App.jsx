@@ -6849,6 +6849,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const steerAnchorFrozenRef = useRef(new Set());
   const liveStreamCursorRef = useRef(null);
   const [steerAnchorRev, setSteerAnchorRev] = useState(0);
+  const resetSteerAnchors = useCallback(({ resetCursor = false } = {}) => {
+    steerAnchorRef.current = Object.create(null);
+    steerLegacyOffsetRef.current = Object.create(null);
+    steerAnchorFrozenRef.current.clear();
+    if (resetCursor) liveStreamCursorRef.current = null;
+  }, []);
   // r308:本回合已被命令行在工具边界吸收(queue-lifecycle started/absorbed)出队、
   // 但回合仍在直播中的并入消息;快照与监听归 handleSend 流闭包独占,此 state 仅负责当前窗格渲染。
   // steerItemCacheRef 按小写 steerId 缓存已交付条目原文与附件(LRU 上限 64),供 WS 先于 HTTP 到达时即时命中。
@@ -8685,9 +8691,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!reattachPid) {
       roundUuidsRef.current = new Set();
       streamRunIdRef.current += 1;
-      steerAnchorRef.current = Object.create(null);
-      steerLegacyOffsetRef.current = Object.create(null);
-      steerAnchorFrozenRef.current.clear();
+      resetSteerAnchors();
     }
     // r251:速率缓存只记本流新收到的 uuid(重接不清 roundUuidsRef,不能拿它整批写缓存,否则历史回合被覆写成同一速率)
     const streamOwnUuids = new Set();
@@ -9756,6 +9760,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             conversationResetFrom = event.session_id || streamSid || null;
             streamAbsorbedSteers.length = 0;
             setAbsorbedSteers(EMPTY_ARRAY);
+            resetSteerAnchors();
             setChatMessages([]);
             roundUuidsRef.current = new Set();   // r141:旧会话归档,它的 uuid 不得留到新会话
             streamOwnUuids.clear();
@@ -12757,10 +12762,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
-        steerAnchorRef.current = Object.create(null);
-        steerLegacyOffsetRef.current = Object.create(null);
-        steerAnchorFrozenRef.current.clear();
-        liveStreamCursorRef.current = null;
+        resetSteerAnchors({ resetCursor: true });
         // R13:上一条流的连接状态/运行身份都属于刚切走的那个 owner,不能挂在新会话上。
         setStreamConnNotice(null);
         setStreamRunId(null);
@@ -12982,6 +12984,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 编辑后重发若目标仍是尚未落盘的在途并入气泡，先静默尝试解析最新落盘孪生。
     if (resendText && effectiveMsg?.steered === true && !freshLists().curMsgs.some((m) => isSameMessage(m, effectiveMsg))) {
       const resolved = await resolveSteerAnchor(effectiveMsg.steerUuid || effectiveMsg.uuid);
+      if (!stillHere() || rollbackBusyFor(rollbackBusyRef.current, rbKey)) {
+        const where = placeBackForOwner();
+        if (stillHere()) setProviderSwitchNotice({ text: [ROLLBACK_BUSY_NOTICE, where].filter(Boolean).join(''), ownerKey: rbKey });
+        return;
+      }
       if (resolved) {
         effectiveMsg = {
           ...effectiveMsg,
@@ -13476,10 +13483,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setStreamToolResultIds(EMPTY_ARRAY);
     setStreamingBlocks([]);
     setAbsorbedSteers(EMPTY_ARRAY);
-    steerAnchorRef.current = Object.create(null);
-    steerLegacyOffsetRef.current = Object.create(null);
-    steerAnchorFrozenRef.current.clear();
-    liveStreamCursorRef.current = null;
+    resetSteerAnchors({ resetCursor: true });
     setStreamHistCutoff(null); // BF-1:流已中止,截断随之作废(重发会设新的)
 
     // 4) trim UI
@@ -13691,7 +13695,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 本地暂存气泡,做法同回退菜单(truncateUi)。只按 messageUuid 相等定位,没有相等的就不动。
       dropUserStash(rbKey);
       dropStashedLocalNotices(rbKey); // r246:同上,暂存的本地提示一并作废
-      if (paneStillOn(rbKey)) setAbsorbedSteers(EMPTY_ARRAY);
+      if (paneStillOn(rbKey)) {
+        setAbsorbedSteers(EMPTY_ARRAY);
+        resetSteerAnchors({ resetCursor: true });
+      }
       setChatMessages((prev) => {
         const at = prev.findIndex((m) => m.messageUuid === messageUuid);
         return at === -1 ? prev : prev.filter((m, i) => i < at || m.type === 'btw');
@@ -13902,10 +13909,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
-        steerAnchorRef.current = Object.create(null);
-        steerLegacyOffsetRef.current = Object.create(null);
-        steerAnchorFrozenRef.current.clear();
-        liveStreamCursorRef.current = null;
+        resetSteerAnchors({ resetCursor: true });
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
         try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
 

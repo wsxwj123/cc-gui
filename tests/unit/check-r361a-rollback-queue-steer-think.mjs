@@ -808,6 +808,193 @@ await check('cleanupRolledBackTailQueue 1s 内连发 M1/M2/M3 回滚 M2 绝不�
   assert.equal(res.code, 'SESSION_REWIND_BEFORE_COMPACT');
 });
 
+console.log('[6. R2 审计返修回归：跨组排序保序、压缩前打断链头统一收口、锚点复位与撤回大小写口径]');
+await check('cleanupRolledBackTailQueue: 跨组排序 [B(now/later, t+500), A(later/local, t)] 不误伤前序 A，同毫秒按 i > anchorIdx 清理 C', async () => {
+  const t0 = 1_760_000_000_000;
+  // 场景 1: [B(now, t0+500), A(later, t0)] —— 即使 B 排在数组前面，回滚 B 绝不撤回/删除更早入队的 A
+  const sk1 = `sess-r2-mix1-${rid().slice(0, 8)}`;
+  const uA1 = rid(); const uB1 = rid();
+  const withdrawCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/api/chat/queue/withdraw')) {
+      withdrawCalls.push(JSON.parse(init?.body || '{}'));
+      return { ok: true, status: 200, json: async () => ({ ok: true, results: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  try {
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk1]: [
+          { queueId: 'qB1', text: 'B-now', queuedAt: t0 + 500, delivery: { uuid: uB1, mode: 'now', state: 'steering', at: t0 + 500 } },
+          { queueId: 'qA1', text: 'A-later', queuedAt: t0, delivery: { uuid: uA1, mode: 'later', state: 'queued', at: t0 } },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk1, {
+      anchorUuid: uB1, tailUuids: [], absentTarget: true, sessionId: sk1, steerTarget: true, anchorTs: t0 + 500,
+    });
+    assert.deepEqual((useStore.getState().messageQueue[sk1] || []).map((x) => x.queueId), ['qB1', 'qA1'], 'B(now) 不得误删更早的 A(later)');
+    assert.equal(withdrawCalls.length, 0, '绝不得向服务端撤回更早的 A(later)');
+
+    // 场景 2: [B(later, t0+500), A(local, t0)] —— 回滚 B 保留更早的本地待发 A
+    const sk2 = `sess-r2-mix2-${rid().slice(0, 8)}`;
+    const uB2 = rid();
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk2]: [
+          { queueId: 'qB2', text: 'B-later', queuedAt: t0 + 500, delivery: { uuid: uB2, mode: 'later', state: 'queued', at: t0 + 500 } },
+          { queueId: 'qA2', text: 'A-local', queuedAt: t0 },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk2, {
+      anchorUuid: uB2, tailUuids: [], absentTarget: true, sessionId: sk2, steerTarget: false, anchorTs: t0 + 500,
+    });
+    assert.deepEqual((useStore.getState().messageQueue[sk2] || []).map((x) => x.queueId), ['qB2', 'qA2'], 'B(later) 不得误删更早的 A(local)');
+
+    // 场景 3: 同毫秒 [B(t0), C(t0)] —— 仍按 i > anchorIdx 清理后序 C
+    const sk3 = `sess-r2-same-${rid().slice(0, 8)}`;
+    const uB3 = rid();
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk3]: [
+          { queueId: 'qB3', text: 'B-same', queuedAt: t0, formerDeliveryUuids: [uB3] },
+          { queueId: 'qC3', text: 'C-same', queuedAt: t0 },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk3, {
+      anchorUuid: uB3, tailUuids: [], absentTarget: true, sessionId: sk3, steerTarget: false, anchorTs: t0,
+    });
+    assert.deepEqual((useStore.getState().messageQueue[sk3] || []).map((x) => x.queueId), ['qB3'], '同毫秒后序 C 须按 i > anchorIdx 清理');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await check('session-branch: 压缩前 droppedPromptUuids 链头判定在 iDrop>=0 与 iDrop<0 双分支统一收口', () => {
+  const sid = rid();
+  const b = mkBuilders(sid);
+
+  // ① 连续打断第 2 条（位于 firstPromptPos 之前且在压缩之前）：iDrop>=0 与 iDrop<0 均须返 SESSION_REWIND_BEFORE_COMPACT
+  {
+    const [d1, p1, d2, p2, u1, a1, cb, s1] = Array.from({ length: 8 }, rid);
+    const recs = [
+      b.dropped(d1, null, [p1]),
+      b.dropped(d2, d1, [p2]),
+      b.user(u1, d2, '首条提问'),
+      b.asst(a1, u1, '回复1'),
+      b.boundary(cb),
+      b.summary(s1, cb),
+    ];
+    for (const sdk of [
+      crafted([['user', d1], ['user', d2], ['user', u1], ['assistant', a1], ['user', s1]]),
+      crafted([['user', s1]]),
+    ]) {
+      const r = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: p2 } });
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'SESSION_REWIND_BEFORE_COMPACT', '连续打断第 2 条不可绕过误判 first');
+    }
+  }
+
+  // ② 旧 compact_boundary 之后的打断行（位于末段压缩之前）：双分支均须返 SESSION_REWIND_BEFORE_COMPACT
+  {
+    const [cb1, dAfterCb, pAfterCb, u1, a1, cb2, s2] = Array.from({ length: 7 }, rid);
+    const recs = [
+      b.boundary(cb1),
+      b.dropped(dAfterCb, cb1, [pAfterCb]),
+      b.user(u1, dAfterCb, '提问'),
+      b.asst(a1, u1, '答'),
+      b.boundary(cb2),
+      b.summary(s2, cb2),
+    ];
+    for (const sdk of [
+      crafted([['user', dAfterCb], ['user', u1], ['assistant', a1], ['user', s2]]),
+      crafted([['user', s2]]),
+    ]) {
+      const r = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: pAfterCb } });
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'SESSION_REWIND_BEFORE_COMPACT', '旧 compact_boundary 后打断行不可误判 first');
+    }
+  }
+
+  // ③ queued_command 之后的打断行（位于压缩之前）：双分支均须返 SESSION_REWIND_BEFORE_COMPACT
+  {
+    const [att, qSrc, dAfterQ, pAfterQ, u1, a1, cb, s1] = Array.from({ length: 8 }, rid);
+    const recs = [
+      b.queued(att, null, qSrc, '前序并入'),
+      b.dropped(dAfterQ, att, [pAfterQ]),
+      b.user(u1, dAfterQ, '提问'),
+      b.asst(a1, u1, '答'),
+      b.boundary(cb),
+      b.summary(s1, cb),
+    ];
+    for (const sdk of [
+      crafted([['user', qSrc, { isQueuedCommand: true }], ['user', dAfterQ], ['user', u1], ['assistant', a1], ['user', s1]]),
+      crafted([['user', s1]]),
+    ]) {
+      const r = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: pAfterQ } });
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'SESSION_REWIND_BEFORE_COMPACT', 'queued_command 后打断行不可误判 first');
+    }
+  }
+
+  // ④ 真正干净链头首条打断行（后接 u1 与 cb）：iDrop>=0 与 iDrop<0 双分支均一致返 kind: 'first'
+  {
+    const [hk, dHead, pHead, u1, a1, cb, s1] = Array.from({ length: 7 }, rid);
+    const recs = [
+      b.hook(hk, null),
+      b.dropped(dHead, hk, [pHead]),
+      b.user(u1, dHead, '首条提问'),
+      b.asst(a1, u1, '答1'),
+      b.boundary(cb),
+      b.summary(s1, cb),
+    ];
+    for (const sdk of [
+      crafted([['user', dHead], ['user', u1], ['assistant', a1], ['user', s1]]),
+      crafted([['user', s1]]),
+    ]) {
+      const r = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: pHead } });
+      assert.equal(r.ok, true, `干净链头打断行应允许转 first: ${JSON.stringify(r)}`);
+      assert.equal(r.kind, 'first');
+      assert.equal(r.targetUuid, dHead);
+    }
+  }
+});
+
+await check('R2 源码守卫：resetSteerAnchors 覆盖 6 处清理、withdrawPendingOfSlot 大小写撤回与 resolveSteerAnchor 后防切窗/重入', async () => {
+  const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  const ledgerSrc = fs.readFileSync(new URL('../../server/services/handoff-ledger.js', import.meta.url), 'utf8');
+  assert.match(appSrc, /const resetSteerAnchors = useCallback\(/);
+  assert.match(appSrc, /if \(event\.type === 'conversation_reset'\) \{[\s\S]{0,220}resetSteerAnchors\(\);/);
+  assert.match(appSrc, /if \(paneStillOn\(rbKey\)\) \{\s*setAbsorbedSteers\(EMPTY_ARRAY\);\s*resetSteerAnchors\(\{ resetCursor: true \}\);\s*\}/);
+  assert.match(appSrc, /const resolved = await resolveSteerAnchor\([\s\S]{0,180}if \(!stillHere\(\) \|\| rollbackBusyFor\(rollbackBusyRef\.current, rbKey\)\)/);
+  assert.match(ledgerSrc, /export async function withdrawPendingOfSlot[\s\S]*markWithdrawnCompat\(rec \? rec\.uuid : uuid\)/);
+
+  // 实跑 withdrawPendingOfSlot 对大写 interruptCancelQueued 回执的归一化匹配与撤回登记
+  const lg = await import('../../server/services/handoff-ledger.js');
+  const ma = await import('../../server/utils/message-anchor.js');
+  lg.__resetHandoffLedger();
+  ma.__resetMessageWithdrawals();
+  const sid = rid();
+  const u1 = rid();
+  lg.registerSlot('p-r2-int', {
+    sessionId: sid,
+    interruptCancelQueued: async () => ({ cancelled: [u1.toUpperCase()] }),
+  });
+  assert.equal(lg.beginHandoff(u1, { sessionId: sid, procId: 'p-r2-int', priority: 'later' }), true);
+  const wOut = await lg.withdrawPendingOfSlot('p-r2-int', { useInterrupt: true, waitMs: 300 });
+  assert.deepEqual(wOut.cancelled, [u1]);
+  assert.equal(ma.isMessageWithdrawn(u1), true);
+  lg.__resetHandoffLedger();
+  ma.__resetMessageWithdrawals();
+});
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
 if (failed.length) process.exit(1);

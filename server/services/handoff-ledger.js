@@ -330,10 +330,12 @@ export async function withdrawPendingOfSlot(procId, { useInterrupt = false, wait
     let sent = null;
     try { sent = Promise.resolve(slot.interruptCancelQueued()); } catch { sent = null; }
     const got = sent ? await settleWithin(sent, left()) : { ok: false };
-    const listed = got.ok && Array.isArray(got.value?.cancelled) ? new Set(got.value.cancelled) : new Set();
+    const listed = got.ok && Array.isArray(got.value?.cancelled)
+      ? new Set(got.value.cancelled.filter((u) => typeof u === 'string' && u).map((u) => u.trim().toLowerCase()))
+      : new Set();
     for (const uuid of pending) {
       const rec = liveRecord(uuid);
-      if (rec && listed.has(uuid)) { rec.cancelConfirmed = true; wake(rec); }
+      if (rec && listed.has(rec.uuid.trim().toLowerCase())) { rec.cancelConfirmed = true; wake(rec); }
     }
   }
   // 还没有终态的逐条撤回(用剩下的时间;到点时 waitMs 为 0,撤回请求照发,结论按当时的状态)。
@@ -342,7 +344,7 @@ export async function withdrawPendingOfSlot(procId, { useInterrupt = false, wait
   for (const uuid of pending) {
     const rec = liveRecord(uuid);
     const verdict = rec ? verdictOf(rec) : null;
-    if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); }
+    if (verdict === 'cancelled') { markWithdrawnCompat(rec ? rec.uuid : uuid); out.cancelled.push(uuid); }
     else if (verdict === 'started') out.started.push(uuid);
     else out.unknown.push(uuid);
   }
