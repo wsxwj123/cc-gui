@@ -25,13 +25,10 @@ test('T01 [§1/§3.1/§3.2] 默认未配置态返回精确脱敏快照与偏好�
     assert.equal(feedRes.status, 200, `GET /api/control-feed 应返 200，实际 ${feedRes.status}: ${feedRes.text}`);
     assertNoStore(feedRes, 'GET /api/control-feed');
     assertControlFeedSnapshotShape(feedRes.json, '默认快照');
-    assert.equal(feedRes.json.enabled, false);
+    assert.equal(feedRes.json.enabled, true);
     assert.equal(feedRes.json.configured, false);
     assert.equal(feedRes.json.sourceKind, 'none');
-    assert.ok(
-      feedRes.json.status === 'unconfigured' || feedRes.json.status === 'disabled',
-      `默认未配置态 status 须为 unconfigured 或 disabled，实际 ${feedRes.json.status}`,
-    );
+    assert.equal(feedRes.json.status, 'unconfigured');
     assert.equal(feedRes.json.lastFetchedAt, null);
     assert.equal(feedRes.json.errorCode, null);
     assert.equal(feedRes.json.motd, null);
@@ -44,7 +41,7 @@ test('T01 [§1/§3.1/§3.2] 默认未配置态返回精确脱敏快照与偏好�
     assertNoStore(prefsRes, 'GET /api/prefs/control-feed');
     assert.deepEqual(prefsRes.json, {
       ok: true,
-      enabled: false,
+      enabled: true,
       customUrl: '',
       hasTrustedPublicKey: false,
       customUrlMasked: false,
@@ -109,7 +106,7 @@ test('T03 [§3.3] PUT /api/prefs/control-feed 拒绝非法请求体并返回 400
 
     const after = await srv.api('GET', '/api/prefs/control-feed');
     assert.equal(after.status, 200);
-    assert.equal(after.json.enabled, false);
+    assert.equal(after.json.enabled, true);
     assert.equal(after.json.customUrl, '');
     assert.equal(after.json.hasTrustedPublicKey, false);
   } finally {
@@ -554,7 +551,7 @@ test('T11 [§3.2] 公网受限档下本机未填 customUrl 时 customUrlMasked �
       assertNoStore(pubPrefs, '未填时公网偏好');
       assert.deepEqual(pubPrefs.json, {
         ok: true,
-        enabled: false,
+        enabled: true,
         customUrl: '',
         hasTrustedPublicKey: false,
         customUrlMasked: false,

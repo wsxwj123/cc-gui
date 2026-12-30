@@ -259,9 +259,14 @@ test('T16 [§4.2] 更新分级 minor 常规提示与 major 非模态亮点卡片
   const dismissReqPromise = page.waitForRequest((req) => (
     req.method() === 'POST' && urlMatchesPath(req.url(), '/api/control-feed/dismiss')
   ));
+  const dismissResPromise = page.waitForResponse((res) => (
+    res.request().method() === 'POST' && urlMatchesPath(res.url(), '/api/control-feed/dismiss')
+  ));
   await dismissBtn.click();
   const dismissReq = await dismissReqPromise;
+  const dismissRes = await dismissResPromise;
   expect(JSON.parse(dismissReq.postData() || '{}')).toEqual({ id: `release:${majorVer}` });
+  expect(dismissRes.status()).toBe(200);
 
   const verify = await srv.api('GET', '/api/control-feed');
   expect(verify.json.dismissed.release).toContain(`release:${majorVer}`);
@@ -372,7 +377,7 @@ test('T19 [§4.4/§3.3/§3.4] 设置中心「通知」页保存开关/URL/公钥
   expect(await countVisibleNativeSelects(page, '[data-testid="settings-modal-panel"]'), '设置中心禁止使用原生 <select>').toBe(0);
 
   const toggle = modal.getByRole('switch').first();
-  const textControls = modal.locator('input[type="url"], input[type="text"], input:not([type]), textarea');
+  const textControls = modal.locator('input[type="url"], input[type="text"], textarea');
   const urlInput = textControls.nth(0);
   const keyInput = textControls.nth(1);
   const refreshBtn = modal.getByRole('button', { name: /立即刷新|刷新/ }).first();
@@ -384,14 +389,11 @@ test('T19 [§4.4/§3.3/§3.4] 设置中心「通知」页保存开关/URL/公钥
   await expect(refreshBtn).toBeVisible();
   await expect(saveBtn, '「通知」页须提供保存按钮以提交配置').toBeVisible();
 
-  expect(await isSwitchChecked(toggle), '默认总开关须为关闭').toBe(false);
+  expect(await isSwitchChecked(toggle), '默认总开关须为开启').toBe(true);
 
-  // 先填写合法 URL 与 Ed25519 SPKI 公钥，再开启开关并点击保存
+  // 填写合法 URL 与 Ed25519 SPKI 公钥并点击保存
   await urlInput.fill('https://feed.invalid/ui-saved.json');
   await keyInput.fill(ed.spkiBase64);
-  if (!(await isSwitchChecked(toggle))) {
-    await toggle.click();
-  }
 
   const saveResPromise = page.waitForResponse((res) => (
     res.request().method() === 'PUT' && urlMatchesPath(res.url(), '/api/prefs/control-feed')
@@ -408,7 +410,7 @@ test('T19 [§4.4/§3.3/§3.4] 设置中心「通知」页保存开关/URL/公钥
   await page.reload({ waitUntil: 'domcontentloaded' });
   const modalAfter = await openNotificationsSettingsTab(page);
   expect(await isSwitchChecked(modalAfter.getByRole('switch').first()), '刷新后开关状态须保持开启').toBe(true);
-  await expect(modalAfter.locator('input[type="url"], input[type="text"], input:not([type]), textarea').nth(0))
+  await expect(modalAfter.locator('input[type="url"], input[type="text"], textarea').nth(0))
     .toHaveValue('https://feed.invalid/ui-saved.json');
 
   // 点击立即刷新触发真实 POST /api/control-feed/refresh
@@ -418,6 +420,24 @@ test('T19 [§4.4/§3.3/§3.4] 设置中心「通知」页保存开关/URL/公钥
   await modalAfter.getByRole('button', { name: /立即刷新|刷新/ }).first().click();
   const refRes = await refPromise;
   expect(refRes.status()).toBe(200);
+
+  // 关闭总开关并保存，刷新页面确认保持关闭
+  const toggleAfter = modalAfter.getByRole('switch').first();
+  await toggleAfter.click();
+  expect(await isSwitchChecked(toggleAfter), '点击后开关应切换为关闭').toBe(false);
+  const saveOffPromise = page.waitForResponse((res) => (
+    res.request().method() === 'PUT' && urlMatchesPath(res.url(), '/api/prefs/control-feed')
+  ), { timeout: 10_000 });
+  await modalAfter.getByRole('button', { name: /保存/ }).first().click();
+  const saveOffRes = await saveOffPromise;
+  expect(saveOffRes.status()).toBe(200);
+  const saveOffJson = await saveOffRes.json();
+  expect(saveOffJson.enabled).toBe(false);
+  expect(saveOffJson.customUrl).toBe('https://feed.invalid/ui-saved.json');
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const modalOff = await openNotificationsSettingsTab(page);
+  expect(await isSwitchChecked(modalOff.getByRole('switch').first()), '刷新后开关状态须保持关闭').toBe(false);
 });
 
 test('T20 [§4.4/§3.3] 设置中心「通知」页提交非法内网 URL 展示脱敏错误且不回显原地址', async ({ page }) => {
