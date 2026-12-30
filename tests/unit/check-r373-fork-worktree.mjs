@@ -37,6 +37,7 @@ import {
 import {
   _resetTrustStateForTest,
   isTrustedSync,
+  isWorkspaceTrusted,
   recordTrustedManagedWorktree,
   revokeTrustedManagedWorktree,
 } from '../../server/services/workspace-trust.js';
@@ -784,15 +785,18 @@ await check('10. 同仓并发自动命名避撞与 forFork=1 脏状态 2500ms �
     assert.notEqual(wtA.path, wtB.path);
     assert.notEqual(wtA.branch, wtB.branch);
 
-    // 10b: POSIX 下构造 git status 慢 4s 垫片，验证 forFork=1 在 2500ms 内超时降级 dirtyFileCount: null 且不阻断弹窗
+    // 10b: POSIX 下构造 git status 慢 6s 垫片，验证 forFork=1 在 2500ms 内超时降级 dirtyFileCount: null 且不阻断弹窗
     if (process.platform !== 'win32') {
+      // 预热运行期信任缓存（模拟会话已打开时的真实稳态），避免冷启 cliVersion + probeNative 耗时混入 2500ms git status 超时基准
+      assert.equal(await isWorkspaceTrusted(repo), true, '预热工作区运行期信任缓存应为已信任');
+
       const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
       const shimDir = path.join(tmp, 'git-shim');
       fs.mkdirSync(shimDir);
       const shimPath = path.join(shimDir, 'git');
       fs.writeFileSync(
         shimPath,
-        `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "status" ]; then\n    sleep 4\n    exit 0\n  fi\ndone\nexec "${realGit}" "$@"\n`,
+        `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "status" ]; then\n    sleep 6\n    exit 0\n  fi\ndone\nexec "${realGit}" "$@"\n`,
         { mode: 0o755 },
       );
       process.env.PATH = `${shimDir}:${origPath || ''}`;
