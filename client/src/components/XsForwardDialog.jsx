@@ -285,11 +285,11 @@ export function XsForwardButton({ text, sessionId, bubbleRef }) {
         grabbed.current = null;
         openXsForwardDialog({ body: selected || text || '', fromSessionId: sessionId });
       }}
-      className="p-1 hover:bg-canvas-deep rounded"
-      title="转发到其它会话"
-      aria-label="转发到其它会话"
+      className="w-[28px] h-[28px] shrink-0 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-ink-muted hover:text-ink transition-colors inline-flex items-center justify-center leading-[1.2]"
+      title="跨会话转发：转发到其它会话"
+      aria-label="跨会话转发"
     >
-      <Send size={12} className="text-ink-faint" />
+      <Send size={14} />
     </button>
   );
 }

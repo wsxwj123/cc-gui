@@ -349,7 +349,7 @@ import {
   getWorktreeNamePrefix,
   buildAutoWorktreeName,
 } from './utils/worktreePrefs.js';
-import { setActiveWorkspaceRoots } from './utils/chatFileRefs.js';
+import { refreshWorkspaceFileIndex, setActiveWorkspaceRoots, syncWorkspaceIndexAuthState } from './utils/chatFileRefs.js';
 import {
   buildTurnUserAttachmentsMap,
   invalidateInlineMediaCache,
@@ -5969,15 +5969,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
     [sessionWorkspaceRoot],
   );
-  // r352/r354 M2: 仅保护 1–6 分屏当前活跃工作区不被 LRU 驱逐；索引拉取统一由 <ChatWorkspaceProvider> 按 remoteAuth Fail-Closed 单源驱动
+  // r352/r354 M2: 仅保护 1–6 分屏当前活跃工作区不被 LRU 驱逐；
+  // 已确认本机态（resolved === true && isLocal === true）下预热当前窗格与活跃项目索引，未确认/受限态严格零请求。
+  const paneRemoteAuth = useStore((s) => s.remoteAuth);
+  const isPaneRestricted = !paneRemoteAuth?.resolved || paneRemoteAuth?.isLocal !== true;
   useEffect(() => {
     const roots = (paneSessions || []).map((s) => s?.projectPath).filter(Boolean);
     if (sessionWorkspaceRoot) roots.push(sessionWorkspaceRoot);
     setActiveWorkspaceRoots(roots);
-  }, [paneSessions, sessionWorkspaceRoot]);
+    if (!isPaneRestricted && sessionWorkspaceRoot) {
+      syncWorkspaceIndexAuthState(paneRemoteAuth);
+      void refreshWorkspaceFileIndex(sessionWorkspaceRoot);
+    }
+  }, [paneSessions, sessionWorkspaceRoot, isPaneRestricted, paneRemoteAuth]);
   const [branchSummary, setBranchSummary] = useState(null);
-  const paneRemoteAuth = useStore((s) => s.remoteAuth);
-  const isPaneRestricted = !paneRemoteAuth?.resolved || paneRemoteAuth?.isLocal !== true;
   const paneId = useStore((s) => s.paneIds?.[tabIndex] || `pane-${tabIndex}`);
   // R13:本窗格当前 owner 绑定代际 —— 与窗格根上的 data-generation 同源,发布在流动内容
   // 容器上(合同:窗格给 pane-id/owner-key,流动内容容器给 generation/run-id)。
@@ -19133,6 +19138,33 @@ export default function App() {
   const [authLocked, setAuthLocked] = useState(false);
   const [authNotice, setAuthNotice] = useState('');
   const appRemoteAuth = useStore((s) => s.remoteAuth);
+  const appProjects = useStore((s) => s.projects);
+  const appExpandedProjects = useStore((s) => s.expandedProjects);
+  // r354 M2: 仅在已确认本机态（resolved && isLocal === true）时按需预热当前选中项目或最新展开的项目索引，
+  // 未确认/公网受限态严格零请求，且绝不泛洪预热无关未展开仓库。
+  useEffect(() => {
+    if (!appRemoteAuth?.resolved || appRemoteAuth?.isLocal !== true) return;
+    syncWorkspaceIndexAuthState(appRemoteAuth);
+    const byHash = new Map();
+    if (Array.isArray(appProjects)) {
+      for (const p of appProjects) {
+        if (p?.hash && p?.path && p.exists !== false) byHash.set(p.hash, p.path);
+      }
+    }
+    const latestExpandedHash = Array.isArray(appExpandedProjects) && appExpandedProjects.length > 0
+      ? appExpandedProjects[appExpandedProjects.length - 1]
+      : null;
+    const mostRecentProject = Array.isArray(appProjects)
+      ? appProjects.find((p) => p?.path && p.exists !== false)
+      : null;
+    const targetPath = (latestExpandedHash && byHash.get(latestExpandedHash))
+      || (selectedProject?.path && selectedProject.exists !== false ? selectedProject.path : '')
+      || mostRecentProject?.path
+      || '';
+    if (targetPath) {
+      void refreshWorkspaceFileIndex(targetPath);
+    }
+  }, [appRemoteAuth, selectedProject, appProjects, appExpandedProjects]);
   useEffect(() => {
     let alive = true;
     fetch('/api/auth-status', { cache: 'no-store' })
@@ -19150,7 +19182,15 @@ export default function App() {
           resolved: true,
         };
         window.__cguiRemoteAuth = info;
+        syncWorkspaceIndexAuthState(info);
         useStore.getState().setRemoteAuth(info);
+        if (info.isLocal) {
+          const st = useStore.getState();
+          const firstValid = (st.selectedProject?.path && st.selectedProject.exists !== false)
+            ? st.selectedProject.path
+            : (st.projects || []).find((p) => p?.path && p.exists !== false)?.path;
+          if (firstValid) void refreshWorkspaceFileIndex(firstValid);
+        }
         setAuthLocked(!!(d?.required && !d?.authed));
         if (!info.isLocal) {
           disposeT2();

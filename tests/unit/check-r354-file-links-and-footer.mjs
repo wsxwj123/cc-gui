@@ -369,6 +369,29 @@ await check('中文邻接、成对括号、外层括号、命令替换、未收�
     'pages/[id].tsx',
   ]);
 
+  // 孤立 `/` 分隔两个路径（B08 回归）：不得将后面路径吞入 `/`
+  const idxDup = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', ['packages/a/index.ts', 'packages/b/index.ts'], false);
+  const sSlashSep = chatFileRefs.scanBareFileRefs('同名文件：packages/a/index.ts / packages/b/index.ts', {
+    workspaceRoot: '/ws', indexEntry: idxDup, isRestricted: false,
+  });
+  assert.deepEqual(
+    sSlashSep.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+    ['packages/a/index.ts', 'packages/b/index.ts'],
+  );
+
+  // Git core.quotepath=true 八进制引号中文路径解包回归（B09）
+  const idxQuoted = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    '"\\350\\265\\204\\346\\226\\231/\\346\\212\\245\\345\\221\\212.md"',
+  ], false);
+  assert.equal(idxQuoted.relPathExactMap.get('资料/报告.md'), '资料/报告.md');
+  const sQuoted = chatFileRefs.scanBareFileRefs('查看资料/报告.md即可', {
+    workspaceRoot: '/ws', indexEntry: idxQuoted, isRestricted: false,
+  });
+  assert.deepEqual(
+    sQuoted.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+    ['资料/报告.md'],
+  );
+
   // SKIP_OVERLONG: 513 字符 + 空格 + 工作区唯一 notes.md，必须整体跳过绝不点亮 notes.md
   const overlongText = `${'dir/'.repeat(128)}x notes.md`;
   assert.ok(overlongText.indexOf(' ') > 512);

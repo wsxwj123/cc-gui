@@ -66,6 +66,51 @@ export const EMPTY_INDEX_SNAPSHOT = Object.freeze({
 });
 export const getEmptyWorkspaceIndexSnapshot = () => EMPTY_INDEX_SNAPSHOT;
 
+const _utf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { fatal: false }) : null;
+
+/**
+ * 解码 Git `core.quotepath=true` 输出的 C-style 引号路径（如 `"\350\265\204\346\226\231/\346\212\245\345\221\212.md"`）
+ * 并统一执行 Unicode NFC 规范化（消除 macOS APFS NFD 与正文 NFC 的码点差异）。
+ */
+export function unquoteGitPath(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw;
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    const inner = s.slice(1, -1);
+    const bytes = [];
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === '\\' && i + 1 < inner.length) {
+        const next = inner[i + 1];
+        if (next >= '0' && next <= '7' && i + 3 < inner.length
+          && inner[i + 2] >= '0' && inner[i + 2] <= '7'
+          && inner[i + 3] >= '0' && inner[i + 3] <= '7') {
+          bytes.push(parseInt(inner.slice(i + 1, i + 4), 8));
+          i += 3;
+          continue;
+        }
+        const escMap = { n: 10, r: 13, t: 9, '\\': 92, '"': 34, a: 7, b: 8, f: 12, v: 11 };
+        if (Object.prototype.hasOwnProperty.call(escMap, next)) {
+          bytes.push(escMap[next]);
+          i += 1;
+          continue;
+        }
+      }
+      const code = inner.charCodeAt(i);
+      if (code < 0x80) {
+        bytes.push(code);
+      } else {
+        const encoded = new TextEncoder().encode(ch);
+        for (const b of encoded) bytes.push(b);
+      }
+    }
+    if (_utf8Decoder) {
+      try { s = _utf8Decoder.decode(new Uint8Array(bytes)); } catch {}
+    }
+  }
+  return typeof s.normalize === 'function' ? s.normalize('NFC') : s;
+}
+
 function normalizePosixSlashes(p) {
   if (typeof p !== 'string') return '';
   let s = p;
@@ -74,7 +119,8 @@ function normalizePosixSlashes(p) {
   } else if (s.startsWith('\\\\?\\') || s.startsWith('//?/')) {
     s = s.slice(4);
   }
-  return s.replace(/\\/g, '/');
+  const unified = s.replace(/\\/g, '/');
+  return typeof unified.normalize === 'function' ? unified.normalize('NFC') : unified;
 }
 
 export function normalizeWorkspaceRootForPrefix(workspaceRoot) {
@@ -306,7 +352,7 @@ export function buildWorkspaceFileIndexEntry(workspaceRoot, files = [], truncate
 
   for (const raw of Array.isArray(files) ? files : []) {
     if (typeof raw !== 'string') continue;
-    const rel = normalizePosixSlashes(raw).replace(/^\.\//, '').replace(/^\/+/, '');
+    const rel = normalizePosixSlashes(unquoteGitPath(raw)).replace(/^\.\//, '').replace(/^\/+/, '');
     if (!rel || rel.endsWith('/')) continue;
     if (relPathExactMap.has(rel)) continue;
     cleanFiles.push(rel);
@@ -1206,6 +1252,12 @@ export function scanBareFileRefs(text, {
 
       let candEnd = stripTrailingBarePunct(text, i, rawEnd);
       const tokenStr = text.slice(i, candEnd);
+
+      // 孤立 `/` 或 `.`（例如 `packages/a/index.ts / packages/b/index.ts` 中间的 `/`）绝非路径起点，直接步进 1，严禁触发含空格前瞻吞掉后续路径
+      if (!tokenStr || tokenStr === '/' || tokenStr === '.') {
+        i = Math.max(rawEnd, i + 1);
+        continue;
+      }
 
       // 判定是否为潜在路径/文件名/命令候选（减少普通英文词开销）
       const looksSlashOrDot = tokenStr.includes('/') || tokenStr.includes('\\') || tokenStr.includes('.') || tokenStr.includes(':');

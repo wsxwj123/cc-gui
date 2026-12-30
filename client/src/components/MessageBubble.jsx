@@ -23,6 +23,7 @@ import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
 import { MessageContextCards } from './MessageContextCards.jsx';
 import { parseContextEnvelope, stripGuardLeadingZwsp } from '../utils/contextChipEnvelope.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
+import { UsageCompactTrigger, useTurnFooterSubpixelGuard } from './UsageCompactTrigger.jsx';
 import {
   detectDuplicateBasenames,
   formatAttachmentTitle,
@@ -398,13 +399,15 @@ function CopyButton({ text, labeled = false }) {
       <button
         type="button"
         onClick={handleCopy}
-        className="p-1 hover:bg-canvas-deep rounded"
-        title="复制"
+        data-copied={copied ? '1' : undefined}
+        className="p-1 hover:bg-canvas-deep rounded inline-flex items-center justify-center leading-[1.2]"
+        title={copied ? '已复制' : '复制'}
+        aria-label="复制"
       >
         {copied ? (
-          <Check size={12} className="text-success" />
+          <Check size={14} className="text-success" />
         ) : (
-          <Copy size={12} className="text-ink-faint" />
+          <Copy size={14} className="text-ink-faint" />
         )}
       </button>
     );
@@ -413,17 +416,12 @@ function CopyButton({ text, labeled = false }) {
     <button
       type="button"
       onClick={handleCopy}
-      className="cgui-stable-btn h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-ink transition-colors"
+      data-copied={copied ? '1' : undefined}
+      className="w-[28px] h-[28px] shrink-0 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-ink-muted hover:text-ink transition-colors inline-flex items-center justify-center leading-[1.2]"
       title={copied ? '已复制' : '复制'}
+      aria-label="复制"
     >
-      <span className="cgui-stable-slot" aria-hidden="true">
-        <Check size={11} />
-        <span className="cgui-stable-ghost-text" data-label="已复制" />
-      </span>
-      <span className="cgui-stable-slot">
-        {copied ? <Check size={11} className="text-success" /> : <Copy size={11} />}
-        <span>{copied ? '已复制' : '复制'}</span>
-      </span>
+      {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
     </button>
   );
 }
@@ -561,65 +559,86 @@ function UsageDisplay({ message }) {
   const showRate = output > 0 || (Number.isFinite(message.durationMs) && message.durationMs > 0);
   const showCost = Boolean(cost && !usageCodes.length);
   const showUnavailable = !cost && !usageCodes.length && Boolean(unavailable);
+  const formattedCostText = showCost ? formatCost(displayUsd(cost.totalUsd, cost.currency)) : '';
+  const unavailableLabel = showUnavailable ? (COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE) : '';
   return (
-    <div
-      data-cgui="usage-line"
-      data-usage-scope="message"
-      title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${formatHitPctOrDash(turnHitPct, turnDenominator)}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-muted font-body"
-    >
-      <span title={`input_tokens: ${input.toLocaleString()}`}>输入 {formatCompactCount(input)}</span>
-      <span className="text-ink-ghost" aria-hidden="true">·</span>
-      <span title={`output_tokens: ${output.toLocaleString()}`}>输出 {formatCompactCount(output)}</span>
-      {showRate && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span
-            data-testid="usage-tok-rate"
-            className={`font-mono ${rateText ? '' : 'text-ink-muted'}`}
-            style={rateText ? { color: 'var(--cgui-rate-ink, var(--color-accent))' } : undefined}
-            title={rateTooltip || '本轮未记录生成耗时'}
-          >
-            {rateText || '-- tok/s'}
-          </span>
-        </>
-      )}
-      {usageCodes.length > 0 && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span className="text-error" title="上游回报的用量字段无效或自相矛盾，数字原样保留、费用按未知处理">
-            {usageCodes.join(' / ')}
-          </span>
-        </>
-      )}
-      {showCost && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span
-            data-cgui="usage-amount"
-            className="text-ink-muted font-mono"
-            title={`${costSourceLabel(cost)}\n${costTitle(cost)}`}
-          >{formatCost(displayUsd(cost.totalUsd, cost.currency))}</span>
-          {costUnknownNote(cost) && (
-            <span className="text-[0.75rem] text-ink-ghost" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
-          )}
-        </>
-      )}
-      {showUnavailable && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span className="text-[0.75rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
-            {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
-          </span>
-        </>
-      )}
-    </div>
+    <>
+      <div
+        data-cgui="usage-line"
+        data-usage-scope="message"
+        title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${formatHitPctOrDash(turnHitPct, turnDenominator)}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
+        className="cgui-usage-line flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-muted font-body leading-[1.35]"
+      >
+        <span className="whitespace-nowrap" title={`input_tokens: ${input.toLocaleString()}`}>输入 {formatCompactCount(input)}</span>
+        <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+        <span className="whitespace-nowrap" title={`output_tokens: ${output.toLocaleString()}`}>输出 {formatCompactCount(output)}</span>
+        {showRate && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span
+              data-testid="usage-tok-rate"
+              className={`font-mono whitespace-nowrap ${rateText ? '' : 'text-ink-muted'}`}
+              style={rateText ? { color: 'var(--cgui-rate-ink, var(--color-accent))' } : undefined}
+              title={rateTooltip || '本轮未记录生成耗时'}
+            >
+              {rateText || '-- tok/s'}
+            </span>
+          </>
+        )}
+        {usageCodes.length > 0 && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span className="text-error whitespace-nowrap" title="上游回报的用量字段无效或自相矛盾，数字原样保留、费用按未知处理">
+              {usageCodes.join(' / ')}
+            </span>
+          </>
+        )}
+        {showCost && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span
+              data-cgui="usage-amount"
+              className="text-ink-muted font-mono whitespace-nowrap"
+              title={`${costSourceLabel(cost)}\n${costTitle(cost)}`}
+            >{formattedCostText}</span>
+            {costUnknownNote(cost) && (
+              <span className="text-[0.75rem] text-ink-ghost whitespace-nowrap" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
+            )}
+          </>
+        )}
+        {showUnavailable && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span className="text-[0.75rem] text-ink-ghost whitespace-nowrap" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+              {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
+            </span>
+          </>
+        )}
+      </div>
+      <UsageCompactTrigger
+        input={input}
+        output={output}
+        cacheRead={cacheRead}
+        cacheWrite={cacheWrite}
+        rateText={rateText}
+        showRate={showRate}
+        usageRateTitleSuffix={usageRateTitleSuffix}
+        costText={formattedCostText}
+        costSourceLine={showCost ? (cost?.tier || '') : ''}
+        costUnknownText={cost ? (costUnknownNote(cost) || '') : ''}
+        unavailableText={unavailableLabel}
+        usageCodes={usageCodes}
+      />
+    </>
   );
 }
 
 export function MessageBubble({ message, onRollback, onFork }) {
   const isUser = message.role === 'user';
   const showChatAvatar = useStore((s) => s.showChatAvatar);
+  const chatMode = useStore((s) => s.chatMode);
+  const footerScopeRef = useRef(null);
+  useTurnFooterSubpixelGuard(footerScopeRef);
   const [showThinking, setShowThinking] = useState(false);
   // R09:灯箱持有的是【本消息图片附件里的序号】,不是单张 src —— 计数 "N / M"、左右切图、
   // 首尾边界都由这一个 state 算出来。序列口径与普通/并入消息一致(两者同一渲染点),
@@ -845,18 +864,22 @@ export function MessageBubble({ message, onRollback, onFork }) {
             )}
           </TurnInlineMediaHost>
 
-          <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1.5 mt-2.5 pt-1">
-            <div className="min-w-0 flex-1">
-              {message.usage ? (
-                <UsageDisplay message={message} />
-              ) : (
-                shortUsageModel(message.model) ? (
-                  <span className="text-[0.75rem] font-mono text-ink-faint">{shortUsageModel(message.model)}</span>
-                ) : null
+          <div ref={footerScopeRef} className="cgui-turn-footer-scope mt-2.5 pt-1">
+            <div className="cgui-turn-footer">
+              {!chatMode && (message.usage || shortUsageModel(message.model)) && (
+                <div className="cgui-turn-footer-usage">
+                  {message.usage ? (
+                    <UsageDisplay message={message} />
+                  ) : (
+                    <span className="cgui-usage-line text-[0.75rem] font-mono text-ink-faint whitespace-nowrap leading-[1.35]">
+                      {shortUsageModel(message.model)}
+                    </span>
+                  )}
+                </div>
               )}
-            </div>
-            <div data-testid="turn-actions" className="flex items-center gap-1.5 shrink-0">
-              <CopyButton text={message.text} labeled />
+              <div data-testid="turn-actions" className="cgui-turn-actions">
+                <CopyButton text={message.text} labeled />
+              </div>
             </div>
           </div>
         </div>

@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useContext, useMemo } from 'react';
 import {
   Copy, Check, CornerLeftUp,
   Wrench, BookOpen, Pencil, Terminal, FileText, Search,
-  Globe, Edit3, Loader2, RotateCcw, Bot, GitBranch, Send, ShieldAlert
+  Globe, Edit3, Loader2, RotateCcw, Bot, GitBranch, Split, Send, ShieldAlert
 } from './Icon.jsx';
 import { XsNoticeRow } from './XsNoticeRow.jsx';
 import { useXsStore, xsSendNotices, rememberXsSendReceipts, XS_SEND_BODY_MISSING } from '../utils/xsession.js';
@@ -53,6 +53,9 @@ import { extractTurnArtifacts, extractTurnChangedFiles, extractTurnTouchedFiles 
 import { collectMarkdownInlineMediaKeys, extractTurnGalleryItems } from '../utils/chatInlineMedia.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import { XsForwardButton } from './XsForwardDialog.jsx';
+import { UsageCompactTrigger, useTurnFooterSubpixelGuard } from './UsageCompactTrigger.jsx';
+
+const TURN_ACTION_ICON_BTN_CLS = 'w-[28px] h-[28px] shrink-0 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-ink-muted hover:text-ink transition-colors inline-flex items-center justify-center leading-[1.2]';
 
 const EMPTY_TURN_FILES = Object.freeze([]);
 const EMPTY_TURN_ARTIFACTS = Object.freeze([]);
@@ -289,7 +292,8 @@ function formatTime(ts) {
 }
 
 // ─── Copy Button ───────────────────────────────────────────────
-function CopyButton({ text, labeled = false }) {
+// r354 M3: 全宽度统一 28×28px 轻边框纯图标方钮 + 14px 图标，复制切勾选约 1.5s 自动复原，始终拷贝完整原始 Markdown。
+function CopyButton({ text }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef(null);
   useEffect(() => () => clearTimeout(timerRef.current), []);
@@ -300,33 +304,16 @@ function CopyButton({ text, labeled = false }) {
       timerRef.current = setTimeout(() => setCopied(false), 1500);
     }
   };
-  if (!labeled) {
-    return (
-      <button
-        type="button"
-        onClick={handleCopy}
-        className="p-1 hover:bg-canvas-deep rounded"
-        title="复制"
-      >
-        {copied ? <Check size={12} className="text-success" /> : <Copy size={12} className="text-ink-faint" />}
-      </button>
-    );
-  }
   return (
     <button
       type="button"
       onClick={handleCopy}
-      className="cgui-stable-btn h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-ink transition-colors"
+      data-copied={copied ? '1' : undefined}
+      className={TURN_ACTION_ICON_BTN_CLS}
       title={copied ? '已复制' : '复制'}
+      aria-label="复制"
     >
-      <span className="cgui-stable-slot" aria-hidden="true">
-        <Check size={11} />
-        <span className="cgui-stable-ghost-text" data-label="已复制" />
-      </span>
-      <span className="cgui-stable-slot">
-        {copied ? <Check size={11} className="text-success" /> : <Copy size={11} />}
-        <span>{copied ? '已复制' : '复制'}</span>
-      </span>
+      {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
     </button>
   );
 }
@@ -934,67 +921,85 @@ function UsageDisplay({ message, hideCost = false }) {
   const usageCodes = Array.isArray(usage.ccgui_usage?.codes) ? usage.ccgui_usage.codes : [];
   const showCost = Boolean(authoritative || cost);
   const showUnavailable = !showCost && !usageCodes.length && Boolean(unavailable);
+  const formattedCostText = showCost ? formatCost(authoritative ? costUsd : displayUsd(cost.totalUsd, cost.currency)) : '';
+  const unavailableLabel = showUnavailable ? (COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE) : '';
   return (
-    <div
-      data-cgui="usage-line"
-      data-usage-scope="turn"
-      title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${cacheRead + cacheWrite + input > 0 ? formatHitPct(cacheHitPct(cacheRead, cacheWrite, input)) : '—'}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-muted font-body"
-    >
-      <span title={`input_tokens: ${input.toLocaleString()} — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入`}>输入 {formatCompactCount(input)}</span>
-      <span className="text-ink-ghost" aria-hidden="true">·</span>
-      <span title={`output_tokens: ${output.toLocaleString()}`}>输出 {formatCompactCount(output)}</span>
-      {showRate && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span
-            data-testid="usage-tok-rate"
-            className={`font-mono ${rateText ? '' : 'text-ink-muted'}`}
-            style={rateText ? { color: 'var(--cgui-rate-ink, var(--color-accent))' } : undefined}
-            title={rateTooltip || '本轮未记录生成耗时'}
-          >
-            {rateText || '-- tok/s'}
-          </span>
-        </>
-      )}
-      {usageCodes.length > 0 && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span className="text-error" title="上游回报的用量字段无效或自相矛盾，数字原样保留、费用按未知处理">
-            {usageCodes.join(' / ')}
-          </span>
-        </>
-      )}
-      {showCost && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span
-            data-cgui="usage-amount"
-            className="text-ink-muted font-mono"
-            title={
-              authoritative
-                ? `官方计费口径\nCLI 上报的本轮实际成本（total_cost_usd，官方计费口径；美元计价模型按 1 USD ≈ 7.2 CNY 换算，人民币计价模型为原生定价）`
-                : `${costSourceLabel(cost)}\n${costTitle(cost)}`
-            }
-          >
-            {formatCost(authoritative ? costUsd : displayUsd(cost.totalUsd, cost.currency))}
-          </span>
-          {cost && costUnknownNote(cost) && (
-            <span className="text-[0.75rem] text-ink-ghost" title="上面金额是已知小计，不含被判定为未知的那部分费用">
-              {costUnknownNote(cost)}
+    <>
+      <div
+        data-cgui="usage-line"
+        data-usage-scope="turn"
+        title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${cacheRead + cacheWrite + input > 0 ? formatHitPct(cacheHitPct(cacheRead, cacheWrite, input)) : '—'}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
+        className="cgui-usage-line flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-muted font-body leading-[1.35]"
+      >
+        <span className="whitespace-nowrap" title={`input_tokens: ${input.toLocaleString()} — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入`}>输入 {formatCompactCount(input)}</span>
+        <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+        <span className="whitespace-nowrap" title={`output_tokens: ${output.toLocaleString()}`}>输出 {formatCompactCount(output)}</span>
+        {showRate && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span
+              data-testid="usage-tok-rate"
+              className={`font-mono whitespace-nowrap ${rateText ? '' : 'text-ink-muted'}`}
+              style={rateText ? { color: 'var(--cgui-rate-ink, var(--color-accent))' } : undefined}
+              title={rateTooltip || '本轮未记录生成耗时'}
+            >
+              {rateText || '-- tok/s'}
             </span>
-          )}
-        </>
-      )}
-      {showUnavailable && (
-        <>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span className="text-[0.75rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
-            {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
-          </span>
-        </>
-      )}
-    </div>
+          </>
+        )}
+        {usageCodes.length > 0 && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span className="text-error whitespace-nowrap" title="上游回报的用量字段无效或自相矛盾，数字原样保留、费用按未知处理">
+              {usageCodes.join(' / ')}
+            </span>
+          </>
+        )}
+        {showCost && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span
+              data-cgui="usage-amount"
+              className="text-ink-muted font-mono whitespace-nowrap"
+              title={
+                authoritative
+                  ? `官方计费口径\nCLI 上报的本轮实际成本（total_cost_usd，官方计费口径；美元计价模型按 1 USD ≈ 7.2 CNY 换算，人民币计价模型为原生定价）`
+                  : `${costSourceLabel(cost)}\n${costTitle(cost)}`
+              }
+            >
+              {formattedCostText}
+            </span>
+            {cost && costUnknownNote(cost) && (
+              <span className="text-[0.75rem] text-ink-ghost whitespace-nowrap" title="上面金额是已知小计，不含被判定为未知的那部分费用">
+                {costUnknownNote(cost)}
+              </span>
+            )}
+          </>
+        )}
+        {showUnavailable && (
+          <>
+            <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
+            <span className="text-[0.75rem] text-ink-ghost whitespace-nowrap" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+              {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
+            </span>
+          </>
+        )}
+      </div>
+      <UsageCompactTrigger
+        input={input}
+        output={output}
+        cacheRead={cacheRead}
+        cacheWrite={cacheWrite}
+        rateText={rateText}
+        showRate={showRate}
+        usageRateTitleSuffix={usageRateTitleSuffix}
+        costText={formattedCostText}
+        costSourceLine={showCost ? (authoritative ? '官方计费口径' : (cost?.tier || '')) : ''}
+        costUnknownText={cost ? (costUnknownNote(cost) || '') : ''}
+        unavailableText={unavailableLabel}
+        usageCodes={usageCodes}
+      />
+    </>
   );
 }
 
@@ -1027,6 +1032,8 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
   // 一个 ResizeObserver 同时盯气泡和容器:容器那份把分屏切换/窗口缩放一并覆盖,
   // 不用另挂 window.resize + 防抖。状态是本气泡的叶子 state,不外传、不引发全列表重渲。
   const bubbleRef = useRef(null);
+  const footerScopeRef = useRef(null);
+  useTurnFooterSubpixelGuard(footerScopeRef);
   const [showBottomCopy, setShowBottomCopy] = useState(false);
   useEffect(() => {
     const el = bubbleRef.current;
@@ -1346,69 +1353,71 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           {/* #2 气泡内中文状态行已移除 — 只保留气泡外橙色工作文本(App.jsx StreamingStatusLine,
               claude-code 原生 tool 名/动词 + 前置 spinner),避免同屏两行语义重复。 */}
 
-          {/* r325/r349: 底部用量行 + 同行右对齐轻操作按钮组（纯聊天模式隐藏 Token/速率/费用仅留操作按钮） */}
+          {/* r325/r349/r354 M3: 四段无缝容器查询消息底栏 + 全宽度 28×28 纯图标操作按钮组（纯聊天模式隐藏用量与触发钮） */}
           {!isTurnActive && (
-            <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1.5 mt-2.5 pt-1">
-              <div className="min-w-0 flex-1">
-                {!chatMode && (
-                  turn.usage ? (
-                    <UsageDisplay message={turn} hideCost={hideCost} />
-                  ) : (
-                    shortUsageModel(turn.model) ? (
-                      <span className="text-[0.75rem] font-mono text-ink-faint">{shortUsageModel(turn.model)}</span>
-                    ) : null
-                  )
+            <div ref={footerScopeRef} className="cgui-turn-footer-scope mt-2.5 pt-1">
+              <div className="cgui-turn-footer">
+                {!chatMode && (turn.usage || shortUsageModel(turn.model)) && (
+                  <div className="cgui-turn-footer-usage">
+                    {turn.usage ? (
+                      <UsageDisplay message={turn} hideCost={hideCost} />
+                    ) : (
+                      <span className="cgui-usage-line text-[0.75rem] font-mono text-ink-faint whitespace-nowrap leading-[1.35]">
+                        {shortUsageModel(turn.model)}
+                      </span>
+                    )}
+                  </div>
                 )}
-              </div>
-              <div data-testid="turn-actions" className="flex items-center gap-1.5 shrink-0">
-                <CopyButton text={fullText} labeled />
-                {onRetry && (
-                  <button
-                    type="button"
-                    onClick={() => onRetry(turn)}
-                    className="h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-ink transition-colors inline-flex items-center gap-1"
-                    title="回滚到这条 AI 回复之前，让 AI 重新生成"
-                  >
-                    <RotateCcw size={11} />
-                    <span className="cgui-action-label">重做</span>
-                  </button>
-                )}
-                {onFork && (
-                  <button
-                    type="button"
-                    onClick={() => onFork(turn.uuid)}
-                    className="h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-ink transition-colors inline-flex items-center gap-1"
-                    title="从这条回复分叉出一条新线（只保留到此为止的上下文，丢弃其后对话，原会话不动）"
-                  >
-                    <GitBranch size={11} />
-                    <span className="cgui-action-label">分叉</span>
-                  </button>
-                )}
-                {onOpenSideBranch && turn.uuid && (
-                  <button
-                    type="button"
-                    data-testid="turn-open-side-branch"
-                    onClick={() => onOpenSideBranch(turn.uuid)}
-                    className="h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
-                    title="从此回合派生一条独立支线会话并在分屏打开（原会话不受影响）"
-                  >
-                    <GitBranch size={11} />
-                    <span className="cgui-action-label">从此开支线</span>
-                  </button>
-                )}
-                {onQuoteToParent && fullText && (
-                  <button
-                    type="button"
-                    data-testid="turn-quote-to-parent"
-                    onClick={() => onQuoteToParent(fullText, turn)}
-                    className="h-7 px-2.5 rounded-[7px] border border-accent/35 bg-accent/10 text-[0.75rem] font-body text-accent hover:bg-accent/15 transition-colors inline-flex items-center gap-1"
-                    title="将本条回复引用到所属主会话输入框（不自动发送）"
-                  >
-                    <CornerLeftUp size={11} />
-                    <span className="cgui-action-label">引用到主输入框</span>
-                  </button>
-                )}
-                <XsForwardButton text={fullText} sessionId={turn.sessionId} bubbleRef={bubbleRef} />
+                <div data-testid="turn-actions" className="cgui-turn-actions">
+                  <CopyButton text={fullText} />
+                  {onRetry && (
+                    <button
+                      type="button"
+                      onClick={() => onRetry(turn)}
+                      className={TURN_ACTION_ICON_BTN_CLS}
+                      title="重做：回滚到这条 AI 回复之前，让 AI 重新生成"
+                      aria-label="重做"
+                    >
+                      <RotateCcw size={14} />
+                    </button>
+                  )}
+                  {onFork && (
+                    <button
+                      type="button"
+                      onClick={() => onFork(turn.uuid)}
+                      className={TURN_ACTION_ICON_BTN_CLS}
+                      title="分叉：从这条回复分叉出一条新线（只保留到此为止的上下文，丢弃其后对话，原会话不动）"
+                      aria-label="分叉"
+                    >
+                      <GitBranch size={14} />
+                    </button>
+                  )}
+                  {onOpenSideBranch && turn.uuid && (
+                    <button
+                      type="button"
+                      data-testid="turn-open-side-branch"
+                      onClick={() => onOpenSideBranch(turn.uuid)}
+                      className={`${TURN_ACTION_ICON_BTN_CLS} hover:text-accent`}
+                      title="从此开支线：从此回合派生一条独立支线会话并在分屏打开（原会话不受影响）"
+                      aria-label="从此开支线"
+                    >
+                      <Split size={14} />
+                    </button>
+                  )}
+                  {onQuoteToParent && fullText && (
+                    <button
+                      type="button"
+                      data-testid="turn-quote-to-parent"
+                      onClick={() => onQuoteToParent(fullText, turn)}
+                      className="w-[28px] h-[28px] shrink-0 rounded-[7px] border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 transition-colors inline-flex items-center justify-center leading-[1.2]"
+                      title="引用到主输入框：将本条回复引用到所属主会话输入框（不自动发送）"
+                      aria-label="引用到主输入框"
+                    >
+                      <CornerLeftUp size={14} />
+                    </button>
+                  )}
+                  <XsForwardButton text={fullText} sessionId={turn.sessionId} bubbleRef={bubbleRef} />
+                </div>
               </div>
             </div>
           )}

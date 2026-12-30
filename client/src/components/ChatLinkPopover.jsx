@@ -777,14 +777,14 @@ export function ChatLinkPopoverHost() {
         <div
           role="status"
           data-testid="chat-link-notice"
-          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[9998] max-w-[min(480px,calc(var(--app-w,100vw)-2rem))] flex items-center gap-2 px-3.5 py-2 rounded-lg border shadow-popover text-[0.8125rem] font-body ${
+          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[9998] max-w-[min(480px,calc(var(--app-w,100vw)-2rem))] flex items-center gap-2 px-3.5 py-2 rounded-lg border shadow-popover text-[0.8125rem] leading-snug font-body ${
             notice.tone === 'error'
               ? 'bg-canvas border-error/45 text-error'
               : 'bg-canvas border-warning/45 text-ink'
           }`}
         >
           <AlertCircle size={14} className={notice.tone === 'error' ? 'text-error shrink-0' : 'text-warning shrink-0'} />
-          <span className="leading-snug">{notice.message}</span>
+          {notice.message}
           <button
             type="button"
             aria-label="关闭提示"
@@ -792,7 +792,7 @@ export function ChatLinkPopoverHost() {
               clearTimeout(noticeTimerRef.current);
               setNotice(null);
             }}
-            className="p-0.5 rounded text-ink-faint hover:text-ink transition-colors shrink-0"
+            className="ml-auto p-0.5 rounded text-ink-faint hover:text-ink transition-colors shrink-0"
           >
             <X size={13} />
           </button>
