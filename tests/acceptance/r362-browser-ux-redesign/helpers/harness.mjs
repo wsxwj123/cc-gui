@@ -735,12 +735,20 @@ export async function startIsolatedServer({
     });
   }
 
+  fs.mkdirSync(cuRuntimeDir, { recursive: true });
   let fakeCuaPath = null;
   if (computerUseEnabled) {
     fakeCuaPath = installFakeCuaDriver(runDir);
+  }
+  const cuStatePath = path.join(cuRuntimeDir, 'state.json');
+  if (!fs.existsSync(cuStatePath)) {
     fs.writeFileSync(
-      path.join(guiDir, 'computer-use.json'),
-      `${JSON.stringify({ enabled: true, driverPath: fakeCuaPath, allowThirdParty: false }, null, 2)}\n`,
+      cuStatePath,
+      `${JSON.stringify({
+        enabled: Boolean(computerUseEnabled),
+        thirdPartyLoad: true,
+        migratedFrom: null,
+      }, null, 2)}\n`,
       { mode: 0o600 },
     );
   }
@@ -781,7 +789,7 @@ export async function startIsolatedServer({
     NO_PROXY: '127.0.0.1,localhost,::1',
     no_proxy: '127.0.0.1,localhost,::1',
     ...(tauri ? { CGUI_TAURI: '1' } : {}),
-    ...(fakeCuaPath ? { CUA_DRIVER_PATH: fakeCuaPath } : {}),
+    ...(fakeCuaPath ? { CUA_DRIVER_PATH: fakeCuaPath, CCGUI_CUA_DRIVER: fakeCuaPath } : {}),
     ...extraEnv,
   });
 

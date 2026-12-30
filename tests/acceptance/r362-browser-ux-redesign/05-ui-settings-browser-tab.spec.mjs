@@ -267,14 +267,16 @@ test('T20 [B18-UI] 清理浏览数据 UI 闭环：运行态勾选历史点击先
   const cacheFile = path.join(defaultDir, 'Cache', 'c-ui.dat');
   const prefsFile = path.join(defaultDir, 'Preferences');
   const bookmarksFile = path.join(defaultDir, 'Bookmarks');
+  const customNonWhitelistFile = path.join(defaultDir, 'CustomNonWhitelist.json');
 
   fs.writeFileSync(historyFile, 'dummy-history', 'utf8');
   fs.writeFileSync(historyWal, 'dummy-history-wal', 'utf8');
   fs.writeFileSync(cacheFile, 'dummy-cache', 'utf8');
   fs.writeFileSync(prefsFile, JSON.stringify({ keep: 'r362-ui-prefs' }), 'utf8');
   fs.writeFileSync(bookmarksFile, JSON.stringify({ keep: 'r362-ui-bookmarks' }), 'utf8');
-  const prefsHash = sha256(prefsFile);
+  fs.writeFileSync(customNonWhitelistFile, JSON.stringify({ keep: 'r362-ui-custom-non-whitelist' }), 'utf8');
   const bookmarksHash = sha256(bookmarksFile);
+  const customNonWhitelistHash = sha256(customNonWhitelistFile);
 
   // 启动受管浏览器至运行态
   const launched = await srv.api('POST', '/api/managed-browser/launch', { profileId: 'default' });
@@ -327,8 +329,19 @@ test('T20 [B18-UI] 清理浏览数据 UI 闭环：运行态勾选历史点击先
     timeout: 12_000,
     message: '确认停进程清理后白名单与 WAL 文件须真实清除',
   }).toBe(true);
-  expect(sha256(prefsFile), '清理后 Preferences 必须逐字节完好').toBe(prefsHash);
+  // 真实 Chrome 在运行/正常退出时会向 Default/Preferences 写回运行时字段（如 exit_type），
+  // 因此对其校验存在性、合法 JSON 对象结构与自定义键保留；同级非白名单 Bookmarks 与 CustomNonWhitelist.json 均须逐字节完好。
+  expect(fs.existsSync(prefsFile), '清理后 Preferences 文件必须仍然存在（未被删除）').toBe(true);
+  const prefsRaw = fs.readFileSync(prefsFile, 'utf8');
+  expect(prefsRaw.length, '清理后 Preferences 内容大小必须 > 0').toBeGreaterThan(0);
+  const parsedPrefs = JSON.parse(prefsRaw);
+  expect(
+    parsedPrefs !== null && typeof parsedPrefs === 'object' && !Array.isArray(parsedPrefs),
+    '清理后 Preferences 须保持合法 JSON 对象',
+  ).toBe(true);
+  expect(parsedPrefs.keep, '清理后 Preferences 须保留自定义键 keep').toBe('r362-ui-prefs');
   expect(sha256(bookmarksFile), '清理后 Bookmarks 必须逐字节完好').toBe(bookmarksHash);
+  expect(sha256(customNonWhitelistFile), '清理后同级非白名单 CustomNonWhitelist.json 必须逐字节完好').toBe(customNonWhitelistHash);
 
   await closeSettingsModal(page);
 });
