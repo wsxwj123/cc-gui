@@ -70,12 +70,53 @@ export { bumpCanvasRecomposeGen, isLatestCanvasRecomposeGen, clearCanvasRecompos
 export const EMPTY_CONTEXT_CHIPS = Object.freeze([]);
 export const EMPTY_SDK_SESSION_STATE = Object.freeze({});
 const LAST_WS_SEQ_MAX = 256;
-const lastWsSeqBySid = new Map(); // sessionId -> latest monotonic wsSeq
+const lastWsSeqBySid = new Map(); // normalized sessionIdLower -> latest monotonic wsSeq
+
+function normSidKey(sid) {
+  return typeof sid === 'string' ? sid.trim().toLowerCase() : '';
+}
+
+function hasPendingDelete(set, sid) {
+  if (!(set instanceof Set) || set.size === 0 || typeof sid !== 'string' || !sid) return false;
+  if (set.has(sid)) return true;
+  const low = normSidKey(sid);
+  if (!low) return false;
+  for (const item of set) {
+    if (normSidKey(item) === low) return true;
+  }
+  return false;
+}
+
+function findMatchingKey(obj, lowKey) {
+  if (!obj || typeof obj !== 'object' || !lowKey) return null;
+  if (Object.prototype.hasOwnProperty.call(obj, lowKey)) return lowKey;
+  for (const k of Object.keys(obj)) {
+    if (normSidKey(k) === lowKey) return k;
+  }
+  return null;
+}
+
+function deleteMatchingKeys(obj, lowKey) {
+  let deleted = false;
+  for (const k of Object.keys(obj)) {
+    if (normSidKey(k) === lowKey) {
+      delete obj[k];
+      deleted = true;
+    }
+  }
+  return deleted;
+}
+
+function getWsSeqForSid(sid) {
+  const low = normSidKey(sid);
+  return low ? (lastWsSeqBySid.get(low) || 0) : 0;
+}
 
 function rememberWsSeq(sid, seq) {
-  if (!sid) return;
-  if (lastWsSeqBySid.has(sid)) lastWsSeqBySid.delete(sid);
-  lastWsSeqBySid.set(sid, seq);
+  const low = normSidKey(sid);
+  if (!low) return;
+  if (lastWsSeqBySid.has(low)) lastWsSeqBySid.delete(low);
+  lastWsSeqBySid.set(low, seq);
   if (lastWsSeqBySid.size > LAST_WS_SEQ_MAX) {
     const oldest = lastWsSeqBySid.keys().next().value;
     if (oldest !== undefined) lastWsSeqBySid.delete(oldest);
@@ -2355,49 +2396,83 @@ export const useStore = create((set, get) => ({
   wsSeq: 0,
   sdkSessionStateBySid: {},
   sdkIdleExplicitBySid: {},
+  isSessionPendingDelete: (sid) => hasPendingDelete(get().pendingDeleteSessions, sid),
+  clearExplicitIdleForSession: (sessionId) => set((s) => {
+    const low = normSidKey(sessionId);
+    if (!low) return s;
+    if (hasPendingDelete(s.pendingDeleteSessions, sessionId) || isRecentlyDeleted(sessionId)) return s;
+    const matchKey = findMatchingKey(s.sdkIdleExplicitBySid, low);
+    if (!matchKey) return s;
+    const nextSeq = (s.wsSeq || 0) + 1;
+    rememberWsSeq(low, nextSeq);
+    const nextIdle = { ...s.sdkIdleExplicitBySid };
+    deleteMatchingKeys(nextIdle, low);
+    return {
+      wsSeq: nextSeq,
+      sdkIdleExplicitBySid: nextIdle,
+    };
+  }),
   applyWsSessionState: ({ sessionId, state, projectHash = null } = {}) => set((s) => {
-    if (typeof sessionId !== 'string' || !sessionId) return s;
+    const low = normSidKey(sessionId);
+    if (!low) return s;
     if (state !== 'idle' && state !== 'running' && state !== 'requires_action') return s;
     const nextSeq = (s.wsSeq || 0) + 1;
-    rememberWsSeq(sessionId, nextSeq);
+    rememberWsSeq(low, nextSeq);
     if (state === 'idle') {
-      const hadState = Object.prototype.hasOwnProperty.call(s.sdkSessionStateBySid, sessionId);
+      const hadState = findMatchingKey(s.sdkSessionStateBySid, low) !== null;
       const nextStates = hadState ? { ...s.sdkSessionStateBySid } : s.sdkSessionStateBySid;
-      if (hadState) delete nextStates[sessionId];
-      const nextIdle = s.sdkIdleExplicitBySid[sessionId] === true
-        ? s.sdkIdleExplicitBySid
-        : { ...s.sdkIdleExplicitBySid, [sessionId]: true };
+      if (hadState) deleteMatchingKeys(nextStates, low);
+      const existingIdleKey = findMatchingKey(s.sdkIdleExplicitBySid, low);
+      const sameIdle = existingIdleKey !== null && s.sdkIdleExplicitBySid[existingIdleKey] === true;
+      const nextIdle = sameIdle ? s.sdkIdleExplicitBySid : { ...s.sdkIdleExplicitBySid };
+      if (!sameIdle) {
+        deleteMatchingKeys(nextIdle, low);
+        nextIdle[sessionId] = true;
+      }
       return {
         wsSeq: nextSeq,
         ...(hadState ? { sdkSessionStateBySid: nextStates } : {}),
         ...(nextIdle !== s.sdkIdleExplicitBySid ? { sdkIdleExplicitBySid: nextIdle } : {}),
       };
     }
-    const cur = s.sdkSessionStateBySid[sessionId];
+    const curKey = findMatchingKey(s.sdkSessionStateBySid, low);
+    const cur = curKey ? s.sdkSessionStateBySid[curKey] : null;
     const nextHash = (typeof projectHash === 'string' && projectHash) ? projectHash : (cur?.projectHash || null);
-    const sameState = Boolean(cur && cur.state === state && cur.projectHash === nextHash);
-    const hadIdle = Object.prototype.hasOwnProperty.call(s.sdkIdleExplicitBySid, sessionId);
+    const sameState = Boolean(cur && curKey === sessionId && cur.state === state && cur.projectHash === nextHash);
+    const nextStates = sameState ? s.sdkSessionStateBySid : { ...s.sdkSessionStateBySid };
+    if (!sameState) {
+      deleteMatchingKeys(nextStates, low);
+      nextStates[sessionId] = { state, projectHash: nextHash };
+    }
+    const hadIdle = findMatchingKey(s.sdkIdleExplicitBySid, low) !== null;
     const nextIdle = hadIdle ? { ...s.sdkIdleExplicitBySid } : s.sdkIdleExplicitBySid;
-    if (hadIdle) delete nextIdle[sessionId];
+    if (hadIdle) deleteMatchingKeys(nextIdle, low);
     return {
       wsSeq: nextSeq,
-      ...(sameState ? {} : {
-        sdkSessionStateBySid: {
-          ...s.sdkSessionStateBySid,
-          [sessionId]: { state, projectHash: nextHash },
-        },
-      }),
+      ...(sameState ? {} : { sdkSessionStateBySid: nextStates }),
       ...(hadIdle ? { sdkIdleExplicitBySid: nextIdle } : {}),
     };
   }),
   reconcileSdkSessionStates: (activeList, reqSeq = 0) => set((s) => {
     const seqThreshold = Number.isFinite(reqSeq) ? reqSeq : 0;
-    const liveFromServer = new Map();
+    const liveFromServer = new Map(); // low -> { sessionId, state, projectHash }
+    const liveProcessLows = new Set(); // stoppable && status not idle/done/error
+    const activeRunningLows = new Set(); // liveProcessLows && sdkSessionState !== 'idle'
     for (const a of Array.isArray(activeList) ? activeList : []) {
-      if (!a || a.kind !== 'chat-process' || a.stoppable !== true || a.status === 'idle' || !a.sessionId) continue;
-      if (s.pendingDeleteSessions?.has(a.sessionId) || isRecentlyDeleted(a.sessionId)) continue;
+      if (!a || a.kind !== 'chat-process' || a.stoppable !== true || !a.sessionId) continue;
+      const sid = a.sessionId;
+      const low = normSidKey(sid);
+      if (!low) continue;
+      if (hasPendingDelete(s.pendingDeleteSessions, sid) || isRecentlyDeleted(sid)) continue;
+      const isFinishedOrIdle = a.status === 'idle' || a.status === 'done' || a.status === 'error';
+      if (isFinishedOrIdle) continue;
+      liveProcessLows.add(low);
+      if (a.sdkSessionState !== 'idle') {
+        activeRunningLows.add(low);
+      }
       if (a.sdkSessionState === 'running' || a.sdkSessionState === 'requires_action') {
-        liveFromServer.set(a.sessionId, {
+        liveFromServer.set(low, {
+          sessionId: sid,
           state: a.sdkSessionState,
           projectHash: typeof a.projectHash === 'string' && a.projectHash ? a.projectHash : null,
         });
@@ -2406,31 +2481,33 @@ export const useStore = create((set, get) => ({
     const nextStates = { ...s.sdkSessionStateBySid };
     let statesChanged = false;
     for (const sid of Object.keys(nextStates)) {
-      if (liveFromServer.has(sid)) continue;
-      if ((lastWsSeqBySid.get(sid) || 0) > seqThreshold) continue;
+      const low = normSidKey(sid);
+      if (liveFromServer.has(low)) continue;
+      if (getWsSeqForSid(low) > seqThreshold) continue;
       delete nextStates[sid];
       statesChanged = true;
     }
-    for (const [sid, info] of liveFromServer.entries()) {
-      if ((lastWsSeqBySid.get(sid) || 0) > seqThreshold) continue;
-      const cur = nextStates[sid];
+    for (const [low, info] of liveFromServer.entries()) {
+      if (getWsSeqForSid(low) > seqThreshold) continue;
+      const curKey = findMatchingKey(nextStates, low);
+      const cur = curKey ? nextStates[curKey] : null;
       const nextHash = info.projectHash || cur?.projectHash || null;
-      if (!cur || cur.state !== info.state || cur.projectHash !== nextHash) {
-        nextStates[sid] = { state: info.state, projectHash: nextHash };
+      if (!cur || curKey !== info.sessionId || cur.state !== info.state || cur.projectHash !== nextHash) {
+        if (curKey && curKey !== info.sessionId) delete nextStates[curKey];
+        nextStates[info.sessionId] = { state: info.state, projectHash: nextHash };
         statesChanged = true;
       }
     }
-    // 清理已退出或已转空闲进程的 sdkIdleExplicitBySid，保持内存精简
-    const liveAllSids = new Set();
-    for (const a of Array.isArray(activeList) ? activeList : []) {
-      if (a && a.kind === 'chat-process' && a.stoppable === true && a.status !== 'idle' && a.sessionId) {
-        liveAllSids.add(a.sessionId);
-      }
-    }
+    // 清理已退出/转空闲或已进入新一轮运行(sdkSessionState !== 'idle')进程的陈旧 sdkIdleExplicitBySid：
+    // 仅在 reqSeq >= lastWsSeqBySid 且会话不在删除/最近删除保护窗口内时执行，严守 B11 防旧回包复活。
     let idleChanged = false;
     const nextIdle = { ...s.sdkIdleExplicitBySid };
     for (const sid of Object.keys(nextIdle)) {
-      if (!liveAllSids.has(sid) && (lastWsSeqBySid.get(sid) || 0) <= seqThreshold) {
+      const low = normSidKey(sid);
+      if (!low) { delete nextIdle[sid]; idleChanged = true; continue; }
+      if (hasPendingDelete(s.pendingDeleteSessions, sid) || isRecentlyDeleted(sid)) continue;
+      if (getWsSeqForSid(low) > seqThreshold) continue;
+      if (!liveProcessLows.has(low) || activeRunningLows.has(low)) {
         delete nextIdle[sid];
         idleChanged = true;
       }
@@ -2450,9 +2527,16 @@ export const useStore = create((set, get) => ({
     const nextStates = { ...s.sdkSessionStateBySid };
     const nextIdle = { ...s.sdkIdleExplicitBySid };
     for (const sid of ids) {
-      rememberWsSeq(sid, nextSeq);
-      if (Object.prototype.hasOwnProperty.call(nextStates, sid)) { delete nextStates[sid]; statesChanged = true; }
-      if (nextIdle[sid] !== true) { nextIdle[sid] = true; idleChanged = true; }
+      const low = normSidKey(sid);
+      if (!low) continue;
+      rememberWsSeq(low, nextSeq);
+      if (deleteMatchingKeys(nextStates, low)) statesChanged = true;
+      const existingIdleKey = findMatchingKey(nextIdle, low);
+      if (existingIdleKey !== sid || nextIdle[sid] !== true) {
+        deleteMatchingKeys(nextIdle, low);
+        nextIdle[sid] = true;
+        idleChanged = true;
+      }
     }
     return {
       wsSeq: nextSeq,
@@ -2495,10 +2579,18 @@ export const useStore = create((set, get) => ({
   }),
   unmarkSessionDeleting: (keys) => set((s) => {
     const list = (Array.isArray(keys) ? keys : [keys]).filter((k) => typeof k === 'string' && k);
-    if (!list.some((k) => s.pendingDeleteSessions.has(k))) return s;
-    const next = new Set(s.pendingDeleteSessions);
-    for (const k of list) next.delete(k);
-    return { pendingDeleteSessions: next };
+    if (!list.length) return s;
+    const lowSet = new Set(list.map((k) => normSidKey(k)).filter(Boolean));
+    let removed = false;
+    const next = new Set();
+    for (const item of s.pendingDeleteSessions) {
+      if (list.includes(item) || lowSet.has(normSidKey(item))) {
+        removed = true;
+      } else {
+        next.add(item);
+      }
+    }
+    return removed ? { pendingDeleteSessions: next } : s;
   }),
 
   // r26-B1:孤儿 draft 队列 { [queueKey]: { projectHash, items[] } }。
@@ -6017,7 +6109,7 @@ export const useStore = create((set, get) => ({
     // 回滚在 stillHere() 之前发出的旧 sid fetch)若也领号,会把新会话在飞的有效请求判过期
     // —— 新响应被丢、旧响应又被 pane 守卫丢掉 → tab0 可能永久转圈。不匹配就直接返回,不领号。
     if (!sessionId || get().paneSessions[tab]?.sessionId !== sessionId) return false;
-    if (get().pendingDeleteSessions?.has(sessionId) || isRecentlyDeleted(sessionId)) return false;
+    if (hasPendingDelete(get().pendingDeleteSessions, sessionId) || isRecentlyDeleted(sessionId)) return false;
     // r168:侧栏点击已拉一次、会话面板「切过来就加载」再拉一次 = 每次切换必有一条被作废的
     // 请求,后端工作量翻倍。opts.skipIfInFlight(只给切换那一刻用):本窗格本会话已有一条
     // 仍有效的刷新在路上就不再重复发。回合结束对账等刷新必须拿新数据,不传这个选项。
@@ -6172,7 +6264,7 @@ export const useStore = create((set, get) => ({
     const paging = st.historyPagingByTab?.[tab] || null;
     if (!paging || paging.sessionId !== sessionId || paging.loading || paging.capped || !paging.hasMore) return false;
     if (st.paneSessions[tab]?.sessionId !== sessionId) return false;
-    if (st.pendingDeleteSessions?.has(sessionId) || isRecentlyDeleted(sessionId)) return false;
+    if (hasPendingDelete(st.pendingDeleteSessions, sessionId) || isRecentlyDeleted(sessionId)) return false;
     const cursor = Number.isInteger(paging.beforeCursor) ? paging.beforeCursor : null;
     if (cursor === null || cursor <= 0) return false;
     const req = nextHistoryRequestSeq(get().historyReqSeqByTab, tab, sessionId, 'older');

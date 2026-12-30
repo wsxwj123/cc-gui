@@ -388,7 +388,7 @@ import { resolveOwnedAgent } from './utils/agentOwner.js';
 import { forkTitleFor, beginFork, endFork } from './utils/forkTitle.js';
 import { listboxKeyAction, listboxOpenIndex } from './utils/listboxKeyboard.js';
 import { createStreamCommit } from './utils/streamCommit.js';
-import { subscribeAgentsActive, fetchAgentsActiveFresh } from './utils/agentsActivePoller.js';
+import { subscribeAgentsActive, fetchAgentsActiveFresh, setAgentsActiveBeforeFetch } from './utils/agentsActivePoller.js';
 import { startBackgroundDrainer, registerPaneDrain, beginFinalizing, setRollbackBusy, clearRollbackBusy, isRollbackBusy, bgAcceptedPids } from './utils/backgroundDrain.js';
 import { createLatestGate } from './utils/latestRequest.js';
 
@@ -5775,7 +5775,7 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       setCoreCount(0);
       return undefined;
     }
-    if (useStore.getState().pendingDeleteSessions?.has(sessionId) || isRecentlyDeleted(sessionId)) {
+    if (useStore.getState().isSessionPendingDelete?.(sessionId) || isRecentlyDeleted(sessionId)) {
       setCoreCount(0);
       return undefined;
     }
@@ -6947,7 +6947,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const onChange = async (e) => {
       const p = e?.detail?.path || '';
       if (!p.endsWith(`/${selectedSession.sessionId}.jsonl`)) return;
-      if (useStore.getState().pendingDeleteSessions?.has(selectedSession.sessionId) || isRecentlyDeleted(selectedSession.sessionId)) return;
+      if (useStore.getState().isSessionPendingDelete?.(selectedSession.sessionId) || isRecentlyDeleted(selectedSession.sessionId)) return;
       if (rollbackBusyFor(rollbackBusyRef.current, selectedSession.sessionId)) {
         // 每 250ms 复查一次标记;期间再来的通知并进这一次。切会话 / 卸载时由下面的清理撤掉。
         if (!deferTimer) deferTimer = setTimeout(() => { deferTimer = null; onChange(e); }, 250);
@@ -9302,6 +9302,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (startTimedOut) {
         // r197:初始化超时不抛错(见上面 startTimedOut 处):往下照常认领 pid、接流。
       } else if (!res.ok || !respJson.pid) throw new Error(respJson.error || `发送失败 (${res.status})`);
+      // r363 R2: 本端成功开启新一轮（含复用常驻保活槽）后立即释放上一轮残留的显式 idle 标记，避免运行态丢失
+      if (sid) {
+        useStore.getState().clearExplicitIdleForSession?.(sid);
+      }
       // r313:复用常驻空闲进程热切时 CLI 调整了生效权限模式 → 在无更新在途切档时静默校正选择器(不发二次 POST)。
       if (
         typeof respJson.effectivePermissionMode === 'string'
@@ -11708,7 +11712,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // otherwise we'd fetch the old session into the now-current tab and clear
           // the wrong session's local messages.
           if (getLocalSession()?.sessionId !== finalizeSid) break;
-          if (useStore.getState().pendingDeleteSessions?.has(finalizeSid) || isRecentlyDeleted(finalizeSid)) break;
+          if (useStore.getState().isSessionPendingDelete?.(finalizeSid) || isRecentlyDeleted(finalizeSid)) break;
           if (!isCurrentTurn()) break; // 同会话已开新回合:保护 turn-2 在途本地消息
           // PEEK persisted WITHOUT committing to the store. A mid-round jsonl
           // (text+tool written, trailing text C not yet) must NEVER render — if we
@@ -19109,7 +19113,10 @@ export default function App() {
         const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
         let json = null;
         try { json = await r.json(); } catch { /* 不是 JSON:按结果不明处理 */ }
-        if (typeof body?.sessionId === 'string' && body.sessionId) markSessionSelfWrite(body.sessionId);
+        if (typeof body?.sessionId === 'string' && body.sessionId) {
+          markSessionSelfWrite(body.sessionId);
+          if (r.ok && json?.pid) useStore.getState().clearExplicitIdleForSession?.(body.sessionId);
+        }
         return { status: r.status, body: json };
       },
       getServerEpoch: () => serverEpochCache || fetchServerEpoch(),
@@ -20383,24 +20390,43 @@ export default function App() {
   const [waitingKeys, setWaitingKeys] = useState('');
   useEffect(() => {
     let cancelled = false;
+    // r363 R2: 每次轮询发出 /api/agents/active 前同步冻结当前 wsSeq，防止在途旧 HTTP 回包覆写期间新到的 WS session-state
+    setAgentsActiveBeforeFetch(() => ({ wsSeq: useStore.getState().wsSeq || 0 }));
     // r148 P2:与各窗格、监控面板共用同一份轮询(utils/agentsActivePoller.js),不再自己另起一份。
-    const poll = (d) => {
+    const poll = (d, meta) => {
       try {
         if (cancelled) return;
-        // #26 / r363 M2:排除 idle(常驻保活)及已由 SDK 显式声明为 idle 的会话——避免绿点与待处理条误亮
-        const running = (d.agents || []).filter((a) => (
-          a.kind === 'chat-process' && a.stoppable === true && a.status !== 'idle' && a.sdkSessionState !== 'idle'
-        ));
-        useStore.getState().setRunningStatus(
+        const agents = Array.isArray(d?.agents) ? d.agents : [];
+        const reqSeq = Number.isFinite(meta?.wsSeq) ? meta.wsSeq : (useStore.getState().wsSeq || 0);
+        useStore.getState().reconcileSdkSessionStates?.(agents, reqSeq);
+        const stAfter = useStore.getState();
+        const explicitIdleLows = new Set(
+          Object.entries(stAfter.sdkIdleExplicitBySid || {})
+            .filter(([, v]) => v === true)
+            .map(([k]) => k.toLowerCase()),
+        );
+        // #26 / r363 M2/R2: 排除 idle/done/error、已由 SDK 显式声明为 idle 及删除中/刚删除的会话——避免绿点与待处理条误亮
+        const running = agents.filter((a) => {
+          if (!a || a.kind !== 'chat-process' || a.stoppable !== true) return false;
+          if (a.status === 'idle' || a.status === 'done' || a.status === 'error') return false;
+          if (a.sdkSessionState === 'idle') return false;
+          const sid = a.sessionId;
+          if (sid) {
+            if (explicitIdleLows.has(sid.toLowerCase())) return false;
+            if (stAfter.isSessionPendingDelete?.(sid) || isRecentlyDeleted(sid)) return false;
+          }
+          return true;
+        });
+        stAfter.setRunningStatus(
           new Set(running.map((a) => a.sessionId).filter(Boolean)),
           new Set(running.map((a) => a.cwd).filter(Boolean)),
         );
-        setWaitingKeys(waitingSessionKeys(d.agents));
+        setWaitingKeys(waitingSessionKeys(agents));
         // r198:前台任务表与被转走命令的进程面板条目按轮询对账(切回 / 刷新 / 事件丢了之后以它为准;没变化不 set)
-        useStore.getState().reconcileLiveTurns(d.agents);
+        stAfter.reconcileLiveTurns(agents);
         // r317:页面刷新后初始加载 /api/agents/active 时，对活跃 chat-process 的 liveSubagents 同步执行一次复开归位。
         const stActive = useStore.getState();
-        for (const proc of (d.agents || [])) {
+        for (const proc of agents) {
           if (proc?.kind !== 'chat-process' || proc.stoppable !== true || !Array.isArray(proc.liveSubagents) || !proc.liveSubagents.length) continue;
           for (const sub of proc.liveSubagents) {
             if (!sub?.taskId) continue;

@@ -1443,9 +1443,13 @@ export function UnifiedSidebar() {
       }
 
       if (failed.length > 0) {
+        const selectedByLow = new Map(selectedKeys.map((k) => [k.toLowerCase(), k]));
         const validFailedKeys = failed
           .filter((f) => typeof f?.projectHash === 'string' && f.projectHash && typeof f?.sessionId === 'string' && f.sessionId)
-          .map((f) => `${f.projectHash}::${f.sessionId}`);
+          .map((f) => {
+            const rawKey = `${f.projectHash}::${f.sessionId}`;
+            return selectedByLow.get(rawKey.toLowerCase()) || rawKey;
+          });
         setSidebarNotice(formatBatchFailedNotice(actionLabel, succeeded.length, failed));
         if (validFailedKeys.length > 0) {
           ms.setAll(validFailedKeys);
@@ -1616,9 +1620,13 @@ export function UnifiedSidebar() {
       }
 
       if (failed.length > 0) {
+        const selectedByLow = new Map(selectedKeys.map((k) => [k.toLowerCase(), k]));
         const validFailedKeys = failed
           .filter((f) => typeof f?.projectHash === 'string' && f.projectHash && typeof f?.sessionId === 'string' && f.sessionId)
-          .map((f) => `${f.projectHash}::${f.sessionId}`);
+          .map((f) => {
+            const rawKey = `${f.projectHash}::${f.sessionId}`;
+            return selectedByLow.get(rawKey.toLowerCase()) || rawKey;
+          });
         setSidebarNotice(formatBatchFailedNotice('批量删除', succeeded.length, failed));
         if (validFailedKeys.length > 0) {
           ms.setAll(validFailedKeys);
@@ -2467,7 +2475,7 @@ export function UnifiedSidebar() {
     // —— React 合成事件的 KeyboardEventInterface 不含 isComposing,写 e.isComposing 会恒为
     // undefined 变成死代码(同 ChatInput.jsx:801 / App.jsx:2173 的 e.nativeEvent?.isComposing 写法)。
     if (e.key !== 'Escape' || e.nativeEvent?.isComposing || e.keyCode === 229) return;
-    if (!searchQuery && !(ms.selMode && !ms.busy)) return;      // 空击不吞:会话级 Esc 语义照旧
+    if (!searchQuery && !(ms.selMode && !ms.busy && batchOp === null)) return;      // 空击不吞:会话级 Esc 语义照旧
     const t = e.target;
     // 别的可编辑控件(会话/项目内联重命名、worktree 命名等)自己管 Esc —— 一律不接管,
     // 否则在重命名框里按 Esc 会把搜索词一起清掉(React 根容器只有一份监听,行内那句
@@ -2485,7 +2493,7 @@ export function UnifiedSidebar() {
     e.preventDefault();
     e.stopPropagation();                                        // 挡住 App.jsx 的会话级 Esc
     if (searchQuery) setSearchQuery('');
-    else if (ms.selMode && !ms.busy) exitBatchSelect();
+    else if (ms.selMode && !ms.busy && batchOp === null) exitBatchSelect();
   };
 
   // r11-p3-4:「彻底清理项目」前端入口随项目头🗑按钮按用户指令整体移除

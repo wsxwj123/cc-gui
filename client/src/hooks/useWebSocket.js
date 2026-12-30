@@ -528,7 +528,7 @@ export function useWebSocket() {
                   && data.path.endsWith('.jsonl')) {
                 const base = data.path.split(/[/\\]/).pop() || '';
                 const fileSid = base.endsWith('.jsonl') ? base.slice(0, -6) : '';
-                if (fileSid && (useStore.getState().pendingDeleteSessions?.has(fileSid) || isRecentlyDeleted(fileSid))) break;
+                if (fileSid && (useStore.getState().isSessionPendingDelete?.(fileSid) || isRecentlyDeleted(fileSid))) break;
                 window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: data.path } }));
               }
               break;
@@ -678,7 +678,7 @@ export function useWebSocket() {
               const projectHash = typeof data.projectHash === 'string' && data.projectHash ? data.projectHash : null;
               if (!sid || !['idle', 'running', 'requires_action'].includes(state)) break;
               const st = useStore.getState();
-              if (state !== 'idle' && (st.pendingDeleteSessions?.has(sid) || isRecentlyDeleted(sid))) break;
+              if (state !== 'idle' && (st.isSessionPendingDelete?.(sid) || isRecentlyDeleted(sid))) break;
               st.applyWsSessionState?.({ sessionId: sid, state, projectHash });
               if (state !== 'idle') {
                 const loaded = findLoadedSession(useStore.getState(), sid, projectHash);
@@ -717,7 +717,7 @@ export function useWebSocket() {
               // 这条广播是唯一可靠信号:服务端在 result 时无条件发,不依赖本端有没有 SSE 在线。
               dropStreamSnapshot(sid);
               // r363: 已永久删除或删除中的会话忽略晚到的回合完成广播，避免触发 404 拉取与误标未读
-              if (st.pendingDeleteSessions?.has(sid) || isRecentlyDeleted(sid)) break;
+              if (st.isSessionPendingDelete?.(sid) || isRecentlyDeleted(sid)) break;
               // CM-3:任何回合完成都刷新侧栏会话列表 —— 新会话的首个回合在此被广播到**所有**
               // 连接的客户端(手机/电脑),于是另一端无需"退出再进项目"就能看到新会话。
               // 原来只靠文件 watcher 轮询(2.5s、大目录易漏/滞后),跨设备常不刷新(用户报告)。

@@ -68,7 +68,7 @@ export const useStreamProgressStore = create((set, get) => {
 
   return {
     thinkingHintBySid: {},
-    toolSummariesBySid: {},
+    toolSummariesBySid: Object.create(null),
 
     /**
      * 记录当前思考块的近似估算 token（同块单调递增防乱序，<=200ms 节流，非法/非正数静默忽略）。
@@ -216,22 +216,32 @@ export const useStreamProgressStore = create((set, get) => {
      */
     clearSessionProgress: (sid) => {
       if (!isSafeKey(sid)) return;
+      const low = sid.toLowerCase();
       clearThinkingTimer(sid);
       rawThinkingBySid.delete(sid);
       lastFlushAtBySid.delete(sid);
+      for (const k of [...throttleTimersBySid.keys()]) {
+        if (k.toLowerCase() === low) clearThinkingTimer(k);
+      }
+      for (const k of [...rawThinkingBySid.keys()]) {
+        if (k.toLowerCase() === low) rawThinkingBySid.delete(k);
+      }
+      for (const k of [...lastFlushAtBySid.keys()]) {
+        if (k.toLowerCase() === low) lastFlushAtBySid.delete(k);
+      }
       set((s) => {
-        const hasHint = Object.prototype.hasOwnProperty.call(s.thinkingHintBySid, sid);
-        const hasSummaries = Object.prototype.hasOwnProperty.call(s.toolSummariesBySid, sid);
-        if (!hasHint && !hasSummaries) return s;
+        const matchedHintKeys = Object.keys(s.thinkingHintBySid || {}).filter((k) => k === sid || k.toLowerCase() === low);
+        const matchedSummaryKeys = Object.keys(s.toolSummariesBySid || {}).filter((k) => k === sid || k.toLowerCase() === low);
+        if (matchedHintKeys.length === 0 && matchedSummaryKeys.length === 0) return s;
         const patch = {};
-        if (hasHint) {
+        if (matchedHintKeys.length > 0) {
           const nextHints = { ...s.thinkingHintBySid };
-          delete nextHints[sid];
+          for (const k of matchedHintKeys) delete nextHints[k];
           patch.thinkingHintBySid = nextHints;
         }
-        if (hasSummaries) {
-          const nextSummaries = { ...s.toolSummariesBySid };
-          delete nextSummaries[sid];
+        if (matchedSummaryKeys.length > 0) {
+          const nextSummaries = Object.assign(Object.create(null), s.toolSummariesBySid);
+          for (const k of matchedSummaryKeys) delete nextSummaries[k];
           patch.toolSummariesBySid = nextSummaries;
         }
         return patch;

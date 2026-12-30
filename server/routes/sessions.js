@@ -1007,12 +1007,14 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
   // r268 (R228-3): 进锁前先确认记录文件在当前 projectHash 下存在（防伪造 projectHash 误杀同名会话）
   try {
     await stat(file);
-    if (!skipProcessStop) await abortSideRewindsForSession(sid);
   } catch (e) {
     if (e?.code === 'ENOENT') {
       return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', body: { error: 'session not found' }, error: 'session not found' };
     }
+    console.warn(`[session-delete] 访问会话文件失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    return { ok: false, status: 500, code: 'DELETE_FAILED', body: { error: '无法删除会话文件' }, error: '无法删除会话文件' };
   }
+  if (!skipProcessStop) await abortSideRewindsForSession(sid);
   const runDelete = async () => {
     if (!skipProcessStop) {
       const ownCliPids = sessionCliPids(sid);

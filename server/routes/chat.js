@@ -2012,6 +2012,13 @@ export function dropPendingForSlot(slot, procId, { procs = activeProcesses, reas
 // r363 M2: SDK 会话状态合法枚举与退出路径排他复位（防崩溃/强停后残留运行/待审批幽灵态）。
 const VALID_SDK_SESSION_STATES = new Set(['idle', 'running', 'requires_action']);
 
+// r363 R2: 常驻保活槽复用开启新一轮或主 agent 续跑复活时复位 SDK 状态，防止残留上一轮 'idle' 压制新回合运行态。
+export function resetSlotSdkSessionStateForNewTurn(slot) {
+  if (!slot || typeof slot !== 'object') return;
+  slot.sdkSessionState = null;
+  slot.lastBroadcastStateSid = null;
+}
+
 export function emitSessionIdleIfNeeded(slot, { procs = activeProcesses, emit = broadcast } = {}) {
   if (!slot || typeof slot !== 'object') return false;
   const prevState = slot.sdkSessionState;
@@ -5186,6 +5193,7 @@ async function handleChatPostInner(req, res, contCtx) {
           }
           // 重置回合级状态(新回合从干净缓冲开始;上一回合内容客户端已消费或以 jsonl 为准)
           s.idle = false;
+          resetSlotSdkSessionStateForNewTurn(s);
           s.earlyLines = [];
           // R13:事件环形窗随回合清空(seq 计数不重置) —— 同一个 pid 复用开新回合时,旧回合的
           // 事件(含它的终态)对这次运行已经作废:留着会让带游标的重连重放上一回合的 done,
@@ -6616,6 +6624,7 @@ async function handleChatPostInner(req, res, contCtx) {
         }
         if (slot.idle && mainAgentTurnActivity) {
           slot.idle = false;
+          resetSlotSdkSessionStateForNewTurn(slot);
           slot.revived = true; // 看门狗判据(无子代理续跑也纳入 5 分钟静默兜底)
           slot.turnUnread = false; // r177:续跑段的缓冲是否从回合起点起完整说不准,保守按"不声明"处理
           // r198:命令行自己续跑 = 新的一段活动(回合代数不变,复活次数加一,见 activitySegment)。被用户停止过的

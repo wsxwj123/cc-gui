@@ -40,6 +40,7 @@ const defaultOnVisibilityChange = (cb) => {
 
 export function createAgentsActivePoller({
   fetchActive,
+  beforeFetch = null,
   intervalMs = AGENTS_ACTIVE_INTERVAL_MS,
   hiddenIntervalMs = 0,
   timeoutMs = AGENTS_ACTIVE_TIMEOUT_MS,
@@ -64,7 +65,7 @@ export function createAgentsActivePoller({
   let offVisibility = null;
   let hiddenNow = false;
 
-  const settle = (seq, data, err) => {
+  const settle = (seq, data, err, meta) => {
     if (seq !== flightSeq) return;                          // 已经超时放弃的那次:晚到的结果不认
     flightSeq = 0;
     if (flightTimeout !== null) { clearTimeoutFn(flightTimeout); flightTimeout = null; }
@@ -75,7 +76,7 @@ export function createAgentsActivePoller({
     if (!err) {
       for (const sub of [...subs]) {
         if (sub.since >= seq || !subs.has(sub)) continue;   // 订阅之前发出的 / 回调途中已退订的
-        try { sub.cb(data); } catch { /* 一家出错不连累别家 */ }
+        try { sub.cb(data, meta); } catch { /* 一家出错不连累别家 */ }
       }
     }
     if (wantAnother) send();
@@ -88,17 +89,21 @@ export function createAgentsActivePoller({
     sentSeq += 1;
     const seq = sentSeq;
     flightSeq = seq;
+    let meta;
+    if (typeof beforeFetch === 'function') {
+      try { meta = beforeFetch(); } catch {}
+    }
     const abort = typeof AbortController === 'function' ? new AbortController() : null;
     if (timeoutMs > 0) {
       flightTimeout = setTimeoutFn(() => {
         flightTimeout = null;
         try { abort?.abort(); } catch { /* 取消不了也照样放弃这一拍 */ }
-        settle(seq, null, new Error('agents/active timeout'));
+        settle(seq, null, new Error('agents/active timeout'), meta);
       }, timeoutMs);
     }
     Promise.resolve().then(() => fetchActive({ signal: abort ? abort.signal : undefined })).then(
-      (data) => settle(seq, data, null),
-      (err) => settle(seq, null, err || new Error('agents/active failed')),
+      (data) => settle(seq, data, null, meta),
+      (err) => settle(seq, null, err || new Error('agents/active failed'), meta),
     );
   }
   /** 要一份新鲜的:并掉同一同步任务里的重复请求。 */
@@ -151,8 +156,14 @@ export function createAgentsActivePoller({
 }
 
 // 应用里用的那一份(模块级单例)。
+let appBeforeFetchHook = null;
+/** 注册发请求前同步快照钩子（例如冻结当前 wsSeq 防在途旧 HTTP 倒灌），零 store 静态依赖。 */
+export function setAgentsActiveBeforeFetch(fn) {
+  appBeforeFetchHook = typeof fn === 'function' ? fn : null;
+}
 const appPoller = createAgentsActivePoller({
   fetchActive: ({ signal } = {}) => fetch('/api/agents/active', { signal }).then((r) => r.json()),
+  beforeFetch: () => (appBeforeFetchHook ? appBeforeFetchHook() : undefined),
   hiddenIntervalMs: AGENTS_ACTIVE_HIDDEN_INTERVAL_MS,
 });
 /** 订阅全应用共用的那一份「运行进程」数据。cb(data):data = 接口返回的 JSON。返回退订函数。 */
