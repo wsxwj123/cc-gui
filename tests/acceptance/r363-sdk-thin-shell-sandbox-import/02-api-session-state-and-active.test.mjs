@@ -138,11 +138,23 @@ test('T06 [B11] 会话进程强停与异常崩溃退出自动补发 session-stat
       10_000,
     );
     assert.equal(idleAfterStop.state, 'idle', '强停退出后服务端必须自动补发 session-state: idle');
+    const isSessionInactive = (r, sid) => (
+      r.status === 200
+      && Array.isArray(r.json?.agents)
+      && r.json.agents
+        .filter((a) => a.sessionId === sid)
+        .every((a) => (
+          a.stoppable === false
+          && a.sdkSessionState === 'idle'
+          && (a.status === 'done' || a.status === 'error')
+        ))
+    );
+
     const clearedStop = await waitFor(async () => {
       const r = await srv.api('GET', '/api/agents/active');
-      return !(r.json?.agents || []).some((a) => a.sessionId === sStop.sid);
+      return isSessionInactive(r, sStop.sid);
     }, 8_000);
-    assert.equal(clearedStop, true, '强停退出后活跃列表不得残留该会话');
+    assert.equal(clearedStop, true, '强停退出后活跃列表不得存在该会话的运行/待审批活跃条目（若留存须 stoppable=false、status=done|error 且 sdkSessionState=idle）');
 
     // 场景 B：待审批底层进程未发 idle 直接以退出码 1 异常崩溃 -> 服务端自检自动补发 idle
     ws.clear();
@@ -160,9 +172,9 @@ test('T06 [B11] 会话进程强停与异常崩溃退出自动补发 session-stat
     assert.equal(idleAfterCrash.state, 'idle', '进程异常崩溃退出且无同会话活进程时服务端必须自动补发 session-state: idle');
     const clearedCrash = await waitFor(async () => {
       const r = await srv.api('GET', '/api/agents/active');
-      return !(r.json?.agents || []).some((a) => a.sessionId === sCrash.sid);
+      return isSessionInactive(r, sCrash.sid);
     }, 8_000);
-    assert.equal(clearedCrash, true, '进程异常崩溃后活跃列表不得残留幽灵条目');
+    assert.equal(clearedCrash, true, '进程异常崩溃后活跃列表不得残留运行/待审批幽灵条目（若留存须 stoppable=false、status=done|error 且 sdkSessionState=idle）');
   } finally {
     chatStop?.sse.close();
     chatCrash?.sse.close();

@@ -24,6 +24,20 @@ function pendingBarOf(page) {
     .first();
 }
 
+/** 仅在展开的「待处理」列表容器内定位条目，绝不落入下方工作区树 */
+function pendingItemOf(page, title, workspaceName = null) {
+  const sidebar = page.locator('[data-cgui="sidebar"]').first();
+  const listScoped = sidebar.locator(
+    '[data-testid="sidebar-pending-list"] [data-testid="sidebar-pending-item"], [data-testid="sidebar-pending-list"] button, [data-testid="sidebar-pending-list"] [role="button"]',
+  );
+  const siblingFallback = pendingBarOf(page).locator(
+    'xpath=following-sibling::*[1]//button[not(.//button)] | following-sibling::*[1]//*[@role="button"][not(.//*[@role="button"])]',
+  );
+  let loc = listScoped.or(siblingFallback).filter({ hasText: title });
+  if (workspaceName) loc = loc.filter({ hasText: workspaceName });
+  return loc.first();
+}
+
 test('T14 [B09/B10] 顶部「待处理」收拢条按需浮现、未展开工作区纯 WS 兜底、优先级排序（待审批 > 运行中 > 未读）与一键直达及自动隐藏', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
   ensureFrontendBuilt();
@@ -104,10 +118,9 @@ test('T14 [B09/B10] 顶部「待处理」收拢条按需浮现、未展开工作
 
   // ④ 点击展开「待处理」收拢条，验证严格按 A(待审批) > B(运行中) > C(未读) 排序及工作区/状态标签
   await bar.click();
-  const sidebar = page.locator('[data-cgui="sidebar"]').first();
-  const itemA = sidebar.locator('button, [role="button"], li, div').filter({ hasText: sReq.title }).filter({ hasText: ws1.name }).last();
-  const itemB = sidebar.locator('button, [role="button"], li, div').filter({ hasText: sRun.title }).filter({ hasText: ws2.name }).last();
-  const itemC = sidebar.locator('button, [role="button"], li, div').filter({ hasText: sUnread.title }).filter({ hasText: ws3.name }).last();
+  const itemA = pendingItemOf(page, sReq.title, ws1.name);
+  const itemB = pendingItemOf(page, sRun.title, ws2.name);
+  const itemC = pendingItemOf(page, sUnread.title, ws3.name);
 
   await expect(itemA, '展开列表须列出未展开工作区 ws1 的待审批会话 A 及所属工作区名').toBeVisible({ timeout: 8_000 });
   await expect(itemB, '展开列表须列出运行中会话 B 及所属工作区名').toBeVisible({ timeout: 8_000 });
@@ -133,17 +146,26 @@ test('T14 [B09/B10] 顶部「待处理」收拢条按需浮现、未展开工作
   await chatReq.sse.donePromise;
   await chatRun.sse.donePromise;
 
-  // 若结束产生未读完成，依次点开清未读直至清零
-  for (const title of [sReq.title, sRun.title]) {
-    if (await bar.isVisible().catch(() => false)) {
-      const targetItem = sidebar.locator('button, [role="button"], li, div').filter({ hasText: title }).last();
-      if (!(await targetItem.isVisible().catch(() => false))) {
-        await bar.click().catch(() => {});
-      }
-      if (await targetItem.isVisible().catch(() => false)) {
-        await targetItem.click();
-        await page.waitForTimeout(200);
-      }
+  // 先等待前端收到 A/B 结束与 session-state: idle 推送（退出待审批与运行态）
+  await expect.poll(
+    async () => ((await bar.isVisible().catch(() => false)) ? (await bar.innerText().catch(() => '')) : ''),
+    { timeout: 10_000, message: '释放 A/B 后待处理条不得再残留待审批或运行中状态' },
+  ).not.toMatch(/待审批|运行/);
+
+  // 若结束产生未读完成，确保列表处于展开态并依次点开清未读直至清零（避免列表已展开时误点 bar 将其收起）
+  const pendingList = page.locator('[data-cgui="sidebar"] [data-testid="sidebar-pending-list"]').first();
+  for (const [title, wsName] of [[sReq.title, ws1.name], [sRun.title, ws2.name]]) {
+    if (!(await bar.isVisible().catch(() => false))) break;
+    const targetItem = pendingItemOf(page, title, wsName);
+    const listOpen = (await pendingList.isVisible().catch(() => false))
+      || (await bar.getAttribute('aria-expanded').catch(() => '')) === 'true';
+    if (!listOpen && !(await targetItem.isVisible().catch(() => false))) {
+      await bar.click().catch(() => {});
+      await page.waitForTimeout(150);
+    }
+    if (await targetItem.isVisible().catch(() => false)) {
+      await targetItem.click();
+      await expect(targetItem, `点开未读会话「${title}」后该项须从待处理列表移除`).toHaveCount(0, { timeout: 8_000 });
     }
   }
   await expect(pendingBarOf(page), '全部待处理清零后「待处理」收拢条须自动隐藏不占位').toHaveCount(0, { timeout: 12_000 });
@@ -211,8 +233,7 @@ test('T15 [B11] 进程异常崩溃自动清除「待处理」幽灵项与 WebSoc
 
   await expect(bar, 'sReconcile 进入 running 后须浮现「待处理」条').toBeVisible({ timeout: 12_000 });
   await bar.click();
-  const sidebar = page.locator('[data-cgui="sidebar"]').first();
-  const recItem = () => sidebar.locator('button, [role="button"], li, div').filter({ hasText: sReconcile.title }).filter({ hasText: ws.name }).last();
+  const recItem = () => pendingItemOf(page, sReconcile.title, ws.name);
   await expect(recItem(), '展开待处理后 sReconcile 须初始显示为运行中').toContainText(/运行中|生成中|处理中/, { timeout: 8_000 });
 
   // 准备拦截重连后的第一次 GET /api/agents/active：先从真实后端拿到 running 快照并挂起，等待新 WS 收到 requires_action 后再放行

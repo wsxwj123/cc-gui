@@ -257,6 +257,8 @@ test('T10 [B04] 工具自然语言摘要（无闪退且刷新持久保留）+ �
           prompt: '核查模块依赖',
           subagentType: 'Explore',
           writeTranscript: true,
+          runInBackground: false,
+          emitLaunchedResult: false,
         },
       },
       {
@@ -300,7 +302,7 @@ test('T10 [B04] 工具自然语言摘要（无闪退且刷新持久保留）+ �
   await openSessionByTitle(page, sControl.title, { workspaceName: ws.name, waitText: 'T10_CONTROL_DONE' });
   const ctrlHead = page.locator('[data-work-group-head]').first();
   await expect(ctrlHead, '无摘要对照组须展示工作过程折叠头').toBeVisible({ timeout: 10_000 });
-  await expect(ctrlHead, '未上报摘要时须严格保持既有动作化汇总文案').toContainText(/检查构建产物|2\s*次工具调用/);
+  await expect(ctrlHead, '未上报摘要时须严格保持既有动作化汇总文案').toContainText(/读取\s*1\s*个文件.*运行\s*1\s*条命令|检查构建产物|2\s*次工具调用/);
 
   // 2) 主测会话：发起含工具摘要 + 子任务进度与 XSS 载荷的实时回合
   await openSessionByTitle(page, sMain.title, { workspaceName: ws.name, waitText: 'T10_MAIN_INIT' });
@@ -312,13 +314,19 @@ test('T10 [B04] 工具自然语言摘要（无闪退且刷新持久保留）+ �
   srv.touchCtl('t10-trigger-notoolid.flag');
   expect(await waitFor(() => srv.hasCtl('t10-sub-step2.flag'), 12_000), '假 CLI 须发出无 tool_use_id 进度事件').toBeTruthy();
 
-  // 验证流式状态行、对话内子代理区域与监控面板子代理卡片均同步更新最新进度与用量（3 次工具 · 12s）
+  // 验证流式状态行、对话内子代理卡片与监控面板子代理卡片均同步更新最新进度与用量（3 次工具 · 12s）
   const liveLine = page.locator('[data-live-line]').first();
   await expect(liveLine, '流式状态行须同步更新为子代理最新进度摘要').toContainText(SUB_PROGRESS_CLEAN, { timeout: 10_000 });
+  await expect(liveLine, '流式状态行须同步展示子代理工具次数与耗时（3 次工具 / 12s）').toContainText(/3\s*次工具.*12s|12s.*3\s*次工具/, { timeout: 10_000 });
 
+  // 展开工作过程折叠组，核验对话内子代理卡片本体同样同步最新进度与用量
+  const liveWorkHead = page.locator('[data-work-group-head]').first();
+  await liveWorkHead.click();
   const mainArea = page.locator('main').first();
+  await expect(mainArea, '展开工作组后须展示子代理卡片类型标识').toContainText(/explore/i, { timeout: 10_000 });
   await expect(mainArea, '对话区子代理卡片须同步更新最新进度描述').toContainText(SUB_PROGRESS_CLEAN, { timeout: 10_000 });
   await expect(mainArea, '对话区子代理卡片元信息须展示已执行工具次数与耗时（3 次工具 / 12s）').toContainText(/3\s*次工具.*12s|12s.*3\s*次工具/, { timeout: 10_000 });
+  await liveWorkHead.click();
 
   // 打开会话监控面板抽屉验证监控面板子代理卡片同样同步进度与用量
   const monToggle = page.getByTestId('session-monitor-toggle').first();

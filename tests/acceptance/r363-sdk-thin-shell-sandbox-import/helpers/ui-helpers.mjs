@@ -272,15 +272,26 @@ export async function selectSplitCount(page, n) {
 
 export async function switchSidebarArchiveView(page, mode = 'archived') {
   const sidebar = page.locator('[data-cgui="sidebar"]').first();
-  const viewBtn = sidebar.getByTestId('sidebar-view-menu-btn').first()
-    .or(sidebar.getByRole('button', { name: /筛选|视图|排序|已归档/ }).first());
+  const exactViewBtn = sidebar.getByTestId('sidebar-view-menu-btn').first();
+  const viewBtn = (await exactViewBtn.count()) > 0
+    ? exactViewBtn
+    : sidebar.getByRole('button', { name: /筛选|视图|排序/ }).first();
   await expect(viewBtn, '侧栏须提供筛选/视图菜单按钮').toBeVisible({ timeout: 8_000 });
   await viewBtn.click();
+
+  const anyMenu = page.locator('[data-testid="sidebar-view-menu-popover"], [role="menu"]').first();
+  await expect(anyMenu, '点击视图菜单按钮后须展开筛选菜单弹层').toBeVisible({ timeout: 6_000 });
+  const exactPopover = page.locator('[data-testid="sidebar-view-menu-popover"]').first();
+  const menuPopover = (await exactPopover.isVisible().catch(() => false))
+    ? exactPopover
+    : page.locator('[role="menu"]').first();
+
   const targetLabel = mode === 'archived' ? /仅看已归档|已归档/ : /仅看活跃|全部活跃|活跃会话|默认/;
-  const opt = page.getByRole('menuitem', { name: targetLabel }).first()
-    .or(page.getByRole('button', { name: targetLabel }).first())
-    .or(page.getByText(targetLabel).first());
-  await expect(opt, `筛选菜单须提供「${mode === 'archived' ? '仅看已归档' : '活跃会话'}」选项`).toBeVisible({ timeout: 6_000 });
+  const opt = menuPopover
+    .locator('[role="menuitem"], [role="menuitemradio"], button')
+    .filter({ hasText: targetLabel })
+    .first();
+  await expect(opt, `筛选菜单弹层须提供「${mode === 'archived' ? '仅看已归档' : '活跃会话'}」选项`).toBeVisible({ timeout: 6_000 });
   await opt.click();
   await page.keyboard.press('Escape').catch(() => {});
   await page.waitForTimeout(150);

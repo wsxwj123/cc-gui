@@ -16,11 +16,11 @@ import {
   test,
 } from './helpers/ui-helpers.mjs';
 
-/** 定位包含目标预测建议文本的可见预测胶囊容器 */
+/** 定位包含目标预测建议文本的可见预测胶囊元素（严格排除 <textarea> 自身及其祖先/后代容器） */
 function suggestionPillOf(page, suggestionText) {
   return page.locator('button, [role="button"], div')
     .filter({ hasText: suggestionText })
-    .filter({ has: page.locator('xpath=self::*[not(ancestor::textarea)]') })
+    .filter({ has: page.locator('xpath=self::*[not(ancestor-or-self::textarea) and not(.//textarea)]') })
     .last();
 }
 
@@ -74,7 +74,7 @@ test('T07 [B01] 空框单按 Tab 接纳预测建议（含 Tab 轻提示、不自
   await sendMessageInScope(page, '第一轮 R363_SCRIPT:t07-sug-tab');
   await expect(page.getByText('T07_ROUND_1_DONE').first()).toBeVisible({ timeout: 20_000 });
 
-  const pill1 = page.getByText(SUG_TAB).first();
+  const pill1 = suggestionPillOf(page, SUG_TAB);
   await expect(pill1, '回合结束后底部须展示预测建议胶囊').toBeVisible({ timeout: 15_000 });
 
   // 预测建议胶囊内须可见紧凑的 Tab 键轻提示
@@ -118,7 +118,7 @@ test('T07 [B01] 空框单按 Tab 接纳预测建议（含 Tab 轻提示、不自
   await sendMessageInScope(page, '第二轮 R363_SCRIPT:t07-sug-esc');
   await expect(page.getByText('T07_ROUND_2_DONE').first()).toBeVisible({ timeout: 20_000 });
 
-  const pill2 = page.getByText(SUG_ESC).first();
+  const pill2 = suggestionPillOf(page, SUG_ESC);
   await expect(pill2, '第二轮结束后须展示新预测建议胶囊').toBeVisible({ timeout: 15_000 });
   await input.click();
   await expect(input).toHaveValue('');
@@ -145,7 +145,7 @@ test('T07 [B01] 空框单按 Tab 接纳预测建议（含 Tab 轻提示、不自
   const pill3 = suggestionPillOf(page, SUG_CLICK);
   await expect(pill3, '第三轮结束后须展示预测建议胶囊').toBeVisible({ timeout: 15_000 });
   const postsBeforeClick = chatPostCount;
-  await page.getByText(SUG_CLICK).first().click();
+  await pill3.click();
   await expect.poll(() => chatPostCount, { timeout: 10_000, message: '点击预测建议胶囊须保留原有直接发送行为' }).toBeGreaterThan(postsBeforeClick);
 });
 
@@ -177,7 +177,7 @@ test('T08 [B02] 非空（含单空格）、Shift+Tab、斜杠命令菜单、@引
 
   await sendMessageInScope(page, '生成建议 R363_SCRIPT:t08-sug');
   await expect(page.getByText('T08_TURN_READY').first()).toBeVisible({ timeout: 20_000 });
-  const pill = page.getByText(SUG).first();
+  const pill = suggestionPillOf(page, SUG);
   await expect(pill, '前置：底部须展示预测建议胶囊').toBeVisible({ timeout: 15_000 });
 
   const input = composerInputOf(page);
