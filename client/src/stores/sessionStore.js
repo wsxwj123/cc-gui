@@ -7283,6 +7283,16 @@ export const useStore = create((set, get) => ({
       if (data?.historyStats) {
         set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
       }
+      if (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+        set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+      } else {
+        set((s) => {
+          if (!Object.prototype.hasOwnProperty.call(s.inheritanceSummaryBySession || {}, sessionId)) return s;
+          const next = { ...s.inheritanceSummaryBySession };
+          delete next[sessionId];
+          return { inheritanceSummaryBySession: next };
+        });
+      }
       sessionHistoryCache.put(
         projectHash,
         sessionId,
@@ -7294,6 +7304,9 @@ export const useStore = create((set, get) => ({
           turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
           usageTotals: data?.usageTotals ?? get().usageTotalsBySession?.[sessionId] ?? null,
           historyStats: data?.historyStats ?? get().historyStatsBySession?.[sessionId] ?? null,
+          inheritanceSummary: (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+            ? data.inheritanceSummary
+            : null,
           tailVersion: typeof data?.historyVersion === 'string' ? data.historyVersion : null,
           tailRequestLimit: reqLimit,
           dirty: false,
@@ -7419,10 +7432,19 @@ export const useStore = create((set, get) => ({
         if (data.historyStats) {
           set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
         }
+        if (data.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+          set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+        }
         sessionHistoryCache.put(
           projectHash,
           sessionId,
-          { messages: trimmed.messages, paging: nextPaging },
+          {
+            messages: trimmed.messages,
+            paging: nextPaging,
+            inheritanceSummary: (data.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+              ? data.inheritanceSummary
+              : undefined,
+          },
           { reqScopeEpoch, preserveTailMeta: true },
         );
         return { ok: true, mode: 'until', targetUuid };
@@ -7569,6 +7591,16 @@ export const useStore = create((set, get) => ({
       if (data?.historyStats) {
         set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
       }
+      if (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+        set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+      } else {
+        set((s) => {
+          if (!Object.prototype.hasOwnProperty.call(s.inheritanceSummaryBySession || {}, sessionId)) return s;
+          const next = { ...s.inheritanceSummaryBySession };
+          delete next[sessionId];
+          return { inheritanceSummaryBySession: next };
+        });
+      }
       sessionHistoryCache.put(
         projectHash,
         sessionId,
@@ -7580,6 +7612,9 @@ export const useStore = create((set, get) => ({
           turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
           usageTotals: data?.usageTotals ?? get().usageTotalsBySession?.[sessionId] ?? null,
           historyStats: data?.historyStats ?? get().historyStatsBySession?.[sessionId] ?? null,
+          inheritanceSummary: (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+            ? data.inheritanceSummary
+            : null,
           tailVersion: typeof data?.historyVersion === 'string' ? data.historyVersion : null,
           tailRequestLimit: HISTORY_PAGE_SIZE,
           dirty: false,
@@ -7733,15 +7768,30 @@ export const useStore = create((set, get) => ({
       return;
     }
     if (ev.op === 'remove' && ev.sessionId) {
-      const sid = String(ev.sessionId).toLowerCase();
+      const rawSid = String(ev.sessionId);
+      const sid = rawSid.toLowerCase();
       if (!sid || poisonKeys.has(sid)) return;
       const prevSt = get();
       const prevBranch = prevSt.sideBranchesById?.[sid] || null;
+      sessionHistoryCache.invalidateSession(rawSid);
+      if (sid !== rawSid) sessionHistoryCache.invalidateSession(sid);
       set((s) => {
-        if (!Object.prototype.hasOwnProperty.call(s.sideBranchesById, sid)) return s;
-        const next = { ...s.sideBranchesById };
-        delete next[sid];
-        return { sideBranchesById: next };
+        const hasBranch = Object.prototype.hasOwnProperty.call(s.sideBranchesById, sid);
+        const inhMap = s.inheritanceSummaryBySession || {};
+        const matchedInhKeys = Object.keys(inhMap).filter((k) => k.toLowerCase() === sid);
+        if (!hasBranch && matchedInhKeys.length === 0) return s;
+        const patch = {};
+        if (hasBranch) {
+          const next = { ...s.sideBranchesById };
+          delete next[sid];
+          patch.sideBranchesById = next;
+        }
+        if (matchedInhKeys.length > 0) {
+          const nextInh = { ...inhMap };
+          for (const k of matchedInhKeys) delete nextInh[k];
+          patch.inheritanceSummaryBySession = nextInh;
+        }
+        return patch;
       });
       // r365: 收到 side-branches:delta { op: 'remove' }（如另一标签页升格）时，若顶层列表缺该 sessionId 则补一次轻量刷新
       const targetPh = prevBranch?.projectHash || prevSt.selectedProject?.hash || null;

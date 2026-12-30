@@ -54,10 +54,15 @@ import {
   isDraftQueueKey,
 } from '../../client/src/utils/steerQueue.js';
 import {
+  useStore,
   mustForceNoToolsByAuth,
   canCreateSideBranchByAuth,
   canPromoteSideBranchByAuth,
 } from '../../client/src/stores/sessionStore.js';
+import {
+  createSessionHistoryCache,
+  sessionHistoryCache,
+} from '../../client/src/utils/sessionHistoryCache.js';
 
 function makeTempHome(prefix = 'cgui-r365-unit-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -776,4 +781,74 @@ test('R365-U11 冷启提交点并发升格重置 effectiveNoTools 与前端失�
   assert.match(hlSlice, /sourceHighlightTimers\.get\(node\)/);
   assert.match(hlSlice, /node\.setAttribute\('data-source-highlight', '1'\)/);
   assert.doesNotMatch(hlSlice, /node\.style\.outline\s*=/, '定位高亮不得直接写内联 outline 样式');
+});
+
+test('R365-U12 sessionHistoryCache 保留 inheritanceSummary、局部 put 不清旧值、尾页 null 与升格 remove 正确清空', () => {
+  const cache = createSessionHistoryCache({ initialScope: 'local' });
+  const ph = 'proj-u12';
+  const sid = randomUUID();
+  const summary = {
+    parentSessionId: randomUUID(),
+    inheritedMessageCount: 6,
+    inheritedTurnCount: 3,
+    lastInheritedParentUuid: randomUUID(),
+    forkedAtUuid: randomUUID(),
+  };
+
+  // 1) 首次尾页写入带 inheritanceSummary -> 命中缓存完整返回且纳入字节估算
+  const ok1 = cache.put(ph, sid, {
+    messages: [{ uuid: 'u-1', type: 'user', text: 'hi' }],
+    paging: { sessionId: sid, hasMore: true, beforeCursor: 5, loaded: 1, total: 6 },
+    inheritanceSummary: summary,
+    tailVersion: 'v1',
+    tailRequestLimit: 200,
+    dirty: false,
+  });
+  assert.equal(ok1, true);
+  const hit1 = cache.peek(ph, sid);
+  assert.deepEqual(hit1?.inheritanceSummary, summary, '首次热切命中缓存必须保留 inheritanceSummary');
+  assert.ok(hit1.estimatedBytes > 0);
+
+  // 2) 局部/向前翻页 put 未传 inheritanceSummary（undefined）-> 保留已有 inheritanceSummary 且不动 tailVersion
+  const ok2 = cache.put(
+    ph,
+    sid,
+    {
+      messages: [{ uuid: 'u-0', type: 'user', text: 'older' }, { uuid: 'u-1', type: 'user', text: 'hi' }],
+      paging: { sessionId: sid, hasMore: false, beforeCursor: 0, loaded: 2, total: 2 },
+    },
+    { preserveTailMeta: true },
+  );
+  assert.equal(ok2, true);
+  const hit2 = cache.peek(ph, sid);
+  assert.deepEqual(hit2?.inheritanceSummary, summary, '局部 put 省略 inheritanceSummary 必须沿用旧值');
+  assert.equal(hit2?.tailVersion, 'v1');
+
+  // 3) 尾页全量加载显式传 null（如升格后成为普通主会话）-> 正确清除 inheritanceSummary
+  const ok3 = cache.put(ph, sid, {
+    messages: [{ uuid: 'u-1', type: 'user', text: 'hi' }],
+    paging: { sessionId: sid, hasMore: false, beforeCursor: 0, loaded: 1, total: 1 },
+    inheritanceSummary: null,
+    tailVersion: 'v2',
+    tailRequestLimit: 200,
+    dirty: false,
+  });
+  assert.equal(ok3, true);
+  const hit3 = cache.peek(ph, sid);
+  assert.equal(hit3?.inheritanceSummary, null, '尾页显式传 null 须清除陈旧 inheritanceSummary');
+
+  // 4) applySideBranchDelta({ op: 'remove' }) 同步清理 inheritanceSummaryBySession 与全局 sessionHistoryCache
+  sessionHistoryCache.handleScopeChange('local');
+  sessionHistoryCache.put(ph, sid, {
+    messages: [{ uuid: 'u-1', type: 'user', text: 'hi' }],
+    inheritanceSummary: summary,
+  });
+  useStore.setState((s) => ({
+    sideBranchesById: { ...s.sideBranchesById, [sid]: { sessionId: sid, parentSessionId: summary.parentSessionId, projectHash: ph } },
+    inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sid]: summary },
+  }));
+  useStore.getState().applySideBranchDelta({ op: 'remove', sessionId: sid });
+  assert.equal(useStore.getState().sideBranchesById[sid], undefined);
+  assert.equal(useStore.getState().inheritanceSummaryBySession[sid], undefined, '升格 remove 后须清除 inheritanceSummaryBySession');
+  assert.equal(sessionHistoryCache.peek(ph, sid), null, '升格 remove 后须失效该会话历史缓存防陈旧折叠残留');
 });
