@@ -113,7 +113,7 @@ export async function waitForPendingCanvasRecompose(key) {
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
 import { createStreamCommit } from '../utils/streamCommit.js';
 import { freeInputHistoryAndRetry } from '../utils/inputHistory.js';
-import { isRecentlyDeleted } from '../utils/sessionDelete.js';
+import { isRecentlyDeleted } from '../utils/recentlyDeletedSessions.js';
 import {
   HISTORY_LOADED_MAX,
   HISTORY_PAGE_SIZE,
