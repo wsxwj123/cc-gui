@@ -509,6 +509,7 @@ test('T14 [B14 电脑操控·单会话 16 / 全局 64 队列上限] 单会话第
   const inst = await createIsolatedServer('t14');
   const ws = await inst.openWs();
   const openHangs = [];
+  const overflowHangs = [];
   let mcp = null;
   try {
     await inst.enableComputerUse();
@@ -537,7 +538,7 @@ test('T14 [B14 电脑操控·单会话 16 / 全局 64 队列上限] 单会话第
       body: { clipboard: true, reason: 'S1-overflow-17' },
       headers: hdr1,
     });
-    openHangs.push(h17);
+    overflowHangs.push(h17);
     const r17 = await Promise.race([h17.promise, sleep(3_000).then(() => null)]);
     if (!r17) h17.abort();
     assert.ok(r17 && r17.ok, '单会话第 17 条须立即返回 429 CU_ACCESS_QUEUE_FULL，不得继续挂起');
@@ -569,6 +570,7 @@ test('T14 [B14 电脑操控·单会话 16 / 全局 64 队列上限] 单会话第
       assert.ok(await ws.waitMsg((m) => m?.type === 'cu:access-request' && plOf(m)?.sessionId === sx.sid, 12_000));
     }
     await sleep(600);
+    assert.equal(openHangs.length, 64, `全局未决挂起计数应为 64，实际: ${openHangs.length}`);
     assert.equal(openHangs.filter((h) => h.settled).length, 0, '全局前 64 条应全部保持未决');
 
     const sess5 = await inst.startCuSession(crypto.randomUUID(), { prompt: 'T14 S5' });
@@ -578,7 +580,7 @@ test('T14 [B14 电脑操控·单会话 16 / 全局 64 队列上限] 单会话第
       body: { clipboard: true, reason: 'S5-global-overflow-65' },
       headers: { 'X-CGUI-CU-Access': sess5.accessToken },
     });
-    openHangs.push(hGlobal65);
+    overflowHangs.push(hGlobal65);
     const rGlobal65 = await Promise.race([hGlobal65.promise, sleep(3_000).then(() => null)]);
     if (!rGlobal65) hGlobal65.abort();
     assert.ok(rGlobal65 && rGlobal65.ok, '全局第 65 条须立即返回 429 CU_ACCESS_QUEUE_FULL，不得继续挂起');
@@ -589,6 +591,8 @@ test('T14 [B14 电脑操控·单会话 16 / 全局 64 队列上限] 单会话第
     // 3) 全部断连回收后队列归零，可恢复正常申请
     for (const h of openHangs) h.abort();
     openHangs.length = 0;
+    for (const h of overflowHangs) h.abort();
+    overflowHangs.length = 0;
     const cleared = await waitFor(async () => {
       const p = await inst.api('GET', '/api/computer-use/access/pending');
       return (p.body?.requests || []).length === 0 ? true : null;
@@ -597,6 +601,7 @@ test('T14 [B14 电脑操控·单会话 16 / 全局 64 队列上限] 单会话第
   } finally {
     mcp?.close();
     for (const h of openHangs) h.abort();
+    for (const h of overflowHangs) h.abort();
     ws.close();
     await inst.stop();
   }
