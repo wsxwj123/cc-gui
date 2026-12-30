@@ -54,7 +54,7 @@ export function ControlFeedSettingsCard() {
   const urlInputId = useId();
   const pubKeyInputId = useId();
   const remoteAuth = useStore((s) => s.remoteAuth);
-  const isRestricted = remoteAuth?.resolved !== true || remoteAuth.isLocal !== true;
+  const isRestricted = remoteAuth?.resolved !== true || remoteAuth.viaTunnel === true || remoteAuth.isLocal !== true;
 
   const { feed, refreshing, refresh } = useControlFeed();
 
@@ -68,6 +68,9 @@ export function ControlFeedSettingsCard() {
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const mountedRef = useRef(true);
+  const urlDirtyRef = useRef(false);
+  const enabledDirtyRef = useRef(false);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -75,36 +78,52 @@ export function ControlFeedSettingsCard() {
   }, []);
 
   useEffect(() => {
+    const seq = ++loadSeqRef.current;
     if (remoteAuth?.resolved !== true) {
+      urlDirtyRef.current = false;
+      enabledDirtyRef.current = false;
       setSavedUrl('');
       setUrlDraft('');
       setPubKeyDraft('');
       return undefined;
     }
     let cancelled = false;
-    const restrictedNow = remoteAuth.isLocal !== true;
+    const restrictedNow = remoteAuth?.resolved !== true || remoteAuth.viaTunnel === true || remoteAuth.isLocal !== true;
+    if (restrictedNow) {
+      urlDirtyRef.current = false;
+      enabledDirtyRef.current = false;
+      setSavedUrl('');
+      setUrlDraft('');
+      setPubKeyDraft('');
+    }
     (async () => {
       try {
         const res = await fetch('/api/prefs/control-feed', { cache: 'no-store' });
-        if (!res.ok || cancelled) return;
+        if (!res.ok || cancelled || seq !== loadSeqRef.current) return;
         const data = await res.json().catch(() => null);
-        if (!data || data.ok !== true || cancelled) return;
-        setEnabled(data.enabled === true);
+        if (!data || data.ok !== true || cancelled || seq !== loadSeqRef.current) return;
+        if (!enabledDirtyRef.current) {
+          setEnabled(data.enabled === true);
+        }
         setHasTrustedPublicKey(data.hasTrustedPublicKey === true);
         setCustomUrlMasked(data.customUrlMasked === true);
         if (restrictedNow) {
+          urlDirtyRef.current = false;
+          enabledDirtyRef.current = false;
           setSavedUrl('');
           setUrlDraft('');
           setPubKeyDraft('');
         } else {
           const urlVal = typeof data.customUrl === 'string' ? data.customUrl : '';
           setSavedUrl(urlVal);
-          setUrlDraft(urlVal);
+          if (!urlDirtyRef.current) {
+            setUrlDraft(urlVal);
+          }
         }
       } catch {}
     })();
     return () => { cancelled = true; };
-  }, [remoteAuth?.resolved, remoteAuth?.isLocal, remoteAuth?.accessProfile]);
+  }, [remoteAuth?.resolved, remoteAuth?.viaTunnel, remoteAuth?.isLocal, remoteAuth?.accessProfile]);
 
   const submitPrefs = async (payload, { preserveDrafts = false } = {}) => {
     if (isRestricted || saving) return false;
@@ -124,10 +143,14 @@ export function ControlFeedSettingsCard() {
         setErrorMsg(data?.error || `保存失败 (HTTP ${res.status})`);
         return false;
       }
+      // 递增 loadSeq 使此前仍在途的初始加载回包自动作废，防止迟到回包回退已保存配置
+      loadSeqRef.current += 1;
+      enabledDirtyRef.current = false;
       setEnabled(data.enabled === true);
       const nextUrl = typeof data.customUrl === 'string' ? data.customUrl : '';
       setSavedUrl(nextUrl);
       if (!preserveDrafts) {
+        urlDirtyRef.current = false;
         setUrlDraft(nextUrl);
         setPubKeyDraft('');
       }
@@ -146,6 +169,7 @@ export function ControlFeedSettingsCard() {
 
   const handleToggleEnabled = async () => {
     if (isRestricted || saving) return;
+    enabledDirtyRef.current = true;
     const nextEnabled = !enabled;
     setEnabled(nextEnabled);
     const ok = await submitPrefs(
@@ -268,7 +292,10 @@ export function ControlFeedSettingsCard() {
                 ? (customUrlMasked ? '公网访问已隐藏本机配置的自定义地址' : '未配置自定义地址')
                 : '留空不拉取，例如 https://example.com/feed.json'
             }
-            onChange={(e) => setUrlDraft(e.target.value)}
+            onChange={(e) => {
+              urlDirtyRef.current = true;
+              setUrlDraft(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (isImeReactKeydown(e)) return;
               if (e.key === 'Enter') {

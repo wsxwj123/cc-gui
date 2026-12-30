@@ -826,5 +826,35 @@ await check('11. scripts/control-feed-tool.mjs：keygen/sign/verify、拒软链/
   }
 });
 
+// ── 10. ControlFeedSettingsCard 异步回包防覆写与 viaTunnel Fail-Closed 守卫 ─
+
+await check('12. ControlFeedSettingsCard.jsx 具备 urlDirtyRef/enabledDirtyRef 防回包覆写与 viaTunnel Fail-Closed 判定', () => {
+  const cardPath = path.join(ROOT, 'client', 'src', 'components', 'ControlFeedSettingsCard.jsx');
+  const src = fs.readFileSync(cardPath, 'utf8');
+
+  // 1. 脏标记 ref 声明与输入/开关置脏
+  assert.ok(src.includes('const urlDirtyRef = useRef(false);'), '须声明 urlDirtyRef');
+  assert.ok(src.includes('const enabledDirtyRef = useRef(false);'), '须声明 enabledDirtyRef');
+  assert.ok(src.includes('urlDirtyRef.current = true;'), 'URL 输入 onChange 须标记 urlDirtyRef');
+  assert.ok(src.includes('enabledDirtyRef.current = true;'), '开关切换须标记 enabledDirtyRef');
+
+  // 2. 初始异步加载回包必须先检查脏标记再写 urlDraft / enabled
+  assert.ok(/if\s*\(\s*!urlDirtyRef\.current\s*\)\s*\{\s*setUrlDraft\(urlVal\)/.test(src), '初始回包写 urlDraft 前须守卫 !urlDirtyRef.current');
+  assert.ok(/if\s*\(\s*!enabledDirtyRef\.current\s*\)\s*\{\s*setEnabled\(data\.enabled === true\)/.test(src), '初始回包写 enabled 前须守卫 !enabledDirtyRef.current');
+
+  // 3. 保存成功与受限态清空草稿时复位脏标记
+  assert.ok(src.includes('enabledDirtyRef.current = false;'), '保存成功与受限态清空须复位 enabledDirtyRef');
+  assert.ok(src.includes('urlDirtyRef.current = false;'), '保存成功（非 preserveDrafts）与受限态清空须复位 urlDirtyRef');
+
+  // 4. Fail-Closed 门禁顺序覆盖 resolved / viaTunnel / isLocal，且 useEffect 依赖含 remoteAuth?.viaTunnel
+  const gateExpr = 'remoteAuth?.resolved !== true || remoteAuth.viaTunnel === true || remoteAuth.isLocal !== true';
+  const gateMatches = src.split(gateExpr).length - 1;
+  assert.ok(gateMatches >= 2, `isRestricted 与 restrictedNow 均须使用完整 Fail-Closed 表达式（实际命中 ${gateMatches} 处）`);
+  assert.ok(
+    /\[remoteAuth\?\.resolved,\s*remoteAuth\?\.viaTunnel,\s*remoteAuth\?\.isLocal,\s*remoteAuth\?\.accessProfile\]/.test(src),
+    'useEffect 依赖数组须包含 remoteAuth?.viaTunnel',
+  );
+});
+
 console.log(`\ncheck-r377-control-push-updates: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
