@@ -598,6 +598,7 @@ await check('A05c-race-quota-and-abort', 'r358 resolving 占位/abort/五重复�
   assert.equal(cu.pendingCuAccessCount('any-session'), 0);
   assert.equal(cu.shutdownCuAccessSync(), 0);
   assert.equal(cu.cleanupCuAccessForSession('any-session'), undefined);
+  assert.equal(cu.cancelCuAccessForTurn('any-session'), undefined);
 });
 
 await check('A06-cancel', '卸载/会话结束/停止:未决申请 cancelled 收尾与广播、清空会话授权与冷却', async () => {
@@ -990,9 +991,19 @@ await check('A12-access-server-r358', 'access-server: UTF-8 多字节 Content-Le
     resNum1.end(JSON.stringify({ ok: true, granted: [], denied: [], text: 'num1-ok' }));
     assert.ok(await waitCond(() => lines.some((m) => m.id === 1)), '数字 id=1 应正常返回');
 
-    // 3) 再挂起一条后关闭 stdin → 断开后端连接并在 <=2s 内退出码 0 干净退出
+    // 2b) 并发同 id=77 的两条 request_access：一次 notifications/cancelled 须全部中止，不得覆写丢失前一条
+    send({ jsonrpc: '2.0', id: 77, method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: 'hold:dupA' } } });
+    send({ jsonrpc: '2.0', id: 77, method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: 'hold:dupB' } } });
+    assert.ok(await waitCond(() => held.has('dupA') && held.has('dupB')), '同 id=77 的两条并发请求均应到达后端');
+    send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 77 } });
+    assert.ok(await waitCond(() => !held.has('dupA') && !held.has('dupB')), '同 id=77 取消须同时中止两条并发连接不逃逸');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(lines.some((m) => m.id === 77), false, '同 id=77 已取消两条均不得回写 stdout');
+
+    // 3) 同时挂起合法 id=2 与非法对象型 id={} 后关闭 stdin → activeEntries 全量中止、关停后忽略同批后续新行，并在 <=2s 内退出码 0
     send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: 'hold:eof' } } });
-    assert.ok(await waitCond(() => held.has('eof')), 'hold:eof 应到达后端');
+    send({ jsonrpc: '2.0', id: { bad: true }, method: 'tools/call', params: { name: 'request_access', arguments: { clipboard: true, reason: 'hold:badid' } } });
+    assert.ok(await waitCond(() => held.has('eof') && held.has('badid')), 'hold:eof 与 hold:badid 均应到达后端');
     const tClose = Date.now();
     const exitP = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
     child.stdin.end();
@@ -1000,7 +1011,7 @@ await check('A12-access-server-r358', 'access-server: UTF-8 多字节 Content-Le
     const elapsed = Date.now() - tClose;
     assert.equal(exitCode, 0, 'stdin 关闭应以退出码 0 干净退出');
     assert.ok(elapsed < 2000, `stdin 关闭应在 <=2s 内退出，实际 ${elapsed}ms`);
-    assert.ok(await waitCond(() => !held.has('eof')), 'stdin 关闭应同步断开后端挂起连接');
+    assert.ok(await waitCond(() => !held.has('eof') && !held.has('badid')), 'stdin 关闭应同步断开全部在途连接（含非法 id）');
   } finally {
     try { child.kill('SIGKILL'); } catch {}
     for (const r of held.values()) { try { r.destroy(); } catch {} }

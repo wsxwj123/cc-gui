@@ -3,7 +3,8 @@
 // Run: node tests/unit/check-r358-perm-notimeout.mjs
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { execFileSync } from 'node:child_process';
+import net from 'node:net';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -350,10 +351,14 @@ await check('下游 403 LOCAL_ONLY 双检、ExitPlanMode 非人工撤卡文案�
   const port = srv.address().port;
 
   try {
-    // a) 携带代理转发头模拟非本机（含 CF-Ray 及仅 X-Forwarded-For）→ 两条端点均直接 403 { ok: false, code: 'LOCAL_ONLY' }
+    // a) 携带代理转发头模拟非本机（含 CF-Ray 及 6 类反代头含空值头）→ 两条端点均直接 403 { ok: false, code: 'LOCAL_ONLY' }
     for (const hdrs of [
       { 'X-Forwarded-For': '203.0.113.10', 'CF-Ray': 'fake-ray' },
       { 'X-Forwarded-For': '198.51.100.26' },
+      { 'X-Forwarded-Host': 'evil.example' },
+      { 'X-Forwarded-Proto': 'https' },
+      { 'True-Client-IP': '198.51.100.27' },
+      { 'X-Real-IP': '' },
     ]) {
       for (const p of ['/api/permissions/request', '/api/computer-use/access/request']) {
         const r = await fetch(`http://127.0.0.1:${port}${p}`, {
@@ -367,6 +372,13 @@ await check('下游 403 LOCAL_ONLY 双检、ExitPlanMode 非人工撤卡文案�
         assert.equal(body.code, 'LOCAL_ONLY', `${p} 403 须带 code: LOCAL_ONLY`);
       }
     }
+
+    // a2) requestPermission onAbort 统一返 decision: 'deny'（与快速路径/requestCard 一致）
+    const abortCtrl = new AbortController();
+    const pOnAbort = permMod.requestPermission({ toolName: 'Bash', toolInput: {}, sessionId: 's-abort-deny', signal: abortCtrl.signal });
+    abortCtrl.abort();
+    const abortRes = await pOnAbort;
+    assert.equal(abortRes.decision, 'deny', 'requestPermission onAbort 应统一返回 decision: deny');
 
     // b) ExitPlanMode：非人工系统撤卡原样返回原因（不误拼修订计划指引）；人工拒绝仍附修订指引
     const slot = {
@@ -404,6 +416,167 @@ await check('下游 403 LOCAL_ONLY 双检、ExitPlanMode 非人工撤卡文案�
   } finally {
     permMod.dropAllPending('清理');
     srv.close();
+  }
+});
+
+// ── 5. R1 安全重要-1：applyStop（含后台任务保活态与排除无操作分支）及 closePersistentForSession（大小写归一）同步取消 cu-access 且零惰性初始化 ──
+await check('applyStop（含后台任务保活态）与 closePersistentForSession（大小写差异 sid）同步取消 cu-access 卡且零惰性初始化', async () => {
+  const cuMod = await import(pathToFileURL(path.join(ROOT, 'server/computer-use/cu-access.js')).href);
+  const chatMod = await import(pathToFileURL(path.join(ROOT, 'server/routes/chat.js')).href);
+
+  // 1) 未初始化单例时零副作用直返
+  cuMod.setCuAccessServiceForTests(null);
+  assert.equal(cuMod.cancelCuAccessForTurn('s-lazy-none'), undefined);
+  assert.equal(cuMod.cleanupCuAccessForSession('s-lazy-none'), undefined);
+  assert.equal(cuMod.pendingCuAccessCount('s-lazy-none'), 0);
+
+  // 2) 挂接测试用 cu-access 单例
+  const tokMap = new Map([
+    ['t-stop-bg', 'Sess-Stop-Bg'],
+    ['t-noop', 'Sess-Noop-Idle'],
+    ['t-close', 'Sess-Close-Case'],
+  ]);
+  const svc = cuMod.createCuAccessService({
+    readState: () => ({ enabled: true }),
+    readGrants: () => ({ version: 2, apps: {}, clipboard: { granted: false }, browserProfile: { granted: false }, foreground: { granted: false } }),
+    listInstalledApps: () => [],
+    verifyToken: (t) => (tokMap.has(t) ? { sessionId: tokMap.get(t) } : null),
+    grantTokenMatches: () => true,
+    broadcast: () => {},
+    log: () => {},
+  });
+  cuMod.setCuAccessServiceForTests(svc);
+
+  try {
+    // 2a) 活跃回合存在 shell 后台任务（非 hard 停止保留 shell），同时阻塞在 cu-access 申请 → applyStop 须同步立即取消 cu-access 卡
+    const pBgCu = svc.handleRequest({ token: 't-stop-bg', body: { clipboard: true, reason: 'bg-task-cu' } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(cuMod.pendingCuAccessCount('sess-stop-bg'), 1);
+
+    const bgSlot = {
+      sessionId: 'sess-stop-bg',
+      idle: false,
+      closing: false,
+      pumpEnded: false,
+      exitCode: null,
+      turnEpoch: 1,
+      liveTasks: new Map([['sh-1', { kind: 'shell', epoch: 1, createdAt: Date.now() }]]),
+      query: { interrupt: () => Promise.resolve(), stopTask: () => Promise.resolve() },
+      input: { close() {} },
+      abort: new AbortController(),
+    };
+    const stopRes = chatMod.applyStop(bgSlot, 'pid-bg-1', { hard: false, allTasks: false });
+    if (bgSlot.stopTimer) { clearTimeout(bgSlot.stopTimer); bgSlot.stopTimer = null; }
+    assert.equal(stopRes.ok, true);
+    const bgCuOut = await pBgCu;
+    assert.equal(bgCuOut.denied[0].reason, 'cancelled', '活跃回合含后台 shell 时 applyStop 须同步取消 cu-access 卡');
+    assert.equal(cuMod.pendingCuAccessCount('Sess-Stop-Bg'), 0);
+
+    // 2b) 保活无操作分支（idle + 仅 shell 任务、无 stoppableTasks）→ applyStop 不应误取消 cu-access 卡
+    const pNoopCu = svc.handleRequest({ token: 't-noop', body: { clipboard: true, reason: 'noop-keepalive' } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(cuMod.pendingCuAccessCount('Sess-Noop-Idle'), 1);
+    const idleShellSlot = {
+      sessionId: 'Sess-Noop-Idle',
+      idle: true,
+      closing: false,
+      pumpEnded: false,
+      exitCode: null,
+      turnEpoch: 1,
+      liveTasks: new Map([['sh-2', { kind: 'shell', epoch: 1, createdAt: Date.now() }]]),
+      query: { interrupt: () => Promise.resolve(), stopTask: () => Promise.resolve() },
+      input: { close() {} },
+      abort: new AbortController(),
+    };
+    const noopRes = chatMod.applyStop(idleShellSlot, 'pid-noop-1', { hard: false, allTasks: false });
+    assert.equal(noopRes.ok, true);
+    assert.equal(cuMod.pendingCuAccessCount('Sess-Noop-Idle'), 1, 'idle 仅 shell 保活无操作分支不得误取消 cu-access 卡');
+    svc.handleTurnStopped('Sess-Noop-Idle');
+    await pNoopCu;
+
+    // 2c) closePersistentForSession 传入大小写不同 sessionId → 同步清理 cu-access 未决卡与会话级授权
+    svc.addSessionGrant('Sess-Close-Case', { kind: 'clipboard' });
+    const pCloseCu = svc.handleRequest({ token: 't-close', body: { browserProfile: true, reason: 'close-session-case' } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(cuMod.pendingCuAccessCount('SESS-CLOSE-CASE'), 1);
+    await chatMod.closePersistentForSession('sess-close-case');
+    const closeOut = await pCloseCu;
+    assert.equal(closeOut.denied[0].reason, 'cancelled', 'closePersistentForSession 须同步取消大小写变体 sid 的 cu-access 卡');
+    assert.equal(cuMod.pendingCuAccessCount('Sess-Close-Case'), 0);
+    assert.equal(svc.listSessionGrants('Sess-Close-Case').length, 0, 'closePersistentForSession 须同步清理会话级授权');
+  } finally {
+    cuMod.setCuAccessServiceForTests(null);
+  }
+});
+
+// ── 6. R1 安全重要-2：真实 server/index.js 中间件栈，本地回环携反代头发送畸形 JSON 恒在 jsonParser 之前返 403 LOCAL_ONLY + 审计 ──
+await check('server/index.js 前置门禁：本地回环携反代头发送畸形 JSON 到两条长挂起端点恒返 403 LOCAL_ONLY（绝不返 400）并记审计', async () => {
+  const getFreePort = () => new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.unref();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+  const RESERVED = new Set([6677, 6689, 6710, 8788, 8789, 8798, 8799]);
+  let port = await getFreePort();
+  while (RESERVED.has(port)) port = await getFreePort();
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r358-prejson-'));
+  fs.mkdirSync(path.join(tmpHome, '.claude-gui'), { recursive: true });
+  fs.mkdirSync(path.join(tmpHome, '.claude'), { recursive: true });
+
+  const env = { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, PORT: String(port), CGUI_DISABLE_FILE_WATCHER: '1' };
+  delete env.CGUI_TAURI;
+  const child = spawn(process.execPath, [path.join(ROOT, 'server/index.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    let healthy = false;
+    for (let i = 0; i < 80; i += 1) {
+      try {
+        const h = await fetch(`http://127.0.0.1:${port}/api/health`);
+        if (h.ok) { healthy = true; break; }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(healthy, true, '隔离后端应成功启动');
+
+    const rawMalformed = '{bad json truncated...';
+    const cases = [
+      { endpoint: '/api/permissions/request', headers: { 'X-Forwarded-For': '198.51.100.88' } },
+      { endpoint: '/api/permissions/request', headers: { 'X-Forwarded-Host': 'proxy.example.com' } },
+      { endpoint: '/api/computer-use/access/request', headers: { 'X-Forwarded-For': '198.51.100.89' } },
+      { endpoint: '/api/computer-use/access/request', headers: { 'X-Forwarded-Proto': 'https' } },
+      { endpoint: '/api/computer-use/access/request', headers: { 'True-Client-IP': '198.51.100.90' } },
+      { endpoint: '/api/permissions/request', headers: { 'X-Real-IP': '' } },
+    ];
+    for (const c of cases) {
+      const r = await fetch(`http://127.0.0.1:${port}${c.endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...c.headers },
+        body: rawMalformed,
+      });
+      assert.equal(r.status, 403, `${c.endpoint} (${Object.keys(c.headers).join(',')}) 畸形 JSON 必须先于 jsonParser 返 403 而非 400`);
+      assert.match(String(r.headers.get('cache-control') || ''), /no-store/i);
+      const j = await r.json();
+      assert.equal(j.ok, false);
+      assert.equal(j.code, 'LOCAL_ONLY');
+    }
+
+    // 审计环须记录对应 local_only_blocked 事件
+    const auditRes = await fetch(`http://127.0.0.1:${port}/api/tunnel/audit`);
+    assert.equal(auditRes.status, 200);
+    const auditBody = await auditRes.json();
+    const blocked = (auditBody.events || []).filter((e) => e.event === 'local_only_blocked');
+    assert.ok(blocked.length >= cases.length, `审计日志应至少记录 ${cases.length} 条 local_only_blocked，实际 ${blocked.length}`);
+  } finally {
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise((resolve) => {
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 3000);
+      child.once('exit', () => { clearTimeout(t); resolve(); });
+    });
+    try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch {}
   }
 });
 

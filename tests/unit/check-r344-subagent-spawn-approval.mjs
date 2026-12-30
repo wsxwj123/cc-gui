@@ -506,7 +506,7 @@ await check('chat: subagentBypassEpoch 代数逻辑、PreToolUse 交叉 ask 规�
       });
       liveCtrl.abort();
       const liveRes = await liveP;
-      assert.equal(liveRes.decision, 'timeout');
+      assert.equal(liveRes.decision, 'deny');
 
       // 5) makeCanUseTool：dontAsk 与 headless 兜底拒绝；常规卡改模/去重 prompt 与 fork 锁定
       const cutDont = makeCanUseTool(mkSlot({ guiMode: 'dontAsk', effectiveMode: 'dontAsk' }));

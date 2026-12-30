@@ -483,7 +483,14 @@ export function getTunnelHostname() {
 const LOCAL_SOCKET_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
 const CF_MARKER_HEADERS = ['cf-ray', 'cf-connecting-ip', 'cf-visitor', 'cf-ipcountry'];
-const PROXY_FORWARD_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip'];
+const PROXY_FORWARD_HEADERS = [
+  'x-forwarded-for',
+  'forwarded',
+  'x-real-ip',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'true-client-ip',
+];
 
 export function isLoopbackSocket(req) {
   return LOCAL_SOCKET_ADDRS.has(req?.socket?.remoteAddress || '');
@@ -500,9 +507,7 @@ export function hasCfMarkerHeaders(req) {
 export function hasProxyForwardHeaders(req) {
   const headers = req?.headers || {};
   for (const h of PROXY_FORWARD_HEADERS) {
-    const v = headers[h];
-    if (typeof v === 'string' && v.trim().length > 0) return true;
-    if (Array.isArray(v) && v.some((x) => typeof x === 'string' && x.trim().length > 0)) return true;
+    if (headers[h] !== undefined) return true;
   }
   return false;
 }
@@ -515,7 +520,7 @@ export function isLocalReq(req) {
   return true;
 }
 
-/** 严格本机直连判定：除满足 isLocalReq 外，亦拒绝任何反向代理转发头（X-Forwarded-For / Forwarded / X-Real-IP）。 */
+/** 严格本机直连判定：除满足 isLocalReq 外，亦拒绝任何反向代理转发头（存在即判非直连）。 */
 export function isDirectLocalReq(req) {
   return isLocalReq(req) && !hasProxyForwardHeaders(req);
 }

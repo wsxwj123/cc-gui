@@ -117,6 +117,7 @@ import {
   hasPassword, setPassword, setDefaultRandomPassword, clearPassword, verifyPassword, issueToken, updateConfig, loadConfig,
   requestHostname, getTunnelHostname, checkBrowserOrigin, checkNoOriginFetchSite,
   withNetworkConfigLock, getManagedTunnelHostname, isLoopbackSocket, hasCfMarkerHeaders,
+  hasProxyForwardHeaders, isDirectLocalReq,
   isManagedTunnelReq, isStaticTunnelReq, isAnyTunnelReq,
   issueManagedTunnelSession, revokeAllTunnelSessions, revokeCurrentRequestSession,
   getRequestAuthDetails, checkManagedTunnelWsOrigin, registerSessionWs, unregisterSessionWs,
@@ -426,6 +427,16 @@ function checkOriginSafe(origin, req) {
     return { ok: false, rule: 'internal-error' };
   }
 }
+function isHeldLocalOnlyRequestEndpoint(req) {
+  const np = typeof req.normalizedPath === 'string' ? req.normalizedPath.toLowerCase().replace(/\/+$/, '') : '';
+  const lp = typeof req.literalPath === 'string' ? req.literalPath.toLowerCase().replace(/\/+$/, '') : '';
+  return (
+    np === '/api/permissions/request'
+    || lp === '/api/permissions/request'
+    || np === '/api/computer-use/access/request'
+    || lp === '/api/computer-use/access/request'
+  );
+}
 app.use((req, res, next) => {
   if (isAllowedHost(req)) return next();
   if (isCliInstallerOrOnboardingReq(req)) {
@@ -434,15 +445,14 @@ app.use((req, res, next) => {
     }
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }
-  const np = typeof req.normalizedPath === 'string' ? req.normalizedPath.toLowerCase().replace(/\/+$/, '') : '';
-  const lp = typeof req.literalPath === 'string' ? req.literalPath.toLowerCase().replace(/\/+$/, '') : '';
-  if (
-    np === '/api/permissions/request'
-    || lp === '/api/permissions/request'
-    || np === '/api/computer-use/access/request'
-    || lp === '/api/computer-use/access/request'
-  ) {
+  if (isHeldLocalOnlyRequestEndpoint(req)) {
     res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'local_only_blocked',
+      source: 'lan',
+      req,
+      detail: `${req.method} ${req.normalizedPath || req.originalUrl || req.url}`,
+    });
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，远程访问已拦截' });
   }
   res.status(403).json({ error: 'Host not allowed (DNS-rebinding protection)' });
@@ -541,6 +551,26 @@ app.use((req, res, next) => {
   const method = String(req.method || 'GET').toUpperCase();
   if ((method === 'POST' || method === 'DELETE') && !isStrictJsonContentType(req.headers?.['content-type'])) {
     return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: '请求头 Content-Type 必须为 application/json' });
+  }
+  return next();
+});
+// r358: 将两条长挂起本机专属端点对本地回环携带反向代理转发头的拦截前置至 jsonParser 之前并记审计日志，
+// 防止畸形 JSON 抢先返 400 或缓冲 25 MiB 请求体；非回环与公网隧道流量继续走既有 authMiddleware 与 localOnlyAndScopeGateMiddleware。
+app.use((req, res, next) => {
+  if (!isHeldLocalOnlyRequestEndpoint(req)) return next();
+  if (isLoopbackSocket(req) && !isAnyTunnelReq(req) && hasProxyForwardHeaders(req) && !isDirectLocalReq(req)) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'local_only_blocked',
+      source: 'lan',
+      req,
+      detail: `${req.method} ${req.normalizedPath || req.originalUrl || req.url}`,
+    });
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，远程访问已拦截',
+    });
   }
   return next();
 });

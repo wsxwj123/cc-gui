@@ -1027,6 +1027,8 @@ export function createCuAccessService(provided = {}) {
   function cancelAllAccessRequests() {
     disableEpoch = ++nextEpoch;
     queues.clear();
+    sessionCancelEpoch.clear();
+    endedSessionsWithInflight.clear();
     const list = [...requests.values()].filter((r) => !r.settled);
     for (const req of list) settleRequest(req, 'cancelled', { skipActivateNext: true });
     activeRequests.clear();
@@ -1129,4 +1131,8 @@ export function shutdownCuAccessSync() {
 export function cleanupCuAccessForSession(sessionId) {
   if (!singleton) return;
   singleton.handleSessionEnded(sessionId);
+}
+export function cancelCuAccessForTurn(sessionId) {
+  if (!singleton) return;
+  singleton.handleTurnStopped(sessionId);
 }

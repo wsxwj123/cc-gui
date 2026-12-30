@@ -17,7 +17,7 @@ import { resolveWorktreeTrustPrecheck } from '../services/worktree-ops.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence, readSessionRecordedCwdAndMode, verifySubagentOwnership, findWorkflowRunForToolUse } from '../services/session-reader.js';
 import { dropAutoDenialsForSession, dropPendingForProc, dropPendingForSession, pendingUserCardCount, registerPermissionSettledHook, requestAutoDenialCard, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
-import { pendingCuAccessCount, registerCuAccessSettledHook } from '../computer-use/cu-access.js';
+import { cancelCuAccessForTurn, cleanupCuAccessForSession, pendingCuAccessCount, registerCuAccessSettledHook } from '../computer-use/cu-access.js';
 import { appendUserAllowRules } from './settings.js';
 import {
   checkContinuationCircuitBreaker,
@@ -3773,12 +3773,17 @@ export function closePersistentForSession(sessionId) {
   if (!sessionId) return Promise.resolve();
   // r316: 删除/关闭/回滚会话时同步吊销本会话一次性授权、续跑票据、重置熔断计数并撤除挂起拦截卡。
   cleanupSessionAutoDenialState(sessionId, { resetChain: true, reason: '会话已关闭' });
-  // 先清该会话挂起的权限卡:否则卡片残留到进程退出才被 finishSlot 清(删/裁剪会话后
+  // 先清该会话挂起的权限卡与电脑操控授权卡:否则卡片残留到进程退出才被 finishSlot 清(删/裁剪会话后
   // 前端仍看到旧卡)。幂等,与 finishSlot 里的清理重复调用无害。
   try { dropPendingForSession(sessionId); } catch {}
+  try { cleanupCuAccessForSession(sessionId); } catch {}
+  const targetSidKey = normalizeSessionKey(sessionId);
   const waits = [];
   for (const [procId, slot] of activeProcesses) {
-    if (slot.sessionId !== sessionId || slot.exitCode !== null) continue;
+    const sameSid = targetSidKey
+      ? normalizeSessionKey(slot.sessionId) === targetSidKey
+      : slot.sessionId === sessionId;
+    if (!sameSid || slot.exitCode !== null) continue;
     slot.closing = true;
     try { slot.input?.close(); } catch {}
     if (!slot.idle) { try { slot.abort?.abort(); } catch {} }
@@ -8911,6 +8916,27 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   releaseActiveContinuationToken(slot);
   if (slot?.sessionId) cleanupSessionAutoDenialState(slot.sessionId, { reason: '回合已停止' });
   try { dropPendingForSlot(slot, pid, { reason: 'CLI 进程已退出' }); } catch {}
+  // r358: 实际执行停止的路径同步取消电脑操控未决卡（排除两个保活无操作分支，并比照 dropPendingForSlot 避免误杀同会话其他存活槽位卡），
+  // 防止存在活跃后台任务且 CLI 阻塞在 MCP request_access 时发生死锁或空等强杀。
+  const isNoopKeepAliveStop = !hard && slot.idle && (
+    (!hadTasks && queuedAtStop)
+    || (hadTasks && !stoppableTasks.length)
+  );
+  if (!isNoopKeepAliveStop && slot?.sessionId) {
+    const stopSidKey = normalizeSessionKey(slot.sessionId);
+    let hasOtherLive = false;
+    for (const [otherPid, other] of activeProcesses) {
+      if (!other || other === slot || (pid && otherPid === pid)) continue;
+      const sameSid = stopSidKey ? normalizeSessionKey(other.sessionId) === stopSidKey : other.sessionId === slot.sessionId;
+      if (sameSid && !other.pumpEnded && other.exitCode === null) {
+        hasOtherLive = true;
+        break;
+      }
+    }
+    if (!hasOtherLive) {
+      try { cancelCuAccessForTurn(slot.sessionId); } catch {}
+    }
+  }
 
   if (hard) {
     // ===== hard 路径:全杀(删会话/编辑重发/进程管理),与旧 A 版行为一致。 =====

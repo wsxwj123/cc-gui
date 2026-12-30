@@ -301,7 +301,7 @@ export function requestPermission({
       const slot = pending.get(id);
       if (!slot) return;
       pending.delete(id);
-      if (settle(slot, { decision: 'timeout', reason: '请求已被发起方取消' })) {
+      if (settle(slot, { decision: 'deny', reason: '请求已被发起方取消' })) {
         broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
       }
     };

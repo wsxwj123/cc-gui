@@ -231,7 +231,8 @@ let buf = '';
 let inflight = 0;
 let stdinEnded = false;
 let shutdownStarted = false;
-const inflightControllers = new Map(); // rpcKey(id) → { controller, cancelled }
+const activeEntries = new Set(); // 全部在途 tools/call 条目（含非法 id 或重复 id），供关停全量中止
+const inflightControllers = new Map(); // rpcKey(id) → Set<{ controller, cancelled }>
 const rpcKey = (id) => `${typeof id}:${String(id)}`;
 
 function writeLine(obj) {
@@ -244,7 +245,7 @@ function beginShutdown() {
   stdinEnded = true;
   if (shutdownStarted) return;
   shutdownStarted = true;
-  for (const entry of [...inflightControllers.values()]) {
+  for (const entry of [...activeEntries]) {
     entry.cancelled = true;
     try { entry.controller.abort(); } catch { /* ignore */ }
   }
@@ -257,6 +258,7 @@ function beginShutdown() {
 }
 
 async function handleMessage(msg) {
+  if (shutdownStarted || stdinEnded) return;
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
   const { id, method, params } = msg;
   if (method === 'notifications/cancelled') {
@@ -269,10 +271,12 @@ async function handleMessage(msg) {
       && (typeof params.requestId === 'string' || typeof params.requestId === 'number')
     ) {
       const key = rpcKey(params.requestId);
-      const entry = inflightControllers.get(key);
-      if (entry) {
-        entry.cancelled = true;
-        try { entry.controller.abort(); } catch { /* ignore */ }
+      const bucket = inflightControllers.get(key);
+      if (bucket) {
+        for (const entry of [...bucket]) {
+          entry.cancelled = true;
+          try { entry.controller.abort(); } catch { /* ignore */ }
+        }
       }
     }
     return;
@@ -290,7 +294,15 @@ async function handleMessage(msg) {
     const key = hasKey ? rpcKey(id) : null;
     const controller = new AbortController();
     const entry = { controller, cancelled: false };
-    if (key !== null) inflightControllers.set(key, entry);
+    activeEntries.add(entry);
+    if (key !== null) {
+      let bucket = inflightControllers.get(key);
+      if (!bucket) {
+        bucket = new Set();
+        inflightControllers.set(key, bucket);
+      }
+      bucket.add(entry);
+    }
     inflight += 1;
     try {
       const name = params && typeof params === 'object' ? params.name : '';
@@ -299,16 +311,21 @@ async function handleMessage(msg) {
       if (name === 'request_access') result = await requestAccess(args, controller.signal);
       else if (name === 'list_granted') result = await listGranted(controller.signal);
       else result = errResult(`未知工具：${String(name ?? '')}`);
-      if (!entry.cancelled && !stdinEnded) {
+      if (!entry.cancelled && !stdinEnded && !shutdownStarted) {
         writeLine({ jsonrpc: '2.0', id, result });
       }
     } catch (e) {
-      if (!entry.cancelled && !stdinEnded) {
+      if (!entry.cancelled && !stdinEnded && !shutdownStarted) {
         writeLine({ jsonrpc: '2.0', id, result: errResult(`电脑操控授权工具出错：${e && e.message ? e.message : String(e)}`) });
       }
     } finally {
-      if (key !== null && inflightControllers.get(key) === entry) {
-        inflightControllers.delete(key);
+      activeEntries.delete(entry);
+      if (key !== null) {
+        const bucket = inflightControllers.get(key);
+        if (bucket) {
+          bucket.delete(entry);
+          if (bucket.size === 0) inflightControllers.delete(key);
+        }
       }
       inflight -= 1;
       maybeExit();
@@ -319,9 +336,11 @@ async function handleMessage(msg) {
 }
 
 process.stdin.on('data', (chunk) => {
+  if (shutdownStarted || stdinEnded) return;
   buf += chunk.toString('utf8');
   let idx;
   while ((idx = buf.indexOf('\n')) >= 0) {
+    if (shutdownStarted || stdinEnded) break;
     const line = buf.slice(0, idx).trim();
     buf = buf.slice(idx + 1);
     if (!line) continue;
