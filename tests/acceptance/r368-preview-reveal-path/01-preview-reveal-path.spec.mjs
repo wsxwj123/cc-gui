@@ -40,6 +40,10 @@ test.describe('r368 任意文件预览统一「打开所在路径」按钮（P1-
     await filesBtn.waitFor({ state: 'visible', timeout: 10_000 });
     await filesBtn.click();
 
+    const rightPanel = page.locator('[data-testid="right-panel-shell"], [data-cgui="right-panel"]').first();
+    await expect(rightPanel, '右侧文件面板须展开可见').toBeVisible({ timeout: 10_000 });
+    const previewPane = rightPanel.locator('[data-testid="sub-panel-resizer"] + *').first();
+
     const targets = [
       { name: 'demo.js', fullPath: ws.files.jsFile },
       { name: 'notes.md', fullPath: ws.files.mdFile },
@@ -48,12 +52,15 @@ test.describe('r368 任意文件预览统一「打开所在路径」按钮（P1-
     ];
 
     for (const item of targets) {
-      const row = page.locator('aside, [data-testid="files-panel"], [data-cgui="artifact-dock"], main, div')
-        .getByText(item.name, { exact: true }).first();
-      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      const row = rightPanel.getByTitle(item.fullPath, { exact: true }).filter({ hasText: item.name }).first();
+      await expect(row, `右侧文件树须显示 ${item.name}`).toBeVisible({ timeout: 10_000 });
       await row.click();
 
-      const revealBtn = page.getByTestId('file-preview-reveal-btn').first();
+      const previewTitle = previewPane.getByTitle(item.fullPath, { exact: true }).first();
+      await expect(previewTitle, `右侧文件预览头部须切换为 ${item.name}`).toBeVisible({ timeout: 8_000 });
+      await expect(previewTitle).toHaveText(item.name);
+
+      const revealBtn = previewPane.getByTestId('file-preview-reveal-btn').first();
       await expect(revealBtn, `预览 ${item.name} 必须显示「打开所在路径」按钮`).toBeVisible({ timeout: 8_000 });
 
       const prevCount = revealCalls.length;
@@ -130,10 +137,24 @@ test.describe('r368 任意文件预览统一「打开所在路径」按钮（P1-
     await page.keyboard.press('Escape');
 
     const filesBtn = page.locator('[data-cgui="panel-dock"] button').filter({ hasText: /^文件$/ }).first();
+    await filesBtn.waitFor({ state: 'visible', timeout: 10_000 });
     await filesBtn.click();
-    const row = page.getByText('demo.js', { exact: true }).first();
-    await row.waitFor({ state: 'visible', timeout: 10_000 });
+
+    const rightPanel = page.locator('[data-testid="right-panel-shell"], [data-cgui="right-panel"]').first();
+    await expect(rightPanel, '右侧文件面板须展开可见').toBeVisible({ timeout: 10_000 });
+    const row = rightPanel.getByTitle(ws.files.jsFile, { exact: true }).filter({ hasText: 'demo.js' }).first();
+    await expect(row, '右侧文件树须显示 demo.js').toBeVisible({ timeout: 10_000 });
     await row.click();
+
+    const previewPane = rightPanel.locator('[data-testid="sub-panel-resizer"] + *').first();
+    const previewTitle = previewPane.getByTitle(ws.files.jsFile, { exact: true }).first();
+    await expect(previewTitle, '右侧文件预览头部须切换为 demo.js').toBeVisible({ timeout: 8_000 });
+    await expect(previewTitle).toHaveText('demo.js');
+
+    const defaultOpenBtn = previewPane.getByRole('button', { name: /用默认App打开/ }).first();
+    await expect(defaultOpenBtn, '公网受限模式下文件预览须保留「用默认App打开」按钮').toBeVisible({ timeout: 8_000 });
+    await expect(defaultOpenBtn).toBeEnabled();
+    await expect(previewPane.getByTestId('file-preview-reveal-btn')).toHaveCount(0);
     await expect(page.getByTestId('file-preview-reveal-btn')).toHaveCount(0);
   });
 });
