@@ -1,10 +1,20 @@
 // r300: 自动化任务与收件箱 15 个 REST API 路由 + 同步前置校验 + Body Error Handler。
 // 路由注册严格遵守：静态路径（/runs、/runs/mark-all-read、/preview-schedule、/settings）全部早于参数路径（/:id、/runs/:runId/*）。
-import { Router } from 'express';
+import express, { Router } from 'express';
 import crypto from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { isAuthorized } from '../services/auth.js';
-import { checkWorkspacePath } from '../utils/safe-path.js';
+import { isTunnelRestrictedReq, matchesApiPrefix } from '../services/local-only-gate.js';
+import {
+  checkWorkspacePath,
+  statWithin,
+  realpathWithinLimit,
+  REALPATH_TIMED_OUT,
+  realpathNative,
+  stripWin32LongPrefix,
+} from '../utils/safe-path.js';
 import { workspaceTrustGate, isManagedWorktreeTrustedForInternal } from '../services/workspace-trust.js';
 import {
   findGitRoot,
@@ -16,8 +26,16 @@ import {
   removeManagedWorktree,
   isLexicalAutoWorktreePath,
   sameWorktreePath,
-  normPath,
   isValidCommitSha,
+  canonicalizePathWithMissingTail,
+  normalizeWorktreePathKey,
+  canonicalWorktreeLockKey,
+  isUnsafeNetworkOrDevicePath,
+  findWorktreeMetadataEntry,
+  removePrunableWorktreeMetadata,
+  checkManagedBranchExists,
+  verifyManagedBranchesMerged,
+  deleteManagedBranches,
 } from '../services/worktree-ops.js';
 import {
   parseCron,
@@ -36,6 +54,7 @@ import {
   MAX_RETAINED_WORKTREES_GLOBAL,
   VALID_RUN_STATUSES,
   assertPlainObjectPayload,
+  hasPrototypePollution,
   validateTaskInput,
   readTasksState,
   readRunsState,
@@ -49,19 +68,917 @@ import {
 import {
   computeInitialNextRunAt,
   isTaskRunning,
+  isRunActive,
   getRunningRunIdForTask,
   submitRun,
   cancelRun,
   updateMaxConcurrentRuns,
   syncSchedulerTimers,
 } from '../services/automations-scheduler.js';
-import { markTaskDeleted, isWorktreePathInActiveRun } from '../services/automations-runner.js';
+import {
+  markTaskDeleted,
+  isWorktreePathInActiveRun,
+  withWorktreePathLock,
+  beginWorktreeDisposing,
+  endWorktreeDisposing,
+  isWorktreePathDisposing,
+} from '../services/automations-runner.js';
 import { broadcast } from '../broadcast.js';
 
 const router = Router();
+const deleteCompatJsonParser = express.json({ limit: '64kb' });
 
 const VALID_FILTERS = new Set(['unread', 'all', 'archived']);
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const QUERY_POISON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SINGLE_DELETE_QUERY_KEYS = new Set(['worktreePolicy', 'deleteBranch']);
+const BATCH_DELETE_QUERY_KEYS = new Set(['scope', 'taskId', 'keepWorktrees']);
+const VALID_WORKTREE_POLICIES = new Set(['block', 'keep', 'force_clean']);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const ZERO_CONTENT_LENGTH_RE = /^\s*0+\s*$/;
+const DOT_GIT_FILE_MAX_BYTES = 8 * 1024;
+const SMALL_FILE_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK || 0) | (fsConstants.O_NOFOLLOW || 0);
+const LSTAT_TIMEOUT_MS = 3000;
+const GIT_READ_TIMEOUT_MS = 5000;
+const GIT_INSPECT_TIMEOUT_MS = 10_000;
+const GIT_REMOVE_TIMEOUT_MS = 15_000;
+const MANAGED_BRANCH_PREFIX = 'gui/auto-';
+const LOCAL_ONLY_DELETE_ERROR = '该功能仅限电脑本机操作，公网受限访问已拦截';
+const WORKTREE_CLEAN_FAILED_MSG = '强制清理隔离工作树失败，运行记录未删除';
+const STORAGE_FAILED_MSG = '保存自动化数据失败，请重试';
+
+function sendLocalOnlyBlocked(res) {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(403).json({
+    ok: false,
+    code: 'LOCAL_ONLY',
+    error: LOCAL_ONLY_DELETE_ERROR,
+  });
+}
+
+function requireNotTunnelRestrictedDelete(req, res, next) {
+  if (isTunnelRestrictedReq(req)) {
+    return sendLocalOnlyBlocked(res);
+  }
+  return next();
+}
+
+/**
+ * r371: 严格拒收非空体、分块传输或畸形 Content-Length（仅允许无体或 Content-Length 匹配 /^\s*0+\s*$/）。
+ */
+export function rejectNonEmptyDeleteBody(req) {
+  const headers = req?.headers || {};
+  if (Object.hasOwn(headers, 'transfer-encoding') && headers['transfer-encoding'] !== undefined) {
+    throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体，请改用查询参数');
+  }
+  if (Object.hasOwn(headers, 'content-length') && headers['content-length'] !== undefined) {
+    const cl = headers['content-length'];
+    if (Array.isArray(cl) || typeof cl !== 'string' || !ZERO_CONTENT_LENGTH_RE.test(cl)) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体或非法 Content-Length');
+    }
+  }
+  if (Array.isArray(req?.rawHeaders)) {
+    let clCount = 0;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const k = String(req.rawHeaders[i] || '').toLowerCase();
+      if (k === 'transfer-encoding') {
+        throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体，请改用查询参数');
+      }
+      if (k === 'content-length') {
+        clCount += 1;
+        const v = req.rawHeaders[i + 1];
+        if (typeof v !== 'string' || !ZERO_CONTENT_LENGTH_RE.test(v)) {
+          throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体或非法 Content-Length');
+        }
+      }
+    }
+    if (clCount > 1) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受重复 Content-Length');
+    }
+  }
+  if (Number.isFinite(req?.jsonBodyBytes) && req.jsonBodyBytes > 0) {
+    throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体，请改用查询参数');
+  }
+  if (req?.body !== undefined && req?.body !== null) {
+    if (typeof req.body === 'string' || Buffer.isBuffer(req.body)) {
+      if (req.body.length > 0) {
+        throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体，请改用查询参数');
+      }
+    } else if (typeof req.body === 'object') {
+      const isEmptyPlainObj = !Array.isArray(req.body)
+        && Object.keys(req.body).length === 0
+        && !hasPrototypePollution(req.body);
+      if (!isEmptyPlainObj) {
+        throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体，请改用查询参数');
+      }
+    } else {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '该删除接口不接受请求体，请改用查询参数');
+    }
+  }
+}
+
+/**
+ * r371: 原始查询串单源无原型 Map 扫描器（严禁读 req.query，杜绝 qs 吞 __proto__ 与 + 转空格分歧）。
+ */
+export function parseRawQueryStrict(rawUrl, allowedKeys = null) {
+  const map = Object.create(null);
+  if (typeof rawUrl !== 'string' || !rawUrl) return map;
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx < 0) return map;
+  const queryStr = rawUrl.slice(qIdx + 1);
+  if (queryStr.length === 0) return map;
+
+  const segments = queryStr.split('&');
+  for (const seg of segments) {
+    if (!seg) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '查询参数包含空段');
+    }
+    const eqIdx = seg.indexOf('=');
+    if (eqIdx <= 0) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '查询参数必须为 key=value 格式');
+    }
+    const rawKey = seg.slice(0, eqIdx);
+    const rawVal = seg.slice(eqIdx + 1);
+    let key;
+    let val;
+    try {
+      key = decodeURIComponent(rawKey);
+      val = decodeURIComponent(rawVal);
+    } catch {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '查询参数包含非法百分号编码');
+    }
+    if (!key || QUERY_POISON_KEYS.has(key)) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '查询参数包含禁止的键名');
+    }
+    if (rawKey.includes('[') || rawKey.includes(']') || key.includes('[') || key.includes(']')) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '查询参数不支持嵌套括号语法');
+    }
+    if (allowedKeys && !allowedKeys.has(key)) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '查询参数包含不支持的字段');
+    }
+    if (Object.prototype.hasOwnProperty.call(map, key)) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '查询参数不允许重复键');
+    }
+    map[key] = val;
+  }
+  return map;
+}
+
+export function validateAutoId(rawId, label = 'id') {
+  if (typeof rawId !== 'string') {
+    throw new AutomationError(400, 'AUTO_INVALID_INPUT', `${label} 参数无效`);
+  }
+  const charLen = [...rawId].length;
+  if (charLen < 1 || charLen > 128 || rawId.length > 128 || rawId.trim() !== rawId) {
+    throw new AutomationError(400, 'AUTO_INVALID_INPUT', `${label} 长度须为 1..128 且不得含首尾空白`);
+  }
+  if (rawId === '.' || rawId === '..' || CONTROL_CHAR_RE.test(rawId) || rawId.includes('/') || rawId.includes('\\')) {
+    throw new AutomationError(400, 'AUTO_INVALID_INPUT', `${label} 包含非法字符`);
+  }
+  return rawId;
+}
+
+export function parseStrictQueryBool(rawVal, defaultVal, keyName = 'flag') {
+  if (rawVal === undefined) return defaultVal;
+  if (rawVal === 'true' || rawVal === '1') return true;
+  if (rawVal === 'false' || rawVal === '0') return false;
+  throw new AutomationError(400, 'AUTO_INVALID_INPUT', `${keyName} 仅支持 true、false、1 或 0`);
+}
+
+function makeRetainedWorktreeBlockError(reason, worktreePath, { dirtyFileCount = null, aheadCommitCount = null } = {}) {
+  const messages = {
+    dirty_or_ahead: dirtyFileCount === null
+      ? '工作树目录已不存在，但受管分支存在未合入主仓的提交，已阻止自动清理'
+      : '隔离工作树包含未提交改动或未合入提交，已阻止自动清理',
+    unverifiable: '无法核验隔离工作树状态，已阻止自动清理',
+    untrusted: '目标工作树路径不受信任或不在受管范围内，已阻止自动清理',
+    auto_clean_failed: '自动安全清理隔离工作树失败，记录未删除',
+  };
+  return new AutomationError(
+    409,
+    'AUTO_RUN_HAS_RETAINED_WORKTREE',
+    messages[reason] || messages.unverifiable,
+    {
+      worktreePath,
+      reason,
+      dirtyFileCount: reason === 'dirty_or_ahead' ? dirtyFileCount : null,
+      aheadCommitCount: reason === 'dirty_or_ahead' ? aheadCommitCount : null,
+    },
+  );
+}
+
+async function readSmallDotGitRegularFile(filePath, { lstatFn = fsp.lstat, openFn = fsp.open } = {}) {
+  const stRes = await statWithin(filePath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn });
+  if (!stRes.stat || stRes.stat.isSymbolicLink() || !stRes.stat.isFile() || stRes.stat.size > DOT_GIT_FILE_MAX_BYTES) {
+    return null;
+  }
+  let fh;
+  try {
+    fh = await openFn(filePath, SMALL_FILE_OPEN_FLAGS);
+  } catch {
+    return null;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > DOT_GIT_FILE_MAX_BYTES) return null;
+    const chunks = [];
+    let total = 0;
+    for (let want = st.size + 1; total <= DOT_GIT_FILE_MAX_BYTES; want = 4096) {
+      const buf = Buffer.allocUnsafe(Math.min(want, DOT_GIT_FILE_MAX_BYTES + 1 - total));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (!bytesRead) break;
+      chunks.push(buf.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    if (total > DOT_GIT_FILE_MAX_BYTES) return null;
+    return Buffer.concat(chunks, total).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * r371: 纯 FS 信任前置精确 5 步门禁（未信任目录、.git 软链、未信任 gitdir: 或无 .git 候选根时零 git 子进程）。
+ * 返回 `{ ok: true, realCwd, candidateRootReal, rootReal }`
+ * 或 `{ ok: false, kind: 'cwd_unavailable' | 'workspace_not_trusted' | 'worktree_untrusted' | 'no_git_root', deny? }`。
+ */
+export async function precheckRunWorkspaceTrust(runCwd, {
+  platform = process.platform,
+  realpathFn = realpathNative,
+  lstatFn = fsp.lstat,
+  openFn = fsp.open,
+  trustGateFn = workspaceTrustGate,
+  findGitRootFn = findGitRoot,
+} = {}) {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const cleanReal = (r) => (platform === 'win32' ? stripWin32LongPrefix(r) : r);
+
+  // 1. realpathWithinLimit(run.cwd)
+  if (typeof runCwd !== 'string' || !runCwd.trim() || isUnsafeNetworkOrDevicePath(runCwd, platform)) {
+    return { ok: false, kind: 'cwd_unavailable' };
+  }
+  const realCwdRes = await realpathWithinLimit(realpathFn, runCwd, LSTAT_TIMEOUT_MS);
+  if (realCwdRes === REALPATH_TIMED_OUT || typeof realCwdRes !== 'string' || !realCwdRes) {
+    return { ok: false, kind: 'cwd_unavailable' };
+  }
+  const realCwd = cleanReal(realCwdRes);
+  const cwdStRes = await statWithin(realCwd, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn, platform });
+  if (!cwdStRes.stat || !cwdStRes.stat.isDirectory() || cwdStRes.stat.isSymbolicLink()) {
+    return { ok: false, kind: 'cwd_unavailable' };
+  }
+
+  // 2. 先验 workspaceTrustGate(realCwd, { fresh: true })（未信任立即止步，零向上扫描、零 git）
+  let cwdDeny = null;
+  try {
+    cwdDeny = await trustGateFn(realCwd, { fresh: true });
+  } catch {
+    cwdDeny = { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: '此工作区未信任，需先确认信任后再使用。' } };
+  }
+  if (cwdDeny) {
+    return { ok: false, kind: 'workspace_not_trusted', deny: cwdDeny };
+  }
+
+  // 3. 向上纯 FS 查 .git 最多 24 级
+  let candidateRootReal = null;
+  let dir = realCwd;
+  for (let i = 0; i < 24 && dir; i += 1) {
+    const dotGit = pathMod.join(dir, '.git');
+    const dgRes = await statWithin(dotGit, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn, platform });
+    if (dgRes.error && (dgRes.error.code === 'ENOENT' || dgRes.error.code === 'ENOTDIR')) {
+      const parent = pathMod.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+      continue;
+    }
+    if (dgRes.timedOut || dgRes.error || !dgRes.stat) {
+      return { ok: false, kind: 'worktree_untrusted' };
+    }
+    if (dgRes.stat.isSymbolicLink()) {
+      return { ok: false, kind: 'worktree_untrusted' };
+    }
+    if (dgRes.stat.isDirectory()) {
+      candidateRootReal = dir;
+      break;
+    }
+    if (dgRes.stat.isFile()) {
+      const content = await readSmallDotGitRegularFile(dotGit, { lstatFn, openFn });
+      if (content === null) {
+        return { ok: false, kind: 'worktree_untrusted' };
+      }
+      const firstLine = content.split(/\r?\n/, 1)[0];
+      const m = /^gitdir:\s*(.+)$/.exec(firstLine);
+      if (!m || !m[1].trim()) {
+        return { ok: false, kind: 'worktree_untrusted' };
+      }
+      const rawTarget = m[1].trim();
+      if (isUnsafeNetworkOrDevicePath(rawTarget, platform)) {
+        return { ok: false, kind: 'worktree_untrusted' };
+      }
+      const resolvedGitDir = pathMod.resolve(dir, rawTarget);
+      const gitDirLstat = await statWithin(resolvedGitDir, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn, platform });
+      if (!gitDirLstat.stat || gitDirLstat.stat.isSymbolicLink() || !gitDirLstat.stat.isDirectory()) {
+        return { ok: false, kind: 'worktree_untrusted' };
+      }
+      const gitdirRealRes = await realpathWithinLimit(realpathFn, resolvedGitDir, LSTAT_TIMEOUT_MS);
+      if (gitdirRealRes === REALPATH_TIMED_OUT || typeof gitdirRealRes !== 'string' || !gitdirRealRes) {
+        return { ok: false, kind: 'worktree_untrusted' };
+      }
+      const gitdirReal = cleanReal(gitdirRealRes);
+      let gitdirDeny = null;
+      try {
+        gitdirDeny = await trustGateFn(gitdirReal, { fresh: true });
+      } catch {
+        gitdirDeny = { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: '此工作区未信任' } };
+      }
+      if (gitdirDeny) {
+        return { ok: false, kind: 'worktree_untrusted' };
+      }
+      const parentName = pathMod.basename(pathMod.dirname(gitdirReal)).toLowerCase();
+      const grandParentName = pathMod.basename(pathMod.dirname(pathMod.dirname(gitdirReal))).toLowerCase();
+      if (parentName === 'worktrees' && grandParentName === '.git') {
+        const mainDotGit = pathMod.dirname(pathMod.dirname(gitdirReal));
+        const mainDotGitSt = await statWithin(mainDotGit, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: lstatFn, platform });
+        if (!mainDotGitSt.stat || mainDotGitSt.stat.isSymbolicLink() || !mainDotGitSt.stat.isDirectory()) {
+          return { ok: false, kind: 'worktree_untrusted' };
+        }
+        const mainRootCand = pathMod.dirname(mainDotGit);
+        const mainRealRes = await realpathWithinLimit(realpathFn, mainRootCand, LSTAT_TIMEOUT_MS);
+        if (mainRealRes === REALPATH_TIMED_OUT || typeof mainRealRes !== 'string' || !mainRealRes) {
+          return { ok: false, kind: 'worktree_untrusted' };
+        }
+        candidateRootReal = cleanReal(mainRealRes);
+      } else {
+        candidateRootReal = dir;
+      }
+      break;
+    }
+    return { ok: false, kind: 'worktree_untrusted' };
+  }
+
+  if (!candidateRootReal) {
+    return { ok: false, kind: 'no_git_root' };
+  }
+
+  // 4. 验候选根 workspaceTrustGate(candidateRootReal, { fresh: true })（失败同步 2，零 git）
+  const normRealCwd = normalizeWorktreePathKey(realCwd, platform);
+  const normCandRoot = normalizeWorktreePathKey(candidateRootReal, platform);
+  if (normCandRoot !== normRealCwd) {
+    let candDeny = null;
+    try {
+      candDeny = await trustGateFn(candidateRootReal, { fresh: true });
+    } catch {
+      candDeny = { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: '此工作区未信任，需先确认信任后再使用。' } };
+    }
+    if (candDeny) {
+      return { ok: false, kind: 'workspace_not_trusted', deny: candDeny };
+    }
+  }
+
+  // 5. 全部通过后方调 findGitRoot(run.cwd)（归一 rootReal 若不同再复验 workspaceTrustGate(rootReal, { fresh: true })）
+  let gitRoot = null;
+  try {
+    gitRoot = await findGitRootFn(realCwd, { timeoutMs: GIT_READ_TIMEOUT_MS });
+  } catch {
+    return { ok: false, kind: 'cwd_unavailable' };
+  }
+  if (!gitRoot) {
+    return { ok: false, kind: 'no_git_root' };
+  }
+  const rootRealRes = await realpathWithinLimit(realpathFn, gitRoot, LSTAT_TIMEOUT_MS);
+  if (rootRealRes === REALPATH_TIMED_OUT || typeof rootRealRes !== 'string' || !rootRealRes) {
+    return { ok: false, kind: 'cwd_unavailable' };
+  }
+  const rootReal = cleanReal(rootRealRes);
+  const normRootReal = normalizeWorktreePathKey(rootReal, platform);
+  if (normRootReal !== normCandRoot && normRootReal !== normRealCwd) {
+    let rootDeny = null;
+    try {
+      rootDeny = await trustGateFn(rootReal, { fresh: true });
+    } catch {
+      rootDeny = { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: '此工作区未信任，需先确认信任后再使用。' } };
+    }
+    if (rootDeny) {
+      return { ok: false, kind: 'workspace_not_trusted', deny: rootDeny };
+    }
+  }
+
+  return { ok: true, realCwd, candidateRootReal, rootReal };
+}
+
+function collectManagedBranches(candidates, prefix = MANAGED_BRANCH_PREFIX) {
+  const out = [];
+  const seen = new Set();
+  for (const b of candidates) {
+    if (typeof b !== 'string' || !b || !b.startsWith(prefix)) continue;
+    if (seen.has(b)) continue;
+    seen.add(b);
+    out.push(b);
+  }
+  return out;
+}
+
+function hasValidRetainedWorktreePath(run) {
+  return run?.worktree?.status === 'retained'
+    && typeof run.worktree.path === 'string'
+    && run.worktree.path.trim().length > 0;
+}
+
+function anchorSortTimestamp(run) {
+  for (const field of [run?.finishedAt, run?.startedAt, run?.createdAt]) {
+    if (typeof field === 'string' && field) {
+      const ms = Date.parse(field);
+      if (Number.isFinite(ms)) return ms;
+    }
+  }
+  return 0;
+}
+
+function compareAnchorDesc(a, b) {
+  const ta = anchorSortTimestamp(a);
+  const tb = anchorSortTimestamp(b);
+  if (tb !== ta) return tb - ta;
+  const ida = String(a?.id ?? '');
+  const idb = String(b?.id ?? '');
+  if (idb > ida) return 1;
+  if (idb < ida) return -1;
+  return 0;
+}
+
+async function buildNormKeyMap(paths) {
+  const map = new Map();
+  const unique = [...new Set(paths.filter((p) => typeof p === 'string' && p.trim()))];
+  await runWithConcurrency(unique, 8, async (raw) => {
+    const key = await canonicalWorktreeLockKey(raw);
+    map.set(raw, key || normalizeWorktreePathKey(raw));
+  });
+  return map;
+}
+
+function lookupNormKey(normKeyMap, rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  return normKeyMap?.get(rawPath) || normalizeWorktreePathKey(rawPath);
+}
+
+async function runWithConcurrency(items, concurrency, fn) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function runByBucketWithConcurrency(items, getBucketKey, concurrency, fn) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const buckets = new Map();
+  for (const item of items) {
+    const key = getBucketKey(item) || '__default__';
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(item);
+  }
+  const bucketLists = [...buckets.values()];
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, bucketLists.length) }, async () => {
+    while (cursor < bucketLists.length) {
+      const idx = cursor;
+      cursor += 1;
+      for (const item of bucketLists[idx]) {
+        await fn(item);
+      }
+    }
+  });
+  await Promise.all(workers);
+}
+
+export function hasOtherStaticWorktreeRef(runs, tasks, normKeyMap, targetNormKey, excludeRunIds, ownTaskIds = null) {
+  if (!targetNormKey) return false;
+  for (const r of Array.isArray(runs) ? runs : []) {
+    if (!r || excludeRunIds?.has(r.id)) continue;
+    if (!hasValidRetainedWorktreePath(r)) continue;
+    if (lookupNormKey(normKeyMap, r.worktree.path) === targetNormKey) return true;
+  }
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (!t || (ownTaskIds && ownTaskIds.has(t.id))) continue;
+    if (typeof t.managedWorktreePath !== 'string' || !t.managedWorktreePath.trim()) continue;
+    if (lookupNormKey(normKeyMap, t.managedWorktreePath) === targetNormKey) return true;
+  }
+  return false;
+}
+
+/**
+ * r371: 单条或批量实际成功清理工作树后，同步清空指向该路径的存活任务的 managedWorktreePath/Branch/BaseHead 指针
+ * （与既有 DELETE /runs/:runId/worktree 保持一致；mutateTasksState 回调内纯同步，零磁盘 IO）。
+ */
+export async function clearManagedWorktreePointersForPath(wtPath, targetNormKey = null) {
+  if (typeof wtPath !== 'string' || !wtPath.trim()) return false;
+  const targetKey = targetNormKey || await canonicalWorktreeLockKey(wtPath);
+  if (!targetKey) return false;
+  try {
+    const tasksSnap = await readTasksState();
+    const keyMap = await buildNormKeyMap(tasksSnap.tasks.map((t) => t?.managedWorktreePath));
+    const matchedTaskIds = new Set();
+    for (const t of tasksSnap.tasks) {
+      if (typeof t?.managedWorktreePath !== 'string' || !t.managedWorktreePath.trim()) continue;
+      if (lookupNormKey(keyMap, t.managedWorktreePath) === targetKey) {
+        matchedTaskIds.add(t.id);
+      }
+    }
+    if (matchedTaskIds.size === 0) return false;
+    let cleared = false;
+    await mutateTasksState((state) => {
+      let changed = false;
+      for (const t of state.tasks) {
+        if (!matchedTaskIds.has(t.id)) continue;
+        if (typeof t?.managedWorktreePath !== 'string' || !t.managedWorktreePath.trim()) continue;
+        if (lookupNormKey(keyMap, t.managedWorktreePath) === targetKey) {
+          t.managedWorktreePath = null;
+          t.managedWorktreeBranch = null;
+          t.managedWorktreeBaseHead = null;
+          changed = true;
+          cleared = true;
+        }
+      }
+      return { changed };
+    });
+    return cleared;
+  } catch (err) {
+    console.warn('[automations] 清理工作树后清空任务托管指针失败:', err?.code || err?.name || 'Error');
+    return false;
+  }
+}
+
+async function broadcastRunsDeletedSummary({ deletedIds, scope, autoCleanedWorktreeCount = 0 }) {
+  if (deletedIds.length === 0 && autoCleanedWorktreeCount === 0) return null;
+  const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+  const summary = computeSummary(tasksState, runsState);
+  if (deletedIds.length > 0) {
+    broadcast({
+      type: 'automation:runs-deleted',
+      runIds: deletedIds,
+      scope,
+      summary,
+    });
+    broadcast({ type: 'automation:summary', summary });
+  } else if (autoCleanedWorktreeCount > 0) {
+    broadcast({ type: 'automation:summary', summary });
+  }
+  return summary;
+}
+
+/**
+ * r371: 统一评估并清理单条或批量路径组的保留工作树（不包含写盘逻辑或按调用方模式执行）。
+ * 供单条 DELETE /runs/:runId（block / force_clean）与批量阶段 1 复用。
+ */
+export async function evaluateAndDisposeRunWorktree({
+  run,
+  extraBranches = [],
+  policy = 'block',
+  deleteBranch = true,
+  dryRunOnly = false,
+  lstatResult = null,
+} = {}) {
+  const displayWtPath = run.worktree.path;
+  const stRes = lstatResult || await statWithin(displayWtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: fsp.lstat });
+
+  // ③ 存在性与软链门禁
+  if (stRes.timedOut || (stRes.error && stRes.error.code !== 'ENOENT')) {
+    if (policy === 'force_clean') {
+      throw new AutomationError(500, 'AUTO_WORKTREE_CLEAN_FAILED', WORKTREE_CLEAN_FAILED_MSG);
+    }
+    return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
+  }
+  if (stRes.stat && (stRes.stat.isSymbolicLink() || !stRes.stat.isDirectory())) {
+    if (policy === 'force_clean') {
+      throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树路径不受信任或为符号链接，已拒绝清理');
+    }
+    return { action: 'block', reason: 'untrusted', dirtyFileCount: null, aheadCommitCount: null };
+  }
+
+  const dirExists = Boolean(stRes.stat && stRes.stat.isDirectory() && !stRes.stat.isSymbolicLink());
+
+  // 支路 I：目录存在
+  if (dirExists) {
+    const pre = await precheckRunWorkspaceTrust(run.cwd);
+    if (!pre.ok) {
+      if (policy === 'force_clean') {
+        if (pre.kind === 'workspace_not_trusted') throwTrustDeny(pre.deny);
+        if (pre.kind === 'worktree_untrusted') {
+          throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树或 Git 目录不受信任，已拒绝清理');
+        }
+        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '任务工作区不可用或无法定位目标工作树所属 Git 仓库根');
+      }
+      const blockReason = pre.kind === 'cwd_unavailable' ? 'unverifiable' : 'untrusted';
+      return { action: 'block', reason: blockReason, dirtyFileCount: null, aheadCommitCount: null };
+    }
+
+    const { rootReal } = pre;
+    const tr = await isManagedWorktreeTrustedForInternal({ mainCwd: rootReal, wtPath: displayWtPath });
+    if (tr?.trusted !== true) {
+      if (policy === 'force_clean') {
+        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树不在自动化受管范围内，已拒绝清理');
+      }
+      return { action: 'block', reason: 'untrusted', dirtyFileCount: null, aheadCommitCount: null };
+    }
+
+    let trees;
+    let listedEntry = null;
+    let mainBranch = null;
+    try {
+      trees = await listWorktrees(rootReal, { timeoutMs: GIT_READ_TIMEOUT_MS });
+      mainBranch = trees.find((t) => t.isMain)?.branch || null;
+      const canonWt = await canonicalizePathWithMissingTail(displayWtPath);
+      for (const t of trees) {
+        if (t.prunable) continue;
+        const canonT = await canonicalizePathWithMissingTail(t.path);
+        if ((canonWt && canonT && canonWt === canonT) || await sameWorktreePath(t.path, displayWtPath)) {
+          listedEntry = t;
+          break;
+        }
+      }
+    } catch {
+      if (policy === 'force_clean') {
+        throw new AutomationError(500, 'AUTO_WORKTREE_CLEAN_FAILED', WORKTREE_CLEAN_FAILED_MSG);
+      }
+      return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
+    }
+
+    const managedBranches = collectManagedBranches([
+      listedEntry?.branch,
+      run.worktree?.branch,
+      ...extraBranches,
+    ]);
+
+    if (policy === 'force_clean') {
+      if (dryRunOnly) {
+        return { action: 'clean_ready', mode: 'exists', rootReal, listedEntry, mainBranch, verifiedBranches: managedBranches };
+      }
+      try {
+        await removeManagedWorktree({
+          cwd: rootReal,
+          root: rootReal,
+          wtPath: displayWtPath,
+          force: true,
+          safeDeleteBranch: false,
+          deleteBranch,
+          allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+          branchesToDelete: deleteBranch ? managedBranches : [],
+          listedEntry,
+          mainBranch,
+          timeoutMs: GIT_REMOVE_TIMEOUT_MS,
+        });
+      } catch (err) {
+        console.warn('[automations] force_clean 清理工作树失败:', err?.code || err?.name || 'Error');
+        throw new AutomationError(500, 'AUTO_WORKTREE_CLEAN_FAILED', WORKTREE_CLEAN_FAILED_MSG);
+      }
+      return { action: 'disposed', disposition: 'cleaned', rootReal };
+    }
+
+    // block / 批量 keepWorktrees=false
+    if (!isValidCommitSha(run.worktree?.baseHead)) {
+      return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
+    }
+    let diff;
+    try {
+      diff = await inspectWorktreeChanges(rootReal, displayWtPath, run.worktree.baseHead, {
+        timeoutMs: GIT_INSPECT_TIMEOUT_MS,
+      });
+    } catch {
+      return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
+    }
+
+    const branchCheck = await verifyManagedBranchesMerged(rootReal, managedBranches, {
+      allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+      timeoutMs: GIT_READ_TIMEOUT_MS,
+    });
+    if (branchCheck.status === 'unverifiable') {
+      return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
+    }
+    if (branchCheck.status === 'dirty_or_ahead') {
+      const mergedAhead = Math.max(diff.aheadCommitCount ?? 0, branchCheck.aheadVsHead ?? 1, 1);
+      return {
+        action: 'block',
+        reason: 'dirty_or_ahead',
+        dirtyFileCount: diff.dirtyFileCount,
+        aheadCommitCount: mergedAhead,
+      };
+    }
+    const curHeadVerifiedMerged = Boolean(
+      listedEntry?.branch
+      && branchCheck.verifiedBranches.includes(listedEntry.branch),
+    );
+    if (diff.dirtyFileCount > 0 || (diff.aheadCommitCount > 0 && !curHeadVerifiedMerged)) {
+      return {
+        action: 'block',
+        reason: 'dirty_or_ahead',
+        dirtyFileCount: diff.dirtyFileCount,
+        aheadCommitCount: diff.aheadCommitCount,
+      };
+    }
+
+    if (dryRunOnly) {
+      return {
+        action: 'clean_ready',
+        mode: 'exists',
+        rootReal,
+        listedEntry,
+        mainBranch,
+        verifiedBranches: branchCheck.verifiedBranches,
+      };
+    }
+
+    try {
+      const rmRes = await removeManagedWorktree({
+        cwd: rootReal,
+        root: rootReal,
+        wtPath: displayWtPath,
+        force: false,
+        safeDeleteBranch: true,
+        deleteBranch: true,
+        allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+        branchesToDelete: branchCheck.verifiedBranches,
+        listedEntry,
+        mainBranch,
+        timeoutMs: GIT_REMOVE_TIMEOUT_MS,
+      });
+      if (rmRes?.branchError) {
+        console.warn('[automations] 自动清理工作树后删除受管分支失败（工作树目录已移除）');
+      }
+      return { action: 'disposed', disposition: 'auto_cleaned', rootReal };
+    } catch {
+      return { action: 'block', reason: 'auto_clean_failed', dirtyFileCount: null, aheadCommitCount: null };
+    }
+  }
+
+  // 支路 II：目录已失（ENOENT）
+  const pre = await precheckRunWorkspaceTrust(run.cwd);
+  if (!pre.ok) {
+    // 目录已失且未过门禁：绝不触 Git，直接删记录返 none
+    return { action: 'gone_unmanaged', disposition: 'none' };
+  }
+  const { rootReal } = pre;
+  const canonWt = await canonicalizePathWithMissingTail(displayWtPath);
+  if (!canonWt || !isLexicalAutoWorktreePath(rootReal, canonWt)) {
+    return { action: 'gone_unmanaged', disposition: 'none' };
+  }
+
+  // 复检目录是否仍为 ENOENT（防并发瞬时重建）
+  if (!dryRunOnly) {
+    const recheckSt = await statWithin(displayWtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: fsp.lstat });
+    if (recheckSt.error?.code !== 'ENOENT') {
+      return { action: 'concurrent_recreated' };
+    }
+    const recheckTrust = await workspaceTrustGate(rootReal, { fresh: true }).catch(() => ({ denied: true }));
+    if (recheckTrust) {
+      return { action: 'gone_unmanaged', disposition: 'none' };
+    }
+  }
+
+  let trees;
+  let prunableEntry = null;
+  let mainBranch = null;
+  try {
+    trees = await listWorktrees(rootReal, { timeoutMs: GIT_READ_TIMEOUT_MS });
+    mainBranch = trees.find((t) => t.isMain)?.branch || null;
+    for (const t of trees) {
+      if (t.isMain) continue;
+      const canonT = await canonicalizePathWithMissingTail(t.path);
+      if ((canonT && canonT === canonWt) || await sameWorktreePath(t.path, displayWtPath)) {
+        prunableEntry = t;
+        break;
+      }
+    }
+  } catch {
+    if (policy === 'force_clean') {
+      throw new AutomationError(500, 'AUTO_WORKTREE_CLEAN_FAILED', WORKTREE_CLEAN_FAILED_MSG);
+    }
+    return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
+  }
+
+  const metaEntry = await findWorktreeMetadataEntry(rootReal, displayWtPath);
+  const managedBranches = collectManagedBranches([
+    prunableEntry?.branch,
+    metaEntry?.branch,
+    run.worktree?.branch,
+    ...extraBranches,
+  ]);
+
+  if (policy === 'force_clean') {
+    const existingBranches = [];
+    if (deleteBranch) {
+      for (const b of managedBranches) {
+        if (mainBranch && b === mainBranch) continue;
+        const ex = await checkManagedBranchExists(rootReal, b, {
+          allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+          timeoutMs: GIT_READ_TIMEOUT_MS,
+        });
+        if (ex === 'unverifiable') {
+          throw new AutomationError(500, 'AUTO_WORKTREE_CLEAN_FAILED', WORKTREE_CLEAN_FAILED_MSG);
+        }
+        if (ex === 'exists') existingBranches.push(b);
+      }
+    }
+    const hasMeta = Boolean(metaEntry || prunableEntry);
+    const hasBranches = deleteBranch && existingBranches.length > 0;
+    if (!hasMeta && !hasBranches) {
+      return { action: 'disposed', disposition: 'none', rootReal };
+    }
+    if (dryRunOnly) {
+      return { action: 'clean_ready', mode: 'missing', rootReal, metaEntry, prunableEntry, mainBranch, verifiedBranches: existingBranches };
+    }
+    try {
+      if (hasMeta) {
+        if (!metaEntry) {
+          throw new Error('target metadata entry missing');
+        }
+        await removePrunableWorktreeMetadata(rootReal, displayWtPath);
+      }
+      if (hasBranches) {
+        const delRes = await deleteManagedBranches(rootReal, existingBranches, {
+          safe: false,
+          allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+          mainBranch,
+          timeoutMs: GIT_REMOVE_TIMEOUT_MS,
+        });
+        if (delRes.errors.length > 0) {
+          throw new Error('branch force delete failed');
+        }
+      }
+    } catch (err) {
+      console.warn('[automations] force_clean 清理已失工作树元数据或分支失败:', err?.code || err?.name || 'Error');
+      throw new AutomationError(500, 'AUTO_WORKTREE_CLEAN_FAILED', WORKTREE_CLEAN_FAILED_MSG);
+    }
+    return { action: 'disposed', disposition: 'cleaned', rootReal };
+  }
+
+  // block / 批量 keepWorktrees=false：清理元数据前必须先校验全部受管分支均已合入 HEAD
+  const branchCheck = await verifyManagedBranchesMerged(rootReal, managedBranches, {
+    allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+    timeoutMs: GIT_READ_TIMEOUT_MS,
+  });
+  if (branchCheck.status === 'unverifiable') {
+    return { action: 'block', reason: 'unverifiable', dirtyFileCount: null, aheadCommitCount: null };
+  }
+  if (branchCheck.status === 'dirty_or_ahead') {
+    return {
+      action: 'block',
+      reason: 'dirty_or_ahead',
+      dirtyFileCount: null,
+      aheadCommitCount: Math.max(1, branchCheck.aheadVsHead ?? 1),
+    };
+  }
+
+  const hasMeta = Boolean(metaEntry || prunableEntry);
+  const hasBranches = branchCheck.verifiedBranches.length > 0;
+  if (!hasMeta && !hasBranches) {
+    return { action: 'disposed', disposition: 'none', rootReal };
+  }
+  if (dryRunOnly) {
+    return {
+      action: 'clean_ready',
+      mode: 'missing',
+      rootReal,
+      metaEntry,
+      prunableEntry,
+      mainBranch,
+      verifiedBranches: branchCheck.verifiedBranches,
+    };
+  }
+
+  try {
+    if (hasMeta) {
+      if (!metaEntry) {
+        return { action: 'block', reason: 'auto_clean_failed', dirtyFileCount: null, aheadCommitCount: null };
+      }
+      await removePrunableWorktreeMetadata(rootReal, displayWtPath);
+    }
+    if (hasBranches) {
+      const delRes = await deleteManagedBranches(rootReal, branchCheck.verifiedBranches, {
+        safe: true,
+        allowedBranchPrefix: MANAGED_BRANCH_PREFIX,
+        mainBranch,
+        timeoutMs: GIT_REMOVE_TIMEOUT_MS,
+      });
+      if (delRes.errors.length > 0) {
+        return { action: 'block', reason: 'auto_clean_failed', dirtyFileCount: null, aheadCommitCount: null };
+      }
+    }
+    return { action: 'disposed', disposition: 'auto_cleaned', rootReal };
+  } catch {
+    return { action: 'block', reason: 'auto_clean_failed', dirtyFileCount: null, aheadCommitCount: null };
+  }
+}
 
 function sendError(res, err) {
   if (err instanceof AutomationError) {
@@ -528,6 +1445,593 @@ router.get('/automations/runs', async (req, res) => {
   }
 });
 
+// ── 9b. DELETE /api/automations/runs（静态路由，早于 /runs/:runId）──────────────
+router.delete('/automations/runs', requireNotTunnelRestrictedDelete, async (req, res) => {
+  try {
+    if (isTunnelRestrictedReq(req)) return sendLocalOnlyBlocked(res);
+    rejectNonEmptyDeleteBody(req);
+    const queryMap = parseRawQueryStrict(req.originalUrl || req.url, BATCH_DELETE_QUERY_KEYS);
+    if (queryMap.scope !== 'archived') {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', '批量删除仅支持 scope=archived');
+    }
+    let taskId = null;
+    if (Object.prototype.hasOwnProperty.call(queryMap, 'taskId')) {
+      taskId = validateAutoId(queryMap.taskId, 'taskId');
+    }
+    const keepWorktrees = parseStrictQueryBool(queryMap.keepWorktrees, false, 'keepWorktrees');
+
+    const [initialTasksState, initialRunsState] = await Promise.all([readTasksState(), readRunsState()]);
+    const matchedInitial = initialRunsState.runs.filter(
+      (r) => r && r.archived === true && (!taskId || r.taskId === taskId),
+    );
+    if (matchedInitial.length === 0) {
+      const summary = computeSummary(initialTasksState, initialRunsState);
+      return res.json({
+        ok: true,
+        scope: 'archived',
+        deletedCount: 0,
+        deletedIds: [],
+        skippedCount: 0,
+        skipped: [],
+        autoCleanedWorktreeCount: 0,
+        retainedWorktreePaths: [],
+        summary,
+      });
+    }
+
+    // 分支一：keepWorktrees === true
+    if (keepWorktrees) {
+      const allPaths = [
+        ...initialRunsState.runs.filter(hasValidRetainedWorktreePath).map((r) => r.worktree.path),
+        ...initialTasksState.tasks.map((t) => t?.managedWorktreePath),
+      ];
+      let normKeyMap = await buildNormKeyMap(allPaths);
+
+      // 若待删保留路径命中正在删树的 activeDisposingPaths，按规范化键字典序短持锁等待其完成
+      const waitKeys = [...new Set(
+        matchedInitial
+          .filter((r) => r.status !== 'running' && !isRunActive(r.id) && hasValidRetainedWorktreePath(r))
+          .map((r) => lookupNormKey(normKeyMap, r.worktree.path))
+          .filter((k) => k && isWorktreePathDisposing(k)),
+      )].sort();
+      for (const k of waitKeys) {
+        await withWorktreePathLock(k, async () => {});
+      }
+
+      const [tasksSnap, runsSnap] = waitKeys.length > 0
+        ? await Promise.all([readTasksState(), readRunsState()])
+        : [initialTasksState, initialRunsState];
+      normKeyMap = await buildNormKeyMap([
+        ...runsSnap.runs.filter(hasValidRetainedWorktreePath).map((r) => r.worktree.path),
+        ...tasksSnap.tasks.map((t) => t?.managedWorktreePath),
+      ]);
+
+      const taskManagedByKey = new Map();
+      for (const t of tasksSnap.tasks) {
+        if (typeof t?.managedWorktreePath !== 'string' || !t.managedWorktreePath.trim()) continue;
+        const k = lookupNormKey(normKeyMap, t.managedWorktreePath);
+        if (!k) continue;
+        let ids = taskManagedByKey.get(k);
+        if (!ids) {
+          ids = new Set();
+          taskManagedByKey.set(k, ids);
+        }
+        ids.add(t.id);
+      }
+      const uniqueCandidatePaths = [...new Set(
+        runsSnap.runs
+          .filter((r) => r && r.archived === true && (!taskId || r.taskId === taskId) && hasValidRetainedWorktreePath(r))
+          .map((r) => r.worktree.path),
+      )];
+      const activePathKeySet = new Set();
+      await runWithConcurrency(uniqueCandidatePaths, 4, async (p) => {
+        if (await isWorktreePathInActiveRun(p)) {
+          activePathKeySet.add(lookupNormKey(normKeyMap, p));
+        }
+      });
+
+      const deletedIds = [];
+      const skipped = [];
+      const orphanCandidates = []; // [{ normKey, displayPath }]
+
+      await mutateRunsState((state) => {
+        const deletedRetainedByKey = new Map(); // normKey -> { displayPath, taskIds: Set<string> }
+        const keptRuns = [];
+        for (const r of state.runs) {
+          if (!r || r.archived !== true || (taskId && r.taskId !== taskId)) {
+            keptRuns.push(r);
+            continue;
+          }
+          if (r.status === 'running' || isRunActive(r.id)) {
+            keptRuns.push(r);
+            skipped.push({ runId: r.id, reason: 'AUTO_RUN_ACTIVE' });
+            continue;
+          }
+          deletedIds.push(r.id);
+          if (hasValidRetainedWorktreePath(r)) {
+            const k = lookupNormKey(normKeyMap, r.worktree.path);
+            if (k) {
+              let entry = deletedRetainedByKey.get(k);
+              if (!entry) {
+                entry = { displayPath: r.worktree.path, taskIds: new Set() };
+                deletedRetainedByKey.set(k, entry);
+              }
+              if (r.taskId) entry.taskIds.add(r.taskId);
+            }
+          }
+        }
+        if (deletedIds.length === 0) {
+          return { changed: false };
+        }
+        const remainingRunKeys = new Set();
+        for (const r of keptRuns) {
+          if (hasValidRetainedWorktreePath(r)) {
+            const k = lookupNormKey(normKeyMap, r.worktree.path);
+            if (k) remainingRunKeys.add(k);
+          }
+        }
+        for (const [k, entry] of deletedRetainedByKey.entries()) {
+          if (remainingRunKeys.has(k) || activePathKeySet.has(k)) continue;
+          // 仅统计其他不同存活任务的 managedWorktreePath 为静态共享引用
+          const owningTaskIds = taskManagedByKey.get(k);
+          let hasOtherTaskRef = false;
+          if (owningTaskIds) {
+            for (const tid of owningTaskIds) {
+              if (!entry.taskIds.has(tid)) {
+                hasOtherTaskRef = true;
+                break;
+              }
+            }
+          }
+          if (!hasOtherTaskRef) {
+            orphanCandidates.push({ normKey: k, displayPath: entry.displayPath });
+          }
+        }
+        state.runs = keptRuns;
+        return { changed: true };
+      });
+
+      // 离开 mutateRunsState 回调后以有界并发 4 执行限时 lstat 组装 retainedWorktreePaths
+      const retainedWorktreePaths = [];
+      const lstatChecks = await runWithConcurrency(orphanCandidates, 4, async ({ displayPath }) => {
+        if (await isWorktreePathInActiveRun(displayPath)) return null;
+        const stRes = await statWithin(displayPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: fsp.lstat });
+        if (stRes.stat && stRes.stat.isDirectory() && !stRes.stat.isSymbolicLink()) {
+          return displayPath;
+        }
+        return null;
+      });
+      for (const p of lstatChecks) {
+        if (p) retainedWorktreePaths.push(p);
+      }
+
+      const summary = deletedIds.length > 0
+        ? await broadcastRunsDeletedSummary({ deletedIds, scope: 'archived', autoCleanedWorktreeCount: 0 })
+        : computeSummary(...(await Promise.all([readTasksState(), readRunsState()])));
+
+      return res.json({
+        ok: true,
+        scope: 'archived',
+        deletedCount: deletedIds.length,
+        deletedIds,
+        skippedCount: skipped.length,
+        skipped,
+        autoCleanedWorktreeCount: 0,
+        retainedWorktreePaths,
+        summary,
+      });
+    }
+
+    // 分支二：keepWorktrees === false
+    const deletedIds = [];
+    const deletedIdSet = new Set();
+    const skipped = [];
+    const skippedIdSet = new Set();
+    let autoCleanedWorktreeCount = 0;
+
+    const recordSkipped = (runId, reason, worktreePath = undefined) => {
+      if (skippedIdSet.has(runId)) return;
+      skippedIdSet.add(runId);
+      const item = { runId, reason };
+      if (reason !== 'AUTO_RUN_ACTIVE' && typeof worktreePath === 'string' && worktreePath) {
+        item.worktreePath = worktreePath;
+      }
+      skipped.push(item);
+    };
+    const recordDeleted = (runId) => {
+      if (deletedIdSet.has(runId)) return;
+      deletedIdSet.add(runId);
+      deletedIds.push(runId);
+    };
+
+    try {
+      const normKeyMap = await buildNormKeyMap([
+        ...initialRunsState.runs.filter(hasValidRetainedWorktreePath).map((r) => r.worktree.path),
+        ...initialTasksState.tasks.map((t) => t?.managedWorktreePath),
+      ]);
+
+      // 队列外先排除活跃项计 skipped(AUTO_RUN_ACTIVE) 并留在剩余引用集
+      const stage2PlainIds = new Set();
+      const stage2SharedCandidateIds = new Set();
+      const stage2OldNonAnchorIds = new Set();
+      const stage2GoneUntrustedKeys = new Set();
+      const stage2GoneUntrustedIds = new Set();
+      const groupsByKey = new Map();
+
+      for (const r of matchedInitial) {
+        if (r.status === 'running' || isRunActive(r.id)) {
+          recordSkipped(r.id, 'AUTO_RUN_ACTIVE');
+          continue;
+        }
+        if (!hasValidRetainedWorktreePath(r)) {
+          stage2PlainIds.add(r.id);
+          continue;
+        }
+        const k = lookupNormKey(normKeyMap, r.worktree.path);
+        if (!k) {
+          stage2PlainIds.add(r.id);
+          continue;
+        }
+        let g = groupsByKey.get(k);
+        if (!g) {
+          g = { normKey: k, displayPath: r.worktree.path, runs: [] };
+          groupsByKey.set(k, g);
+        }
+        g.runs.push(r);
+      }
+
+      // 分离共享组 vs 孤立组
+      const isolatedGroups = [];
+      for (const g of groupsByKey.values()) {
+        g.runs.sort(compareAnchorDesc);
+        const groupIdSet = new Set(g.runs.map((r) => r.id));
+        const groupTaskIds = new Set(g.runs.map((r) => r.taskId).filter(Boolean));
+        const hasStaticRef = hasOtherStaticWorktreeRef(
+          initialRunsState.runs,
+          initialTasksState.tasks,
+          normKeyMap,
+          g.normKey,
+          groupIdSet,
+          groupTaskIds,
+        );
+        const inActive = await isWorktreePathInActiveRun(g.displayPath);
+        if (hasStaticRef || inActive) {
+          for (const r of g.runs) stage2SharedCandidateIds.add(r.id);
+        } else {
+          isolatedGroups.push(g);
+        }
+      }
+
+      // 锁外有界并发 4 只读预筛各孤立组
+      const stage1CleanableGroups = [];
+      await runWithConcurrency(isolatedGroups, 4, async (g) => {
+        const anchor = g.runs[0];
+        const extraBranches = g.runs.map((r) => r.worktree?.branch).filter(Boolean);
+        const evalRes = await evaluateAndDisposeRunWorktree({
+          run: anchor,
+          extraBranches,
+          policy: 'block',
+          dryRunOnly: true,
+        });
+        if (evalRes.action === 'clean_ready') {
+          stage1CleanableGroups.push({
+            ...g,
+            bucketKey: normalizeWorktreePathKey(evalRes.rootReal),
+            mode: evalRes.mode,
+          });
+        } else if (evalRes.action === 'gone_unmanaged' || evalRes.action === 'disposed') {
+          // 未过门禁的已失目录或早清：标记进阶段 1/2 复核后直接删记录，不计入 autoCleanedWorktreeCount
+          stage2GoneUntrustedKeys.add(g.normKey);
+          for (const r of g.runs) stage2GoneUntrustedIds.add(r.id);
+        } else {
+          // blocked: 留最新 1 条锚点跳过，同路径其余旧归档项照常删除
+          recordSkipped(anchor.id, 'AUTO_RUN_HAS_RETAINED_WORKTREE', g.displayPath);
+          for (let i = 1; i < g.runs.length; i += 1) {
+            stage2OldNonAnchorIds.add(g.runs[i].id);
+          }
+        }
+      });
+
+      // 阶段 1：目录存在与目录已失共用按规范化 rootReal 串行、跨仓并发 2 的执行器
+      await runByBucketWithConcurrency(stage1CleanableGroups, (g) => g.bucketKey, 2, async (g) => {
+        await withWorktreePathLock(g.normKey, async () => {
+          beginWorktreeDisposing(g.normKey);
+          try {
+            const [curTasks, curRuns] = await Promise.all([readTasksState(), readRunsState()]);
+            const curKeyMap = await buildNormKeyMap([
+              ...curRuns.runs.filter(hasValidRetainedWorktreePath).map((r) => r.worktree.path),
+              ...curTasks.tasks.map((t) => t?.managedWorktreePath),
+            ]);
+            const groupOriginalIds = new Set(g.runs.map((r) => r.id));
+            const liveDeletable = [];
+            let groupHasUnarchivedOrActive = false;
+            for (const r of curRuns.runs) {
+              if (!groupOriginalIds.has(r.id)) continue;
+              if (r.status === 'running' || isRunActive(r.id)) {
+                recordSkipped(r.id, 'AUTO_RUN_ACTIVE');
+                groupHasUnarchivedOrActive = true;
+                continue;
+              }
+              if (r.archived !== true || (taskId && r.taskId !== taskId)) {
+                groupHasUnarchivedOrActive = true;
+                continue;
+              }
+              liveDeletable.push(r);
+            }
+            if (liveDeletable.length === 0) return;
+            liveDeletable.sort(compareAnchorDesc);
+            const liveIdSet = new Set(liveDeletable.map((r) => r.id));
+            const liveTaskIds = new Set(liveDeletable.map((r) => r.taskId).filter(Boolean));
+
+            const hasOutsideStatic = groupHasUnarchivedOrActive || hasOtherStaticWorktreeRef(
+              curRuns.runs,
+              curTasks.tasks,
+              curKeyMap,
+              g.normKey,
+              liveIdSet,
+              liveTaskIds,
+            );
+            const inActive = await isWorktreePathInActiveRun(g.displayPath);
+            if (hasOutsideStatic || inActive) {
+              // 整组转 shared 不删树，送阶段 2 统一做退化复核与删记录
+              for (const r of liveDeletable) stage2SharedCandidateIds.add(r.id);
+              return;
+            }
+
+            // 持锁内完整复检并执行清理
+            const anchor = liveDeletable[0];
+            const extraBranches = liveDeletable.map((r) => r.worktree?.branch).filter(Boolean);
+            const disposeRes = await evaluateAndDisposeRunWorktree({
+              run: anchor,
+              extraBranches,
+              policy: 'block',
+              dryRunOnly: false,
+            });
+
+            if (disposeRes.action === 'disposed') {
+              const cleaned = disposeRes.disposition === 'auto_cleaned';
+              if (cleaned) autoCleanedWorktreeCount += 1;
+              await mutateRunsState((state) => {
+                let changed = false;
+                const kept = [];
+                for (const r of state.runs) {
+                  if (!liveIdSet.has(r.id)) {
+                    kept.push(r);
+                    continue;
+                  }
+                  if (r.status === 'running' || isRunActive(r.id)) {
+                    if (cleaned && r.worktree?.status === 'retained') {
+                      r.worktree = { ...r.worktree, status: 'auto_cleaned' };
+                      changed = true;
+                    }
+                    kept.push(r);
+                    recordSkipped(r.id, 'AUTO_RUN_ACTIVE');
+                    continue;
+                  }
+                  if (r.archived !== true || (taskId && r.taskId !== taskId)) {
+                    // 极端态：物理已删但组内某项取消归档，同次 mutateRunsState 保留并收敛为 auto_cleaned
+                    if (cleaned && r.worktree?.status === 'retained') {
+                      r.worktree = { ...r.worktree, status: 'auto_cleaned' };
+                      changed = true;
+                    }
+                    kept.push(r);
+                    continue;
+                  }
+                  recordDeleted(r.id);
+                  changed = true;
+                }
+                if (changed) state.runs = kept;
+                return { changed };
+              });
+              if (cleaned) {
+                await clearManagedWorktreePointersForPath(g.displayPath, g.normKey);
+              }
+              return;
+            }
+
+            if (disposeRes.action === 'gone_unmanaged') {
+              await mutateRunsState((state) => {
+                let changed = false;
+                const kept = [];
+                for (const r of state.runs) {
+                  if (!liveIdSet.has(r.id)) {
+                    kept.push(r);
+                    continue;
+                  }
+                  if (r.status === 'running' || isRunActive(r.id)) {
+                    kept.push(r);
+                    recordSkipped(r.id, 'AUTO_RUN_ACTIVE');
+                    continue;
+                  }
+                  if (r.archived !== true || (taskId && r.taskId !== taskId)) {
+                    kept.push(r);
+                    continue;
+                  }
+                  recordDeleted(r.id);
+                  changed = true;
+                }
+                if (changed) state.runs = kept;
+                return { changed };
+              });
+              return;
+            }
+
+            // 持锁复检阻断 / 并发重建 / 清理失败：留最新 1 条锚点跳过，同路径旧归档项照常删除
+            const skipReason = disposeRes.reason === 'auto_clean_failed'
+              ? 'AUTO_WORKTREE_CLEAN_FAILED'
+              : 'AUTO_RUN_HAS_RETAINED_WORKTREE';
+            recordSkipped(anchor.id, skipReason, g.displayPath);
+            for (let i = 1; i < liveDeletable.length; i += 1) {
+              stage2OldNonAnchorIds.add(liveDeletable[i].id);
+            }
+          } finally {
+            endWorktreeDisposing(g.normKey);
+          }
+        });
+      });
+
+      // 阶段 2（尾部汇总）：普通记录 + 静态 shared 项 + 同路径非锚点旧归档项 + 未过门禁已失目录项
+      const stage2CandidateIds = new Set([
+        ...stage2PlainIds,
+        ...stage2SharedCandidateIds,
+        ...stage2OldNonAnchorIds,
+        ...stage2GoneUntrustedIds,
+      ]);
+
+      if (stage2CandidateIds.size > 0) {
+        const [tasksSnap, runsSnap] = await Promise.all([readTasksState(), readRunsState()]);
+        const stage2KeyMap = await buildNormKeyMap([
+          ...runsSnap.runs.filter(hasValidRetainedWorktreePath).map((r) => r.worktree.path),
+          ...tasksSnap.tasks.map((t) => t?.managedWorktreePath),
+        ]);
+        const taskManagedByKey = new Map();
+        for (const t of tasksSnap.tasks) {
+          if (typeof t?.managedWorktreePath !== 'string' || !t.managedWorktreePath.trim()) continue;
+          const k = lookupNormKey(stage2KeyMap, t.managedWorktreePath);
+          if (!k) continue;
+          let ids = taskManagedByKey.get(k);
+          if (!ids) {
+            ids = new Set();
+            taskManagedByKey.set(k, ids);
+          }
+          ids.add(t.id);
+        }
+
+        // 对 stage2 涉及的保留路径锁外预判活跃占用，以及复核 gone_untrusted 是否仍 ENOENT
+        const stage2RetainedPaths = new Map();
+        for (const r of runsSnap.runs) {
+          if (!stage2CandidateIds.has(r.id) || !hasValidRetainedWorktreePath(r)) continue;
+          const k = lookupNormKey(stage2KeyMap, r.worktree.path);
+          if (k && !stage2RetainedPaths.has(k)) stage2RetainedPaths.set(k, r.worktree.path);
+        }
+        const activePathKeySet = new Set();
+        const confirmedGoneKeys = new Set();
+        await runWithConcurrency([...stage2RetainedPaths.entries()], 4, async ([k, p]) => {
+          if (await isWorktreePathInActiveRun(p)) activePathKeySet.add(k);
+          if (stage2GoneUntrustedKeys.has(k)) {
+            const stRes = await statWithin(p, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: fsp.lstat });
+            if (stRes.error?.code === 'ENOENT') confirmedGoneKeys.add(k);
+          }
+        });
+
+        await mutateRunsState((state) => {
+          const deletableNow = [];
+          const keptRunStaticKeys = new Set();
+
+          // 第一遍：找出真正仍在、已归档、非活跃的候选，以及其余必留记录的静态引用集
+          for (const r of state.runs) {
+            if (!stage2CandidateIds.has(r.id)) {
+              if (hasValidRetainedWorktreePath(r)) {
+                const k = lookupNormKey(stage2KeyMap, r.worktree.path);
+                if (k) keptRunStaticKeys.add(k);
+              }
+              continue;
+            }
+            if (r.archived !== true || (taskId && r.taskId !== taskId)) {
+              if (hasValidRetainedWorktreePath(r)) {
+                const k = lookupNormKey(stage2KeyMap, r.worktree.path);
+                if (k) keptRunStaticKeys.add(k);
+              }
+              continue;
+            }
+            if (r.status === 'running' || isRunActive(r.id)) {
+              recordSkipped(r.id, 'AUTO_RUN_ACTIVE');
+              if (hasValidRetainedWorktreePath(r)) {
+                const k = lookupNormKey(stage2KeyMap, r.worktree.path);
+                if (k) keptRunStaticKeys.add(k);
+              }
+              continue;
+            }
+            deletableNow.push(r);
+          }
+
+          if (deletableNow.length === 0) return { changed: false };
+
+          // 第二遍：对带保留路径的待删项按规范化键分组执行统一退化拦截
+          const retainedGroups = new Map();
+          const finalRemoveIds = new Set();
+          for (const r of deletableNow) {
+            if (!hasValidRetainedWorktreePath(r)) {
+              finalRemoveIds.add(r.id);
+              continue;
+            }
+            const k = lookupNormKey(stage2KeyMap, r.worktree.path);
+            if (!k) {
+              finalRemoveIds.add(r.id);
+              continue;
+            }
+            let list = retainedGroups.get(k);
+            if (!list) {
+              list = [];
+              retainedGroups.set(k, list);
+            }
+            list.push(r);
+          }
+
+          for (const [k, list] of retainedGroups.entries()) {
+            const groupTaskIds = new Set(list.map((r) => r.taskId).filter(Boolean));
+            const owningTaskIds = taskManagedByKey.get(k);
+            let hasOtherTaskRef = false;
+            if (owningTaskIds) {
+              for (const tid of owningTaskIds) {
+                if (!groupTaskIds.has(tid)) {
+                  hasOtherTaskRef = true;
+                  break;
+                }
+              }
+            }
+            const hasRemainingRef = keptRunStaticKeys.has(k) || hasOtherTaskRef || activePathKeySet.has(k);
+            if (hasRemainingRef || confirmedGoneKeys.has(k)) {
+              for (const r of list) finalRemoveIds.add(r.id);
+            } else {
+              // 退化为最后引用：按锚点排序留最新 1 条计 skipped(AUTO_RUN_HAS_RETAINED_WORKTREE) 且必附 worktreePath
+              list.sort(compareAnchorDesc);
+              const anchor = list[0];
+              recordSkipped(anchor.id, 'AUTO_RUN_HAS_RETAINED_WORKTREE', anchor.worktree.path);
+              for (let i = 1; i < list.length; i += 1) {
+                finalRemoveIds.add(list[i].id);
+              }
+            }
+          }
+
+          if (finalRemoveIds.size === 0) return { changed: false };
+          state.runs = state.runs.filter((r) => !finalRemoveIds.has(r.id));
+          for (const id of finalRemoveIds) recordDeleted(id);
+          return { changed: true };
+        });
+      }
+    } catch (err) {
+      // 补偿：部分阶段已提交落盘或清树，后续写盘抛 500 时仍补发 WS 并记脱敏告警
+      if (deletedIds.length > 0 || autoCleanedWorktreeCount > 0) {
+        console.warn('[automations] 批量清空已归档部分成功后落盘异常，已补发同步事件:', err?.code || err?.name || 'Error');
+        try {
+          await broadcastRunsDeletedSummary({ deletedIds, scope: 'archived', autoCleanedWorktreeCount });
+        } catch {}
+      }
+      if (err instanceof AutomationError) throw err;
+      throw new AutomationError(500, 'AUTO_STORAGE_FAILED', STORAGE_FAILED_MSG);
+    }
+
+    const summary = (deletedIds.length > 0 || autoCleanedWorktreeCount > 0)
+      ? await broadcastRunsDeletedSummary({ deletedIds, scope: 'archived', autoCleanedWorktreeCount })
+      : computeSummary(...(await Promise.all([readTasksState(), readRunsState()])));
+
+    return res.json({
+      ok: true,
+      scope: 'archived',
+      deletedCount: deletedIds.length,
+      deletedIds,
+      skippedCount: skipped.length,
+      skipped,
+      autoCleanedWorktreeCount,
+      retainedWorktreePaths: [],
+      summary,
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
 // ── 12. POST /api/automations/runs/mark-all-read（静态路由，早于 /runs/:runId）──
 router.post('/automations/runs/mark-all-read', async (req, res) => {
   try {
@@ -621,6 +2125,273 @@ router.patch('/automations/runs/:runId', async (req, res) => {
   }
 });
 
+// ── 11b. DELETE /api/automations/runs/:runId（早于 /:id）──────────────────────
+router.delete('/automations/runs/:runId', requireNotTunnelRestrictedDelete, async (req, res) => {
+  try {
+    if (isTunnelRestrictedReq(req)) return sendLocalOnlyBlocked(res);
+    rejectNonEmptyDeleteBody(req);
+    const runId = validateAutoId(req.params.runId, 'runId');
+    const queryMap = parseRawQueryStrict(req.originalUrl || req.url, SINGLE_DELETE_QUERY_KEYS);
+
+    const worktreePolicy = queryMap.worktreePolicy === undefined ? 'block' : queryMap.worktreePolicy;
+    if (!VALID_WORKTREE_POLICIES.has(worktreePolicy)) {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', 'worktreePolicy 仅支持 block、keep 或 force_clean');
+    }
+    const deleteBranch = parseStrictQueryBool(queryMap.deleteBranch, true, 'deleteBranch');
+
+    if (isRunActive(runId)) {
+      throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+    }
+
+    const initialRunsState = await readRunsState();
+    const initialHit = initialRunsState.runs.find((r) => r.id === runId);
+    if (!initialHit) {
+      throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+    }
+    if (initialHit.status === 'running' || isRunActive(runId)) {
+      throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+    }
+
+    // 无有效保留工作树路径：直接原子删除返 none
+    if (!hasValidRetainedWorktreePath(initialHit)) {
+      await mutateRunsState((state) => {
+        const idx = state.runs.findIndex((r) => r.id === runId);
+        if (idx === -1) throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+        if (state.runs[idx].status === 'running' || isRunActive(runId)) {
+          throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+        }
+        state.runs.splice(idx, 1);
+        return { changed: true };
+      });
+      const summary = await broadcastRunsDeletedSummary({ deletedIds: [runId], scope: 'single' });
+      return res.json({
+        ok: true,
+        id: runId,
+        worktreeDisposition: 'none',
+        retainedWorktreePath: null,
+        summary,
+      });
+    }
+
+    const displayWtPath = initialHit.worktree.path;
+    const normKey = await canonicalWorktreeLockKey(displayWtPath);
+
+    // 固定锁序：pathLock -> mutateRunsState（包含 keep，防与并发删树破坏承诺）
+    if (worktreePolicy === 'keep') {
+      let alreadyNotRetained = false;
+      let wasShared = false;
+      await withWorktreePathLock(normKey, async () => {
+        const [tasksSnap, runsSnap] = await Promise.all([readTasksState(), readRunsState()]);
+        const keyMap = await buildNormKeyMap([
+          ...runsSnap.runs.filter(hasValidRetainedWorktreePath).map((r) => r.worktree.path),
+          ...tasksSnap.tasks.map((t) => t?.managedWorktreePath),
+          displayWtPath,
+        ]);
+        const targetKey = lookupNormKey(keyMap, displayWtPath);
+        const inActive = await isWorktreePathInActiveRun(displayWtPath);
+        await mutateRunsState((state) => {
+          const idx = state.runs.findIndex((r) => r.id === runId);
+          if (idx === -1) throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+          const cur = state.runs[idx];
+          if (cur.status === 'running' || isRunActive(runId)) {
+            throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+          }
+          if (!hasValidRetainedWorktreePath(cur)) {
+            alreadyNotRetained = true;
+          } else {
+            const ownTaskIds = cur.taskId ? new Set([cur.taskId]) : null;
+            const otherStatic = hasOtherStaticWorktreeRef(
+              state.runs,
+              tasksSnap.tasks,
+              keyMap,
+              targetKey,
+              new Set([runId]),
+              ownTaskIds,
+            );
+            wasShared = inActive || otherStatic;
+          }
+          state.runs.splice(idx, 1);
+          return { changed: true };
+        });
+      });
+
+      // 离开 mutateRunsState 与锁后执行限时 lstat 组装响应
+      let worktreeDisposition = 'none';
+      let retainedWorktreePath = null;
+      if (!alreadyNotRetained) {
+        if (wasShared) {
+          worktreeDisposition = 'shared';
+        } else {
+          const stRes = await statWithin(displayWtPath, { timeoutMs: LSTAT_TIMEOUT_MS, statOf: fsp.lstat });
+          if (stRes.stat && stRes.stat.isDirectory() && !stRes.stat.isSymbolicLink()) {
+            worktreeDisposition = 'kept';
+            retainedWorktreePath = displayWtPath;
+          }
+        }
+      }
+
+      const summary = await broadcastRunsDeletedSummary({ deletedIds: [runId], scope: 'single' });
+      return res.json({
+        ok: true,
+        id: runId,
+        worktreeDisposition,
+        retainedWorktreePath,
+        summary,
+      });
+    }
+
+    // block / force_clean：至多重试 1 轮（共 2 轮）应对并发共享退化或目录瞬时重建
+    let finalDisposition = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let needRetry = false;
+      await withWorktreePathLock(normKey, async () => {
+        beginWorktreeDisposing(normKey);
+        try {
+          const [tasksSnap, runsSnap] = await Promise.all([readTasksState(), readRunsState()]);
+          const cur = runsSnap.runs.find((r) => r.id === runId);
+          if (!cur) throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+          if (cur.status === 'running' || isRunActive(runId)) {
+            throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+          }
+          if (!hasValidRetainedWorktreePath(cur)) {
+            await mutateRunsState((state) => {
+              const idx = state.runs.findIndex((r) => r.id === runId);
+              if (idx === -1) throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+              if (state.runs[idx].status === 'running' || isRunActive(runId)) {
+                throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+              }
+              state.runs.splice(idx, 1);
+              return { changed: true };
+            });
+            finalDisposition = 'none';
+            return;
+          }
+
+          const curPath = cur.worktree.path;
+          const keyMap = await buildNormKeyMap([
+            ...runsSnap.runs.filter(hasValidRetainedWorktreePath).map((r) => r.worktree.path),
+            ...tasksSnap.tasks.map((t) => t?.managedWorktreePath),
+            curPath,
+          ]);
+          const targetKey = lookupNormKey(keyMap, curPath);
+
+          const ownTaskIds = cur.taskId ? new Set([cur.taskId]) : null;
+          const deleteAsShared = async (expectedActive) => {
+            const resObj = await mutateRunsState((state) => {
+              const idx = state.runs.findIndex((r) => r.id === runId);
+              if (idx === -1) throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+              if (state.runs[idx].status === 'running' || isRunActive(runId)) {
+                throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+              }
+              const stillStatic = hasOtherStaticWorktreeRef(
+                state.runs,
+                tasksSnap.tasks,
+                keyMap,
+                targetKey,
+                new Set([runId]),
+                ownTaskIds,
+              );
+              if (!expectedActive && !stillStatic) {
+                return { changed: false, result: { degraded: true } };
+              }
+              state.runs.splice(idx, 1);
+              return { changed: true, result: { degraded: false } };
+            });
+            if (resObj?.degraded) {
+              needRetry = true;
+              return;
+            }
+            finalDisposition = 'shared';
+          };
+
+          // ① 活跃占用与静态共享优先（解耦 isTaskRunning）
+          const inActiveBefore = await isWorktreePathInActiveRun(curPath);
+          if (inActiveBefore) {
+            if (worktreePolicy === 'force_clean') {
+              throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该工作树正被活跃运行占用，无法强制清理');
+            }
+            await deleteAsShared(true);
+            return;
+          }
+          const hasStaticBefore = hasOtherStaticWorktreeRef(
+            runsSnap.runs,
+            tasksSnap.tasks,
+            keyMap,
+            targetKey,
+            new Set([runId]),
+            ownTaskIds,
+          );
+          if (hasStaticBefore) {
+            await deleteAsShared(false);
+            return;
+          }
+
+          // 最后引用：评估并执行清理
+          const evalRes = await evaluateAndDisposeRunWorktree({
+            run: cur,
+            policy: worktreePolicy,
+            deleteBranch,
+            dryRunOnly: false,
+          });
+
+          if (evalRes.action === 'concurrent_recreated') {
+            needRetry = true;
+            return;
+          }
+          if (evalRes.action === 'block') {
+            throw makeRetainedWorktreeBlockError(evalRes.reason, curPath, {
+              dirtyFileCount: evalRes.dirtyFileCount,
+              aheadCommitCount: evalRes.aheadCommitCount,
+            });
+          }
+
+          // 删树/元数据清理已成功（或目录已失未受管无需动 Git）：提交删除记录
+          try {
+            await mutateRunsState((state) => {
+              const idx = state.runs.findIndex((r) => r.id === runId);
+              if (idx === -1) throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+              if (state.runs[idx].status === 'running' || isRunActive(runId)) {
+                throw new AutomationError(409, 'AUTO_RUN_ACTIVE', '运行尚未结束，无法删除');
+              }
+              state.runs.splice(idx, 1);
+              return { changed: true };
+            });
+          } catch (storageErr) {
+            if (storageErr instanceof AutomationError && storageErr.status < 500) {
+              throw storageErr;
+            }
+            console.warn('[automations] 删树后提交删除记录落盘失败（下次重删可幂等收敛）:', storageErr?.code || storageErr?.name || 'Error');
+            throw new AutomationError(500, 'AUTO_STORAGE_FAILED', STORAGE_FAILED_MSG);
+          }
+
+          finalDisposition = evalRes.disposition || 'none';
+          if (finalDisposition === 'cleaned' || finalDisposition === 'auto_cleaned') {
+            await clearManagedWorktreePointersForPath(curPath, targetKey);
+          }
+        } finally {
+          endWorktreeDisposing(normKey);
+        }
+      });
+
+      if (!needRetry) break;
+      if (attempt === 1) {
+        throw new AutomationError(409, 'AUTO_RUN_CONCURRENT_CONFLICT', '并发操作导致工作树状态变化，请重试');
+      }
+    }
+
+    const summary = await broadcastRunsDeletedSummary({ deletedIds: [runId], scope: 'single' });
+    return res.json({
+      ok: true,
+      id: runId,
+      worktreeDisposition: finalDisposition || 'none',
+      retainedWorktreePath: null,
+      summary,
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
 // ── 13. POST /api/automations/runs/:runId/cancel ──────────────────────────────
 router.post('/automations/runs/:runId/cancel', async (req, res) => {
   try {
@@ -653,8 +2424,9 @@ router.post('/automations/runs/:runId/retry', async (req, res) => {
 });
 
 // ── 15. DELETE /api/automations/runs/:runId/worktree ──────────────────────────
-router.delete('/automations/runs/:runId/worktree', async (req, res) => {
+router.delete('/automations/runs/:runId/worktree', requireNotTunnelRestrictedDelete, deleteCompatJsonParser, async (req, res) => {
   try {
+    if (isTunnelRestrictedReq(req)) return sendLocalOnlyBlocked(res);
     const body = assertPlainObjectPayload(req.body ?? {}, { allowEmpty: true });
     const force = parseBoolOption(req.query.force, body.force, false);
     const deleteBranch = parseBoolOption(req.query.deleteBranch, body.deleteBranch, true);
@@ -889,8 +2661,9 @@ router.patch('/automations/:id', async (req, res) => {
 });
 
 // ── 5. DELETE /api/automations/:id ────────────────────────────────────────────
-router.delete('/automations/:id', async (req, res) => {
+router.delete('/automations/:id', requireNotTunnelRestrictedDelete, deleteCompatJsonParser, async (req, res) => {
   try {
+    if (isTunnelRestrictedReq(req)) return sendLocalOnlyBlocked(res);
     const id = req.params.id;
     const body = assertPlainObjectPayload(req.body ?? {}, { allowEmpty: true });
     const force = parseBoolOption(req.query.force, body.force, false);
@@ -961,14 +2734,21 @@ router.post('/automations/:id/run', async (req, res) => {
   }
 });
 
-// ── Body Error Handler（对齐 xsessionBodyErrorHandler 鉴权优先模式）──────────────
-const AUTO_URL_RE = /^\/api\/automations(\/[^?]*)?(?:\?|$)/i;
+// ── Body Error Handler（鉴权 401 > DELETE 公网受限 403 LOCAL_ONLY > 400 AUTO_INVALID_INPUT）──
+const AUTO_URL_RE = /^\/+api\/automations(\/[^?]*)?(?:\?|$)/i;
 export function automationsBodyErrorHandler(err, req, res, next) {
-  const m = AUTO_URL_RE.exec(req.originalUrl || '');
-  const isBodyError = typeof err?.type === 'string' && err.status >= 400 && err.status < 500;
-  if (!m || !isBodyError || res.headersSent || !isAuthorized(req)) return next(err);
-  if (err.type === 'entity.parse.failed') {
-    return res.status(400).json({ ok: false, code: 'AUTO_INVALID_INPUT', error: '请求体不是合法的 JSON 对象' });
+  const isAutomations = matchesApiPrefix(req, '/api/automations') || AUTO_URL_RE.test(req.originalUrl || '');
+  const isUriError = err instanceof URIError || err?.name === 'URIError';
+  const isBodyError = (typeof err?.type === 'string' && err.status >= 400 && err.status < 500) || isUriError;
+  if (!isAutomations || !isBodyError || res.headersSent) return next(err);
+  if (!isAuthorized(req)) {
+    return res.status(401).json({ error: 'unauthorized', authRequired: true });
+  }
+  if (req.method === 'DELETE' && isTunnelRestrictedReq(req)) {
+    return sendLocalOnlyBlocked(res);
+  }
+  if (isUriError || err.type === 'entity.parse.failed') {
+    return res.status(400).json({ ok: false, code: 'AUTO_INVALID_INPUT', error: '请求体或查询参数格式无效' });
   }
   if (err.type === 'entity.too.large' || err.status === 413) {
     return res.status(413).json({ ok: false, code: 'AUTO_INVALID_INPUT', error: '请求体体积过大' });

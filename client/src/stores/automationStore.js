@@ -19,6 +19,11 @@ export const EMPTY_SUMMARY = Object.freeze({
 
 const TERMINAL_NOTIFY_STATUSES = new Set(['succeeded', 'failed', 'timed_out']);
 const SEEN_CAP = 512;
+const DELETED_DEDUP_TTL_MS = 30_000;
+const DELETED_DEDUP_MIN_CAP = 512;
+const DELETED_DEDUP_MAX_CAP = 4096;
+const DELETED_BATCH_FP_CAP = 64;
+const DELETED_REFRESH_DEBOUNCE_MS = 150;
 
 const defaultAdapters = {
   fetch: (...args) => globalThis.fetch(...args),
@@ -51,9 +56,65 @@ export function setAutomationStoreAdapters(overrides = null) {
 // 追踪运行状态变迁与已推送终态通知，避免已读/归档/工作树清理二次推送桌面通知
 const _seenRunStatus = new Map();
 const _notifiedTerminalIds = new Set();
+// r371: 双路（HTTP + WS）删除幂等去重表、批次指纹与防抖静默刷新定时器
+const _handledDeletedRunIds = new Map();
+const _handledDeletedBatchFps = new Map();
+let _deletedRefreshTimer = null;
 let _runsReqSeq = 0;
 let _tasksReqSeq = 0;
 let _reconcilePromise = null;
+
+function clearDeletedRefreshTimer() {
+  if (_deletedRefreshTimer !== null) {
+    clearTimeout(_deletedRefreshTimer);
+    _deletedRefreshTimer = null;
+  }
+}
+
+function computeDeletedBatchFingerprint(ids, scope) {
+  const sorted = [...ids].sort();
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const s = sorted[i];
+    for (let j = 0; j < s.length; j += 1) {
+      const c = s.charCodeAt(j);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ ((c + i) & 0xffff), 0x85ebca6b) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ 0x1f, 0x01000193) >>> 0;
+  }
+  return `${scope || 'single'}:${sorted.length}:${sorted[0]}:${sorted[sorted.length - 1]}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+function pruneDeletedDedupMaps(nowMs, desiredCap) {
+  const cap = Math.min(DELETED_DEDUP_MAX_CAP, Math.max(DELETED_DEDUP_MIN_CAP, desiredCap || DELETED_DEDUP_MIN_CAP));
+  for (const [id, ts] of _handledDeletedRunIds.entries()) {
+    if (nowMs - ts >= DELETED_DEDUP_TTL_MS) _handledDeletedRunIds.delete(id);
+  }
+  while (_handledDeletedRunIds.size > cap) {
+    const oldest = _handledDeletedRunIds.keys().next().value;
+    if (oldest === undefined) break;
+    _handledDeletedRunIds.delete(oldest);
+  }
+  for (const [fp, ts] of _handledDeletedBatchFps.entries()) {
+    if (nowMs - ts >= DELETED_DEDUP_TTL_MS) _handledDeletedBatchFps.delete(fp);
+  }
+  while (_handledDeletedBatchFps.size > DELETED_BATCH_FP_CAP) {
+    const oldest = _handledDeletedBatchFps.keys().next().value;
+    if (oldest === undefined) break;
+    _handledDeletedBatchFps.delete(oldest);
+  }
+}
+
+export function _getAutomationStoreInternalForTest() {
+  return {
+    runsReqSeq: _runsReqSeq,
+    handledDeletedSize: _handledDeletedRunIds.size,
+    handledBatchFpSize: _handledDeletedBatchFps.size,
+    hasPendingDeletedRefresh: _deletedRefreshTimer !== null,
+  };
+}
 
 function rememberSeenStatus(runId, status) {
   if (!runId || !status) return;
@@ -76,8 +137,11 @@ function markNotifiedTerminal(runId) {
 }
 
 export function resetAutomationStoreInternalState() {
+  clearDeletedRefreshTimer();
   _seenRunStatus.clear();
   _notifiedTerminalIds.clear();
+  _handledDeletedRunIds.clear();
+  _handledDeletedBatchFps.clear();
   _runsReqSeq = 0;
   _tasksReqSeq = 0;
   _reconcilePromise = null;
@@ -285,6 +349,7 @@ export const useAutomationStore = create((set, get) => ({
 
   setRunsFilter: (filter) => {
     const valid = filter === 'unread' || filter === 'archived' ? filter : 'all';
+    clearDeletedRefreshTimer();
     if (get().runsFilter === valid) return;
     set({ runsFilter: valid });
   },
@@ -340,7 +405,10 @@ export const useAutomationStore = create((set, get) => ({
       ? filterOverride
       : get().runsFilter;
     const seq = ++_runsReqSeq;
-    if (filter !== get().runsFilter) set({ runsFilter: filter });
+    if (filter !== get().runsFilter) {
+      clearDeletedRefreshTimer();
+      set({ runsFilter: filter });
+    }
     if (!silent) set({ loadingRuns: true, error: null });
     try {
       const qs = new URLSearchParams({
@@ -349,7 +417,7 @@ export const useAutomationStore = create((set, get) => ({
         offset: String(offset),
       });
       const r = await requestJson(`/api/automations/runs?${qs.toString()}`);
-      if (seq !== _runsReqSeq) return r;
+      if (seq !== _runsReqSeq || get().runsFilter !== filter) return r;
       if (!r.ok) {
         if (!silent) set({ loadingRuns: false, error: r.error });
         return r;
@@ -551,6 +619,132 @@ export const useAutomationStore = create((set, get) => ({
     return r;
   },
 
+  applyDeletedRunIds: (runIds, summary = null, scope = 'single') => {
+    const nowMs = _adapters.now();
+    const rawList = Array.isArray(runIds) ? runIds : [];
+    const uniqueIncoming = [];
+    const seenLocal = new Set();
+    for (const id of rawList) {
+      if (typeof id === 'string' && id && !seenLocal.has(id)) {
+        seenLocal.add(id);
+        uniqueIncoming.push(id);
+      }
+    }
+
+    const dynamicCap = Math.min(DELETED_DEDUP_MAX_CAP, Math.max(DELETED_DEDUP_MIN_CAP, uniqueIncoming.length));
+    pruneDeletedDedupMaps(nowMs, dynamicCap);
+
+    const batchFp = uniqueIncoming.length > 0 ? computeDeletedBatchFingerprint(uniqueIncoming, scope) : null;
+    const batchHit = Boolean(batchFp && _handledDeletedBatchFps.has(batchFp));
+    const effectiveIncomingIds = batchHit
+      ? []
+      : uniqueIncoming.filter((id) => !_handledDeletedRunIds.has(id));
+
+    if (effectiveIncomingIds.length === 0) {
+      if (summary) {
+        set((st) => {
+          const nextSummary = normalizeSummary(summary, st.summary);
+          return {
+            summary: nextSummary,
+            settings: {
+              maxConcurrentRuns: Number.isFinite(nextSummary.maxConcurrentRuns)
+                ? nextSummary.maxConcurrentRuns
+                : st.settings.maxConcurrentRuns,
+            },
+          };
+        });
+      }
+      return { applied: 0, removedHere: 0, scheduledRefresh: false };
+    }
+
+    if (batchFp) {
+      if (_handledDeletedBatchFps.has(batchFp)) _handledDeletedBatchFps.delete(batchFp);
+      _handledDeletedBatchFps.set(batchFp, nowMs);
+    }
+    for (const id of effectiveIncomingIds) {
+      if (_handledDeletedRunIds.has(id)) _handledDeletedRunIds.delete(id);
+      _handledDeletedRunIds.set(id, nowMs);
+    }
+    pruneDeletedDedupMaps(nowMs, dynamicCap);
+
+    // 递增 _runsReqSeq 作废旧在途查询，杜绝晚到 GET 复活已删卡片
+    _runsReqSeq += 1;
+
+    const dropSet = new Set(effectiveIncomingIds);
+    let removedHere = 0;
+    let shouldSilentRefresh = false;
+    let expectedFilter = get().runsFilter;
+
+    set((st) => {
+      expectedFilter = st.runsFilter;
+      const nextRuns = st.runs.filter((r) => {
+        if (r && dropSet.has(r.id)) {
+          removedHere += 1;
+          return false;
+        }
+        return true;
+      });
+      const nextRunsTotal = Math.max(nextRuns.length, st.runsTotal - removedHere);
+      const nextSummary = summary ? normalizeSummary(summary, st.summary) : st.summary;
+
+      shouldSilentRefresh = (
+        (removedHere > 0 && nextRunsTotal > nextRuns.length)
+        || (effectiveIncomingIds.length > removedHere && (scope === 'single' || st.runsFilter === 'archived' || st.runsFilter === 'all'))
+      );
+
+      return {
+        runs: nextRuns,
+        runsTotal: nextRunsTotal,
+        summary: nextSummary,
+        settings: {
+          maxConcurrentRuns: Number.isFinite(nextSummary.maxConcurrentRuns)
+            ? nextSummary.maxConcurrentRuns
+            : st.settings.maxConcurrentRuns,
+        },
+      };
+    });
+
+    if (shouldSilentRefresh) {
+      clearDeletedRefreshTimer();
+      const targetFilter = expectedFilter;
+      _deletedRefreshTimer = setTimeout(() => {
+        _deletedRefreshTimer = null;
+        if (get().runsFilter !== targetFilter) return;
+        void get().fetchRuns(targetFilter, { silent: true });
+      }, DELETED_REFRESH_DEBOUNCE_MS);
+    }
+
+    return { applied: effectiveIncomingIds.length, removedHere, scheduledRefresh: shouldSilentRefresh };
+  },
+
+  deleteRun: async (runId, { worktreePolicy = 'block', deleteBranch = true } = {}) => {
+    const qs = new URLSearchParams();
+    if (worktreePolicy && worktreePolicy !== 'block') qs.set('worktreePolicy', worktreePolicy);
+    if (worktreePolicy === 'force_clean' && deleteBranch === false) qs.set('deleteBranch', '0');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await requestJson(`/api/automations/runs/${encodeURIComponent(runId)}${suffix}`, {
+      method: 'DELETE',
+    });
+    if (r.ok) {
+      get().applyDeletedRunIds([runId], r.data?.summary || null, 'single');
+    }
+    return r;
+  },
+
+  clearArchivedRuns: async ({ taskId = null, keepWorktrees = false } = {}) => {
+    const qs = new URLSearchParams({ scope: 'archived' });
+    if (taskId) qs.set('taskId', taskId);
+    if (keepWorktrees) qs.set('keepWorktrees', '1');
+    const r = await requestJson(`/api/automations/runs?${qs.toString()}`, {
+      method: 'DELETE',
+    });
+    if (r.ok) {
+      const ids = Array.isArray(r.data?.deletedIds) ? r.data.deletedIds : [];
+      get().applyDeletedRunIds(ids, r.data?.summary || null, 'archived');
+    }
+    return r;
+  },
+
   cleanWorktree: async (runId, { force = false, deleteBranch = true } = {}) => {
     const qs = new URLSearchParams();
     if (force) qs.set('force', '1');
@@ -636,6 +830,13 @@ export const useAutomationStore = create((set, get) => ({
         const notice = buildAutomationNotification(run);
         if (notice) sendAutomationNotification(notice);
       }
+      return;
+    }
+
+    if (type === 'automation:runs-deleted') {
+      const ids = Array.isArray(data.runIds) ? data.runIds : [];
+      const scope = data.scope === 'archived' ? 'archived' : 'single';
+      get().applyDeletedRunIds(ids, data.summary || null, scope);
       return;
     }
 

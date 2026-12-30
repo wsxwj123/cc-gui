@@ -26,6 +26,9 @@ import {
   isSameOrSubWorktreePath,
   normPath,
   isValidCommitSha,
+  worktreeContainerFor,
+  normalizeWorktreePathKey,
+  canonicalWorktreeLockKey,
 } from './worktree-ops.js';
 import {
   mutateTasksState,
@@ -48,6 +51,10 @@ const DELETED_TASK_IDS_MAX = 512;
 
 const activeRuns = new Map(); // runId -> ctx（含运行期内存 pid，绝不落盘、绝不对外返回）
 const deletedTaskIds = new Set(); // 已删除任务防复活（FIFO 上限 512）
+// r371: 跨模块工作树并发协调原语（全局固定锁序：pathLock -> mutateRunsState）
+const worktreePathLocks = new Map(); // normKey -> tail Promise（尾节点完成后若仍为尾则 delete 防泄漏）
+const activeDisposingPaths = new Map(); // normKey -> number（删树在途计数）
+const activeWorktreePaths = new Map(); // normKey -> Set<runId>（runner 活跃路径引用计数）
 let unhookRuntime = null;
 
 // 依赖注入点（默认全部为真实模块实现，仅白盒单测可替换部分时钟/依赖）
@@ -89,6 +96,93 @@ export function _resetRunnerStateForTest() {
   }
   activeRuns.clear();
   deletedTaskIds.clear();
+  activeWorktreePaths.clear();
+  activeDisposingPaths.clear();
+  worktreePathLocks.clear();
+}
+
+/**
+ * r371: 按规范化路径键串行化工作树操作，尾节点完成后若仍为尾则删除键防泄漏。
+ */
+export async function withWorktreePathLock(normKey, fn) {
+  if (typeof normKey !== 'string' || !normKey) return fn();
+  const prev = worktreePathLocks.get(normKey) || Promise.resolve();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const tail = prev.then(() => gate, () => gate);
+  worktreePathLocks.set(normKey, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (worktreePathLocks.get(normKey) === tail) {
+      worktreePathLocks.delete(normKey);
+    }
+  }
+}
+
+export function beginWorktreeDisposing(normKey) {
+  if (typeof normKey !== 'string' || !normKey) return;
+  activeDisposingPaths.set(normKey, (activeDisposingPaths.get(normKey) || 0) + 1);
+}
+
+export function endWorktreeDisposing(normKey) {
+  if (typeof normKey !== 'string' || !normKey) return;
+  const cur = activeDisposingPaths.get(normKey) || 0;
+  if (cur <= 1) activeDisposingPaths.delete(normKey);
+  else activeDisposingPaths.set(normKey, cur - 1);
+}
+
+export function isWorktreePathDisposing(normKey) {
+  return Boolean(typeof normKey === 'string' && normKey && (activeDisposingPaths.get(normKey) || 0) > 0);
+}
+
+export function registerActiveWorktreePath(normKey, runId) {
+  if (typeof normKey !== 'string' || !normKey || typeof runId !== 'string' || !runId) return;
+  let set = activeWorktreePaths.get(normKey);
+  if (!set) {
+    set = new Set();
+    activeWorktreePaths.set(normKey, set);
+  }
+  set.add(runId);
+}
+
+export function unregisterActiveWorktreePath(normKey, runId) {
+  if (typeof normKey !== 'string' || !normKey || typeof runId !== 'string' || !runId) return;
+  const set = activeWorktreePaths.get(normKey);
+  if (!set) return;
+  set.delete(runId);
+  if (set.size === 0) activeWorktreePaths.delete(normKey);
+}
+
+function registerCtxWorktreeKey(ctx, normKey) {
+  if (!ctx || typeof normKey !== 'string' || !normKey) return;
+  if (!ctx._registeredWorktreeKeys) ctx._registeredWorktreeKeys = new Set();
+  ctx._registeredWorktreeKeys.add(normKey);
+  registerActiveWorktreePath(normKey, ctx.runId);
+}
+
+function unregisterCtxWorktreeKey(ctx, normKey) {
+  if (!ctx || typeof normKey !== 'string' || !normKey) return;
+  ctx._registeredWorktreeKeys?.delete(normKey);
+  unregisterActiveWorktreePath(normKey, ctx.runId);
+}
+
+function unregisterAllCtxWorktreeKeys(ctx) {
+  if (!ctx?._registeredWorktreeKeys) return;
+  for (const key of ctx._registeredWorktreeKeys) {
+    unregisterActiveWorktreePath(key, ctx.runId);
+  }
+  ctx._registeredWorktreeKeys.clear();
+}
+
+export function _getWorktreeCoordinationStateForTest() {
+  return {
+    lockKeys: [...worktreePathLocks.keys()],
+    disposing: new Map(activeDisposingPaths),
+    activePaths: new Map([...activeWorktreePaths.entries()].map(([k, s]) => [k, new Set(s)])),
+  };
 }
 
 export function markTaskDeleted(taskId) {
@@ -118,10 +212,28 @@ export function getActiveRunForTask(taskId) {
 }
 
 /**
- * 检查给定工作树路径是否被任意活跃（含收尾中）自动化运行占用，供 DELETE /worktree 防 TOCTOU 二次复核。
+ * 检查给定工作树路径是否被任意活跃（含建树中与收尾中）自动化运行占用，供删除与清理防 TOCTOU 二次复核。
  */
 export async function isWorktreePathInActiveRun(wtPath) {
   if (typeof wtPath !== 'string' || !wtPath) return false;
+  const targetKeys = new Set();
+  const canonKey = await canonicalWorktreeLockKey(wtPath);
+  if (canonKey) targetKeys.add(canonKey);
+  const syncKey = normalizeWorktreePathKey(wtPath);
+  if (syncKey) targetKeys.add(syncKey);
+
+  if (targetKeys.size > 0 && activeWorktreePaths.size > 0) {
+    for (const [key, runIds] of activeWorktreePaths.entries()) {
+      if (!runIds || runIds.size === 0) continue;
+      const keyPrefix = key.endsWith('/') ? key : `${key}/`;
+      for (const tk of targetKeys) {
+        const prefix = tk.endsWith('/') ? tk : `${tk}/`;
+        if (key === tk || key.startsWith(prefix) || tk.startsWith(keyPrefix)) {
+          return true;
+        }
+      }
+    }
+  }
   for (const ctx of activeRuns.values()) {
     const cand = ctx.managedWorktree?.path || ctx.effectiveCwd || ctx.run?.effectiveCwd;
     if (cand && await isSameOrSubWorktreePath(cand, wtPath)) return true;
@@ -526,7 +638,7 @@ async function settleRun(
       }
     }
 
-    // 2. 再落盘 Run 终态，并在落盘返回后的紧邻同步行（无任何 await 间隔）立即释放并发槽与单任务锁
+    // 2. 再落盘 Run 终态，并在落盘返回后的紧邻同步行（无任何 await 间隔）立即注销活跃路径并释放并发槽与单任务锁
     let finalRunDto = toRunDto({ ...ctx.run, ...patch });
     try {
       const saved = await deps.mutateRunsState((state) => {
@@ -539,6 +651,7 @@ async function settleRun(
     } catch (e) {
       console.warn(`[automations-runner] 终态写入 Run 失败 (${ctx.runId}): ${e?.message || e}`);
     } finally {
+      unregisterAllCtxWorktreeKeys(ctx);
       try { ctx.onSettled?.(ctx.runId, ctx.taskId, finalRunDto); } catch {}
     }
 
@@ -562,6 +675,7 @@ async function settleRun(
     ctx.resolveSettle(finalRunDto);
     return finalRunDto;
   } finally {
+    unregisterAllCtxWorktreeKeys(ctx);
     activeRuns.delete(ctx.runId);
   }
 }
@@ -603,8 +717,10 @@ export function abortAllActiveRunsForShutdown() {
     if (ctx.pid) {
       try { deps.stopInternalTurn(ctx.pid, { hard: true, allTasks: true }); } catch {}
     }
+    unregisterAllCtxWorktreeKeys(ctx);
   }
   activeRuns.clear();
+  activeWorktreePaths.clear();
 }
 
 async function runPipeline(ctx) {
@@ -699,88 +815,190 @@ async function runPipeline(ctx) {
       let projectHash = null;
 
       if (task.sessionMode === 'reuse' && task.managedWorktreePath) {
-        let existsOnDisk = false;
-        try { existsOnDisk = (await fsp.stat(task.managedWorktreePath)).isDirectory(); } catch {}
-        let listedEntry = null;
-        if (existsOnDisk) {
-          // F1: 目录存在时 listWorktrees 失败绝不静默吞错触发重建，直接终止本轮
-          let trees;
-          try {
-            trees = await deps.listWorktrees(rootReal, { signal, timeoutMs: 10_000 });
-          } catch (err) {
-            if (checkAborted()) return;
-            await settleRun(ctx, {
-              outcome: 'failed',
-              errorCode: 'AUTO_WORKTREE_CREATE_FAILED',
-              error: summarizeTurnError(`检查已有隔离工作树失败：${err?.message || '未知错误'}`, 400) || '检查已有隔离工作树失败',
-            });
-            return;
-          }
-          for (const t of trees) {
-            if (t.prunable) continue;
-            if (await sameWorktreePath(t.path, task.managedWorktreePath)) {
-              listedEntry = t;
-              break;
+        const reuseLockKey = await canonicalWorktreeLockKey(task.managedWorktreePath);
+        let reuseInspectFailed = null;
+        await withWorktreePathLock(reuseLockKey, async () => {
+          let existsOnDisk = false;
+          try { existsOnDisk = (await fsp.stat(task.managedWorktreePath)).isDirectory(); } catch {}
+          let listedEntry = null;
+          if (existsOnDisk) {
+            // F1: 目录存在时 listWorktrees 失败绝不静默吞错触发重建，直接终止本轮
+            let trees;
+            try {
+              trees = await deps.listWorktrees(rootReal, { signal, timeoutMs: 10_000 });
+            } catch (err) {
+              reuseInspectFailed = err;
+              return;
+            }
+            for (const t of trees) {
+              if (t.prunable) continue;
+              if (await sameWorktreePath(t.path, task.managedWorktreePath)) {
+                listedEntry = t;
+                break;
+              }
             }
           }
-        }
 
-        if (existsOnDisk && listedEntry) {
-          reusedExisting = true;
-          let resolvedWtPath = task.managedWorktreePath;
-          try { resolvedWtPath = await fsp.realpath(task.managedWorktreePath); } catch {}
-          wtPath = resolvedWtPath;
-          wtBranch = listedEntry.branch || task.managedWorktreeBranch || null;
-          // 重要-1: reuse 复用优先保持初始 baseHead（绝不用 listedEntry.head 覆盖导致领先提交归零）
-          baseHead = isValidCommitSha(task.managedWorktreeBaseHead) ? task.managedWorktreeBaseHead : null;
-          if (!baseHead) {
-            try {
-              const hist = await readRunsState();
-              for (let i = hist.runs.length - 1; i >= 0; i -= 1) {
-                const r = hist.runs[i];
-                if (r.worktree?.path && await sameWorktreePath(r.worktree.path, wtPath) && isValidCommitSha(r.worktree.baseHead)) {
-                  baseHead = r.worktree.baseHead;
-                  break;
+          if (existsOnDisk && listedEntry) {
+            reusedExisting = true;
+            let resolvedWtPath = task.managedWorktreePath;
+            try { resolvedWtPath = await fsp.realpath(task.managedWorktreePath); } catch {}
+            wtPath = resolvedWtPath;
+            wtBranch = listedEntry.branch || task.managedWorktreeBranch || null;
+            // r371: 复用路径在持锁期间立即按 runId 登记活跃占用，防止并发删树破坏
+            registerCtxWorktreeKey(ctx, reuseLockKey);
+            const resolvedKey = await canonicalWorktreeLockKey(wtPath);
+            if (resolvedKey && resolvedKey !== reuseLockKey) {
+              registerCtxWorktreeKey(ctx, resolvedKey);
+            }
+            // 重要-1: reuse 复用优先保持初始 baseHead（绝不用 listedEntry.head 覆盖导致领先提交归零）
+            baseHead = isValidCommitSha(task.managedWorktreeBaseHead) ? task.managedWorktreeBaseHead : null;
+            if (!baseHead) {
+              try {
+                const hist = await readRunsState();
+                for (let i = hist.runs.length - 1; i >= 0; i -= 1) {
+                  const r = hist.runs[i];
+                  if (r.worktree?.path && await sameWorktreePath(r.worktree.path, wtPath) && isValidCommitSha(r.worktree.baseHead)) {
+                    baseHead = r.worktree.baseHead;
+                    break;
+                  }
                 }
+              } catch {}
+            }
+            projectHash = (await deps.resolveProjectDirName(wtPath)).name;
+          } else {
+            // 代码致命 #3 + 重要-3: 原托管目录已丢失，清理元数据、释放该丢失路径的 retained 配额并广播 WS，按当前 HEAD 重建
+            sessionFallback = 'worktree_recreated';
+            try { await deps.pruneWorktrees(rootReal, { signal, timeoutMs: 10_000 }); } catch {}
+            const lostPath = task.managedWorktreePath;
+            const autoCleanedDtos = [];
+            try {
+              await deps.mutateRunsState(async (state) => {
+                let changed = false;
+                for (const r of state.runs) {
+                  if (r.worktree?.status === 'retained' && r.worktree.path && await sameWorktreePath(r.worktree.path, lostPath)) {
+                    r.worktree = { ...r.worktree, status: 'auto_cleaned' };
+                    autoCleanedDtos.push(toRunDto(r));
+                    changed = true;
+                  }
+                }
+                return { changed };
+              });
+              if (autoCleanedDtos.length > 0) {
+                const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+                const summary = makeSummaryBroadcastPayload(tasksState, runsState);
+                for (const dto of autoCleanedDtos) {
+                  deps.broadcast({ type: 'automation:run-updated', run: dto, summary });
+                }
+                deps.broadcast({ type: 'automation:summary', summary });
               }
             } catch {}
           }
-          projectHash = (await deps.resolveProjectDirName(wtPath)).name;
-        } else {
-          // 代码致命 #3 + 重要-3: 原托管目录已丢失，清理元数据、释放该丢失路径的 retained 配额并广播 WS，按当前 HEAD 重建
-          sessionFallback = 'worktree_recreated';
-          try { await deps.pruneWorktrees(rootReal, { signal, timeoutMs: 10_000 }); } catch {}
-          const lostPath = task.managedWorktreePath;
-          const autoCleanedDtos = [];
-          try {
-            await deps.mutateRunsState(async (state) => {
-              let changed = false;
-              for (const r of state.runs) {
-                if (r.worktree?.status === 'retained' && r.worktree.path && await sameWorktreePath(r.worktree.path, lostPath)) {
-                  r.worktree = { ...r.worktree, status: 'auto_cleaned' };
-                  autoCleanedDtos.push(toRunDto(r));
-                  changed = true;
-                }
-              }
-              return { changed };
-            });
-            if (autoCleanedDtos.length > 0) {
-              const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
-              const summary = makeSummaryBroadcastPayload(tasksState, runsState);
-              for (const dto of autoCleanedDtos) {
-                deps.broadcast({ type: 'automation:run-updated', run: dto, summary });
-              }
-              deps.broadcast({ type: 'automation:summary', summary });
-            }
-          } catch {}
+        });
+        if (reuseInspectFailed) {
+          if (checkAborted()) return;
+          await settleRun(ctx, {
+            outcome: 'failed',
+            errorCode: 'AUTO_WORKTREE_CREATE_FAILED',
+            error: summarizeTurnError(`检查已有隔离工作树失败：${reuseInspectFailed?.message || '未知错误'}`, 400) || '检查已有隔离工作树失败',
+          });
+          return;
         }
       }
 
       if (!reusedExisting) {
-        // 新建工作树前复查保留上限（单任务 5 / 全局 20，按规范化路径去重）
-        const runsState = await readRunsState();
-        const counts = countRetainedWorktrees(runsState.runs, task.id);
-        if (counts.taskCount >= MAX_RETAINED_WORKTREES_PER_TASK || counts.globalCount >= MAX_RETAINED_WORKTREES_GLOBAL) {
+        const wtName = task.sessionMode === 'reuse'
+          ? `auto-${short6(task.id)}-reuse`
+          : `auto-${short6(task.id)}-${short6(ctx.runId)}`;
+        const isRecreatingReuse = sessionFallback === 'worktree_recreated';
+        const baseArg = isRecreatingReuse ? null : (task.worktreeBaseRef || null);
+        const expectedTarget = path.join(worktreeContainerFor(rootReal), wtName);
+        const createLockKey = await canonicalWorktreeLockKey(expectedTarget);
+
+        let limitReached = false;
+        let createErr = null;
+        let abortedAfterCreate = false;
+        let created = null;
+
+        await withWorktreePathLock(createLockKey, async () => {
+          // 新建工作树前复查保留上限（单任务 5 / 全局 20，按规范化路径去重）
+          const runsState = await readRunsState();
+          const counts = countRetainedWorktrees(runsState.runs, task.id);
+          if (counts.taskCount >= MAX_RETAINED_WORKTREES_PER_TASK || counts.globalCount >= MAX_RETAINED_WORKTREES_GLOBAL) {
+            limitReached = true;
+            return;
+          }
+
+          // r371: 建树持锁期间按 runId 登记活跃路径，异常或中止时仅撤回当前 runId（防误抹他 Run 占用）
+          registerCtxWorktreeKey(ctx, createLockKey);
+          try {
+            created = await deps.createManagedWorktree({
+              cwd: task.cwd,
+              root: rootReal,
+              name: wtName,
+              base: baseArg,
+              recreateFromHead: isRecreatingReuse,
+              signal,
+              timeoutMs: 30_000,
+              requireHead: true,
+            });
+          } catch (err) {
+            unregisterCtxWorktreeKey(ctx, createLockKey);
+            createErr = err;
+            return;
+          }
+          if (ctx.settled || signal.aborted || ctx.cancelReason) {
+            abortedAfterCreate = true;
+            // 刚建完但正好中止：先清理空新树再撤回登记并调 settleRun 收敛，避免并发抢占目录
+            try {
+              const tr = await deps.isManagedWorktreeTrustedForInternal({
+                mainCwd: rootReal,
+                wtPath: created.path,
+              });
+              if (tr?.trusted === true) {
+                await deps.removeManagedWorktree({
+                  cwd: rootReal,
+                  root: rootReal,
+                  wtPath: created.path,
+                  force: true,
+                  deleteBranch: true,
+                  allowedBranchPrefix: 'gui/auto-',
+                  timeoutMs: 10_000,
+                });
+              }
+            } catch {}
+            unregisterCtxWorktreeKey(ctx, createLockKey);
+            return;
+          }
+          let createdReal = created.path;
+          try { createdReal = await fsp.realpath(created.path); } catch {}
+          const createdRealKey = await canonicalWorktreeLockKey(createdReal);
+          if (createdRealKey && createdRealKey !== createLockKey) {
+            registerCtxWorktreeKey(ctx, createdRealKey);
+            unregisterCtxWorktreeKey(ctx, createLockKey);
+          }
+          wtPath = createdReal;
+          wtBranch = created.branch;
+          baseHead = created.baseHead;
+          projectHash = created.projectHash;
+          if (task.sessionMode === 'reuse' && !isTaskDeleted(ctx.taskId)) {
+            try {
+              await deps.mutateTasksState((state) => {
+                if (isTaskDeleted(ctx.taskId)) return { changed: false };
+                const t = state.tasks.find((item) => item.id === ctx.taskId);
+                if (!t || t.sessionMode !== 'reuse' || t.executionEnv !== 'worktree') return { changed: false };
+                t.managedWorktreePath = wtPath;
+                t.managedWorktreeBranch = wtBranch;
+                t.managedWorktreeBaseHead = isValidCommitSha(baseHead) ? baseHead : null;
+                return { changed: true };
+              });
+            } catch (e) {
+              console.warn(`[automations-runner] 建树后立即持久化托管指针失败 (${ctx.taskId}): ${e?.code || e?.message || 'unknown'}`);
+            }
+          }
+        });
+
+        if (limitReached) {
           await settleRun(ctx, {
             outcome: 'failed',
             errorCode: 'AUTO_WORKTREE_LIMIT_REACHED',
@@ -788,78 +1006,20 @@ async function runPipeline(ctx) {
           });
           return;
         }
-
-        const wtName = task.sessionMode === 'reuse'
-          ? `auto-${short6(task.id)}-reuse`
-          : `auto-${short6(task.id)}-${short6(ctx.runId)}`;
-        const isRecreatingReuse = sessionFallback === 'worktree_recreated';
-        const baseArg = isRecreatingReuse ? null : (task.worktreeBaseRef || null);
-
-        let created;
-        try {
-          created = await deps.createManagedWorktree({
-            cwd: task.cwd,
-            root: rootReal,
-            name: wtName,
-            base: baseArg,
-            recreateFromHead: isRecreatingReuse,
-            signal,
-            timeoutMs: 30_000,
-            requireHead: true,
-          });
-        } catch (err) {
+        if (createErr) {
           if (checkAborted()) return;
           await settleRun(ctx, {
             outcome: 'failed',
             errorCode: 'AUTO_WORKTREE_CREATE_FAILED',
-            error: summarizeTurnError(`创建隔离工作树失败：${err?.message || '未知错误'}`, 400) || '创建隔离工作树失败',
+            error: summarizeTurnError(`创建隔离工作树失败：${createErr?.message || '未知错误'}`, 400) || '创建隔离工作树失败',
           });
           return;
         }
-        if (ctx.settled || signal.aborted || ctx.cancelReason) {
-          // 刚建完但正好中止：先清理空新树再调 settleRun 收敛，避免并发抢占目录
-          try {
-            const tr = await deps.isManagedWorktreeTrustedForInternal({
-              mainCwd: rootReal,
-              wtPath: created.path,
-            });
-            if (tr?.trusted === true) {
-              await deps.removeManagedWorktree({
-                cwd: rootReal,
-                root: rootReal,
-                wtPath: created.path,
-                force: true,
-                deleteBranch: true,
-                allowedBranchPrefix: 'gui/auto-',
-                timeoutMs: 10_000,
-              });
-            }
-          } catch {}
+        if (abortedAfterCreate) {
           if (!ctx.settled) {
             await settleRun(ctx, { outcome: 'stopped' });
           }
           return;
-        }
-        let createdReal = created.path;
-        try { createdReal = await fsp.realpath(created.path); } catch {}
-        wtPath = createdReal;
-        wtBranch = created.branch;
-        baseHead = created.baseHead;
-        projectHash = created.projectHash;
-        if (task.sessionMode === 'reuse' && !isTaskDeleted(ctx.taskId)) {
-          try {
-            await deps.mutateTasksState((state) => {
-              if (isTaskDeleted(ctx.taskId)) return { changed: false };
-              const t = state.tasks.find((item) => item.id === ctx.taskId);
-              if (!t || t.sessionMode !== 'reuse' || t.executionEnv !== 'worktree') return { changed: false };
-              t.managedWorktreePath = wtPath;
-              t.managedWorktreeBranch = wtBranch;
-              t.managedWorktreeBaseHead = isValidCommitSha(baseHead) ? baseHead : null;
-              return { changed: true };
-            });
-          } catch (e) {
-            console.warn(`[automations-runner] 建树后立即持久化托管指针失败 (${ctx.taskId}): ${e?.code || e?.message || 'unknown'}`);
-          }
         }
       }
 
@@ -1023,6 +1183,7 @@ export function executeRun(taskSnapshot, runSnapshot, { onSettled } = {}) {
     timeoutTimer: null,
     hardStopTimer: null,
     onSettled,
+    _registeredWorktreeKeys: new Set(),
   };
 
   activeRuns.set(ctx.runId, ctx);

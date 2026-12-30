@@ -40,7 +40,7 @@ function ConfirmModal({ message, detail, danger, confirmText, cancelText, checkb
       >
         {/* 正文可长(如代码块「运行」要把完整命令摊开给用户核对):给上限高度自己滚,
             不撑破弹窗、也不截断内容。 */}
-        <div className="text-[0.8125rem] text-ink font-body whitespace-pre-wrap leading-relaxed mb-4 max-h-[40vh] overflow-y-auto">
+        <div className="text-[0.8125rem] text-ink font-body whitespace-pre-wrap leading-relaxed mb-4 max-h-[calc(var(--app-h,100vh)*0.4)] overflow-y-auto">
           {message}
           {detail ? `\n${detail}` : null}
         </div>
@@ -48,6 +48,7 @@ function ConfirmModal({ message, detail, danger, confirmText, cancelText, checkb
           <label className="flex items-start gap-2 mb-4 cursor-pointer text-[0.8125rem] text-ink-soft font-body select-none">
             <input
               type="checkbox"
+              data-testid={testId ? `${testId}-checkbox` : undefined}
               checked={checked}
               onChange={(e) => setChecked(e.target.checked)}
               className="mt-0.5 accent-red-600 shrink-0"
