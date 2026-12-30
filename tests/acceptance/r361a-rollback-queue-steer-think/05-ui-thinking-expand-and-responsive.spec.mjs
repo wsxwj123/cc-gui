@@ -131,22 +131,29 @@ test('T19 [B19] 并入消息后仅思考/工具调用（增量/整块快照/空�
     await waitFor(() => srv.hasFlag(ws.name, 'post-fold-live'), 15_000);
 
     // 验证实时过程状态行位于并入气泡下方（页面内容流最底端），且无同屏双状态行
-    const posCheck = await page.evaluate((marker) => {
-      const list = document.querySelector('[data-cgui="message-list"]');
-      if (!list) return { ok: false, reason: 'no message-list' };
-      const allLive = [...list.querySelectorAll('[data-testid="streaming-status-toggle"], [data-work-group-live="true"] [data-work-group-head], [data-live-line]')];
-      const steerNode = [...list.querySelectorAll('[data-cgui="message-user"]')].find((n) => (n.textContent || '').includes(marker));
-      if (!steerNode) return { ok: false, reason: 'no steer bubble' };
-      const trigger = list.querySelector('[data-testid="streaming-status-toggle"]')
-        || [...list.querySelectorAll('[data-work-group-live="true"] [data-work-group-head], [data-work-group-head]')].at(-1);
-      if (!trigger) return { ok: false, reason: 'no live trigger' };
-      const afterSteer = Boolean(steerNode.compareDocumentPosition(trigger) & Node.DOCUMENT_POSITION_FOLLOWING);
-      const liveLines = list.querySelectorAll('[data-live-line]').length;
-      const toggles = list.querySelectorAll('[data-testid="streaming-status-toggle"]').length;
-      return { ok: afterSteer, afterSteer, liveLines, toggles, allLiveCount: allLive.length };
-    }, steerText);
-    expect(posCheck.ok, `[${v.postFoldMode}] 实时状态行必须位于并入气泡之后: ${JSON.stringify(posCheck)}`).toBe(true);
-    expect(posCheck.toggles, `[${v.postFoldMode}] 不得出现重复的 streaming-status-toggle`).toBeLessThanOrEqual(1);
+    let posCheck = null;
+    await expect.poll(async () => {
+      posCheck = await page.evaluate((marker) => {
+        const list = document.querySelector('[data-cgui="message-list"]');
+        if (!list) return { ok: false, reason: 'no message-list' };
+        const allLive = [...list.querySelectorAll('[data-testid="streaming-status-toggle"], [data-work-group-live="true"] [data-work-group-head], [data-live-line]')];
+        const steerNode = [...list.querySelectorAll('[data-cgui="message-user"]')].find((n) => (n.textContent || '').includes(marker));
+        if (!steerNode) return { ok: false, reason: 'no steer bubble' };
+        const trigger = list.querySelector('[data-testid="streaming-status-toggle"]')
+          || [...list.querySelectorAll('[data-work-group-live="true"] [data-work-group-head], [data-work-group-head]')].at(-1);
+        if (!trigger) return { ok: false, reason: 'no live trigger' };
+        const afterSteer = Boolean(steerNode.compareDocumentPosition(trigger) & Node.DOCUMENT_POSITION_FOLLOWING);
+        const liveLines = list.querySelectorAll('[data-live-line]').length;
+        const toggles = list.querySelectorAll('[data-testid="streaming-status-toggle"]').length;
+        return { ok: afterSteer, afterSteer, liveLines, toggles, allLiveCount: allLive.length };
+      }, steerText);
+      return posCheck;
+    }, {
+      message: `[${v.postFoldMode}] 实时状态行必须位于并入气泡之后`,
+      timeout: 8_000,
+    }).toMatchObject({ ok: true, afterSteer: true });
+    expect(posCheck.afterSteer, `[${v.postFoldMode}] 实时状态行必须位于并入气泡之后: ${JSON.stringify(posCheck)}`).toBe(true);
+    expect(posCheck.toggles, `[${v.postFoldMode}] 不得出现重复的 streaming-status-toggle: ${JSON.stringify(posCheck)}`).toBeLessThanOrEqual(1);
 
     const trigger = liveExpandTrigger(page);
     await expect(trigger, `[${v.postFoldMode}] 并入后无正文阶段须直接可点展开`).toBeVisible({ timeout: 8_000 });

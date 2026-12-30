@@ -274,7 +274,18 @@ test('T10 [B10] 默认「并入」态运行中（含前台、转后台与携带�
   await box.press('Enter');
   await expect.poll(() => steerPosts.some((b) => String(b.content || '').includes('B10_ENTER_STEER_WITH_IMG')), { timeout: 10_000 }).toBe(true);
   const imgSteer = steerPosts.find((b) => String(b.content || '').includes('B10_ENTER_STEER_WITH_IMG'));
-  expect(Array.isArray(imgSteer?.images) && imgSteer.images.length > 0, '并入请求须携带图片附件').toBe(true);
+  const imgSteerContent = String(imgSteer?.content || '');
+  expect(imgSteerContent, '并入请求正文须包含用户输入文本').toContain('B10_ENTER_STEER_WITH_IMG');
+  expect(imgSteerContent, '并入请求正文须携带已上传图片附件引用段（附件: 与 @ 路径）').toMatch(/附件[:：][\s\S]*@[^\r\n]+\.png/i);
+  await expect.poll(() => {
+    const entry = srv.stdinLog(ws.name).find(
+      (e) => !e.ignored && String(e.text || '').includes('B10_ENTER_STEER_WITH_IMG') && e.priority !== 'later',
+    );
+    return entry ? { found: true, hasImage: entry.hasImage === true } : null;
+  }, {
+    message: 'CLI 进程 stdin 须实际收到该条并入消息且包含图片块（hasImage === true）',
+    timeout: 10_000,
+  }).toEqual({ found: true, hasImage: true });
 
   // 点击主按钮 -> 立即并入
   await box.fill('B10_PRIMARY_BTN_STEER');
@@ -348,7 +359,10 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
   // 放行 init，进入活跃工具边界
   srv.touchGate(ws.name, 'init');
   await waitFor(() => srv.hasFlag(ws.name, 'tool-holding'), 15_000);
-  await expect(primaryBtn, '建立活跃回合后「并入」按钮恢复可用').toBeEnabled({ timeout: 10_000 });
+  await expect(box, '回落排队后输入框须已清空').toHaveValue('');
+  await expect(primaryBtn, '空输入框时「并入」按钮须保持禁用以防发空消息').toBeDisabled();
+  await box.fill('B11_STEER_READY_CHECK');
+  await expect(primaryBtn, '建立活跃回合且填入非空文本后「并入」按钮恢复可用').toBeEnabled({ timeout: 10_000 });
 
   // ── ② 输入法组字期间 Enter 与 Alt+Enter 绝不触发发送或并入 ──
   await box.fill('B11_IME_KEEP');
