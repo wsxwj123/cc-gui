@@ -833,14 +833,18 @@ export async function startIsolatedServer({
         });
         parentUuid = aId;
       });
+      if (title) {
+        lines.push({ type: 'custom-title', customTitle: title, sessionId: sid });
+      }
       const file = path.join(proj.pDir, `${sid}.jsonl`);
       fs.writeFileSync(file, `${lines.map((l) => JSON.stringify(l)).join('\n')}${lines.length ? '\n' : ''}`);
       if (title) {
-        const metaFile = path.join(proj.pDir, '.cgui-titles.json');
-        let titles = {};
-        try { titles = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch { /* 忽略 */ }
-        titles[sid] = title;
-        fs.writeFileSync(metaFile, `${JSON.stringify(titles, null, 2)}\n`);
+        const prefsFile = path.join(home, '.claude-gui', 'prefs.json');
+        let prefs = {};
+        try { prefs = JSON.parse(fs.readFileSync(prefsFile, 'utf8')); } catch { /* 忽略 */ }
+        prefs.customTitles = { ...(prefs.customTitles || {}), [sid]: title };
+        fs.mkdirSync(path.dirname(prefsFile), { recursive: true });
+        fs.writeFileSync(prefsFile, `${JSON.stringify(prefs, null, 2)}\n`);
       }
       return { sid, title, file };
     },

@@ -7,6 +7,7 @@ import {
   startTunnelEdgeProxy,
 } from './helpers/harness.mjs';
 import {
+  allowExpectedConsoleError,
   bootApp,
   composerInputOf,
   ensureFrontendBuilt,
@@ -155,6 +156,12 @@ test('T14 [B16] 公网受限模式（standard / readonly-approve）Fail-Closed �
   });
   await srv.api('PUT', '/api/prefs/input-predict', { model: 'claude-haiku-4-5' });
 
+  // 仅精准放行公网受限模式遍历设置页签产生的预期 403，及关闭 edge 边缘代理瞬间产生的断连报错（Chromium / WebKit 双引擎文案）
+  allowExpectedConsoleError(page, /Failed to load resource: the server responded with a status of 403/i);
+  allowExpectedConsoleError(page, /net::ERR_CONNECTION_REFUSED/i);
+  allowExpectedConsoleError(page, /Failed to load resource: Could not connect to the server\./i);
+  allowExpectedConsoleError(page, /WebSocket connection to 'ws:\/\/127\.0\.0\.1:\d+\/ws' failed/i);
+
   for (const profile of ['standard', 'readonly-approve']) {
     const tun = await srv.startTunnelAndLogin(profile, `r372-ui-${profile}`, 'R372!UiSec#2026', '203.0.113.41');
     const edge = await startTunnelEdgeProxy(srv.port, tun.hostname, { cfIp: '203.0.113.41', cookie: tun.cookie });
@@ -243,12 +250,17 @@ test('T16 [B01/B10/§2.3] 增强建议胶囊展示（含适度 Emoji）、空框
   const SUG_TAB = '顺手跑下构建检查吧 😊';
   const SUG_ESC = '再看一下侧栏样式吧';
   let turn = 0;
-  upstream.setHandler((_req, _res, _rec, { sendText }) => {
+  upstream.setHandler((req, res, _rec, { sendText }) => {
+    if (req.method !== 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
     turn += 1;
     sendText(turn === 1 ? SUG_TAB : SUG_ESC);
   });
 
-  await bootApp(page, srv.base);
+  await bootApp(page, srv.base, { localStorageEntries: { 'cgui-prompt-suggestions': '1' } });
   await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'T16_READY' });
 
   let chatPosts = 0;
@@ -277,7 +289,8 @@ test('T16 [B01/B10/§2.3] 增强建议胶囊展示（含适度 Emoji）、空框
   await page.waitForTimeout(300);
   expect(chatPosts, '空框 Tab 接纳绝不得自动发送').toBe(beforeTabPosts);
 
-  // Esc 忽略关闭
+  // Esc 忽略关闭（等待单会话 5 秒冷却窗口释放后再发起第 2 轮）
+  await page.waitForTimeout(5300);
   await input.fill('');
   await input.fill('第二轮测试 Esc 关闭');
   await input.press('Enter');
@@ -315,12 +328,17 @@ test('T17 [§2.3] 小胶囊既有点击操作兼容：点击发送、点击编�
   const SUG_CLOSE = '查看构建日志';
   const replies = [SUG_EDIT, SUG_SEND, SUG_CLOSE];
   let idx = 0;
-  upstream.setHandler((_req, _res, _rec, { sendText }) => {
+  upstream.setHandler((req, res, _rec, { sendText }) => {
+    if (req.method !== 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
     sendText(replies[idx] || SUG_CLOSE);
     idx += 1;
   });
 
-  await bootApp(page, srv.base);
+  await bootApp(page, srv.base, { localStorageEntries: { 'cgui-prompt-suggestions': '1' } });
   await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'T17_READY' });
 
   let chatPosts = 0;
@@ -342,7 +360,8 @@ test('T17 [§2.3] 小胶囊既有点击操作兼容：点击发送、点击编�
   await expect(input).toHaveValue(SUG_EDIT, { timeout: 5_000 });
   expect(chatPosts, '点击编辑按钮不得自动发送').toBe(postsBeforeEdit);
 
-  // ② 点击胶囊直接发送
+  // ② 点击胶囊直接发送（等待单会话 5 秒冷却窗口释放）
+  await page.waitForTimeout(5300);
   await input.fill('第二轮点击发送');
   await input.press('Enter');
   const pillSend = suggestionPillOf(page, SUG_SEND);
@@ -351,7 +370,8 @@ test('T17 [§2.3] 小胶囊既有点击操作兼容：点击发送、点击编�
   await pillSend.click();
   await expect.poll(() => chatPosts, { timeout: 10_000, message: '点击胶囊须直接发送' }).toBeGreaterThan(postsBeforeSend);
 
-  // ③ 点击关闭忽略
+  // ③ 点击关闭忽略（等待单会话 5 秒冷却窗口释放）
+  await page.waitForTimeout(5300);
   await input.fill('第三轮点击关闭');
   await input.press('Enter');
   const pillClose = suggestionPillOf(page, SUG_CLOSE);
@@ -384,11 +404,16 @@ test('T18 [B09/§2.3] 多窗格会话隔离与非空草稿保护（迟到建议�
   const sessB = srv.seedSession(ws, { title: 'T18窗格B会话', turns: [{ q: 'B', a: 'T18_B_READY' }] });
 
   const SUG_A = '这是仅属于窗格A的增强建议';
-  upstream.setHandler((_req, _res, _rec, { sendText, trackTimer }) => {
+  upstream.setHandler((req, res, _rec, { sendText, trackTimer }) => {
+    if (req.method !== 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
     trackTimer(setTimeout(() => sendText(SUG_A), 600));
   });
 
-  await bootApp(page, srv.base);
+  await bootApp(page, srv.base, { localStorageEntries: { 'cgui-prompt-suggestions': '1' } });
   const panes = await selectSplitCount(page, 2);
   const paneA = panes.nth(0);
   const paneB = panes.nth(1);

@@ -1,6 +1,7 @@
 // r372-input-ai-predict 纯黑盒 API + WS 验收测试（共 11 条：T01–T11）
 // 零内部模块导入、零内部层 mock；仅通过 HTTP、WebSocket、SSE、隔离后端、假上游与假 claude CLI 断言对外契约。
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import {
   assertNoStore,
@@ -680,7 +681,9 @@ test('T11 [B14/B07] 成功缓存命中零外发、单会话 5 秒冷却防刷与
     upstream.setHandler((_req, _res, _rec, { sendText }) => sendText('继续验证缓存行为'));
 
     // ① 相同近期对话二次触发命中内存缓存（零外发，仍推送建议）
-    const promptSame = 'r372-cache-same-prompt';
+    // 使用不含 sid 的固定假 CLI 回复，确保两会话近期对话严格一致
+    srv.writeScript('t11-cache-fixed', { reply: 'R372_FIXED_CACHE_REPLY' });
+    const promptSame = 'r372-cache-same-prompt R372_SCRIPT:t11-cache-fixed';
     const s1 = newUuid();
     await runTurnAndWaitDone(srv, { sessionId: s1, cwd: w.cwd, prompt: promptSame, promptSuggestions: true });
     await ws.waitForMessage((m) => m.type === 'prompt-suggestion-bg' && m.sessionId === s1, 8_000);
@@ -700,12 +703,10 @@ test('T11 [B14/B07] 成功缓存命中零外发、单会话 5 秒冷却防刷与
     await sleep(450);
     assert.equal(upstream.requests.length, 1, '单会话 5 秒内连发不同消息须触发冷却不重复打上游');
 
-    // ③ 不可用通道配置（非法非回环明文 http 或空服务商地址）静默跳过不报错
-    await srv.activateProvider({
-      type: 'anthropic',
-      baseURL: 'http://198.51.100.1:9',
-      models: ['claude-haiku-4-5'],
-    });
+    // ③ 不可用通道配置（直接写入隔离 HOME/.claude/settings.json 模拟外部写入非回环明文地址）静默跳过不报错
+    const settingsObj = JSON.parse(fs.readFileSync(srv.settingsFile, 'utf8'));
+    settingsObj.env = { ...(settingsObj.env || {}), ANTHROPIC_BASE_URL: 'http://198.51.100.1:9' };
+    fs.writeFileSync(srv.settingsFile, `${JSON.stringify(settingsObj, null, 2)}\n`);
     const stUnavail = await srv.api('GET', '/api/prefs/input-predict');
     assert.equal(stUnavail.status, 200);
     assert.equal(stUnavail.json?.runtime?.channel, 'unavailable', '明文非回环上游须判定为 unavailable');

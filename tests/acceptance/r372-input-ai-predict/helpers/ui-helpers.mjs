@@ -135,7 +135,7 @@ export { expect };
 
 let bootSeq = 0;
 
-export async function bootApp(page, baseURL, { cleanStorage = true, waitShell = true } = {}) {
+export async function bootApp(page, baseURL, { cleanStorage = true, waitShell = true, localStorageEntries = null } = {}) {
   await page.route((url) => urlMatchesPath(url.toString(), '/api/version-check'), (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -154,7 +154,7 @@ export async function bootApp(page, baseURL, { cleanStorage = true, waitShell = 
 
   bootSeq += 1;
   const seedTag = `__r372_seed_${bootSeq}_${Date.now()}`;
-  await page.addInitScript(({ clean, tag }) => {
+  await page.addInitScript(({ clean, tag, entries }) => {
     try {
       if (!sessionStorage.getItem(tag)) {
         sessionStorage.setItem(tag, '1');
@@ -164,9 +164,14 @@ export async function bootApp(page, baseURL, { cleanStorage = true, waitShell = 
         localStorage.setItem('cgui_guide_tour_done', '1');
         localStorage.setItem('cgui-onboarding-dismissed', '1');
         localStorage.setItem('cgui-env-dismissed', '1');
+        if (entries && typeof entries === 'object') {
+          for (const [k, v] of Object.entries(entries)) {
+            localStorage.setItem(k, String(v));
+          }
+        }
       }
     } catch { /* 忽略 */ }
-  }, { clean: cleanStorage, tag: seedTag });
+  }, { clean: cleanStorage, tag: seedTag, entries: localStorageEntries });
 
   await page.goto(`${baseURL}/`, { waitUntil: 'domcontentloaded' });
   if (waitShell) {
@@ -183,10 +188,9 @@ export function composerInputOf(scope) {
 }
 
 export function suggestionPillOf(scope, suggestionText) {
-  return scope.locator('button, [role="button"], div')
+  return scope.locator('button, [role="button"]')
     .filter({ hasText: suggestionText })
-    .filter({ has: scope.locator('xpath=self::*[not(ancestor-or-self::textarea) and not(.//textarea)]') })
-    .last();
+    .first();
 }
 
 export async function ensureProjectExpanded(page, workspaceName = null) {
