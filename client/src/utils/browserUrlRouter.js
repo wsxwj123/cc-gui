@@ -194,10 +194,11 @@ export function classifyIpAddressClient(rawIp) {
   return 'public';
 }
 
-/** 地址栏裸域/裸本地地址智能补全协议（保留非法协议前缀交给校验器拦截）。 */
+/** 地址栏裸域/裸本地地址智能补全协议（仅剥首尾 0x20，含控制符或 BiDi/零宽原样交给校验器拦截）。 */
 export function normalizeUnifiedBrowserInput(rawInput) {
-  const s = String(rawInput || '').trim();
+  const s = String(rawInput ?? '').replace(/^ +| +$/g, '');
   if (!s) return '';
+  if (CTRL_CHAR_RE.test(s) || BIDI_ZERO_WIDTH_RE.test(s)) return s;
   if (s === 'about:blank') return 'about:blank';
   // 1) 已有显式 scheme:// 前缀（含 http://、https://、file://、chrome://、ftp:// 等）原样交由安全校验器判定
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) {

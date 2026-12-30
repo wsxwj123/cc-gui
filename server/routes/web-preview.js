@@ -10,7 +10,7 @@
 
 import net from 'node:net';
 import { Router } from 'express';
-import { isLocalReq } from '../services/auth.js';
+import { hasCfMarkerHeaders, isDirectLocalReq } from '../services/auth.js';
 import { getProxyPort as getOpenAIProxyPort } from '../services/openai-proxy.js';
 import { getAnthropicProxyPort } from '../services/anthropic-proxy.js';
 import { getGeminiProxyPort } from '../services/gemini-proxy.js';
@@ -97,23 +97,8 @@ function sendJsonError(res, status, code, error) {
   return res.status(status).json({ ok: false, code, error });
 }
 
-const PROXY_MARKER_HEADERS = [
-  'cf-connecting-ip',
-  'cf-ray',
-  'cf-visitor',
-  'cf-ipcountry',
-  'x-forwarded-for',
-  'x-real-ip',
-  'forwarded',
-];
-
-function hasEdgeProxyMarkerHeaders(req) {
-  const headers = req?.headers || {};
-  return PROXY_MARKER_HEADERS.some((h) => headers[h] !== undefined);
-}
-
 /**
- * 路由首道门禁：前置拦活跃预览代理源 Origin + Sec-Fetch-Site 白名单 + isLocalReq + 禁边缘代理标记头 + 推导并冻结回环 parentOrigin。
+ * 路由首道门禁：前置拦活跃预览代理源 Origin + Sec-Fetch-Site 白名单 + isDirectLocalReq（含全部反代转发头与 CF 标记头拦截）+ 推导并冻结回环 parentOrigin。
  */
 function requireLocalAndParentOrigin(req, res, next) {
   res.setHeader('Cache-Control', 'no-store');
@@ -127,7 +112,7 @@ function requireLocalAndParentOrigin(req, res, next) {
       return sendJsonError(res, 403, 'PREVIEW_LOCAL_ONLY', '本地网页预览接口拒绝跨站请求');
     }
   }
-  if (!isLocalReq(req) || hasEdgeProxyMarkerHeaders(req)) {
+  if (!isDirectLocalReq(req) || hasCfMarkerHeaders(req)) {
     return sendJsonError(res, 403, 'PREVIEW_LOCAL_ONLY', '本地网页预览仅限电脑本机回环访问，远程或隧道访问已拦截');
   }
   const parent = deriveFrozenParentOrigin(req.headers);

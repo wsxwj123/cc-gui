@@ -927,7 +927,7 @@ export function SettingsPanel({
           />
         );
       case 'browser':
-        return <BrowserSettingsTab isLocal={isLocal} authPending={authPending} />;
+        return <BrowserSettingsTab />;
       case 'computer':
         return <ComputerControlTab isLocal={isLocal} authPending={authPending} isRestricted={isWriteRestricted} />;
       case 'automations':

@@ -83,7 +83,7 @@ import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制�
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
 import webPreviewRoutes from './routes/web-preview.js'; // r331 本地网页预览控制路由
 import { isActivePreviewProxyOrigin, shutdownWebPreviewProxy } from './services/web-preview-proxy.js';
-import { shutdownLocalFilePreviews } from './services/local-file-preview.js';
+import { isActiveLocalFilePreviewOrigin, shutdownLocalFilePreviews } from './services/local-file-preview.js';
 import managedBrowserRoutes, {
   managedBrowserInternalMcpRouter,
   managedBrowserPreGate,
@@ -490,6 +490,13 @@ app.use(cors((req, cb) => cb(null, {
   origin: (origin, originCb) => {
     if (origin && isActivePreviewProxyOrigin(origin)) {
       console.warn(`[cors] blocked active-preview-proxy origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)}`);
+      const err = new Error(CROSS_ORIGIN_BLOCKED);
+      err.status = 403;
+      err.cguiOriginBlocked = true;
+      return originCb(err);
+    }
+    if (origin && isActiveLocalFilePreviewOrigin(origin)) {
+      console.warn(`[cors] blocked active-local-file-preview origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)}`);
       const err = new Error(CROSS_ORIGIN_BLOCKED);
       err.status = 403;
       err.cguiOriginBlocked = true;
@@ -1264,6 +1271,9 @@ app.use((err, req, res, next) => {
     res.setHeader('Pragma', 'no-cache');
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '浏览器偏好接口拒绝跨站或非同源请求' });
   }
+  if (err?.cguiOriginBlocked) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
   const status = err?.status || 500;
   res.status(status).json({ error: err?.message || 'internal error' });
 });
@@ -1271,6 +1281,7 @@ app.use((err, req, res, next) => {
 // 绝对路径的 HTML)。只认 cors 回调打的标记,其余错误原样交给后续处理。
 app.use((err, req, res, next) => {
   if (!err?.cguiOriginBlocked || res.headersSent) return next(err);
+  res.setHeader('Cache-Control', 'no-store');
   res.status(403).json({ error: CROSS_ORIGIN_BLOCKED });
 });
 

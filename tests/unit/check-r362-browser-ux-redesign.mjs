@@ -11,10 +11,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import express from 'express';
 
 import {
   BROWSER_PREFS_MAX_BYTES,
@@ -34,18 +36,24 @@ import {
   isMetadataReservedDomain,
   validateUrlSyntax,
 } from '../../server/utils/managed-browser-guard.js';
-import { isAbsoluteLocalOnlyEndpoint } from '../../server/services/local-only-gate.js';
-import {
+import { isAbsoluteLocalOnlyEndpoint, pathNormalizationMiddleware } from '../../server/services/local-only-gate.js';
+import { isDirectLocalReq } from '../../server/services/auth.js';
+import prefsRoutes from '../../server/routes/prefs.js';
+import webPreviewRoutes, {
   buildDevServerCandidates,
   probeLoopbackDevServerPort,
 } from '../../server/routes/web-preview.js';
+import managedBrowserRoutes, { managedBrowserPreGate } from '../../server/routes/managed-browser.js';
 import {
   BROWSER_DATA_CLEAR_WHITELIST,
+  clearManagedBrowserData,
   clearProfileDataOnDisk,
 } from '../../server/services/managed-browser-controller.js';
+import { assertSafeProfileDirectory } from '../../server/services/managed-browser-lock.js';
 import {
   buildSearchUrl,
   classifyBrowserUrl,
+  normalizeUnifiedBrowserInput,
   resolveOmniboxInput,
 } from '../../client/src/utils/browserUrlRouter.js';
 
@@ -509,6 +517,199 @@ await check('8. 公网 LOCAL_ONLY 门禁、index.js 跳过 25 MiB 解析器与�
   assert.ok(panelSrc.includes('useStore((s) => s.remoteAuth)'), 'WorkBrowserPanel 须响应式订阅 store.remoteAuth');
   assert.equal(panelSrc.includes('智能双引擎浏览器'), false, 'WorkBrowserPanel 不得残留旧科普卡文案');
   assert.equal(panelSrc.includes('启动内嵌画布'), false, 'WorkBrowserPanel 不得残留手动「启动内嵌画布」按钮');
+});
+
+// ── 8. R1 审计回归：反代转发头全量 403、空体 415/编码/非法 UTF-8、本地文件预览源封禁 ──
+function rawHttpRequest(port, { method = 'GET', reqPath = '/', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method,
+      path: reqPath,
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* ignore */ }
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (body !== null && body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+await check('9. 反代转发头（x-forwarded-host / x-forwarded-proto / true-client-ip）全量 403 与 POST data/clear 严格解析（空体 415/压缩 415/非法 UTF-8 400）', async () => {
+  const app = express();
+  app.use(pathNormalizationMiddleware);
+  app.use(managedBrowserPreGate);
+  app.use('/api', prefsRoutes);
+  app.use('/api', webPreviewRoutes);
+  app.use('/api', managedBrowserRoutes);
+
+  const server = http.createServer(app);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  try {
+    // 1) isDirectLocalReq 与三组端点均拒绝 x-forwarded-host / x-forwarded-proto / true-client-ip
+    const proxyHeaders = [
+      { 'x-forwarded-host': 'evil.example.com' },
+      { 'x-forwarded-proto': 'https' },
+      { 'true-client-ip': '203.0.113.9' },
+    ];
+    for (const hdr of proxyHeaders) {
+      const fakeReq = { socket: { remoteAddress: '127.0.0.1' }, headers: { host: `127.0.0.1:${port}`, ...hdr } };
+      assert.equal(isDirectLocalReq(fakeReq), false, `isDirectLocalReq 须拦截 ${Object.keys(hdr)[0]}`);
+
+      const rPrefs = await rawHttpRequest(port, { method: 'GET', reqPath: '/api/prefs/browser', headers: hdr });
+      assert.equal(rPrefs.status, 403, `/api/prefs/browser 须拦截 ${Object.keys(hdr)[0]}`);
+      assert.equal(rPrefs.json?.code, 'LOCAL_ONLY');
+
+      const rDev = await rawHttpRequest(port, { method: 'GET', reqPath: '/api/web-preview/dev-servers', headers: hdr });
+      assert.equal(rDev.status, 403, `/api/web-preview/dev-servers 须拦截 ${Object.keys(hdr)[0]}`);
+      assert.equal(rDev.json?.code, 'PREVIEW_LOCAL_ONLY');
+
+      const rMb = await rawHttpRequest(port, { method: 'GET', reqPath: '/api/managed-browser/status', headers: hdr });
+      assert.equal(rMb.status, 403, `/api/managed-browser/status 须拦截 ${Object.keys(hdr)[0]}`);
+      assert.equal(rMb.json?.code, 'MB_LOCAL_ONLY');
+    }
+
+    // 2) POST /api/managed-browser/data/clear 空体无 Content-Type -> 415 + Connection: close
+    const rEmptyNoCt = await rawHttpRequest(port, {
+      method: 'POST',
+      reqPath: '/api/managed-browser/data/clear',
+      headers: { 'Content-Length': '0' },
+    });
+    assert.equal(rEmptyNoCt.status, 415);
+    assert.equal(rEmptyNoCt.json?.code, 'MB_UNSUPPORTED_MEDIA_TYPE');
+    assert.equal(String(rEmptyNoCt.headers.connection || '').toLowerCase(), 'close');
+
+    // 3) POST /api/managed-browser/data/clear 非 identity Content-Encoding -> 415 + Connection: close
+    const rGzip = await rawHttpRequest(port, {
+      method: 'POST',
+      reqPath: '/api/managed-browser/data/clear',
+      headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+      body: Buffer.from('{}'),
+    });
+    assert.equal(rGzip.status, 415);
+    assert.equal(rGzip.json?.code, 'MB_UNSUPPORTED_MEDIA_TYPE');
+    assert.equal(String(rGzip.headers.connection || '').toLowerCase(), 'close');
+
+    // 4) POST /api/managed-browser/data/clear 非法 UTF-8 字节 -> 400 MB_INVALID_INPUT
+    const rBadUtf8 = await rawHttpRequest(port, {
+      method: 'POST',
+      reqPath: '/api/managed-browser/data/clear',
+      headers: { 'Content-Type': 'application/json' },
+      body: Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x7d]),
+    });
+    assert.equal(rBadUtf8.status, 400);
+    assert.equal(rBadUtf8.json?.code, 'MB_INVALID_INPUT');
+
+    // 5) 双层本地文件预览隔离源拦截源码断言
+    const indexSrc = fs.readFileSync(path.join(ROOT, 'server/index.js'), 'utf8');
+    const mbRouteSrc = fs.readFileSync(path.join(ROOT, 'server/routes/managed-browser.js'), 'utf8');
+    const prefsRouteSrc = fs.readFileSync(path.join(ROOT, 'server/routes/prefs.js'), 'utf8');
+    assert.ok(indexSrc.includes('isActiveLocalFilePreviewOrigin(origin)'), 'server/index.js 须拦截本地文件预览隔离源');
+    assert.ok(mbRouteSrc.includes('isActiveLocalFilePreviewOrigin(req.headers.origin)'), 'managed-browser.js 须拦截本地文件预览隔离源');
+    assert.equal(prefsRouteSrc.includes('req.readableEnded'), false, 'prefs.js 不得残留面向单元测试的 req.readableEnded 分支');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+// ── 9. R1 审计回归：clearing 过渡态并发 409、Windows ENOTEMPTY 与父目录 ~/.claude-gui 软链检查 ──
+await check('10. clearing 过渡态并发 409、Windows ENOTEMPTY 退避集合与父目录 ~/.claude-gui 软链拦截', async () => {
+  await withTempDir('r362-clearing-race-', async (tmpHome) => {
+    const profileDir = path.join(tmpHome, '.claude-gui', 'browser-profiles', 'default');
+    const defDir = path.join(profileDir, 'Default');
+    await fsp.mkdir(defDir, { recursive: true });
+    await fsp.writeFile(path.join(defDir, 'Cookies'), 'cookie-data');
+    await fsp.writeFile(path.join(defDir, 'History'), 'history-data');
+
+    // 同一 tick 并发触发两次 clearManagedBrowserData：前者同步抢占 clearing，后者必须精确抛 409 MB_PROFILE_LOCK_CONFLICT
+    const p1 = clearManagedBrowserData({ profileId: 'default', scopes: ['cookies'] }, { homeOverride: tmpHome });
+    const p2 = clearManagedBrowserData({ profileId: 'default', scopes: ['history'] }, { homeOverride: tmpHome });
+    const [r1, r2] = await Promise.allSettled([p1, p2]);
+    assert.equal(r1.status, 'fulfilled', '首次清理应成功完成');
+    assert.equal(r2.status, 'rejected', '并发第二次清理须被 clearing 互斥锁拦截');
+    assert.equal(r2.reason?.status, 409);
+    assert.equal(r2.reason?.code, 'MB_PROFILE_LOCK_CONFLICT');
+  });
+
+  // 父目录 ~/.claude-gui 为符号链接时 assertSafeProfileDirectory 须精确拒返 409 MB_PROFILE_LOCK_CONFLICT
+  await withTempDir('r362-parent-symlink-', async (tmpHome) => {
+    const realTarget = path.join(tmpHome, 'real-cgui-dir');
+    await fsp.mkdir(path.join(realTarget, 'browser-profiles', 'default'), { recursive: true });
+    await fsp.symlink(realTarget, path.join(tmpHome, '.claude-gui'));
+    const profileDir = path.join(tmpHome, '.claude-gui', 'browser-profiles', 'default');
+    assert.throws(
+      () => assertSafeProfileDirectory(profileDir, { homeOverride: tmpHome }),
+      (e) => e?.status === 409 && e?.code === 'MB_PROFILE_LOCK_CONFLICT',
+      '~/.claude-gui 父目录为软链时须抛出 409 MB_PROFILE_LOCK_CONFLICT',
+    );
+  });
+
+  // Windows ENOTEMPTY 已加入 CLEAR_RETRYABLE_CODES，且无 tabSessionId 清 cache 抛 409、finally 崩溃清理完备
+  const ctrlSrc = fs.readFileSync(path.join(ROOT, 'server/services/managed-browser-controller.js'), 'utf8');
+  assert.ok(/CLEAR_RETRYABLE_CODES\s*=\s*new Set\(\[[^\]]*'ENOTEMPTY'/.test(ctrlSrc), 'CLEAR_RETRYABLE_CODES 须包含 ENOTEMPTY');
+  assert.ok(ctrlSrc.includes("scopes.includes('cache') && !tabSessionId"), '运行态无 tabSessionId 清 cache 须拒绝假成功');
+  assert.ok(ctrlSrc.includes("canvasBridge?.onInstanceClosed?.(prevProfileId, 'crashed')"), 'clearManagedBrowserData finally 须处理清理期崩溃状态机');
+});
+
+// ── 10. R1 审计回归：非 Omnibox 控制符拦截、cgui:composer-fill 协议、1A sensitive/32 KiB 截断与前端安全约束 ──
+await check('11. 非 Omnibox 控制符拦截、cgui:composer-fill 协议、1A 评论 sensitive/32 KiB 截断、mb-embed-canvas-btn 与凭证明细收口', () => {
+  // 1) normalizeUnifiedBrowserInput 不吞 \t/\n/\r/\uFEFF/\u202e 且交 classifyBrowserUrl 拦截为 MB_URL_FORBIDDEN
+  const ctrlVectors = [
+    '\thttps://example.com/',
+    '\nhttps://example.com/',
+    'https://example.com/\r',
+    '\uFEFFhttps://example.com/',
+    'example.com\u202e/path',
+    'java\tscript:alert(1)',
+  ];
+  for (const vec of ctrlVectors) {
+    const norm = normalizeUnifiedBrowserInput(vec);
+    assert.equal(norm, vec, `normalizeUnifiedBrowserInput 不得吞掉控制符/BiDi 或补全协议: ${JSON.stringify(vec)}`);
+    const cls = classifyBrowserUrl(norm, { mode: 'auto', allowAboutBlank: false });
+    assert.equal(cls.ok, false, `classifyBrowserUrl 须拦截 ${JSON.stringify(vec)}`);
+    assert.equal(cls.code, 'MB_URL_FORBIDDEN');
+  }
+
+  // 2) 全仓浏览器相关组件严禁残留错误事件名 cgui:fill-composer，必须统一走 cgui:composer-fill 与主区输入框前置校验
+  const panelSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/WorkBrowserPanel.jsx'), 'utf8');
+  const tabSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/BrowserSettingsTab.jsx'), 'utf8');
+  const overlaySrc = fs.readFileSync(path.join(ROOT, 'client/src/components/BrowserAnnotationOverlay.jsx'), 'utf8');
+  const toolbarSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/BrowserToolbar.jsx'), 'utf8');
+  const apiSrc = fs.readFileSync(path.join(ROOT, 'client/src/utils/managedBrowserApi.js'), 'utf8');
+
+  assert.equal(panelSrc.includes('cgui:fill-composer'), false, 'WorkBrowserPanel 不得使用错误事件名 cgui:fill-composer');
+  assert.equal(tabSrc.includes('cgui:fill-composer'), false, 'BrowserSettingsTab 不得使用错误事件名 cgui:fill-composer');
+  assert.ok(overlaySrc.includes("new CustomEvent('cgui:composer-fill'"), 'BrowserAnnotationOverlay 须派发真事件 cgui:composer-fill');
+  assert.ok(panelSrc.includes('[data-cgui="composer-input"], [data-cgui="home-input"]'), 'WorkBrowserPanel 回填前须校验主对话输入框存在');
+  assert.ok(tabSrc.includes('[data-cgui="composer-input"], [data-cgui="home-input"]'), 'BrowserSettingsTab 回填前须校验主对话输入框存在');
+  assert.ok(tabSrc.includes('dispatchComposerFillWithReceipt') && tabSrc.includes('getFocusedSessionSnapshot'), 'BrowserSettingsTab 须复用 BrowserAnnotationOverlay 回执工具');
+
+  // 3) 1A 评论 sensitive 脱敏字段、url 兜底与 32 KiB 二分截断守卫、mb-embed-canvas-btn 锚点
+  assert.ok(panelSrc.includes('sensitive: Boolean(it.sensitive)'), 'toManagedAnnotationPayloadItem 须保留 sensitive 字段');
+  assert.ok(panelSrc.includes("url: it.url || 'about:blank'"), 'toManagedAnnotationPayloadItem 须保留 about:blank 兜底');
+  assert.ok(panelSrc.includes('内容已按 32 KiB 上限截断'), 'buildLocalFallbackPrompt 须恢复 32 KiB 截断守卫');
+  assert.ok(panelSrc.includes('data-testid="mb-embed-canvas-btn"'), '独立窗口模式卡须保留 data-testid="mb-embed-canvas-btn"');
+
+  // 4) BrowserToolbar 捕获阶段 Esc（原生 DOM 监听器）使用 e.stopImmediatePropagation 且含 fixedCalibration --ui-zoom 标定
+  const escFnMatch = toolbarSrc.match(/const onUrlEsc = \(e\) => \{[\s\S]*?window\.addEventListener\('keydown', onUrlEsc, true\);/);
+  assert.ok(escFnMatch, '未找到 BrowserToolbar onUrlEsc 捕获监听定义');
+  assert.equal(escFnMatch[0].includes('e.nativeEvent?.stopImmediatePropagation'), false, '原生 DOM keydown 监听 onUrlEsc 不得误用 e.nativeEvent');
+  assert.ok(escFnMatch[0].includes('e.stopImmediatePropagation?.()'), 'BrowserToolbar 捕获 Esc 须调用 e.stopImmediatePropagation?.()');
+  assert.ok(toolbarSrc.includes('fixedCalibration'), 'BrowserToolbar 建议浮层定位须使用 fixedCalibration 适配 --ui-zoom');
+
+  // 5) BrowserSettingsTab 门禁单一真源与 managedBrowserApi 凭证最小暴露
+  assert.equal(tabSrc.includes('propIsLocal'), false, 'BrowserSettingsTab 门禁须单一收敛至 store.remoteAuth');
+  assert.ok(apiSrc.includes("url.startsWith('/api/managed-browser/')"), 'managedBrowserApi 默认仅向 /api/managed-browser/* 附带 X-CGUI-Grant-Token');
 });
 
 console.log(`\ncheck-r362-browser-ux-redesign: ${passed} passed, ${failed} failed`);

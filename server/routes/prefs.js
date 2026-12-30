@@ -5,7 +5,7 @@ import { join, dirname, basename } from 'path';
 import { homedir } from 'os';
 import { renameSession } from '@anthropic-ai/claude-agent-sdk';
 import { broadcast, broadcastLocalOnly, broadcastSessionFileChange } from '../broadcast.js';
-import { isLocalReq } from '../services/auth.js';
+import { hasCfMarkerHeaders, isDirectLocalReq } from '../services/auth.js';
 import { isPlainObject, parseSafeJson } from '../utils/managed-browser-guard.js';
 import {
   BrowserPrefsError,
@@ -1511,21 +1511,7 @@ router.put('/prefs/pinned', async (req, res) => {
 
 // r362: 浏览器偏好读写（GET/PUT /api/prefs/browser）—— 绝对 LOCAL_ONLY 双检 + 8 KiB 严格 JSON + 本机专属 WS 通知。
 const BROWSER_PREFS_BODY_LIMIT = 8 * 1024;
-const BROWSER_PREFS_PROXY_HEADERS = [
-  'cf-connecting-ip',
-  'cf-ray',
-  'cf-visitor',
-  'cf-ipcountry',
-  'x-forwarded-for',
-  'x-real-ip',
-  'forwarded',
-];
 const browserPrefsUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
-
-function hasBrowserPrefsProxyHeaders(req) {
-  const headers = req?.headers || {};
-  return BROWSER_PREFS_PROXY_HEADERS.some((h) => headers[h] !== undefined);
-}
 
 function isBrowserPrefsJsonMediaType(contentType) {
   if (typeof contentType !== 'string' || !contentType.trim()) return false;
@@ -1552,7 +1538,7 @@ function requireBrowserPrefsLocalOnly(req, res, next) {
       });
     }
   }
-  if (!isLocalReq(req) || hasBrowserPrefsProxyHeaders(req)) {
+  if (!isDirectLocalReq(req) || hasCfMarkerHeaders(req)) {
     return res.status(403).json({
       ok: false,
       code: 'LOCAL_ONLY',
@@ -1593,14 +1579,6 @@ function readStrictBrowserPrefsJsonBody(req, res, next) {
       code: 'PAYLOAD_TOO_LARGE',
       error: `请求体超过 ${BROWSER_PREFS_BODY_LIMIT} 字节上限`,
     });
-  }
-
-  // 若独立单元测试中上游已解析过 req.body 且流已读完，直接复用并校验纯对象
-  if (req.readableEnded && req.body !== undefined) {
-    if (!isPlainObject(req.body)) {
-      return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: '请求体必须为 JSON 纯对象' });
-    }
-    return next();
   }
 
   const chunks = [];

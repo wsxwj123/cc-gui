@@ -64,10 +64,26 @@ export function isPidAlive(pid) {
   }
 }
 
-/** 校验专属档案目录及其已存在父链（至 managedProfilesRoot）无符号链接跳转。 */
+/** 校验专属档案目录及其已存在父链（含 ~/.claude-gui 父目录至 managedProfilesRoot）无符号链接跳转。 */
 export function assertSafeProfileDirectory(profileDir, { homeOverride = null } = {}) {
   const root = path.resolve(managedProfilesRoot(homeOverride));
+  const parentRoot = path.dirname(root);
   const target = path.resolve(profileDir);
+
+  // 先检查 ~/.claude-gui 父目录（若已存在）不得为软链且须为目录
+  if (parentRoot && parentRoot !== root) {
+    try {
+      const parentSt = fs.lstatSync(parentRoot);
+      if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '受管浏览器配置父目录异常（符号链接或非目录）');
+      }
+    } catch (err) {
+      if (err instanceof ManagedBrowserError) throw err;
+      if (err?.code !== 'ENOENT') {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '无法安全检查受管浏览器配置父目录');
+      }
+    }
+  }
 
   // 检查 root 本身（若已存在）不得为软链且须为目录
   try {

@@ -400,6 +400,40 @@ async function checkDirAndTargetNotSymlink(dir, target) {
  * - 仅 ENOENT 返回默认；
  * - 符号链接、非普通文件、超 64 KiB、损坏 JSON 或瞬时不可读保守返回内存最近有效值（无则默认），绝不破坏原盘。
  */
+const RENAME_RETRYABLE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_RETRY_DELAYS_MS = Object.freeze([30, 60, 100, 150, 200]);
+
+/** 上限受控读盘（最多读 maxBytes + 1 字节），消除 fh.stat() 与 readFile() 之间的 TOCTOU 竞态。 */
+async function readHandleBounded(fh, maxBytes = BROWSER_PREFS_MAX_BYTES) {
+  const limit = maxBytes + 1;
+  const buf = Buffer.allocUnsafe(limit);
+  let offset = 0;
+  while (offset < limit) {
+    const { bytesRead } = await fh.read(buf, offset, limit - offset, null);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  if (offset > maxBytes) {
+    return { oversize: true, buffer: null };
+  }
+  return { oversize: false, buffer: buf.subarray(0, offset) };
+}
+
+/** 带 Windows EPERM/EBUSY/EACCES 瞬态锁退避重试的 rename。 */
+async function renameWithRetry(src, dest, retryDelaysMs = RENAME_RETRY_DELAYS_MS) {
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    try {
+      await fsp.rename(src, dest);
+      return;
+    } catch (err) {
+      if (!RENAME_RETRYABLE_CODES.has(err?.code) || attempt >= retryDelaysMs.length) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+    }
+  }
+}
+
 export async function readBrowserPrefs({ homeOverride = null, appPort = null, extraProtectedPorts = [] } = {}) {
   const target = browserPrefsFilePath(homeOverride);
   const dir = path.dirname(target);
@@ -423,9 +457,11 @@ export async function readBrowserPrefs({ homeOverride = null, appPort = null, ex
     if (!st.isFile() || st.size > BROWSER_PREFS_MAX_BYTES) {
       return fallback();
     }
-    const rawBuf = await fh.readFile();
+    const readRes = await readHandleBounded(fh, BROWSER_PREFS_MAX_BYTES);
     await fh.close();
     fh = null;
+    if (readRes.oversize) return fallback();
+    const rawBuf = readRes.buffer;
 
     let parsed;
     try {
@@ -531,22 +567,30 @@ export async function updateBrowserPrefs(patch, { homeOverride = null, appPort =
           fh = null;
           existing = getDefaultBrowserPrefs();
         } else {
-          const rawBuf = await fh.readFile();
-          await fh.close();
-          fh = null;
-
-          let parsed = null;
-          try {
-            const v = parsePrefsJson(rawBuf);
-            if (isPlainObject(v)) parsed = sanitizeJsonValue(v);
-          } catch {
-            parsed = null;
-          }
-          if (!parsed) {
-            corruptSmallBuf = rawBuf;
+          const readRes = await readHandleBounded(fh, BROWSER_PREFS_MAX_BYTES);
+          if (readRes.oversize) {
+            // 读盘期间文件增长超 64 KiB（消 TOCTOU）：转超限句柄通道安全备份
+            oversizeHandle = fh;
+            fh = null;
             existing = getDefaultBrowserPrefs();
           } else {
-            existing = normalizeStoredPrefs(parsed, { appPort, extraProtectedPorts });
+            const rawBuf = readRes.buffer;
+            await fh.close();
+            fh = null;
+
+            let parsed = null;
+            try {
+              const v = parsePrefsJson(rawBuf);
+              if (isPlainObject(v)) parsed = sanitizeJsonValue(v);
+            } catch {
+              parsed = null;
+            }
+            if (!parsed) {
+              corruptSmallBuf = rawBuf;
+              existing = getDefaultBrowserPrefs();
+            } else {
+              existing = normalizeStoredPrefs(parsed, { appPort, extraProtectedPorts });
+            }
           }
         }
       } catch (err) {
@@ -591,7 +635,7 @@ export async function updateBrowserPrefs(patch, { homeOverride = null, appPort =
         await oversizeHandle.close();
         oversizeHandle = null;
         const backupPath = makeCorruptBackupPath(target);
-        await fsp.rename(target, backupPath);
+        await renameWithRetry(target, backupPath);
         await pruneCorruptBackups(target, MAX_CORRUPT_BACKUPS);
       } else if (corruptSmallBuf !== null) {
         const backupPath = makeCorruptBackupPath(target);

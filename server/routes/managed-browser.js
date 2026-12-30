@@ -1,6 +1,6 @@
 // r331b: 受管工作浏览器全部 35 个对外端点（/api/managed-browser/*）+ 独立内部 MCP 通道（/internal/managed-browser-mcp/:tool）。
 import { Router } from 'express';
-import { isLocalReq } from '../services/auth.js';
+import { hasCfMarkerHeaders, isDirectLocalReq } from '../services/auth.js';
 import { matchesApiPrefix } from '../services/local-only-gate.js';
 import { grantTokenMatches, isTauriHost } from '../computer-use/grant-token.js';
 import { disableBrowserToolsGranted, readGrants } from '../computer-use/cu-grants.js';
@@ -51,10 +51,12 @@ import {
 } from '../services/managed-browser-controller.js';
 import { issueCanvasTicket } from '../services/managed-browser-canvas-ws.js';
 import { isActivePreviewProxyOrigin } from '../services/web-preview-proxy.js';
+import { isActiveLocalFilePreviewOrigin } from '../services/local-file-preview.js';
 
 const DEFAULT_BODY_LIMIT = 8 * 1024;           // 8 KiB
 const ANNOTATIONS_POST_LIMIT = 12 * 1024;      // 12 KiB
 const ANNOTATIONS_FORMAT_LIMIT = 34 * 1024;    // 34 KiB
+const mbStrictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
 // 7 个低敏免桌面管理凭证端点（其余 28 个受保护端点在 isTauriHost() 下强制单值 x-cgui-grant-token 头）
 const TAURI_EXEMPT_ENDPOINTS = new Set([
@@ -66,21 +68,6 @@ const TAURI_EXEMPT_ENDPOINTS = new Set([
   'POST:/api/managed-browser/runtime/cancel',
   'POST:/api/managed-browser/close',
 ]);
-
-const PROXY_MARKER_HEADERS = [
-  'cf-connecting-ip',
-  'cf-ray',
-  'cf-visitor',
-  'cf-ipcountry',
-  'x-forwarded-for',
-  'x-real-ip',
-  'forwarded',
-];
-
-function hasEdgeProxyMarkerHeaders(req) {
-  const headers = req?.headers || {};
-  return PROXY_MARKER_HEADERS.some((h) => headers[h] !== undefined);
-}
 
 function countHeaderOccurrences(rawHeaders, lowerName) {
   if (!Array.isArray(rawHeaders)) return 0;
@@ -113,8 +100,8 @@ export function managedBrowserPreGate(req, res, next) {
 
   res.setHeader('Cache-Control', 'no-store');
 
-  // 0) 严禁活跃本地预览隔离代理源访问任意受管浏览器接口（阻断 proxied-same-origin 豁免）
-  if (req.headers?.origin && isActivePreviewProxyOrigin(req.headers.origin)) {
+  // 0) 严禁活跃本地预览隔离代理源（含本地静态 HTML 预览源）访问任意受管浏览器接口（阻断 proxied-same-origin 豁免）
+  if (req.headers?.origin && (isActivePreviewProxyOrigin(req.headers.origin) || isActiveLocalFilePreviewOrigin(req.headers.origin))) {
     return res.status(403).json({
       ok: false,
       code: 'MB_LOCAL_ONLY',
@@ -135,8 +122,8 @@ export function managedBrowserPreGate(req, res, next) {
     }
   }
 
-  // 2) 本机回环专属门禁（严禁非回环 / 公网隧道 / 附带边缘代理标记头）
-  if (!isLocalReq(req) || hasEdgeProxyMarkerHeaders(req)) {
+  // 2) 本机回环直连专属门禁（严禁非回环 / 公网隧道 / 任意反向代理转发头与边缘标记头）
+  if (!isDirectLocalReq(req) || hasCfMarkerHeaders(req)) {
     return res.status(403).json({
       ok: false,
       code: 'MB_LOCAL_ONLY',
@@ -165,14 +152,48 @@ export function managedBrowserPreGate(req, res, next) {
   return next();
 }
 
-/** 严格路由级 JSON 解析中间件（按端点限 8 KiB / 12 KiB / 34 KiB，校验 media type 与纯对象）。 */
-function strictJsonBody(limitBytes) {
+/** 严格路由级 JSON 解析中间件（按端点限 8 KiB / 12 KiB / 34 KiB，校验 media type、Content-Encoding、UTF-8 与纯对象）。 */
+function strictJsonBody(limitBytes, { requireJsonContentType = false } = {}) {
   return (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     const method = String(req.method || 'GET').toUpperCase();
     if (method === 'GET' || method === 'HEAD') {
       req.body = {};
       return next();
+    }
+
+    const rawCe = req.headers?.['content-encoding'];
+    if (rawCe !== undefined && rawCe !== null) {
+      const ce = String(rawCe).trim().toLowerCase();
+      if (ce !== '' && ce !== 'identity') {
+        res.setHeader('Connection', 'close');
+        return res.status(415).json({
+          ok: false,
+          code: 'MB_UNSUPPORTED_MEDIA_TYPE',
+          error: '不支持压缩请求体，请发送纯 UTF-8 application/json',
+        });
+      }
+    }
+
+    const rawCt = String(req.headers?.['content-type'] || '');
+    const mediaType = rawCt.split(';')[0].trim().toLowerCase();
+    if (requireJsonContentType && mediaType !== 'application/json') {
+      res.setHeader('Connection', 'close');
+      return res.status(415).json({
+        ok: false,
+        code: 'MB_UNSUPPORTED_MEDIA_TYPE',
+        error: 'Content-Type 必须为 application/json',
+      });
+    }
+
+    const declaredLen = req.headers?.['content-length'] !== undefined ? Number(req.headers['content-length']) : Number.NaN;
+    if (Number.isFinite(declaredLen) && declaredLen > limitBytes) {
+      res.setHeader('Connection', 'close');
+      return res.status(413).json({
+        ok: false,
+        code: 'MB_PAYLOAD_TOO_LARGE',
+        error: `请求体超过大小上限 (${limitBytes} 字节)`,
+      });
     }
 
     const chunks = [];
@@ -184,6 +205,8 @@ function strictJsonBody(limitBytes) {
       total += chunk.length;
       if (total > limitBytes) {
         aborted = true;
+        req.pause();
+        res.setHeader('Connection', 'close');
         res.status(413).json({
           ok: false,
           code: 'MB_PAYLOAD_TOO_LARGE',
@@ -208,9 +231,8 @@ function strictJsonBody(limitBytes) {
         return next();
       }
 
-      const rawCt = String(req.headers?.['content-type'] || '');
-      const mediaType = rawCt.split(';')[0].trim().toLowerCase();
       if (mediaType !== 'application/json') {
+        res.setHeader('Connection', 'close');
         return res.status(415).json({
           ok: false,
           code: 'MB_UNSUPPORTED_MEDIA_TYPE',
@@ -218,9 +240,20 @@ function strictJsonBody(limitBytes) {
         });
       }
 
+      let text;
+      try {
+        text = mbStrictUtf8Decoder.decode(Buffer.concat(chunks));
+      } catch {
+        return res.status(400).json({
+          ok: false,
+          code: 'MB_INVALID_INPUT',
+          error: '请求体必须为合法 UTF-8 编码',
+        });
+      }
+
       let parsed;
       try {
-        parsed = parseSafeJson(Buffer.concat(chunks).toString('utf8'));
+        parsed = parseSafeJson(text);
       } catch {
         return res.status(400).json({
           ok: false,
@@ -274,6 +307,7 @@ function wrap(fn) {
 
 const router = Router();
 const json8k = strictJsonBody(DEFAULT_BODY_LIMIT);
+const json8kStrict = strictJsonBody(DEFAULT_BODY_LIMIT, { requireJsonContentType: true });
 const json12k = strictJsonBody(ANNOTATIONS_POST_LIMIT);
 const json34k = strictJsonBody(ANNOTATIONS_FORMAT_LIMIT);
 
@@ -307,8 +341,8 @@ router.post('/managed-browser/settings', json8k, wrap(async (req, res) => {
   res.json(await updateManagedBrowserSettings(req.body));
 }));
 
-// r362: 清理受管浏览器会话数据（运行态在线清 cookies/cache、拒清 history 409；空闲态两阶段白名单磁盘清理）
-router.post('/managed-browser/data/clear', json8k, wrap(async (req, res) => {
+// r362: 清理受管浏览器会话数据（运行态在线清 cookies/cache、拒清 history 409；空闲态两阶段白名单磁盘清理；空体亦强制校验 Content-Type）
+router.post('/managed-browser/data/clear', json8kStrict, wrap(async (req, res) => {
   res.json(await clearManagedBrowserData(req.body));
 }));
 
@@ -575,8 +609,8 @@ export const managedBrowserInternalMcpRouter = Router();
 
 managedBrowserInternalMcpRouter.post('/internal/managed-browser-mcp/:tool', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
-  // 1) 本机回环套接字校验
-  if (!isLocalReq(req)) {
+  // 1) 本机回环直连套接字校验
+  if (!isDirectLocalReq(req) || hasCfMarkerHeaders(req)) {
     return res.status(403).json({ ok: false, code: 'MB_LOCAL_ONLY', error: '内部 MCP 通道仅限本机回环' });
   }
   // 2) Host 仅限回环字面量（127.0.0.1:<port> / [::1]:<port>）

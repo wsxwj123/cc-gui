@@ -25,6 +25,10 @@ import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { ChatWebLinkModePicker } from './ChatWebLinkModePicker.jsx';
 import { BrowserImportModal } from './BrowserImportModal.jsx';
 import {
+  dispatchComposerFillWithReceipt,
+  getFocusedSessionSnapshot,
+} from './BrowserAnnotationOverlay.jsx';
+import {
   BROWSER_RECENT_URLS_CHANGED_EVENT,
   clearRecentPreviewUrls,
   readRecentPreviewUrls,
@@ -72,22 +76,13 @@ function formatBytes(n) {
   return `${(v / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function dispatchComposerFillVerified(text) {
-  const payload = { text, handled: false, filled: false };
-  window.dispatchEvent(new CustomEvent('cgui:fill-composer', { detail: payload }));
-  return Boolean(payload.handled && payload.filled);
-}
-
-export function BrowserSettingsTab({ isLocal: propIsLocal, authPending: propAuthPending } = {}) {
-  const storeRemoteAuth = useStore((s) => s.remoteAuth);
-  const authResolved = storeRemoteAuth?.resolved === true
-    ? true
-    : (typeof propAuthPending === 'boolean' ? !propAuthPending : false);
-  const isLocal = storeRemoteAuth?.resolved === true
-    ? storeRemoteAuth?.isLocal === true
-    : Boolean(propIsLocal && authResolved);
+export function BrowserSettingsTab() {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const authResolved = remoteAuth?.resolved === true;
+  const isLocal = authResolved && remoteAuth?.isLocal === true;
 
   const mountedRef = useRef(true);
+  const timersRef = useRef(new Set());
   const [prefs, setPrefs] = useState({
     homepageMode: 'start-page',
     customHomepageUrl: '',
@@ -118,11 +113,23 @@ export function BrowserSettingsTab({ isLocal: propIsLocal, authPending: propAuth
   const savedTimerRef = useRef(null);
   const homepageInputRef = useRef(null);
 
+  const scheduleTimer = useCallback((fn, ms) => {
+    const id = setTimeout(() => {
+      timersRef.current.delete(id);
+      if (mountedRef.current) fn();
+    }, ms);
+    timersRef.current.add(id);
+    return id;
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
+    const activeTimers = timersRef.current;
     return () => {
       mountedRef.current = false;
       clearTimeout(savedTimerRef.current);
+      for (const id of activeTimers) clearTimeout(id);
+      activeTimers.clear();
     };
   }, []);
 
@@ -279,7 +286,7 @@ export function BrowserSettingsTab({ isLocal: propIsLocal, authPending: propAuth
     if (homepageUrlDraft.trim()) {
       await saveCustomHomepage();
     } else {
-      setTimeout(() => homepageInputRef.current?.focus?.(), 20);
+      scheduleTimer(() => homepageInputRef.current?.focus?.(), 20);
     }
   };
 
@@ -460,7 +467,20 @@ export function BrowserSettingsTab({ isLocal: propIsLocal, authPending: propAuth
     setErrorMsg('');
     try {
       const res = await mbHandoff({ mode: 'existing', pid });
-      if (dispatchComposerFillVerified(res.promptText)) {
+      const chatInputEl = typeof document !== 'undefined'
+        ? document.querySelector('[data-cgui="composer-input"], [data-cgui="home-input"]')
+        : null;
+      if (!chatInputEl) {
+        setErrorMsg('未找到可用的对话输入框');
+        return;
+      }
+      const targetSnap = getFocusedSessionSnapshot();
+      const receipt = dispatchComposerFillWithReceipt({
+        text: res.promptText,
+        targetKey: targetSnap.targetKey,
+        expectedSessionId: targetSnap.expectedSessionId,
+      });
+      if (receipt?.ok) {
         flashNotice('已将接管指令填入对话输入框（请确认后手动发送）');
       } else {
         setErrorMsg('未找到可用的对话输入框');

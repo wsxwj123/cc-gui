@@ -5185,7 +5185,7 @@ export const BROWSER_DATA_CLEAR_WHITELIST = Object.freeze({
   ]),
 });
 
-const CLEAR_RETRYABLE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const CLEAR_RETRYABLE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
 const DEFAULT_CLEAR_RETRY_DELAYS_MS = Object.freeze([50, 100, 150, 200, 250]);
 
 async function runWithClearRetry(fn, { retryDelaysMs = DEFAULT_CLEAR_RETRY_DELAYS_MS } = {}) {
@@ -5334,7 +5334,7 @@ export async function clearProfileDataOnDisk(profileDir, scopes, { homeOverride 
   }
 }
 
-export async function clearManagedBrowserData(body = {}) {
+export async function clearManagedBrowserData(body = {}, { homeOverride = null } = {}) {
   if (!isPlainObject(body)) {
     throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', '请求体必须为对象');
   }
@@ -5398,6 +5398,9 @@ export async function clearManagedBrowserData(body = {}) {
       } catch {
         tabSessionId = null;
       }
+      if (scopes.includes('cache') && !tabSessionId) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '受管浏览器当前无可用活跃标签页会话，无法在线清理缓存，请先打开页面或关闭浏览器后重试');
+      }
       if (scopes.includes('cookies')) {
         if (tabSessionId) {
           await instRef.sendCdp('Network.clearBrowserCookies', {}, tabSessionId, 5000);
@@ -5406,9 +5409,7 @@ export async function clearManagedBrowserData(body = {}) {
         }
       }
       if (scopes.includes('cache')) {
-        if (tabSessionId) {
-          await instRef.sendCdp('Network.clearBrowserCache', {}, tabSessionId, 5000);
-        }
+        await instRef.sendCdp('Network.clearBrowserCache', {}, tabSessionId, 5000);
       }
       return {
         ok: true,
@@ -5418,8 +5419,8 @@ export async function clearManagedBrowserData(body = {}) {
       };
     }
 
-    const profileDir = managedProfileDir(profileId);
-    await clearProfileDataOnDisk(profileDir, scopes);
+    const profileDir = managedProfileDir(profileId, homeOverride);
+    await clearProfileDataOnDisk(profileDir, scopes, { homeOverride });
     return {
       ok: true,
       profileId,
@@ -5434,6 +5435,12 @@ export async function clearManagedBrowserData(body = {}) {
       } else {
         profileOp.state = 'idle';
         profileOp.profileId = null;
+        if (prevState === 'running' && (!activeInstance || activeInstance.closed)) {
+          activeInstance = null;
+          settingsRestartRequired = false;
+          canvasBridge?.onClearProfileTickets?.(prevProfileId);
+          canvasBridge?.onInstanceClosed?.(prevProfileId, 'crashed');
+        }
       }
     }
   }

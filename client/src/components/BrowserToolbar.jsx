@@ -25,7 +25,7 @@ import {
   Tablet,
   X,
 } from './Icon.jsx';
-import { AnchoredPopover } from './SessionSelectors.jsx';
+import { AnchoredPopover, fixedCalibration } from './SessionSelectors.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { resolveOmniboxInput } from '../utils/browserUrlRouter.js';
 import { isBlankUrl } from '../utils/webPreviewSessionState.js';
@@ -140,53 +140,78 @@ export function BrowserToolbar({
     };
   }, []);
 
-  // 地址栏 Esc 捕获监听（原 WorkBrowserPanel.jsx 迁入）：组字中 Esc 不拦截；非组字 Esc 单层退场（先关建议浮层，再还原地址），绝不穿透关面板
+  // 地址栏 Esc 捕获监听（原 WorkBrowserPanel.jsx 迁入）：组字中 Esc 不拦截；非组字 Esc 单层退场（建议浮层打开时即使焦点离开输入框亦优先收起，否则还原地址），绝不穿透关面板
   useEffect(() => {
     const onUrlEsc = (e) => {
       if (e.key !== 'Escape' || isImeKeydown(e)) return;
-      if (addressInputRef?.current && e.target === addressInputRef.current) {
+      const onAddressInput = Boolean(addressInputRef?.current && e.target === addressInputRef.current);
+      if (suggestionsOpenRef.current) {
         e.preventDefault();
         e.stopPropagation();
-        e.nativeEvent?.stopImmediatePropagation?.();
-        if (suggestionsOpenRef.current) {
-          setSuggestionsOpen(false);
-          setHighlightIdx(-1);
-        } else {
-          setAddressInput(isBlankUrl(loadedUrl) ? '' : loadedUrl);
-          onRestoreRef.current?.();
-        }
+        e.stopImmediatePropagation?.();
+        setSuggestionsOpen(false);
+        setHighlightIdx(-1);
+        return;
+      }
+      if (onAddressInput) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        setAddressInput(isBlankUrl(loadedUrl) ? '' : loadedUrl);
+        onRestoreRef.current?.();
       }
     };
     window.addEventListener('keydown', onUrlEsc, true);
     return () => window.removeEventListener('keydown', onUrlEsc, true);
   }, [addressInputRef, loadedUrl, setAddressInput]);
 
-  // 建议浮层位置测量与点击外部关闭
+  // 建议浮层位置测量（rAF 节流 + fixedCalibration --ui-zoom 坐标标定）与点击外部关闭
   useEffect(() => {
     if (!suggestionsOpen) return undefined;
-    const updatePos = () => {
+    let posRafId = 0;
+    const measurePosNow = () => {
+      posRafId = 0;
       const el = inputWrapRef.current;
       if (!el) return;
+      const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
+      const cal = fixedCalibration();
+      const scaleX = cal.sx || z;
+      const scaleY = cal.sy || z;
+      const pad = 8 * scaleX;
+      const gap = 4 * scaleY;
       const r = el.getBoundingClientRect();
-      setSuggestRect({
-        left: Math.max(8, Math.round(r.left)),
-        top: Math.round(r.bottom + 4),
-        width: Math.max(220, Math.round(r.width)),
-      });
+      const vw = window.innerWidth * (scaleX / z);
+      const rawW = Math.min(Math.max(220 * scaleX, r.width), Math.max(220 * scaleX, vw - 2 * pad));
+      const rawLeft = Math.max(pad, Math.min(r.left, vw - pad - rawW));
+      const next = {
+        left: Math.round((rawLeft - cal.ox) / cal.sx),
+        top: Math.round((r.bottom + gap - cal.oy) / cal.sy),
+        width: Math.round(rawW / cal.sx),
+      };
+      setSuggestRect((prev) => (
+        prev && prev.left === next.left && prev.top === next.top && prev.width === next.width
+          ? prev
+          : next
+      ));
     };
-    updatePos();
+    const scheduleUpdatePos = () => {
+      if (posRafId) return;
+      posRafId = window.requestAnimationFrame(measurePosNow);
+    };
+    measurePosNow();
     const onDocPointerDown = (e) => {
       if (inputWrapRef.current?.contains(e.target)) return;
       if (suggestionsBoxRef.current?.contains(e.target)) return;
       setSuggestionsOpen(false);
       setHighlightIdx(-1);
     };
-    window.addEventListener('resize', updatePos);
-    window.addEventListener('scroll', updatePos, true);
+    window.addEventListener('resize', scheduleUpdatePos);
+    window.addEventListener('scroll', scheduleUpdatePos, true);
     document.addEventListener('pointerdown', onDocPointerDown, true);
     return () => {
-      window.removeEventListener('resize', updatePos);
-      window.removeEventListener('scroll', updatePos, true);
+      if (posRafId) window.cancelAnimationFrame(posRafId);
+      window.removeEventListener('resize', scheduleUpdatePos);
+      window.removeEventListener('scroll', scheduleUpdatePos, true);
       document.removeEventListener('pointerdown', onDocPointerDown, true);
     };
   }, [suggestionsOpen]);
@@ -489,7 +514,7 @@ export function BrowserToolbar({
             position: 'fixed',
             left: suggestRect.left,
             top: suggestRect.top,
-            width: Math.min(suggestRect.width, Math.max(220, window.innerWidth - suggestRect.left - 8)),
+            width: suggestRect.width,
             zIndex: 9990,
           }}
           className="rounded-lg border border-canvas-deep bg-[var(--cgui-surface-opaque,var(--bg-canvas))] shadow-popover py-1 max-h-64 overflow-y-auto font-body"

@@ -1,19 +1,25 @@
-// r331b: 受管工作浏览器前端 API 封装（自动附带 X-CGUI-Grant-Token 请求头，绝不放 URL 查询参数；支持 fetch 流式 SSE 与 Blob 缩略图）。
+// r331b: 受管工作浏览器前端 API 封装（仅向 /api/managed-browser/* 及显式声明的授权写端点附带 X-CGUI-Grant-Token 请求头，绝不放 URL 查询参数）。
 import { getCuGrantToken, loadCuGrantTokenFromTauri } from './cuGrantToken.js';
 
-async function resolveGrantHeaders(extra = {}) {
+function isManagedBrowserApiUrl(url) {
+  return typeof url === 'string' && url.startsWith('/api/managed-browser/');
+}
+
+async function resolveGrantHeaders(extra = {}, { includeGrant = true } = {}) {
+  const headers = { ...extra };
+  if (!includeGrant) return headers;
   let token = getCuGrantToken();
   if (!token) {
     try { token = await loadCuGrantTokenFromTauri(); } catch { token = ''; }
   }
-  const headers = { ...extra };
   if (token) headers['X-CGUI-Grant-Token'] = token;
   return headers;
 }
 
-async function requestJson(url, { method = 'GET', body, signal } = {}) {
+async function requestJson(url, { method = 'GET', body, signal, withGrant } = {}) {
   const baseHeaders = body !== undefined ? { 'Content-Type': 'application/json' } : {};
-  const headers = await resolveGrantHeaders(baseHeaders);
+  const includeGrant = typeof withGrant === 'boolean' ? withGrant : isManagedBrowserApiUrl(url);
+  const headers = await resolveGrantHeaders(baseHeaders, { includeGrant });
   const res = await fetch(url, {
     method,
     headers,
@@ -116,10 +122,11 @@ export const mbFormatAnnotations = (items, headerNote) => requestJson('/api/mana
 });
 export const mbHandoff = (payload) => requestJson('/api/managed-browser/handoff', { method: 'POST', body: payload });
 
-/** 通过公开电脑操控授权端点开启或撤销接管已登录浏览器权限。 */
+/** 通过公开电脑操控授权端点开启或撤销接管已登录浏览器权限（Tauri 下扩权需携带桌面管理凭证头）。 */
 export const mbSetTakeoverGrant = (browserProfile) => requestJson('/api/computer-use/grants', {
   method: 'POST',
   body: { browserProfile: Boolean(browserProfile) },
+  withGrant: true,
 });
 
 /** 带管理凭证头拉取缩略图二进制并转为临时 blob: 对象地址（严禁把凭证放入 URL 查询参数）。 */
@@ -144,9 +151,12 @@ export async function mbFetchScreenshotObjectUrl({ profileId = 'default', tabId,
   return URL.createObjectURL(blob);
 }
 
-/** 经带头 fetch 流式读取 SSE（覆盖评论单事件与下载进度流，严禁 URL 查询参数带凭证）。 */
+/** 经带头 fetch 流式读取 SSE（仅对 /api/managed-browser/* 附带管理凭证头，严禁 URL 查询参数带凭证）。 */
 export async function subscribeFetchSse(url, { onEvent, onError, signal } = {}) {
-  const headers = await resolveGrantHeaders({ Accept: 'text/event-stream' });
+  const headers = await resolveGrantHeaders(
+    { Accept: 'text/event-stream' },
+    { includeGrant: isManagedBrowserApiUrl(url) },
+  );
   const res = await fetch(url, {
     method: 'GET',
     headers,
