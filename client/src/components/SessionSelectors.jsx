@@ -506,7 +506,7 @@ export function ProviderSwitchList({ onSwitched }) {
       {rows.map((p) => (
         <div key={p.id} className={`flex items-center group/prov ${isCur(p) ? 'bg-accent-subtle' : ''}`}>
           {/* data-provider-id:INTERFACE-r125 §D 行锚点(挂在可点的切换按钮上,即"行"本身)。 */}
-          <button disabled={switching} onClick={() => switchTo(p.id)} data-provider-id={p.id}
+          <button type="button" disabled={switching} onClick={() => switchTo(p.id)} data-provider-id={p.id}
             className={`flex-1 min-w-0 text-left px-3 py-1.5 flex items-center gap-2 hover:bg-canvas-warm transition-colors ${switching ? 'opacity-50' : ''}`}>
             {/* r78:每行的 provider 头像(用户设的 emoji / 内置图标 / 上传图;未设按名字回落)。 */}
             <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={15} />
@@ -518,7 +518,7 @@ export function ProviderSwitchList({ onSwitched }) {
           </button>
           {isCur(p) && quotaLow && <QuotaLowDot className="mr-1.5" onJump={() => onSwitched?.()} />}
           {p.source !== 'official' && (
-            <button onClick={() => openEdit(p)} title="编辑该 Provider"
+            <button type="button" onClick={() => openEdit(p)} title="编辑该 Provider"
               className="p-1 mr-1.5 text-ink-faint hover:text-accent shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 transition-opacity max-md:hidden">
               <Pencil size={14} />
             </button>

@@ -141,12 +141,13 @@ const rejects = (files, code, label, opts = {}) =>
   // 语义引脚(不钉行形态):取全局解析器实参里的 limit 值。R07 给该调用加了 verify 之后
   // 单行字面量正则过期过一次 —— 换行/加选项/改键序/插注释都不该让引脚红,改值必须红。
   assert.equal(expressJsonLimit(index, 'jsonParser'), '25mb', 'd8: 全局 body 限额未改');
-  assert.match(index, /req\.path === '\/api\/skins\/import-dir' \? next\(\)/, 'd8: 全局解析器对该路由让路');
+  assert.match(index, /(?:req\.path === '\/api\/skins\/import-dir'|\(np === '\/api\/skins\/import-dir' && rawNorm === '\/api\/skins\/import-dir'\))\s*\?\s*next\(\)/, 'd8: 全局解析器对该路由让路');
 }
 
 // ── ① 提示词全文页面内展示 + ② 前端文件夹入口(源码哨兵)────────
 {
   const src = readFileSync(new URL('../../client/src/components/SkinPanel.jsx', import.meta.url), 'utf8');
+  const batchSrc = readFileSync(new URL('../../client/src/utils/skinBatchImport.js', import.meta.url), 'utf8');
   const promptBlock = src.slice(src.indexOf("tab === 'prompt' && ("), src.indexOf('{notice && ('));
   assert.ok(promptBlock, 'p0: prompt 块定位');
   assert.match(promptBlock, /<pre className="[^"]*overflow-y-auto[^"]*"/, 'p1①: 展示区是可滚动 <pre>');
@@ -159,13 +160,16 @@ const rejects = (files, code, label, opts = {}) =>
   assert.match(src, /\{CAN_PICK_DIR && \(/, 'p2②: 入口按特性检测门控');
   assert.match(src, /webkitdirectory="" directory="" multiple/, 'p2②: 目录选择 input');
   assert.match(src, /fetch\('\/api\/skins\/import-dir'/, 'p2②: 走新端点');
-  assert.match(src, /webkitRelativePath\.split\('\/'\)\.slice\(1\)\.join\('\/'\)/, 'p2②: 剥掉顶层目录名');
-  assert.ok(src.includes('皮肤包（.zip / .cguiskin / 文件夹，≤30MB）'), 'p2②: 说明文字含文件夹通道');
+  assert.match(src, /planDirectoryImport\(fileList\)/, 'p2②: SkinPanel 接入 planDirectoryImport');
+  assert.match(batchSrc, /segs\.slice\(1\)\.join\('\/'\)/, 'p2②: skinBatchImport 剥掉顶层目录名');
+  assert.match(src, /\.zip \/ \.cguiskin.*文件夹.*≤30MB/, 'p2②: 说明文字含文件夹通道与 30MB 上限');
   // 客户端下限与服务端 DIR_LIMITS 同口径(改一边不改另一边 → 这里红)
-  const num = (re, mul = 1) => Number(src.match(re)[1]) * mul;
-  assert.equal(num(/const DIR_MAX_FILES = (\d+);/), DIR_LIMITS.maxFiles, 'p3②: 文件数上限双端一致');
-  assert.equal(num(/const DIR_MAX_FILE_BYTES = (\d+) \* 1024 \* 1024;/, 1024 * 1024), DIR_LIMITS.maxFileBytes, 'p3②: 单文件上限双端一致');
-  assert.equal(num(/const DIR_MAX_TOTAL_BYTES = (\d+) \* 1024 \* 1024;/, 1024 * 1024), DIR_LIMITS.maxTotalBytes, 'p3②: 总量上限双端一致');
+  const num = (re, mul = 1) => Number(batchSrc.match(re)[1]) * mul;
+  assert.equal(num(/export const DIR_MAX_FILES = (\d+);/), DIR_LIMITS.maxFiles, 'p3②: 文件数上限双端一致');
+  assert.equal(num(/export const DIR_MAX_FILE_BYTES = (\d+) \* 1024 \* 1024;/, 1024 * 1024), DIR_LIMITS.maxFileBytes, 'p3②: 单文件上限双端一致');
+  assert.equal(num(/export const DIR_MAX_TOTAL_BYTES = (\d+) \* 1024 \* 1024;/, 1024 * 1024), DIR_LIMITS.maxTotalBytes, 'p3②: 总量上限双端一致');
+  assert.equal(num(/export const DIR_MAX_DEPTH = (\d+);/), DIR_LIMITS.maxDepth, 'p3②: 目录深度上限双端一致');
+  assert.equal(num(/export const DIR_MAX_PATH_LEN = (\d+);/), DIR_LIMITS.maxPathLen, 'p3②: 路径长度上限双端一致');
 }
 
 // ── 生产目录零触碰自证 ──────────────────────────────────────

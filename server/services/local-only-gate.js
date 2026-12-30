@@ -128,6 +128,9 @@ export function isAbsoluteLocalOnlyEndpoint(method, rawPath) {
       || normPath === '/api/env-check/install'
       || normPath === '/api/download-update'
       || normPath === '/api/diagnostics/doctor'
+      || normPath === '/api/skins/import'
+      || normPath === '/api/skins/import-dir'
+      || normPath === '/api/skins/import-inline'
       || matchPrefix(normPath, '/api/claude-update')
       || matchPrefix(normPath, '/api/update-cleanup')
     ) {
@@ -152,6 +155,7 @@ export function isAbsoluteLocalOnlyEndpoint(method, rawPath) {
     matchPrefix(normPath, '/api/diagnostics/request-traces')
     || matchPrefix(normPath, '/api/diagnostics/traces')
     || matchPrefix(normPath, '/api/request-traces')
+    || normPath.startsWith('/api/skins/')
   )) {
     return true;
   }

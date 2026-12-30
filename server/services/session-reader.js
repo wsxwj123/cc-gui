@@ -1674,7 +1674,7 @@ export function classifyTaskNotification(text, declaredKind = null) {
       noticeKind: 'agent-message',
       fromAgent: agentEnv?.fromAgent || null,
       confirmed: declaredAgent,
-      status: raw.match(/<status>\s*([^<]*?)\s*<\/status>/)?.[1] || null,
+      status: null,
     };
   }
   const declared = declaredKind === 'task-notification';
@@ -1682,8 +1682,8 @@ export function classifyTaskNotification(text, declaredKind = null) {
   if (!declared && !wellFormed) return null;
   return {
     confirmed: declared,
-    status: raw.match(/<status>\s*([^<]*?)\s*<\/status>/)?.[1] || null,
-    taskId: raw.match(/<task-id>\s*([^<]*?)\s*<\/task-id>/)?.[1] || null,
+    status: raw.match(/<status>([^<]*)<\/status>/)?.[1]?.trim() || null,
+    taskId: raw.match(/<task-id>([^<]*)<\/task-id>/)?.[1]?.trim() || null,
   };
 }
 
@@ -2498,9 +2498,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         // /compact 等控制命令保持隐藏,不回归"斜杠命令多出隐藏消息"旧 bug。
         const cmdPrompt = reconstructCommandPrompt(text, { bareToName: !sawRealUser });
         const shownText = cmdPrompt || text;
-        // 协议明确声明 origin.kind==='human' 时，即使用户首行贴入 <task-notification> 或 <agent-message> 也不得误吞。
-        const isHumanEnvelope = record.origin?.kind === 'human' && /^\s*<(task-notification|agent-message)\b/.test(text);
-        if (shownText && (cmdPrompt || isHumanEnvelope || !isLocalCommandEcho(text))) {
+        // 经 classifyTaskNotification 判定非系统通知（返回 null）后，仍以 <task-notification / <agent-message 开头的文本
+        // 属于人工消息（人工粘贴、半闭合标签或信封后附提问等），不得再被 isLocalCommandEcho 二次吞没。
+        const isHumanNoticeLike = /^\s*<(task-notification|agent-message)\b/.test(text);
+        if (shownText && (cmdPrompt || isHumanNoticeLike || !isLocalCommandEcho(text))) {
           // This is a real user prompt — flush previous turn and start new user message
           flushTurn();
           userPromptsSinceFlush += 1;

@@ -3,11 +3,12 @@
 // zip + 三件套粘贴 + dsh JSON 三条导入通道、AI 提示词生成器、「开发者皮肤(本机)」
 // 总开关(默认关,首次启用 confirmDialog 明示权限;永无分享/市场入口)。
 // 模态红线:flex 列三段(禁 sticky footer)、confirmDialog(Tauri 禁原生 confirm)。
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Palette, Copy, Trash2, X, Sparkles, Check } from './Icon.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { copyText } from '../utils/clipboard.js';
+import { isImeKeydown } from '../utils/imeGuard.js';
 import {
   activateSkin, deactivateSkin, getSkinState, subscribeSkin, getSkinVersion,
   devSkinsEnabled, setDevSkinsEnabled, SKIN_TOKENS_CLIENT, SKIN_TOKENS_REJECTED_CLIENT,
@@ -184,16 +185,35 @@ function detectInlineKind(text) {
 function SkinManagerDialog({ onClose, onChanged }) {
   const fileRef = useRef(null);
   const dirRef = useRef(null);
+  const abortCtrlRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  const handleClose = useCallback(() => {
+    abortCtrlRef.current?.abort();
+    abortCtrlRef.current = null;
+    onClose();
+  }, [onClose]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortCtrlRef.current?.abort();
+      abortCtrlRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     const onEsc = (e) => {
+      if (isImeKeydown(e)) return;
       if (e.key !== 'Escape') return;
       if (document.querySelector('[data-cgui-confirm]')) return;
       e.stopPropagation();
-      onClose();
+      handleClose();
     };
     window.addEventListener('keydown', onEsc, true);
     return () => window.removeEventListener('keydown', onEsc, true);
-  }, [onClose]);
+  }, [handleClose]);
   const [tab, setTab] = useState('prompt'); // prompt | dsw | trio
   const [name, setName] = useState('');
   const [css, setCss] = useState('');
@@ -206,6 +226,10 @@ function SkinManagerDialog({ onClose, onChanged }) {
   const dragDepthRef = useRef(0);
   const [busy, setBusy] = useState(false);
 
+  const cancelBatch = () => {
+    abortCtrlRef.current?.abort();
+  };
+
   const report = (d, fallback) => {
     const warn = (d.warnings || []).map((w) => w.message).join('；');
     setNotice({
@@ -215,19 +239,27 @@ function SkinManagerDialog({ onClose, onChanged }) {
     });
   };
 
-  // r359: 串行批量导入执行器（单包失败不阻断后续，结束后汇总成功/失败明细；任一成功即刷新列表）
+  // r359: 串行批量导入执行器（支持中途取消与关窗/卸载中止在途请求；单包失败不阻断后续，结束后汇总成功/失败明细；任一成功即刷新列表）
   const runSkinBatch = async (tasks, { ignoredNames = [] } = {}) => {
     if (!Array.isArray(tasks) || tasks.length === 0) return;
+    abortCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    abortCtrlRef.current = ctrl;
+    const { signal } = ctrl;
+    const isStopped = () => signal.aborted || !mountedRef.current;
+
     setBusy(true);
     setNotice(null);
     setProgress(null);
     const results = [];
     try {
       for (let i = 0; i < tasks.length; i += 1) {
+        if (isStopped()) break;
         const task = tasks[i];
         setProgress({ current: i + 1, total: tasks.length, label: task.label });
         if (task.kind === 'archive') {
           const reject = await validateArchiveFile(task.file);
+          if (isStopped()) break;
           if (reject) {
             results.push({ ok: false, label: task.label, error: reject });
             continue;
@@ -237,9 +269,12 @@ function SkinManagerDialog({ onClose, onChanged }) {
               method: 'POST',
               headers: { 'x-upload-name': encodeURIComponent(task.file.name) },
               body: task.file,
+              signal,
             });
+            if (isStopped()) break;
             let d = {};
             try { d = await r.json(); } catch {}
+            if (isStopped()) break;
             if (r.ok && !d.error) {
               const warningsText = (d.warnings || []).map((w) => w.message).filter(Boolean).join('；');
               results.push({ ok: true, label: task.label, name: d.name || task.label, warningsText });
@@ -247,6 +282,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
               results.push({ ok: false, label: task.label, error: d.message || d.error || `HTTP ${r.status}` });
             }
           } catch (e) {
+            if (isStopped() || e?.name === 'AbortError') break;
             results.push({ ok: false, label: task.label, error: e?.message || '网络异常' });
           }
         } else if (task.kind === 'dir') {
@@ -258,15 +294,20 @@ function SkinManagerDialog({ onClose, onChanged }) {
           try {
             const files = [];
             for (const e of task.entries) {
+              if (isStopped()) break;
               files.push({ path: e.path, dataB64: await fileToB64(e.f) });
             }
+            if (isStopped()) break;
             const r = await fetch('/api/skins/import-dir', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ name: task.name, files }),
+              signal,
             });
+            if (isStopped()) break;
             let d = {};
             try { d = await r.json(); } catch {}
+            if (isStopped()) break;
             if (r.ok && !d.error) {
               const warningsText = (d.warnings || []).map((w) => w.message).filter(Boolean).join('；');
               results.push({ ok: true, label: task.label, name: d.name || task.label, warningsText });
@@ -274,17 +315,31 @@ function SkinManagerDialog({ onClose, onChanged }) {
               results.push({ ok: false, label: task.label, error: d.message || d.error || `HTTP ${r.status}` });
             }
           } catch (e) {
+            if (isStopped() || e?.name === 'AbortError') break;
             results.push({ ok: false, label: task.label, error: e?.message || '读取或上传失败' });
           }
         }
       }
     } finally {
-      setProgress(null);
-      setBusy(false);
+      if (abortCtrlRef.current === ctrl) abortCtrlRef.current = null;
+      if (mountedRef.current) {
+        setProgress(null);
+        setBusy(false);
+      }
+    }
+    const succeededCount = results.filter((r) => r && r.ok).length;
+    if (succeededCount > 0) onChanged?.();
+    if (!mountedRef.current) return;
+    if (signal.aborted) {
+      setNotice({
+        ok: succeededCount > 0,
+        tone: succeededCount > 0 ? 'partial' : 'error',
+        text: succeededCount > 0 ? `已取消批量导入（此前已成功导入 ${succeededCount} 个）。` : '已取消批量导入。',
+      });
+      return;
     }
     const summary = summarizeBatchResults(results, { ignoredNames });
     setNotice({ ok: summary.ok, tone: summary.tone, text: summary.text });
-    if (summary.succeeded.length > 0) onChanged?.();
   };
 
   const importArchives = async (fileList, ignoredNames = []) => {
@@ -389,11 +444,11 @@ function SkinManagerDialog({ onClose, onChanged }) {
   };
 
   return createPortal(
-    <div data-cgui-skin-dialog className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={onClose}>
+    <div data-cgui-skin-dialog className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={handleClose}>
       <div
         data-testid="skin-drop-zone"
         data-drag-active={dragActive ? 'true' : undefined}
-        className={`glass-popover rounded-panel w-[560px] max-w-[calc(var(--app-w,100vw)-2rem)] max-h-[calc(var(--app-h,100dvh)-6rem)] flex flex-col animate-glass-rise transition-shadow ${dragActive ? 'ring-2 ring-accent/60 border border-accent/60' : ''}`}
+        className={`glass-popover rounded-panel w-[560px] max-w-[calc(var(--app-w,100%)-2rem)] max-h-[calc(var(--app-h,100%)-6rem)] flex flex-col animate-glass-rise transition-shadow border ${dragActive ? 'border-accent/60 ring-2 ring-accent/60' : 'border-transparent'}`}
         onClick={(e) => e.stopPropagation()}
         onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
@@ -404,7 +459,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
         <div className="shrink-0 px-4 py-3 border-b border-canvas-deep/60 flex items-center gap-2">
           <Palette size={14} className="text-accent" />
           <span className="text-[0.8125rem] font-medium text-ink font-body flex-1">导入皮肤 / AI 生成</span>
-          <button type="button" onClick={onClose} className="p-1 rounded hover:bg-canvas-deep/60"><X size={14} className="text-ink-faint" /></button>
+          <button type="button" onClick={handleClose} className="p-1 rounded hover:bg-canvas-deep/60"><X size={14} className="text-ink-faint" /></button>
         </div>
         {/* 正文(flex-1 滚动) */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
@@ -437,8 +492,16 @@ function SkinManagerDialog({ onClose, onChanged }) {
             <span className="text-[0.75rem] text-ink-faint font-body">支持单选/多选 .zip / .cguiskin、单/多皮肤文件夹或直接拖拽皮肤包到此弹窗（单包 ≤30MB）。导入素材版权由使用者自行负责，仅限个人使用。</span>
           </div>
           {progress && (
-            <div data-testid="skin-import-progress" className="text-[length:var(--fs-meta)] leading-[1.4] font-body px-2.5 py-1.5 rounded-md bg-canvas-warm border border-canvas-deep text-ink-soft">
-              正在导入 {progress.current}/{progress.total}：{progress.label}…
+            <div data-testid="skin-import-progress" className="text-[length:var(--fs-meta)] leading-[1.4] font-body px-2.5 py-1.5 rounded-md bg-canvas-warm border border-canvas-deep text-ink-soft flex items-center gap-2">
+              <span className="flex-1 min-w-0 truncate">正在导入 {progress.current}/{progress.total}：{progress.label}…</span>
+              <button
+                type="button"
+                data-testid="skin-import-cancel"
+                onClick={cancelBatch}
+                className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep hover:bg-canvas-deep/60 text-ink-muted hover:text-ink transition-colors"
+              >
+                取消
+              </button>
             </div>
           )}
           {tab !== 'prompt' && (

@@ -143,17 +143,17 @@ export async function findExistingSkinId(slug, skinsDir = SKINS_DIR, targetName 
     if (!d.startsWith(`${slug}-`)) return false;
     // 随机后缀形态:slug 段可以含连字符(如 whale-song),后缀段必须恰 6 位 [a-z0-9]。
     return /^[a-z0-9]{6}$/.test(d.slice(slug.length + 1));
-  });
+  }).sort();
   if (!candidates.length) return null;
   if (typeof targetName !== 'string' || !targetName.trim()) return candidates[0];
 
-  const normTarget = targetName.trim().toLowerCase();
+  const normTarget = targetName.normalize('NFC').trim().toLowerCase();
   const targetHasNonAscii = NON_ASCII_RE.test(normTarget);
   for (const dirId of candidates) {
     let existingName = '';
     try {
       const m = JSON.parse(await readFile(join(skinsDir, dirId, 'skin.json'), 'utf8'));
-      if (typeof m?.name === 'string') existingName = m.name.trim().toLowerCase();
+      if (typeof m?.name === 'string') existingName = m.name.normalize('NFC').trim().toLowerCase();
     } catch { /* 无 skin.json 或损坏时按空处理 */ }
     const existingHasNonAscii = existingName ? NON_ASCII_RE.test(existingName) : false;
     if (targetHasNonAscii || existingHasNonAscii) {

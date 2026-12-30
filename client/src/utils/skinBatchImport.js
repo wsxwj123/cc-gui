@@ -5,6 +5,8 @@
 export const DIR_MAX_FILES = 40;
 export const DIR_MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const DIR_MAX_TOTAL_BYTES = 30 * 1024 * 1024;
+export const DIR_MAX_DEPTH = 3;
+export const DIR_MAX_PATH_LEN = 128;
 // 与 server/utils/skin-validate.js 的 WIN_JUNK_RE 同表: 改一处必须同步另一处。
 export const WIN_JUNK_RE = /^(thumbs\.db|desktop\.ini|ehthumbs\.db)$/i;
 export const SKIN_ARCHIVE_RE = /\.(?:zip|cguiskin)$/i;
@@ -111,9 +113,10 @@ export function planDirectoryImport(fileList) {
     }
   }
 
+  // 非皮肤子目录归档扫描仅限顶层或 1 层子目录（段数 <= 2），避免无限深扫无关深层目录里的 zip 文件
   const archiveEntries = [
     ...topLevelFiles.filter((e) => isSkinArchiveName(e.path)),
-    ...otherSubEntries.filter((e) => isSkinArchiveName(e.path)),
+    ...otherSubEntries.filter((e) => isSkinArchiveName(e.path) && e.path.split('/').length <= 2),
   ];
 
   // 情形 B1：单层外壳包裹的单个皮肤目录（仅有 1 个含 skin.json 子目录且无其他归档包）
@@ -197,7 +200,7 @@ export async function validateArchiveFile(file) {
 }
 
 /**
- * 单份目录皮肤任务前置限额校验（40 文件 / 单文件 20MB / 总量 30MB / 含 skin.json）。
+ * 单份目录皮肤任务前置限额校验（40 文件 / 单文件 20MB / 总量 30MB / 路径深度 <=3 / 路径长 <=128 / 含 skin.json）。
  * 返回 null 表示通过，否则返回可读失败原因。
  */
 export function validateDirTask(task) {
@@ -207,8 +210,11 @@ export function validateDirTask(task) {
   if (entries.length > DIR_MAX_FILES) return `含 ${entries.length} 个文件，超过 ${DIR_MAX_FILES} 个上限`;
   let total = 0;
   for (const e of entries) {
+    const p = String(e.path || '');
+    if (p.length > DIR_MAX_PATH_LEN) return `文件路径 ${p} 超过 ${DIR_MAX_PATH_LEN} 字符上限`;
+    if (p.split('/').length > DIR_MAX_DEPTH) return `文件路径 ${p} 目录深度超过 ${DIR_MAX_DEPTH} 层上限`;
     const size = Number(e.f?.size) || 0;
-    if (size > DIR_MAX_FILE_BYTES) return `文件 ${e.path} 超过单文件 20MB 上限`;
+    if (size > DIR_MAX_FILE_BYTES) return `文件 ${p} 超过单文件 20MB 上限`;
     total += size;
   }
   if (total > DIR_MAX_TOTAL_BYTES) return '文件夹总体积超过 30MB 上限';

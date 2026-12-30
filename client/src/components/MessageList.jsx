@@ -118,8 +118,11 @@ function extractAgentMessageSummary(rawText) {
   if (typeof rawText !== 'string' || !rawText.trim()) return '';
   let inner = rawText.trim();
   if (inner.startsWith('<agent-message')) {
-    const openEnd = inner.indexOf('>');
-    if (openEnd >= 0) inner = inner.slice(openEnd + 1);
+    const nextCh = inner['<agent-message'.length];
+    if (nextCh === '>' || /\s/.test(nextCh || '')) {
+      const openEnd = inner.indexOf('>', '<agent-message'.length);
+      if (openEnd >= 0) inner = inner.slice(openEnd + 1);
+    }
   }
   if (inner.endsWith('</agent-message>')) {
     inner = inner.slice(0, -'</agent-message>'.length);

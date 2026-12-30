@@ -88,10 +88,12 @@ process.on('exit', () => { try { rmSync(scratch, { recursive: true, force: true 
 // ── t5 双端同表哨兵:客户端过滤与服务端名单必须是同一份正则字面量 ──
 {
   const server = readFileSync(new URL('../../server/utils/skin-validate.js', import.meta.url), 'utf8');
+  const batchHelper = readFileSync(new URL('../../client/src/utils/skinBatchImport.js', import.meta.url), 'utf8');
   const panel = readFileSync(new URL('../../client/src/components/SkinPanel.jsx', import.meta.url), 'utf8');
   const LITERAL = '/^(thumbs\\.db|desktop\\.ini|ehthumbs\\.db)$/i';
   assert.ok(server.includes(LITERAL), 't5: 服务端名单字面量在位');
-  assert.ok(panel.includes(LITERAL), 't5: 客户端名单字面量与服务端同表(改一处必须同步另一处)');
+  assert.ok(batchHelper.includes(LITERAL), 't5: 客户端名单字面量与服务端同表(改一处必须同步另一处)');
+  assert.ok(panel.includes("../utils/skinBatchImport.js"), 't5: SkinPanel 接入 skinBatchImport 过滤模块');
 }
 
 console.log('✓ check-r49-win-junk: Windows 杂质双端同表,单根判定与导入不再被顶掉');
