@@ -28,7 +28,10 @@ import {
   resolvePermissionModeFor,
 } from '../utils/sessionSync.js';
 export { resolvePermissionModeFor, sanitizePermissionModeBySession };
-import { DEFAULT_READING_FONT, FONT_OPTIONS, readingFontCss, sanitizeReadingFontId } from '../utils/systemFonts.js';
+import {
+  FONT_OPTIONS, readingFontCss, sanitizeReadingFontId,
+  readStoredReadingFont, writeStoredReadingFont,
+} from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
 import {
   FONT_SCALE_STORAGE_KEY,
@@ -1143,8 +1146,7 @@ function initThemeTone() {
 // css-resolution live in utils/systemFonts.js; a stored value is either a preset
 // id or an enumerated system family name (readingFontCss resolves both).
 function initReadingFont() {
-  try { return sanitizeReadingFontId(localStorage.getItem('cgui-reading-font')); }
-  catch { return DEFAULT_READING_FONT; }
+  return readStoredReadingFont();
 }
 // Favorite fonts are per-device (each device enumerates its own families, so its
 // favorites are its own too) — plain localStorage, never in the cross-device sync.
@@ -1155,11 +1157,16 @@ function initFavoriteFonts() {
 // Apply a reading-font value to both --font-reading and --font-ui on <html>
 // so the full interface (home, sidebar, topbar, inputs, chat prose) follows the
 // user's choice while --font-mono stays intact for code and tabular figures.
+// For Google Sans Flex, mark data-cgui-reading-font so CSS suppresses contextual
+// ligatures outside code/terminal containers.
 export function applyReadingFont(id) {
   try {
     const safeId = sanitizeReadingFontId(id);
-    document.documentElement.style.setProperty('--font-reading', readingFontCss(safeId));
-    document.documentElement.style.setProperty('--font-ui', readingFontCss(safeId));
+    const root = document.documentElement;
+    root.style.setProperty('--font-reading', readingFontCss(safeId));
+    root.style.setProperty('--font-ui', readingFontCss(safeId));
+    if (safeId === 'google-sans') root.setAttribute('data-cgui-reading-font', 'google-sans');
+    else root.removeAttribute('data-cgui-reading-font');
   } catch {}
 }
 
@@ -4376,9 +4383,8 @@ export const useStore = create((set, get) => ({
   },
   // Reading font: persist + apply the --font-reading custom property.
   setReadingFont: (id) => {
-    const next = sanitizeReadingFontId(id);
+    const next = writeStoredReadingFont(undefined, id);
     set({ readingFont: next });
-    try { localStorage.setItem('cgui-reading-font', next); } catch {}
     applyReadingFont(next);
   },
   // Toggle a font as favorite (bubbles to the top of the picker). Per-device.
