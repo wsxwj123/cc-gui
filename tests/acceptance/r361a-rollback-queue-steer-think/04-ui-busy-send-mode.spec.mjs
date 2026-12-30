@@ -377,20 +377,60 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
   expect(steerCalls.length).toBe(0);
 
   // ── ③ 6 类本地专属斜杠命令（兼容前导空白、大写、参数）无论 Enter 还是点「并入」按钮均绝不并入 ──
-  allowExpectedConsoleError(page, /\b409\b|Conflict|remote-control/i);
+  // 精准放行隔离假 CLI 下 /btw（POST /api/chat/btw 返 500）、/compact（队列占位返 409）与 /remote-control 的预期网络错误日志，
+  // 同时以窗口开关 + 分状态码 URL 白名单二次守卫，绝不宽泛屏蔽其他接口或第 ③ 步之外的任何 409/500 报错。
+  const EXPECTED_LOCAL_CMD_500_URL_RE = /\/api\/(chat\/btw|remote-control(?:\/stop)?)(?:\?|$)/;
+  const EXPECTED_CONFLICT_409_URL_RE = /\/api\/(chat|remote-control(?:\/stop)?|sessions\/[^/]+\/trim)(?:\?|$)/;
+  const EXPECTED_LOCAL_CMD_CONSOLE_RE = /Failed to load resource:.*status of (409|500)\b|\b409\b|Conflict|remote-control|\/api\/chat\/btw/i;
+  allowExpectedConsoleError(page, EXPECTED_LOCAL_CMD_CONSOLE_RE);
+  let inLocalCmdsWindow = true;
+  const unexpectedNetConsoleErrors = [];
+  const unexpectedServer5xx = [];
+  const onLocalCmdConsole = (msg) => {
+    if (msg.type() !== 'error') return;
+    const text = msg.text();
+    if (!EXPECTED_LOCAL_CMD_CONSOLE_RE.test(text)) return;
+    const locUrl = String(msg.location()?.url || '');
+    const is500 = /\b500\b|Internal Server Error/i.test(text);
+    if (is500) {
+      const urlAllowed = !locUrl || EXPECTED_LOCAL_CMD_500_URL_RE.test(locUrl);
+      if (!inLocalCmdsWindow || !urlAllowed) {
+        unexpectedNetConsoleErrors.push(`${text}${locUrl ? ` [${locUrl}]` : ''}`);
+      }
+      return;
+    }
+    if (locUrl && !EXPECTED_CONFLICT_409_URL_RE.test(locUrl)) {
+      unexpectedNetConsoleErrors.push(`${text} [${locUrl}]`);
+    }
+  };
+  const onLocalCmdResponse = (res) => {
+    if (res.status() < 500) return;
+    const resUrl = res.url();
+    if (!inLocalCmdsWindow || !EXPECTED_LOCAL_CMD_500_URL_RE.test(resUrl)) {
+      unexpectedServer5xx.push(`${res.request().method()} ${res.status()} ${resUrl}`);
+    }
+  };
+  page.on('console', onLocalCmdConsole);
+  page.on('response', onLocalCmdResponse);
+
   const mainComposer = page.locator('[data-cgui="composer"]').first();
   const mainBox = mainComposer.locator('textarea').first();
   const mainPrimaryBtn = mainComposer.getByTestId('composer-busy-primary-btn').first();
-  const localCmds = ['  /COMPACT', '/side 临时支线问题', '/clear', '/btw 旁问内容', '/remote-control', '/rc'];
-  for (let i = 0; i < localCmds.length; i += 1) {
-    const cmd = localCmds[i];
-    await mainBox.fill(cmd);
-    if (i % 2 === 0) await mainBox.press('Enter');
-    else await mainPrimaryBtn.click();
-    await page.waitForTimeout(250);
-    // 清理 /btw、/side 或 /remote-control 可能弹出的浮层与说明确认弹窗，保证主会话输入区畅通
+
+  const collapseQueueDrawerIfOpen = async () => {
+    const qItem = page.locator('[data-testid="queue-item"]').first();
+    if (await qItem.isVisible().catch(() => false)) {
+      const capsule = mainComposer.getByRole('button', { name: /排队/ }).first();
+      if (await capsule.isVisible().catch(() => false)) {
+        await capsule.click().catch(() => {});
+        await qItem.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => {});
+      }
+    }
+  };
+
+  const cleanupOverlaysAndUnlockRc = async ({ expectRc = false } = {}) => {
     const openDialog = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').last();
-    if (await openDialog.waitFor({ state: 'visible', timeout: 400 }).then(() => true).catch(() => false)) {
+    if (await openDialog.waitFor({ state: 'visible', timeout: expectRc ? 1_200 : 400 }).then(() => true).catch(() => false)) {
       const closeOrCancelBtn = openDialog.getByRole('button', { name: /取消|关闭|知道了/i }).first();
       const confirmBtn = openDialog.getByRole('button', { name: /确定|确认|好的|OK/i }).first();
       if (await closeOrCancelBtn.isVisible().catch(() => false)) {
@@ -400,32 +440,106 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
       } else {
         await page.keyboard.press('Escape').catch(() => {});
       }
-      await openDialog.waitFor({ state: 'hidden', timeout: 1500 }).catch(() => {});
+      await openDialog.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => {});
+    }
+
+    // 仅在旁问浮窗内部点击「收起」，避免误点侧栏折叠按钮并防止遮挡「收回控制」按钮
+    const btwBox = page.getByPlaceholder(/继续旁问/).first();
+    if (await btwBox.isVisible().catch(() => false)) {
+      const btwPopover = page.locator('div')
+        .filter({ has: btwBox })
+        .filter({ has: page.getByTestId('btw-promote-to-side-branch') })
+        .last();
+      const btwCloseBtn = btwPopover.locator('button[title="收起"]').first();
+      if (await btwCloseBtn.isVisible().catch(() => false)) {
+        await btwCloseBtn.click().catch(() => {});
+        await btwBox.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => {});
+      }
+    }
+
+    await collapseQueueDrawerIfOpen();
+
+    // 若 /remote-control 或 /rc 激活了远程控制并锁定主输入框，须点击「收回控制」恢复可用状态
+    const reclaimBtn = page.getByRole('button', { name: /收回控制/ }).first();
+    const locked = (await mainBox.isDisabled().catch(() => false))
+      || (await reclaimBtn.waitFor({ state: 'visible', timeout: expectRc ? 2_000 : 200 }).then(() => true).catch(() => false));
+    if (locked) {
+      if (await reclaimBtn.isVisible().catch(() => false)) {
+        const stopRcP = page.waitForResponse(
+          (r) => r.request().method() === 'POST' && urlMatchesPath(r.url(), '/api/remote-control/stop'),
+          { timeout: 6_000 },
+        ).catch(() => null);
+        await reclaimBtn.click();
+        await stopRcP;
+      }
+      if (await mainBox.isDisabled().catch(() => false)) {
+        await srv.api('POST', '/api/remote-control/stop', { sessionId: sess.sid }).catch(() => {});
+      }
+      await expect(mainBox, '收回远程控制后主输入框须恢复可用状态').toBeEnabled({ timeout: 8_000 });
     }
     await page.keyboard.press('Escape').catch(() => {});
-  }
-  expect(
-    steerCalls.filter((c) => /\/(compact|side|clear|btw|remote-control|rc)/i.test(String(c.content || ''))),
-    '6 类本地专属斜杠命令绝不得走 /api/chat/steer 并入当前回合',
-  ).toEqual([]);
+  };
 
-  // ── ④ 编辑重发态下按 Enter / 点按钮绝不被默认并入改道进回合 ──
-  const editCard = page.locator('[data-cgui="message-user"]').filter({ hasText: '初始历史提问' }).first();
-  if (await editCard.isVisible().catch(() => false)) {
-    await editCard.hover();
-    const editTrigger = editCard.getByTitle(/回滚|重新编辑/).first();
-    await editTrigger.click();
-    const editOpt = page.getByRole('button', { name: /编辑后重发/ }).and(page.locator('button')).first();
-    if (await editOpt.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await editOpt.click();
-      await expect(mainBox).toHaveValue('初始历史提问', { timeout: 6_000 });
-      const beforeSteerCount = steerCalls.length;
-      await mainBox.fill('初始历史提问_已编辑');
-      await mainBox.press('Enter');
-      await page.waitForTimeout(400);
-      expect(steerCalls.length, '编辑重发态按 Enter 绝不得走 /api/chat/steer 改道并入').toBe(beforeSteerCount);
+  try {
+    // 第 ① 步曾展开排队抽屉，进入第 ③ 步前先折叠避免浮层遮挡
+    await collapseQueueDrawerIfOpen();
+
+    const localCmds = ['  /COMPACT', '/side 临时支线问题', '/clear', '/btw 旁问内容', '/remote-control', '/rc'];
+    for (let i = 0; i < localCmds.length; i += 1) {
+      const cmd = localCmds[i];
+      const trimmed = cmd.trim();
+      const isBtwCmd = /^\/btw\b/i.test(trimmed);
+      const isRcCmd = /^\/(remote-control|rc)\b/i.test(trimmed);
+      await expect(mainBox, `发送第 ${i + 1} 条本地命令 ${trimmed} 前主输入框须可用`).toBeEnabled({ timeout: 8_000 });
+      await mainBox.fill(cmd);
+      const pendingRespP = isBtwCmd
+        ? page.waitForResponse((r) => r.request().method() === 'POST' && urlMatchesPath(r.url(), '/api/chat/btw'), { timeout: 6_000 }).catch(() => null)
+        : (isRcCmd
+          ? page.waitForResponse((r) => r.request().method() === 'POST' && urlMatchesPath(r.url(), '/api/remote-control'), { timeout: 6_000 }).catch(() => null)
+          : null);
+      if (i % 2 === 0) {
+        // 关闭可能弹出的斜杠自动补全菜单，确保 Enter 直接提交命令而非仅选词补全
+        await page.keyboard.press('Escape').catch(() => {});
+        await mainBox.press('Enter');
+      } else {
+        await mainPrimaryBtn.click();
+      }
+      if (pendingRespP) await pendingRespP;
+      await page.waitForTimeout(250);
+      await cleanupOverlaysAndUnlockRc({ expectRc: isRcCmd });
     }
+    await page.waitForTimeout(250);
+    inLocalCmdsWindow = false;
+
+    expect(
+      steerCalls.filter((c) => /\/(compact|side|clear|btw|remote-control|rc)/i.test(String(c.content || ''))),
+      '6 类本地专属斜杠命令绝不得走 /api/chat/steer 并入当前回合',
+    ).toEqual([]);
+
+    // ── ④ 编辑重发态下按 Enter / 点按钮绝不被默认并入改道进回合 ──
+    await expect(mainBox, '进入编辑重发前主输入框须处于可用态').toBeEnabled({ timeout: 8_000 });
+    const editCard = page.locator('[data-cgui="message-user"]').filter({ hasText: '初始历史提问' }).first();
+    if (await editCard.isVisible().catch(() => false)) {
+      await editCard.hover();
+      const editTrigger = editCard.getByTitle(/回滚|重新编辑/).first();
+      await editTrigger.click();
+      const editOpt = page.getByRole('button', { name: /编辑后重发/ }).and(page.locator('button')).first();
+      if (await editOpt.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await editOpt.click();
+        await expect(mainBox).toHaveValue('初始历史提问', { timeout: 6_000 });
+        const beforeSteerCount = steerCalls.length;
+        await mainBox.fill('初始历史提问_已编辑');
+        await mainBox.press('Enter');
+        await page.waitForTimeout(400);
+        expect(steerCalls.length, '编辑重发态按 Enter 绝不得走 /api/chat/steer 改道并入').toBe(beforeSteerCount);
+      }
+    }
+  } finally {
+    page.off('console', onLocalCmdConsole);
+    page.off('response', onLocalCmdResponse);
   }
+  expect(unexpectedNetConsoleErrors, '除第 ③ 步预期本地命令网络错误外，不得出现其他 409/500 控制台报错').toEqual([]);
+  expect(unexpectedServer5xx, '除第 ③ 步 /btw 与 /remote-control 外，不得出现其他 5xx 服务端错误').toEqual([]);
 
   srv.abortWs(ws.name);
   await srv.stopAllChats();
