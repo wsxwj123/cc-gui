@@ -8043,6 +8043,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 正是为此不依赖探测,改走绝对基准 + 自我收敛);两种判据别混在一起。
     const nativeAnchor = typeof CSS !== 'undefined' && !!CSS.supports?.('overflow-anchor', 'auto');
     let lastWidth = node.clientWidth;
+    let followRaf = 0;
+    const scheduleFollowLayout = () => {
+      if (followRaf) return;
+      followRaf = requestAnimationFrame(() => {
+        followRaf = 0;
+        if (!document.documentElement?.hasAttribute('data-cgui-resizing')) {
+          followLayoutChange(node);
+        }
+      });
+    };
     const ro = new ResizeObserver(() => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const width = node.clientWidth;
@@ -8066,7 +8076,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
       }
       scrollMaxRef.current = Math.max(0, node.scrollHeight - node.clientHeight);
-      followLayoutChange(node);   // r169:容器高度变化(视口拉高、输入框伸缩、切窗格)同样按真实几何重算
+      scheduleFollowLayout();   // r169/r361b:容器高度变化合批进单帧 rAF，防 WKWebView ResizeObserver loop
     });
     ro.observe(node);
     scrollRoRef.current = ro;
@@ -8076,7 +8086,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 子元素被移除(如回合结束时流式气泡换成历史)不会有 RO 回调,由 MutationObserver 回调补一次重算。
     const contentRo = new ResizeObserver(() => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      followLayoutChange(node);
+      scheduleFollowLayout();
     });
     for (const child of node.children) contentRo.observe(child);
     const childMo = typeof MutationObserver === 'undefined' ? null : new MutationObserver((records) => {
@@ -8084,7 +8094,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         for (const added of record.addedNodes) if (added.nodeType === 1) contentRo.observe(added);
         for (const removed of record.removedNodes) if (removed.nodeType === 1) contentRo.unobserve(removed);
       }
-      followLayoutChange(node);
+      scheduleFollowLayout();
     });
     childMo?.observe(node, { childList: true });
     // r275: 捕获阶段监听消息容器内图片异步 load 完成，仅当用户非贴底回看旧消息且图片位于视口上方时，
@@ -8127,6 +8137,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       contentRo.disconnect();
       childMo?.disconnect();
       node.removeEventListener('load', onMediaLoad, true);
+      if (followRaf) { cancelAnimationFrame(followRaf); followRaf = 0; }
       if (imgAnchorRaf) { cancelAnimationFrame(imgAnchorRaf); imgAnchorRaf = 0; }
     };
   }, [writeProgrammaticScroll, followLayoutChange, relativeOffsetTop]);

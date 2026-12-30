@@ -771,6 +771,24 @@ try {
     }
   });
 
+  await test('视口懒探测防回归: ChatInlineMedia 屏外订阅严守 shouldProbe 门控且首帧 rAF/零高容器防护就位', () => {
+    const src = fs.readFileSync(path.resolve('client/src/components/ChatInlineMedia.jsx'), 'utf8');
+    // 1) WorkGroupMediaStrip 与 ChatInlineMediaGallery 的 subscribeInlineMediaKey 必须受 shouldProbe 门控
+    assert.match(
+      src,
+      /if\s*\(\s*!ctx\?\.enabled\s*\|\|\s*!ctx\.shouldProbe\s*\|\|\s*localCandidates\.length === 0\s*\)\s*return undefined;[\s\S]{0,220}subscribeInlineMediaKey/,
+      'WorkGroupMediaStrip 的 subscribeInlineMediaKey 必须受 ctx.shouldProbe 门控',
+    );
+    assert.match(
+      src,
+      /if\s*\(\s*!shouldProbe\s*\|\|\s*localCandidates\.length === 0\s*\)\s*return undefined;[\s\S]{0,220}subscribeInlineMediaKey/,
+      'ChatInlineMediaGallery 的 subscribeInlineMediaKey 必须受 shouldProbe 门控',
+    );
+    // 2) useTurnViewportReveal 零高/零宽容器防护与首帧 rAF 错开滚底
+    assert.match(src, /rect\.width <= 0 \|\| rect\.height <= 0/, 'checkRect 须过滤零宽/零高未布局节点');
+    assert.match(src, /armRafId = window\.requestAnimationFrame\(/, 'useTurnViewportReveal 须延后 1 帧挂接 IO 避开首帧 scrollTop=0');
+  });
+
   console.log(`\n全部通过 (${passed}/${passed})`);
 } finally {
   fs.rmSync(tmpBase, { recursive: true, force: true });

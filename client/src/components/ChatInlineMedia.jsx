@@ -533,6 +533,9 @@ function useTurnViewportReveal(isActive, hasUnprobed) {
     const targetEl = sentinelEl.closest?.('.chat-turn-block') || sentinelEl;
     let done = false;
     let rafId = 0;
+    let armRafId = 0;
+    let io = null;
+    let listenersBound = false;
 
     const triggerReveal = () => {
       if (done) return;
@@ -544,10 +547,12 @@ function useTurnViewportReveal(isActive, hasUnprobed) {
       rafId = 0;
       if (done) return;
       const rect = targetEl.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return;
+      // 跳过尚未完成布局或零高/零宽的节点与滚动容器，防止全部屏外块塌缩在顶部一次性误触发
+      if (rect.width <= 0 || rect.height <= 0) return;
       const rootRect = rootEl
         ? rootEl.getBoundingClientRect()
-        : { top: 0, bottom: window.innerHeight || 0 };
+        : { top: 0, bottom: window.innerHeight || 0, height: window.innerHeight || 0 };
+      if ((rootRect.height ?? (rootRect.bottom - rootRect.top)) <= 0) return;
       if (rect.bottom >= rootRect.top - REVEAL_ROOT_MARGIN_PX && rect.top <= rootRect.bottom + REVEAL_ROOT_MARGIN_PX) {
         triggerReveal();
       }
@@ -558,28 +563,44 @@ function useTurnViewportReveal(isActive, hasUnprobed) {
       rafId = window.requestAnimationFrame(checkRect);
     };
 
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          io.disconnect();
-          triggerReveal();
-        }
-      },
-      { root: rootEl, rootMargin: `${REVEAL_ROOT_MARGIN_PX}px 0px` },
-    );
-    io.observe(targetEl);
-
-    scheduleCheck();
     const scrollTarget = rootEl || window;
-    scrollTarget.addEventListener('scroll', scheduleCheck, { passive: true });
-    targetEl.addEventListener('contentvisibilityautostatechange', scheduleCheck);
+
+    // 延后 1 帧再挂接 IntersectionObserver 与首轮位置探测，等待父级 SessionDetail 同帧 rAF 将
+    // 刚打开的长会话 scrollTop 落到底部，彻底避免 scrollTop=0 首帧把顶部屏外轮次一并误触发。
+    armRafId = window.requestAnimationFrame(() => {
+      armRafId = 0;
+      if (done) return;
+      io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => (
+            entry.isIntersecting
+            && entry.boundingClientRect.width > 0
+            && entry.boundingClientRect.height > 0
+            && (!entry.rootBounds || entry.rootBounds.height > 0)
+          ))) {
+            io?.disconnect();
+            triggerReveal();
+          }
+        },
+        { root: rootEl, rootMargin: `${REVEAL_ROOT_MARGIN_PX}px 0px` },
+      );
+      io.observe(targetEl);
+
+      scheduleCheck();
+      scrollTarget.addEventListener('scroll', scheduleCheck, { passive: true });
+      targetEl.addEventListener('contentvisibilityautostatechange', scheduleCheck);
+      listenersBound = true;
+    });
 
     return () => {
       done = true;
+      if (armRafId) window.cancelAnimationFrame(armRafId);
       if (rafId) window.cancelAnimationFrame(rafId);
-      io.disconnect();
-      scrollTarget.removeEventListener('scroll', scheduleCheck);
-      targetEl.removeEventListener('contentvisibilityautostatechange', scheduleCheck);
+      io?.disconnect();
+      if (listenersBound) {
+        scrollTarget.removeEventListener('scroll', scheduleCheck);
+        targetEl.removeEventListener('contentvisibilityautostatechange', scheduleCheck);
+      }
     };
   }, [revealed, hasUnprobed, sentinelEl]);
 
@@ -1724,9 +1745,9 @@ export function WorkGroupMediaStrip({ groupKey, expanded = false }) {
     cancelHover();
   }, [cancelHover]);
 
-  // 订阅缓存失效通知，保证同名覆写刷新
+  // 订阅缓存失效通知，保证同名覆写刷新；严守视口懒门控：未入视口前绝不因项目文件监听事件提前发探测请求
   useEffect(() => {
-    if (!ctx?.enabled || localCandidates.length === 0) return undefined;
+    if (!ctx?.enabled || !ctx.shouldProbe || localCandidates.length === 0) return undefined;
     let alive = true;
     const unsubs = [];
     for (const c of localCandidates) {
@@ -1745,7 +1766,7 @@ export function WorkGroupMediaStrip({ groupKey, expanded = false }) {
       alive = false;
       for (const u of unsubs) u();
     };
-  }, [ctx?.enabled, ctx?.isTurnActive, ctx?.authScopeKey, localSig, localCandidates]);
+  }, [ctx?.enabled, ctx?.shouldProbe, ctx?.isTurnActive, ctx?.authScopeKey, localSig, localCandidates]);
 
   // 统一遵守宿主 shouldProbe 视口懒门控（32 轮长会话屏外零提前探测）
   useEffect(() => {
@@ -2098,8 +2119,9 @@ export function ChatInlineMediaGallery({
     return init;
   });
 
+  // 严守视口懒门控：未入视口（!shouldProbe）时绝不因项目文件监听事件提前发探测请求
   useEffect(() => {
-    if (localCandidates.length === 0) return undefined;
+    if (!shouldProbe || localCandidates.length === 0) return undefined;
     let alive = true;
     const unsubs = [];
     for (const c of localCandidates) {
@@ -2116,7 +2138,7 @@ export function ChatInlineMediaGallery({
       alive = false;
       for (const u of unsubs) u();
     };
-  }, [localSignature, localCandidates, authScopeKey]);
+  }, [shouldProbe, localSignature, localCandidates, authScopeKey]);
 
   useEffect(() => {
     if (localCandidates.length === 0) return undefined;

@@ -1078,13 +1078,16 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     // 高度在分屏下必然判错,宁可少一个按钮。
     const scroller = el?.closest?.('[data-chat-scroll]');
     if (!el || !scroller || typeof ResizeObserver === 'undefined') return undefined;
+    let rafId = 0;
     const measure = () => {
+      rafId = 0;
       const next = shouldShowBottomCopy({ bubbleH: el.offsetHeight, viewH: scroller.clientHeight });
       setShowBottomCopy((prev) => (prev === next ? prev : next));
     };
     const onObs = () => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      measure();
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(measure);
     };
     const ro = new ResizeObserver(onObs);
     ro.observe(el);
@@ -1092,6 +1095,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     window.addEventListener('cgui:resize-end', measure);
     measure();
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('cgui:resize-end', measure);
     };
