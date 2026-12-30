@@ -3,6 +3,14 @@
 // 与 openai-proxy.js 完全一致（流式不发 signature_delta、非流式省略 signature 键）。
 
 import http from 'node:http';
+import { fetch as undiciFetch } from 'undici';
+import {
+  inspectProxyRequest,
+  writeProxyRejection,
+  safeUpstreamFetch,
+  registerProxyLifecycle,
+  isProxyRegistryShuttingDown,
+} from './proxy-route-registry.js';
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
@@ -343,6 +351,7 @@ async function execSingleRequest({
   beforeHop = null,
   externalSignal = null,
   onAbortController = null,
+  routeEntry = null,
 }) {
   const ac = new AbortController();
   onAbortController?.(ac);
@@ -366,13 +375,22 @@ async function execSingleRequest({
   try {
     const init = { method, headers, signal: ac.signal, redirect: 'manual' };
     if (body !== undefined && method !== 'GET' && method !== 'HEAD') init.body = body;
-    if (followSameOrigin) {
+    // 仅在非隔离探测路径且显式 followSameOrigin=true 时走单跳探测；全部代理转发路径强制 redirect: 'manual' 且零 3xx 跟随
+    if (followSameOrigin && !routeEntry) {
       const got = await fetchFollowSameOriginOnce(url, init, { fetchImpl, beforeHop });
-      if (got.refused) return { refused: got.refused, response: null, timedOut: false };
-      return { refused: null, response: got.response, timedOut: false };
+      if (got.refused) return { refused: got.refused, redirectBlocked: false, response: null, timedOut: false };
+      return { refused: null, redirectBlocked: false, response: got.response, timedOut: false };
     }
-    const response = await fetchImpl(url, init);
-    return { refused: null, response, timedOut: false };
+    const effectiveFetch = fetchImpl === fetch ? undiciFetch : fetchImpl;
+    const out = await safeUpstreamFetch(
+      url,
+      { method, headers, ...(init.body !== undefined ? { body: init.body } : {}) },
+      { routeEntry, externalSignal: ac.signal, fetchImpl: effectiveFetch },
+    );
+    if (out.redirectBlocked) {
+      return { refused: null, redirectBlocked: true, redirectStatus: out.status, response: null, timedOut: false };
+    }
+    return { refused: null, redirectBlocked: false, response: out.response, timedOut: false };
   } catch (err) {
     if (timedOut || isUpstreamHeadersTimeoutError(err)) {
       const timeoutErr = new Error(formatUpstreamHeadersTimeoutMessage(timeoutMs), { cause: err });
@@ -405,6 +423,7 @@ export async function fetchGeminiWithAuthFallback({
   isClientGone = null,
   onAbortController = null,
   maxErrorBytes = ERROR_BODY_MAX_BYTES,
+  routeEntry = null,
 }) {
   const isOfficial = isOfficialGeminiHost(baseURL);
   const { mode: firstMode, fromCache } = getCachedAuthMode(baseURL);
@@ -422,14 +441,30 @@ export async function fetchGeminiWithAuthFallback({
       headers: buildHeadersWithAuth(headers, firstMode, apiKey),
       body,
       timeoutMs: computeTimeout(),
-      followSameOrigin,
+      followSameOrigin: routeEntry ? false : followSameOrigin,
       fetchImpl,
       beforeHop,
       onAbortController,
+      routeEntry,
     });
   } catch (err) {
     return {
       networkError: err,
+      authMode: firstMode,
+      attemptsUsed: 1,
+      retriedFallback: false,
+      refused: null,
+      redirectBlocked: false,
+      response: null,
+      failure: null,
+      primaryFailure: null,
+    };
+  }
+
+  if (firstRes.redirectBlocked) {
+    return {
+      redirectBlocked: true,
+      redirectStatus: firstRes.redirectStatus,
       authMode: firstMode,
       attemptsUsed: 1,
       retriedFallback: false,
@@ -443,6 +478,7 @@ export async function fetchGeminiWithAuthFallback({
   if (firstRes.refused) {
     return {
       refused: firstRes.refused,
+      redirectBlocked: false,
       authMode: firstMode,
       attemptsUsed: 1,
       retriedFallback: false,
@@ -511,15 +547,31 @@ export async function fetchGeminiWithAuthFallback({
       headers: buildHeadersWithAuth(headers, altMode, apiKey),
       body,
       timeoutMs: computeTimeout(),
-      followSameOrigin,
+      followSameOrigin: routeEntry ? false : followSameOrigin,
       fetchImpl,
       beforeHop,
       onAbortController,
+      routeEntry,
     });
   } catch (err) {
     // 回退遇网络错误或超时：绝不写入/覆写认证缓存
     return {
       fallbackNetworkError: err,
+      primaryFailure,
+      failure: primaryFailure,
+      authMode: firstMode,
+      attemptsUsed: 2,
+      retriedFallback: true,
+      refused: null,
+      redirectBlocked: false,
+      response: null,
+    };
+  }
+
+  if (fbRes.redirectBlocked) {
+    return {
+      redirectBlocked: true,
+      redirectStatus: fbRes.redirectStatus,
       primaryFailure,
       failure: primaryFailure,
       authMode: firstMode,
@@ -695,6 +747,7 @@ export function getGeminiProxyPort() {
 }
 
 export function startGeminiProxy(port = resolveEffectiveDefaultPort()) {
+  if (isProxyRegistryShuttingDown()) return Promise.resolve(0);
   if (server && boundPort > 0) return boundPort;
   if (startPromise) return startPromise;
 
@@ -728,6 +781,9 @@ export function startGeminiProxy(port = resolveEffectiveDefaultPort()) {
     const s = http.createServer((req, res) => {
       handle(req, res).catch(() => { try { res.end(); } catch {} });
     });
+    s.keepAliveTimeout = 65_000;
+    s.headersTimeout = 70_000;
+    s.requestTimeout = 0;
     server = s;
     boundPort = 0;
     let retriedEphemeral = false;
@@ -796,6 +852,12 @@ export function stopGeminiProxy() {
   closingPromise = p;
   return p;
 }
+
+registerProxyLifecycle('gemini', {
+  start: startGeminiProxy,
+  stop: stopGeminiProxy,
+  getPort: getGeminiProxyPort,
+});
 
 // ── 工具函数与响应写出口辅助 ────────────────────────────────────────────────
 
@@ -1732,7 +1794,7 @@ async function respondGeminiNonStream({
 
 // ── HTTP 请求主入口 ─────────────────────────────────────────────────────────
 
-async function handleCountTokens(req, clientRes, up) {
+async function handleCountTokens(req, clientRes, up, { routeEntry = null, providerFp = '' } = {}) {
   const read = await readBodyCapped(req, MAX_REQUEST_BODY_BYTES);
   if (read.aborted) return;
   if (read.tooLarge) {
@@ -1750,7 +1812,7 @@ async function handleCountTokens(req, clientRes, up) {
 
   const returnEstimated = () => {
     const estimatedBody = { ...estimateInputTokens(parsedBody), estimated: true };
-    recordCountTokensOutcome({ model: parsedBody.model, estimated: true, inputTokens: estimatedBody.input_tokens });
+    recordCountTokensOutcome({ providerFp, model: parsedBody.model, estimated: true, inputTokens: estimatedBody.input_tokens });
     if (!clientRes.headersSent && !clientRes.writableEnded) {
       clientRes.writeHead(200, { 'Content-Type': 'application/json' });
       clientRes.end(JSON.stringify(estimatedBody));
@@ -1848,7 +1910,10 @@ async function handleCountTokens(req, clientRes, up) {
     const res = await fetchGeminiWithAuthFallback({
       url: targetUrl,
       method: 'POST',
-      headers: buildGeminiRequestHeaders({ stream: false, authMode: 'x-goog-api-key', apiKey: ctKey, disableCompression }),
+      headers: {
+        ...(routeEntry?.customHeaders || null),
+        ...buildGeminiRequestHeaders({ stream: false, authMode: 'x-goog-api-key', apiKey: ctKey, disableCompression }),
+      },
       body: JSON.stringify(ctReqBody),
       baseURL: up.baseURL,
       apiKey: ctKey,
@@ -1858,16 +1923,17 @@ async function handleCountTokens(req, clientRes, up) {
       followSameOrigin: false,
       isClientGone: () => clientGone,
       onAbortController: (ac) => { activeAc = ac; },
+      routeEntry,
     });
     if (clientGone || clientRes.destroyed || clientRes.writableEnded) return;
 
-    if (res.response && res.response.ok) {
+    if (!res.redirectBlocked && res.response && res.response.ok) {
       try {
         const cap = await readCapped(res.response.body, 64 * 1024);
         const data = JSON.parse(cap.buf.toString('utf8'));
         if (typeof data?.totalTokens === 'number' && Number.isFinite(data.totalTokens) && data.totalTokens >= 0) {
           const inputTokens = Math.floor(data.totalTokens);
-          recordCountTokensOutcome({ model: requestedModel, estimated: false, inputTokens });
+          recordCountTokensOutcome({ providerFp, model: requestedModel, estimated: false, inputTokens });
           clientRes.writeHead(200, { 'Content-Type': 'application/json' });
           clientRes.end(JSON.stringify({ input_tokens: inputTokens }));
           return;
@@ -1885,15 +1951,23 @@ async function handleCountTokens(req, clientRes, up) {
 
 async function handle(req, clientRes) {
   const startedAt = Date.now();
-  const up = upstream;
+  const gate = inspectProxyRequest(req, { protocol: 'gemini', boundPort });
+  if (gate.action === 'reject') {
+    writeProxyRejection(clientRes, gate);
+    return;
+  }
+  const routeEntry = gate.action === 'isolated' ? gate.entry : null;
+  const effectiveUrl = routeEntry ? gate.strippedUrl : req.url;
+  const effectivePathname = routeEntry ? gate.strippedPathname : gate.rawPathname;
+  const providerFp = routeEntry ? routeEntry.providerFp : '';
+  const up = routeEntry ? routeEntry.upstream : upstream;
 
-  if (isCountTokensRequest(req.method, req.url)) {
-    await handleCountTokens(req, clientRes, up);
+  if (isCountTokensRequest(req.method, effectiveUrl)) {
+    await handleCountTokens(req, clientRes, up, { routeEntry, providerFp });
     return;
   }
 
-  const pathname = String(req.url || '').split('?')[0];
-  if (req.method !== 'POST' || pathname !== '/v1/messages') {
+  if (req.method !== 'POST' || effectivePathname !== '/v1/messages') {
     clientRes.writeHead(404);
     clientRes.end('not found');
     return;
@@ -1923,7 +1997,10 @@ async function handle(req, clientRes) {
     ? up.pool
     : new ApiKeyPool({ primaryKey: up.apiKey, apiKeys: up.apiKeys, strategy: up.keyPoolStrategy });
   const allSecrets = pool.getAllSecrets();
-  const secrets = allSecrets.length ? allSecrets : [up.apiKey].filter(Boolean);
+  const baseSecrets = allSecrets.length ? allSecrets : [up.apiKey].filter(Boolean);
+  const secrets = routeEntry
+    ? [...new Set([...baseSecrets, routeEntry.capToken, routeEntry.reqSecret].filter(Boolean))]
+    : baseSecrets;
 
   const read = await readBodyCapped(req, MAX_REQUEST_BODY_BYTES);
   if (read.aborted) {
@@ -2170,12 +2247,15 @@ async function handle(req, clientRes) {
     const res = await fetchGeminiWithAuthFallback({
       url: targetUrl,
       method: 'POST',
-      headers: buildGeminiRequestHeaders({
-        stream: wantStream,
-        authMode: 'x-goog-api-key',
-        apiKey: pickedSlot.key,
-        disableCompression: shouldDisableCompression(),
-      }),
+      headers: {
+        ...(routeEntry?.customHeaders || null),
+        ...buildGeminiRequestHeaders({
+          stream: wantStream,
+          authMode: 'x-goog-api-key',
+          apiKey: pickedSlot.key,
+          disableCompression: shouldDisableCompression(),
+        }),
+      },
       body: JSON.stringify(built.request),
       baseURL: up.baseURL,
       apiKey: pickedSlot.key,
@@ -2185,6 +2265,7 @@ async function handle(req, clientRes) {
       followSameOrigin: false,
       isClientGone: () => clientGone,
       onAbortController: (ac) => { activeAc = ac; },
+      routeEntry,
     });
     totalAttempts += res.attemptsUsed;
     for (let extra = 1; extra < (res.attemptsUsed || 1); extra += 1) {
@@ -2197,6 +2278,26 @@ async function handle(req, clientRes) {
     }
 
     if (clientGone) return;
+
+    if (routeEntry?.revoked || res.networkError?.code === 'ERR_ROUTE_REVOKED') {
+      trace.finish({ status: 'error', httpStatus: 403, errorCategory: 'route_revoked', errorSummary: 'session route revoked' });
+      writeProxyRejection(clientRes, { status: 403, message: 'Forbidden session route' });
+      return;
+    }
+
+    if (res.redirectBlocked) {
+      const msg = `上游返回重定向（HTTP ${res.redirectStatus}），代理已拒绝跟随`;
+      trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'upstream_redirect_blocked', errorSummary: msg });
+      sendUpstreamError(clientRes, {
+        status: 502,
+        type: 'api_error',
+        message: msg,
+        noRetry: true,
+        secrets,
+        headers: buildDiagHeaders({ category: 'upstream_redirect_blocked' }, failoverTried),
+      });
+      return;
+    }
 
     // 首试网络/超时错误（若处于 400 降级二次重试中，按方案落回原 400 响应）
     if (res.networkError) {

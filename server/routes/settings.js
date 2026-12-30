@@ -2508,6 +2508,10 @@ async function handleProviderSwitch(req, res) {
       // r372 M4: 统一在 handleProviderSwitch 收尾取消在途预测并复位熔断与缓存，
       // 自动覆盖 POST /provider/switch 及 PUT /custom-providers/:id、PUT /provider-overrides/:id 经 rerunSwitchIfActive 的全部路径。
       try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}
+      // r376: 全局切换至第三方服务商时同步吊销可能残留的官方隔离路由
+      if (req?.body?.id && req.body.id !== BUILTIN_OFFICIAL_ID) {
+        try { notifyCustomProviderChanged(BUILTIN_OFFICIAL_ID); } catch {}
+      }
     }
   }
 }
@@ -3752,6 +3756,7 @@ router.put('/provider-overrides/:id', (req, res) => serializeProviderOp(async ()
     if (Object.keys(entry).length) map[id] = entry;
     else delete map[id]; // 空 = 清除,恢复无 override 的原始行为
     await writeProviderOverridesAtomic(map);   // r151a 复审建议 4:与审核模型接口同一个原子写(临时文件 + 改名)
+    notifyCustomProviderChanged(id);
     // BG9:overrides 写入 .claude-gui/provider-overrides.json,但 CLI 只读 settings.json
     // 的 env(ANTHROPIC_DEFAULT_*_MODEL)。所以**用户在 GUI 改完档位映射,仍要去重新点
     // 一次 provider 切换才生效**——很反直觉(用户问"是不是要重启 GUI")。这里若该 provider
@@ -3869,6 +3874,8 @@ router.put('/auto-audit/model', (req, res) => serializeProviderOp(async () => {
     try { await writeProviderOverridesAtomic(map); } catch {
       return auditModelError(res, 500, 'STORAGE_WRITE_FAILED', '保存失败，请重试');
     }
+    // r376 (R2-重要2): tierModels.sonnet 落盘变更同步推进 providerRevision 并吊销已绑定该服务商的旧隔离路由与槽位
+    notifyCustomProviderChanged(providerId);
     const r = await rerunSwitchIfActive(providerId);
     const status = await computeAutoAuditStatus();
     broadcast({ type: 'auto-audit', status });
@@ -4703,6 +4710,7 @@ router.put('/provider-models/:id', async (req, res) => {
     if (models.length) map[req.params.id] = [...new Set(models)];
     else delete map[req.params.id];
     await writeProviderModels(map);
+    notifyCustomProviderChanged(req.params.id);
     // Multi-select is for OpenAI-format providers (cc-switch codex/opencode).
     await syncActiveProviderSnapshot(OPENAI_ACTIVE_PATH, req.params.id, map[req.params.id] || []);
     try { cancelAllPredicts({ resetCircuit: true, clearCache: true }); } catch {}

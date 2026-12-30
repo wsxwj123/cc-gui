@@ -83,6 +83,32 @@ import {
 } from './prefs.js';
 import { inlineImageAttachments, imageInlineAllowed, promptHasImageCandidates, IMAGE_INLINE_ERROR } from '../utils/image-attach-inline.js';
 import { upstreamNoVision } from '../services/openai-proxy.js';
+import {
+  ensureProxyStarted,
+  registerIsolatedRoute,
+  revokeRouteById,
+  getProviderRevision,
+  registerRouteRevokeListener,
+  registerRouteInUseChecker,
+  ROUTE_REVOKED_ERROR_MESSAGE,
+} from '../services/proxy-route-registry.js';
+import {
+  resolveSessionRuntimeContext,
+  buildSessionProviderEnvOverlay,
+  migrateDraftBindingToSession,
+  validateSessionBindingId,
+  markDraftInFlight,
+  clearDraftInFlight,
+  beginSideTask,
+  registerSessionSlotBridge,
+  markSessionProviderInvalidated,
+  markSessionSlotStarted,
+  withSessionBindingLock,
+  isSessionProviderError,
+  writePrivateTmpSettingsFile,
+  removeTmpSettingsFileWithRetry,
+} from '../services/session-providers.js';
+import { killTreeByPidAsync } from '../utils/process-tree.js';
 import { isGiven, isMessageUuid, isMessageWithdrawn, isRefId, markMessageWithdrawn, messageWithdrawnBody, userTurnMessage, MESSAGE_UUID_FORMAT_ERROR } from '../utils/message-anchor.js';
 // r217 S0:cleanChildEnv / stripHostClaudeEnv 搬到 utils/child-env.js;这里照旧导出,原有的导入方不用改。
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
@@ -372,14 +398,16 @@ const settingsWriteError = (e, what = '带 MCP 拦截名单的临时设置文件
   new Error(`${what}写入失败(${e?.code || 'Error'}),未启动命令行`), { code: 'CLI_SETTINGS_WRITE_FAILED' });
 
 /**
- * r313:合并三层会话设置(压缩联动 + .mcp.json 拦截名单 + 权限策略层),安全合并 permissions 字段;三样均无时返回 null。
+ * r313/r376:合并会话设置层(压缩联动 + .mcp.json 拦截名单 + 权限策略层 + 可选单会话服务商 env 覆写),
+ * 安全合并 permissions 与 env 字段;全部均无时返回 null。mode==='global' 时不传 providerEnvOverlay，行为逐字不变。
  */
-export function composeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, permissionsLayer = null } = {}) {
+export function composeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, permissionsLayer = null, providerEnvOverlay = null } = {}) {
   const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
   const hasAcw = isObj(acw);
   const hasMcp = isObj(mcpjsonLayer);
   const hasPerm = isObj(permissionsLayer);
-  if (!hasAcw && !hasMcp && !hasPerm) return null;
+  const hasProvEnv = isObj(providerEnvOverlay);
+  if (!hasAcw && !hasMcp && !hasPerm && !hasProvEnv) return null;
   const cliLayer = {
     ...(hasAcw ? acw : null),
     ...(hasMcp ? mcpjsonLayer : null),
@@ -393,6 +421,13 @@ export function composeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, p
       ...(hasAcw && isObj(acw.permissions) ? acw.permissions : null),
       ...(hasMcp && isObj(mcpjsonLayer.permissions) ? mcpjsonLayer.permissions : null),
       ...(hasPerm && isObj(permissionsLayer.permissions) ? permissionsLayer.permissions : null),
+    };
+  }
+  if (hasProvEnv) {
+    // 先铺单会话 29 键隔离层，再叠加 acw.env（例如 CLAUDE_CODE_MAX_CONTEXT_TOKENS）确保物理窗校正不被擦除
+    cliLayer.env = {
+      ...providerEnvOverlay,
+      ...(hasAcw && isObj(acw.env) ? acw.env : null),
     };
   }
   return cliLayer;
@@ -634,26 +669,29 @@ registerSubagentApprovalChangedHook(() => {
   clearAllSubagentSessionBypass();
 });
 
-export function resolveDisplayWindowInfo(model) {
+export function resolveDisplayWindowInfo(model, runtimeCtx = null) {
   try {
     const st = readUserSettingsJsonSync();
-    if (!st?.env?.ANTHROPIC_BASE_URL) return { window: null, origin: null };
+    const isBound = runtimeCtx && runtimeCtx.mode === 'session';
+    const isThirdParty = isBound ? !runtimeCtx.isOfficial : Boolean(st?.env?.ANTHROPIC_BASE_URL);
+    if (!isThirdParty) return { window: null, origin: null };
     if (hasExplicitMaxContextTokens(st)) return { window: null, origin: null };
+    const providerEntry = isBound ? runtimeCtx.descriptor : readActiveProviderEntry();
     const explicit = explicitCompactWindow(st);
     if (explicit !== undefined) {
       if (!explicit || !canInjectMaxContextTokens(model)) return { window: null, origin: null };
-      const info = resolveModelWindowInfo(model, readActiveProviderEntry());
+      const info = resolveModelWindowInfo(model, providerEntry);
       if (!(info.window > 0)) return { window: null, origin: null };
       return {
         window: Math.min(explicit, info.window),
         origin: explicit <= info.window ? 'explicit' : info.origin,
       };
     }
-    return resolveModelWindowInfo(model, readActiveProviderEntry());
+    return resolveModelWindowInfo(model, providerEntry);
   } catch { return { window: null, origin: null }; }
 }
-export function resolveDisplayWindow(model) {
-  return resolveDisplayWindowInfo(model).window;
+export function resolveDisplayWindow(model, runtimeCtx = null) {
+  return resolveDisplayWindowInfo(model, runtimeCtx).window;
 }
 
 // r103/r282:本回合【GUI 侧认定的窗口】,随 init 下发给前端当徽章分母。
@@ -666,16 +704,19 @@ export function resolveDisplayWindow(model) {
 // autoCompactWindow 与注入物理窗口取小的情形);null=不干预(官方 OAuth / 无解析)→ 前端落 CLI 自报。
 // 让位判据与 resolveCompactWindowSettings、resolveDisplayWindowInfo 共用 explicitCompactWindow,
 // 不是各写一份。
-export function resolveLinkedWindowInfo(model) {
+export function resolveLinkedWindowInfo(model, runtimeCtx = null) {
   try {
     const st = readUserSettingsJsonSync();
+    const isBound = runtimeCtx && runtimeCtx.mode === 'session';
+    const isThirdParty = isBound ? !runtimeCtx.isOfficial : Boolean(st?.env?.ANTHROPIC_BASE_URL);
+    const providerEntry = isBound ? runtimeCtx.descriptor : readActiveProviderEntry();
     const explicit = explicitCompactWindow(st);
     if (explicit !== undefined) {
       // 设了但解析不出正数(如 autoCompactWindow:0 / env 写了非数字)→ 联动仍让位,但也没有
       // 可上报的分母,回落 CLI 自报。
       if (!explicit) return { window: null, source: null, origin: null };
-      if (st?.env?.ANTHROPIC_BASE_URL && !hasExplicitMaxContextTokens(st) && canInjectMaxContextTokens(model)) {
-        const { window: win, origin: modelOrigin } = resolveModelWindowInfo(model, readActiveProviderEntry());
+      if (isThirdParty && !hasExplicitMaxContextTokens(st) && canInjectMaxContextTokens(model)) {
+        const { window: win, origin: modelOrigin } = resolveModelWindowInfo(model, providerEntry);
         if (win > 0) {
           return {
             window: Math.min(explicit, win),
@@ -686,8 +727,8 @@ export function resolveLinkedWindowInfo(model) {
       }
       return { window: explicit, source: 'explicit', origin: 'explicit' };
     }
-    if (!st?.env?.ANTHROPIC_BASE_URL) return { window: null, source: null, origin: null };
-    const { window: win, origin } = resolveModelWindowInfo(model, readActiveProviderEntry());
+    if (!isThirdParty) return { window: null, source: null, origin: null };
+    const { window: win, origin } = resolveModelWindowInfo(model, providerEntry);
     return win ? { window: win, source: 'linked', origin } : { window: null, source: null, origin: null };
   } catch { return { window: null, source: null, origin: null }; }
 }
@@ -735,11 +776,14 @@ export function compatKeyAcwFingerprint(acwSettings, linkedWin) {
   return `${mct ?? ''}:${eff ?? ''}`;
 }
 
-export function resolveCompactWindowSettings(model) {
+export function resolveCompactWindowSettings(model, runtimeCtx = null) {
   try {
     const st = readUserSettingsJsonSync();
-    if (!st?.env?.ANTHROPIC_BASE_URL) return null;                   // 官方,CLI 自动已准确
+    const isBound = runtimeCtx && runtimeCtx.mode === 'session';
+    const isThirdParty = isBound ? !runtimeCtx.isOfficial : Boolean(st?.env?.ANTHROPIC_BASE_URL);
+    if (!isThirdParty) return null;                   // 官方,CLI 自动已准确
     if (hasExplicitMaxContextTokens(st)) return null;                // 用户手写物理窗口,绝不覆盖
+    const providerEntry = isBound ? runtimeCtx.descriptor : readActiveProviderEntry();
     const explicit = explicitCompactWindow(st);
     if (explicit !== undefined) {
       // r282:用户显式设置了 autoCompactWindow / CLAUDE_CODE_AUTO_COMPACT_WINDOW 时,不写
@@ -747,10 +791,10 @@ export function resolveCompactWindowSettings(model) {
       // CLAUDE_CODE_MAX_CONTEXT_TOKENS 校正物理窗口,避免老版 CLI 跌回 200K 或新版 CLI
       // 对 128K 小窗误用大值撞上游上限。
       if (!explicit || !canInjectMaxContextTokens(model)) return null;
-      const win = resolveModelWindow(model, readActiveProviderEntry());
+      const win = resolveModelWindow(model, providerEntry);
       return win > 0 ? { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(win) } } : null;
     }
-    const win = resolveModelWindow(model, readActiveProviderEntry());
+    const win = resolveModelWindow(model, providerEntry);
     if (!win) return null;
     return {
       // 主动压缩的触发窗口。CLI 拿到后自己扣掉输出与摘要预留(约 33K)才触发,所以这里
@@ -2205,7 +2249,354 @@ function finishSlot(slot, procId) {
   slot.activeWorkflowRuns?.clear();
   slot.wfInnerAgents?.clear();
   slot.finishedWfAgents?.clear();
+  // r376: 槽位收尾同步回收该槽位持有的隔离路由与草稿发送中标记
+  if (slot.providerRouteId) {
+    try { revokeRouteById(slot.providerRouteId, { abortInFlight: true }); } catch {}
+    slot.providerRouteId = null;
+  }
+  if (slot.draftInFlightHeld) {
+    try { clearDraftInFlight(slot.draftInFlightHeld); } catch {}
+    slot.draftInFlightHeld = null;
+  }
   setTimeout(() => activeProcesses.delete(procId), 60_000).unref();
+}
+
+// r376: 依赖反转注册至 proxy-route-registry 与 session-providers，零 ESM 循环导入
+registerRouteInUseChecker((routeId) => {
+  for (const s of activeProcesses.values()) {
+    if (!s || s.pumpEnded || s.exitCode !== null) continue;
+    if (s.providerRouteId === routeId) return true;
+  }
+  return false;
+});
+
+registerRouteRevokeListener(({ revokedRouteIdSet }) => {
+  if (!revokedRouteIdSet || revokedRouteIdSet.size === 0) return;
+  for (const slot of activeProcesses.values()) {
+    if (!slot || slot.pumpEnded || slot.exitCode !== null) continue;
+    if (!slot.providerRouteId || !revokedRouteIdSet.has(slot.providerRouteId)) continue;
+    if (slot.sessionId) markSessionProviderInvalidated(slot.sessionId);
+    slot.closing = true;
+    if (slot.idle) {
+      try { slot.input?.close(); } catch {}
+      try { slot.query?.close?.(); } catch {}
+    } else {
+      slot.terminateReason = 'route_revoked';
+      if (slot.runtimeTurn) slot.runtimeTurn.stopRequested = true;
+      if (slot.turnRecord) slot.turnRecord.stopRequested = true;
+      try { slot.abort?.abort(); } catch {}
+      try { slot.query?.close?.(); } catch {}
+      try { slot.input?.close(); } catch {}
+    }
+  }
+});
+
+// r376 (M2): 正式会话冷启期间短临界区占位集合（isSessionBusy 实时感知，阻断并发 PUT /provider 竞态，finally 释放）
+const pendingColdStartBindings = new Map();
+let coldStartBindingSeq = 0;
+
+function acquireColdStartBinding(sessionId) {
+  const key = normalizeSessionKey(sessionId);
+  if (!key) return null;
+  const token = `cs-${++coldStartBindingSeq}`;
+  let set = pendingColdStartBindings.get(key);
+  if (!set) {
+    set = new Set();
+    pendingColdStartBindings.set(key, set);
+  }
+  set.add(token);
+  return { key, token };
+}
+
+function releaseColdStartBinding(handle) {
+  if (!handle?.key || !handle?.token) return;
+  const set = pendingColdStartBindings.get(handle.key);
+  if (!set) return;
+  set.delete(handle.token);
+  if (set.size === 0) pendingColdStartBindings.delete(handle.key);
+}
+
+/**
+ * r376 (M3): 按会话运行时上下文派生独立的 noVision 判定函数，严禁独立绑定会话读取全局 openai-proxy upstream。
+ */
+function sessionNoVisionChecker(runtimeCtx) {
+  if (!runtimeCtx || runtimeCtx.mode !== 'session') return upstreamNoVision;
+  if (runtimeCtx.isOfficial) return () => false;
+  if (runtimeCtx.descriptor?.protocol === 'openai' && runtimeCtx.descriptor?.normalizedBaseURL) {
+    const snap = {
+      baseURL: runtimeCtx.descriptor.normalizedBaseURL,
+      model: runtimeCtx.model || runtimeCtx.descriptor.defaultModel || '',
+    };
+    return (m) => upstreamNoVision(m, snap);
+  }
+  return () => false;
+}
+
+/**
+ * r376 (M1): 为权限切档与挂起卡重裁解析目标会话的 isOfficial 归属。
+ * 优先检查该会话存活槽位（若 slot.providerMode === 'session' 直接取 !slot.thirdPartyProvider），
+ * 否则结合 resolveSessionRuntimeContext({ sessionId })；绑定失效或存储/密钥损坏时原样返 409，绝不静默回退全局。
+ */
+export async function resolveSessionIsOfficialForPermissionMode(sessionId, procs = activeProcesses) {
+  const targetKey = normalizeSessionKey(sessionId);
+  if (targetKey && procs) {
+    for (const s of procs.values()) {
+      if (!s || s.pumpEnded || s.exitCode !== null || s.closing) continue;
+      if (normalizeSessionKey(s.sessionId) !== targetKey) continue;
+      if (s.providerMode === 'session') {
+        return { ok: true, isOfficial: !(s.thirdPartyProvider === true) };
+      }
+    }
+  }
+  try {
+    const ctx = await resolveSessionRuntimeContext({ sessionId });
+    if (ctx.mode === 'session') {
+      return { ok: true, isOfficial: Boolean(ctx.isOfficial) };
+    }
+    return { ok: true, isOfficial: settingsProviderIsOfficial() };
+  } catch (err) {
+    if (isSessionProviderError(err)) {
+      return { ok: false, status: err.status, code: err.code, error: err.message };
+    }
+    return { ok: false, status: 500, code: 'SESSION_PROVIDER_RESOLVE_FAILED', error: '解析会话服务商配置失败' };
+  }
+}
+
+/**
+ * r376 (M5): 旁路快路径（btw / context / title）复用存活槽位前核验存储/密钥完好与绑定匹配。
+ * 存储/密钥损坏或绑定失效直接抛出 SessionProviderError(409)；仅槽位陈旧不匹配时立即关闭旧槽并返 matched:false。
+ */
+async function verifyLiveSlotProviderBinding(sessionId, slot) {
+  const runtimeCtx = await resolveSessionRuntimeContext({ sessionId });
+  if (!slot) return { matched: false, runtimeCtx };
+  const mismatch = (
+    (slot.providerMode || 'global') !== runtimeCtx.mode
+    || (slot.providerId || null) !== (runtimeCtx.providerId || null)
+    || (slot.providerFp || '') !== (runtimeCtx.providerFp || '')
+    || (slot.providerSnapshotHash || null) !== (runtimeCtx.configSnapshotHash || null)
+    || (runtimeCtx.mode === 'session' && !runtimeCtx.isOfficial && (
+      !slot.providerRouteId
+      || getProviderRevision(runtimeCtx.providerId) !== slot.providerRevision
+    ))
+  );
+  if (mismatch) {
+    if (slot.idle && !slot.closing && !slot.pumpEnded) {
+      slot.replacingForRebuild = true;
+      slot.closing = true;
+      if (slot.providerRouteId) {
+        try { revokeRouteById(slot.providerRouteId, { abortInFlight: true }); } catch {}
+        slot.providerRouteId = null;
+      }
+      try { slot.input?.close(); } catch {}
+      try { slot.query?.close?.(); } catch {}
+    }
+    return { matched: false, runtimeCtx };
+  }
+  return { matched: true, runtimeCtx };
+}
+
+registerSessionSlotBridge({
+  isSessionBusy(sessionId) {
+    const targetSidKey = normalizeSessionKey(sessionId);
+    if (!targetSidKey) return false;
+    if (pendingColdStartBindings.has(targetSidKey)) return true;
+    if (sessionSlotReserved(sessionId)) return true;
+    for (const s of activeProcesses.values()) {
+      if (!s || s.pumpEnded || s.exitCode !== null || s.closing) continue;
+      if (normalizeSessionKey(s.sessionId) !== targetSidKey) continue;
+      if (!s.idle) return true;
+    }
+    return false;
+  },
+  hasLiveOrIdleSlot(sessionId) {
+    const targetSidKey = normalizeSessionKey(sessionId);
+    if (!targetSidKey) return false;
+    for (const s of activeProcesses.values()) {
+      if (!s || s.pumpEnded || s.exitCode !== null || s.closing) continue;
+      if (normalizeSessionKey(s.sessionId) === targetSidKey) return true;
+    }
+    return false;
+  },
+  closeIdleSlotsForSession(sessionId) {
+    const targetSidKey = normalizeSessionKey(sessionId);
+    if (!targetSidKey) return;
+    for (const s of activeProcesses.values()) {
+      if (!s || s.pumpEnded || s.exitCode !== null || s.closing || !s.idle) continue;
+      if (normalizeSessionKey(s.sessionId) !== targetSidKey) continue;
+      s.replacingForRebuild = true;
+      s.closing = true;
+      if (s.providerRouteId) {
+        try { revokeRouteById(s.providerRouteId, { abortInFlight: true }); } catch {}
+        s.providerRouteId = null;
+      }
+      try { s.input?.close(); } catch {}
+      try { s.query?.close?.(); } catch {}
+    }
+  },
+});
+
+/**
+ * r376: 统一关停任务第 ② 步——中止全部活跃与空闲槽位子进程（由 server/index.js 传入 shutdownAllProxiesAndRoutes）。
+ */
+export async function abortAllChatSlotsForShutdown() {
+  for (const slot of activeProcesses.values()) {
+    if (!slot || slot.pumpEnded || slot.exitCode !== null) continue;
+    slot.closing = true;
+    try { slot.input?.close(); } catch {}
+    try { slot.abort?.abort(); } catch {}
+    try { slot.query?.close?.(); } catch {}
+  }
+}
+
+function killSideChildAsync(proc) {
+  if (!proc || proc.killed) return;
+  if (Number.isSafeInteger(proc.pid) && proc.pid > 0) {
+    void killTreeByPidAsync(proc.pid).catch(() => {});
+  } else {
+    try { proc.kill('SIGTERM'); } catch {}
+  }
+}
+
+/**
+ * r376: 为不可中断旁路一次性子进程（btw 回落 / context 慢路径 / compact-segment）准备单会话隔离路由与旁路忙碌锁。
+ * R2-重要3: 将「解析 resolveSessionRuntimeContext + 登记 beginSideTask 占位」包入 withSessionBindingLock 短临界区，
+ * 绝不跨耗时代理启动/子进程长运行持锁，且任意失败路径立即释放占位并回滚路由与临时文件。
+ */
+export async function prepareIsolatedSideTaskEnv({ sessionId = null, model = null, kind = 'side', onRevoked = null } = {}) {
+  const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
+  if (!sid) {
+    return {
+      mode: 'global',
+      runtimeCtx: null,
+      extraArgs: [],
+      envOverlay: null,
+      routeId: null,
+      tmpFile: null,
+      taskHandle: null,
+      isRevoked: () => false,
+      cleanup: async () => {},
+    };
+  }
+  let runtimeCtx = null;
+  let aborted = false;
+  let taskHandle = null;
+
+  await withSessionBindingLock(`session:${sid}`, async () => {
+    runtimeCtx = await resolveSessionRuntimeContext({ sessionId: sid, requestedModel: model || null });
+    taskHandle = beginSideTask(sid, {
+      kind,
+      routeId: null,
+      abort: (reason) => {
+        aborted = true;
+        try { onRevoked?.(reason || ROUTE_REVOKED_ERROR_MESSAGE); } catch {}
+      },
+    });
+  });
+
+  let routeId = null;
+  let tmpFile = null;
+  let envOverlay = null;
+  const extraArgs = [];
+
+  const rollback = async () => {
+    if (routeId) {
+      try { revokeRouteById(routeId, { abortInFlight: true }); } catch {}
+      routeId = null;
+    }
+    if (tmpFile) {
+      const f = tmpFile;
+      tmpFile = null;
+      await removeTmpSettingsFileWithRetry(f);
+    }
+  };
+
+  const failAndRelease = async (err) => {
+    try { taskHandle?.end(); } catch {}
+    await rollback();
+    throw err;
+  };
+
+  if (runtimeCtx.mode === 'session') {
+    try {
+      if (!runtimeCtx.isOfficial) {
+        const started = await ensureProxyStarted(runtimeCtx.descriptor.protocol);
+        if (!started.ok) {
+          throw Object.assign(new Error(started.error), { status: started.status, code: started.code, name: 'SessionProviderError' });
+        }
+        if (getProviderRevision(runtimeCtx.providerId) !== runtimeCtx.expectedRevision) {
+          throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', name: 'SessionProviderError' });
+        }
+        const reg = registerIsolatedRoute({
+          protocol: runtimeCtx.descriptor.protocol,
+          boundPort: started.port,
+          providerId: runtimeCtx.providerId,
+          providerFp: runtimeCtx.providerFp,
+          upstream: runtimeCtx.upstreamForProxy,
+          customHeaders: runtimeCtx.customHeaders,
+          kind: 'oneshot',
+          sessionId: sid,
+        });
+        if (!reg.ok) {
+          throw Object.assign(new Error(reg.error), { status: reg.status, code: reg.code, name: 'SessionProviderError' });
+        }
+        routeId = reg.routeId;
+        taskHandle?.setRouteId(routeId);
+        envOverlay = buildSessionProviderEnvOverlay({
+          runtimeCtx,
+          proxyBaseUrl: reg.proxyBaseUrl,
+          reqSecret: reg.reqSecret,
+          model: model || runtimeCtx.model,
+          promptCacheOn: false,
+        });
+      } else {
+        envOverlay = buildSessionProviderEnvOverlay({
+          runtimeCtx,
+          model: model || runtimeCtx.model,
+          promptCacheOn: false,
+        });
+      }
+      tmpFile = await writePrivateTmpSettingsFile({ env: envOverlay });
+      extraArgs.push('--settings', tmpFile);
+      if (
+        aborted
+        || taskHandle?.isRevoked?.()
+        || (!runtimeCtx.isOfficial && getProviderRevision(runtimeCtx.providerId) !== runtimeCtx.expectedRevision)
+      ) {
+        throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', name: 'SessionProviderError' });
+      }
+    } catch (err) {
+      await failAndRelease(err);
+    }
+  }
+
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { taskHandle?.end(); } catch {}
+    await rollback();
+  };
+
+  const replaceTmpFile = (nextFile) => {
+    const prev = tmpFile;
+    tmpFile = nextFile || null;
+    if (prev && prev !== tmpFile) {
+      void removeTmpSettingsFileWithRetry(prev);
+    }
+  };
+
+  return {
+    mode: runtimeCtx.mode,
+    runtimeCtx,
+    extraArgs,
+    envOverlay,
+    routeId,
+    get tmpFile() { return tmpFile; },
+    replaceTmpFile,
+    taskHandle,
+    isRevoked: () => aborted || taskHandle.isRevoked(),
+    cleanup,
+  };
 }
 
 // 统一权限回调:复刻旧 hook 的集中分级。AskUserQuestion / ExitPlanMode 必弹卡;普通工具
@@ -3582,13 +3973,12 @@ export function settingsProviderIsOfficial() {
   } catch { return true; }
 }
 
-// 输入预测三态解析(r90):true/false=用户显式;'auto'/未传=按 provider 决定 ——
+// 输入预测三态解析(r90/r376):true/false=用户显式;'auto'/未传=按会话级 isOfficial 决定 ——
 // 第三方默认**关**:它每回合额外打一次主模型(命中价读整段上下文 + ~450 token 未命中
-// + 输出);官方渠道默认开(与原行为一致)。类别判据用 settingsProviderIsOfficial(与
-// provider 切换侧同源)。导出仅为可单测。
-export function resolvePromptSuggestions(v) {
+// + 输出);官方渠道默认开(与原行为一致)。缺省回落 settingsProviderIsOfficial。导出仅为可单测。
+export function resolvePromptSuggestions(v, isOfficial = settingsProviderIsOfficial()) {
   if (v === true || v === false) return v;
-  return settingsProviderIsOfficial();
+  return Boolean(isOfficial);
 }
 
 // r89 静态系统提示快照:CLI 侧要两个条件同时成立才生效 ——
@@ -3599,8 +3989,11 @@ export function resolvePromptSuggestions(v) {
 // systemPromptSnapshot 字段,只能经 extraArgs 透传成 CLI flag(已实测生效)。
 // settings.json 的 mtime 已计入 chatCompatKey → 翻开关会重开常驻进程,新 flag 随即生效。
 // export 仅为可单测。
-export function resolveSnapshotOn() {
+export function resolveSnapshotOn(runtimeCtx = null) {
   try {
+    if (runtimeCtx && runtimeCtx.mode === 'session') {
+      return !runtimeCtx.isOfficial;
+    }
     return readUserSettingsJsonSync()?.env?.CLAUDE_CODE_CARVED_SLATE === '1';
   } catch { return false; }
 }
@@ -3823,7 +4216,7 @@ export async function chatCompatKeyAsync(params, { timeoutMs, statOf, realpathOf
   return chatCompatKey({ ...params, [COMPAT_WS_PRE]: wsPre });
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression, noTools, [COMPAT_WS_PRE]: pre }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, isOfficial, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression, noTools, [COMPAT_WS_PRE]: pre }) { // export 仅为可单测
   const { nonPerm, perm, pluginsFp } = readSettingsSplit();
   const pluginStamp = readPluginStamp();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
@@ -3871,7 +4264,7 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     append: (typeof appendSystemPrompt === 'string' ? appendSystemPrompt.trim() : ''),
     // 三态解析后的**实际值**进键:'auto' 在第三方/官方下结论不同,存原值会让切 provider
     // 后复用到一个 promptSuggestions 与本次不符的常驻进程(query 级选项,起时定死)。
-    suggest: resolvePromptSuggestions(promptSuggestions),
+    suggest: resolvePromptSuggestions(promptSuggestions, typeof isOfficial === 'boolean' ? isOfficial : settingsProviderIsOfficial()),
     // 不带 / null 按关算:必须与冷启放开读取目录的 if (globalRead) 保持同一真值规则,否则 false 与省略互不复用、白白重启。
     gr: !!globalRead, dirs, settingsFp, permEpoch, disToolsMtime, projSettingsMtime, mcpStampMtime,
     budget: maxBudgetUsd || null, // 花费上限变化不能复用旧进程(query 级选项,起时定死)
@@ -4615,6 +5008,12 @@ async function handleChatPostInner(req, res, contCtx) {
   // R13 输入闸门:非法输入一律 {ok:false,code,error} 且【不起任何 CLI、不回 pid】。
   const gate = validateChatTurnInput(req.body);
   if (!gate.ok) return res.status(gate.status).json({ ok: false, code: gate.code, error: gate.error });
+  // r376: draftId 格式校验（同时带 sessionId 与 draftId 时忽略 draftId 的绑定逻辑，但非法 draftId 一律 400 INVALID_PROVIDER_BINDING）
+  if (req.body?.draftId !== undefined && req.body?.draftId !== null) {
+    if (!validateSessionBindingId(req.body.draftId)) {
+      return res.status(400).json({ ok: false, code: 'INVALID_PROVIDER_BINDING', error: 'draftId 格式不合法' });
+    }
+  }
   const {
     prompt: rawPrompt, sessionId, cwd,
     model: requestedModel,
@@ -4628,10 +5027,94 @@ async function handleChatPostInner(req, res, contCtx) {
     maxBudgetUsd,
     genui,
   } = req.body;
+  const effectiveDraftId = (!sessionId && typeof req.body?.draftId === 'string' && req.body.draftId)
+    ? req.body.draftId
+    : null;
+  const bindingLockKey = sessionId
+    ? `session:${sessionId}`
+    : (effectiveDraftId ? `draft:${effectiveDraftId}` : null);
+  let draftInFlightOwned = false;
+  let coldStartHandle = null;
+  let sessionRuntimeCtx = null;
+
+  const releaseOwnedColdStart = () => {
+    if (coldStartHandle) {
+      const h = coldStartHandle;
+      coldStartHandle = null;
+      releaseColdStartBinding(h);
+    }
+  };
+  const releaseOwnedDraftInFlight = () => {
+    if (draftInFlightOwned && effectiveDraftId) {
+      draftInFlightOwned = false;
+      clearDraftInFlight(effectiveDraftId);
+    }
+  };
+
+  // r376 (M2): 短临界区锁——仅包「解析会话绑定上下文 + 登记冷启/草稿占位」，绝不跨 prepareProcess 或子进程长运行持锁。
+  const resolveAndReserveBinding = async () => {
+    sessionRuntimeCtx = await resolveSessionRuntimeContext({
+      sessionId: sessionId || null,
+      draftId: effectiveDraftId,
+      requestedModel: requestedModel || null,
+    });
+    if (sessionId) {
+      coldStartHandle = acquireColdStartBinding(sessionId);
+    } else if (effectiveDraftId) {
+      markDraftInFlight(effectiveDraftId);
+      draftInFlightOwned = true;
+    }
+  };
+  try {
+    if (bindingLockKey) {
+      await withSessionBindingLock(bindingLockKey, resolveAndReserveBinding);
+    } else {
+      await resolveAndReserveBinding();
+    }
+  } catch (err) {
+    releaseOwnedColdStart();
+    releaseOwnedDraftInFlight();
+    if (isSessionProviderError(err)) {
+      return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+    }
+    return res.status(500).json({ ok: false, code: 'SESSION_PROVIDER_RESOLVE_FAILED', error: '解析会话服务商配置失败' });
+  }
+
+  try {
+    return await handleChatPostWithDraftGuard(req, res, contCtx, {
+      rawPrompt, sessionId, cwd, requestedModel, effort, addDirs,
+      requestedPermissionMode, globalRead, appendSystemPrompt, agent,
+      promptSuggestions, keepAlive, maxBudgetUsd, genui, effectiveDraftId,
+      sessionRuntimeCtx,
+      releaseColdStartEarly: releaseOwnedColdStart,
+      takeDraftInFlightOwnership: () => {
+        if (!draftInFlightOwned || !effectiveDraftId) return null;
+        draftInFlightOwned = false;
+        return effectiveDraftId;
+      },
+    });
+  } finally {
+    releaseOwnedColdStart();
+    releaseOwnedDraftInFlight();
+  }
+}
+
+async function handleChatPostWithDraftGuard(req, res, contCtx, {
+  rawPrompt, sessionId, cwd, requestedModel, effort, addDirs,
+  requestedPermissionMode, globalRead, appendSystemPrompt, agent,
+  promptSuggestions, keepAlive, maxBudgetUsd, genui, effectiveDraftId,
+  sessionRuntimeCtx,
+  releaseColdStartEarly,
+  takeDraftInFlightOwnership,
+}) {
   const prompt = typeof rawPrompt === 'string' ? rawPrompt : '';
   if (sessionId) {
     try { cancelSessionPredict(sessionId); } catch {}
   }
+  const sessionIsOfficial = sessionRuntimeCtx.mode === 'session'
+    ? sessionRuntimeCtx.isOfficial
+    : settingsProviderIsOfficial();
+  const sessionNoVision = sessionNoVisionChecker(sessionRuntimeCtx);
   const autoContinueDenialId = typeof req.body?.autoContinueDenialId === 'string' && req.body.autoContinueDenialId.trim()
     ? req.body.autoContinueDenialId.trim()
     : null;
@@ -4647,11 +5130,9 @@ async function handleChatPostInner(req, res, contCtx) {
   // 上限时本轮停止并返回 result subtype=error_max_budget_usd(前端有专门提示)。
   const budgetUsd = Number(maxBudgetUsd);
   const budget = Number.isFinite(budgetUsd) && budgetUsd > 0 ? budgetUsd : null;
-  // r151a:服务端对 auto 的门控(INTERFACE Y.3.1 末)—— 第三方 + 第三方 auto 总开关没开 → 按「逐步确认」起回合,
-  // 应答多 permissionModeDowngraded、事件流补一条带 reason 的 mode_mismatch。判据与会话进程环境注入同源
-  // (settings.json 的地址 + prefs 的开关),只在请求 auto 时才读。官方端点、开关开、其它档:与改动前相同。
+  // r151a/r376:服务端对 auto 的门控使用单包 sessionIsOfficial 判定
   const autoGate = requestedPermissionMode === 'auto'
-    ? gateAutoPermissionMode('auto', { official: settingsProviderIsOfficial(), enabled: readThirdPartyAutoSync() })
+    ? gateAutoPermissionMode('auto', { official: sessionIsOfficial, enabled: readThirdPartyAutoSync() })
     : { mode: requestedPermissionMode, downgraded: null };
   const permissionMode = autoGate.mode;
   let downgradeFields = autoGate.downgraded ? { permissionModeDowngraded: autoGate.downgraded } : {};
@@ -4674,7 +5155,9 @@ async function handleChatPostInner(req, res, contCtx) {
     }
   }
 
-  const model = requestedModel || await getDefaultModel();
+  const model = requestedModel
+    || (sessionRuntimeCtx.mode === 'session' && sessionRuntimeCtx.model ? sessionRuntimeCtx.model : null)
+    || await getDefaultModel();
   // DO NOT normalize cwd here. Claude CLI hashes the EXACT cwd string to
   // locate the session jsonl under ~/.claude/projects/<hash>/. Sessions
   // created with a malformed cwd (e.g. `/Users/foo/bar////`) live in
@@ -4868,7 +5351,7 @@ async function handleChatPostInner(req, res, contCtx) {
     // r193:改写只影响写进命令行标准输入的内容;校验、指纹、预览、日志仍用原字符串。读文件是异步的,
     // 放在入口钩子之后、下面那道占位复查之前(复查兜住这段 await 期间新出现的占位),之后的复用 / 冷启同步段不再等它。
     // 不读图(绝大多数消息)时不 await:执行顺序与改动前相同,不多一个让出点。
-    const turnPlan = planTurnContent(turnPrompt, () => model);
+    const turnPlan = planTurnContent(turnPrompt, () => model, { noVision: sessionNoVision });
     const resolvedTurn = turnPlan.read ? await readTurnImages(turnPlan.text) : turnPlan;
     turnContent = resolvedTurn.content;
     imageAttachFields = resolvedTurn.imageAttachFields;
@@ -4980,10 +5463,10 @@ async function handleChatPostInner(req, res, contCtx) {
   const wantKeepAlive = keepAlive !== false;
   // 压缩联动产物在此算一次:指纹进 compatKey、spawn 块复用同一对象写临时 --settings 文件
   // (同一次计算 = 指纹与实际写入值恒一致,也不为每请求多做一遍文件 IO)。
-  const acwSettings = resolveCompactWindowSettings(model);
+  const acwSettings = resolveCompactWindowSettings(model, sessionRuntimeCtx);
   // r103:与压缩联动同一次解析口径的"GUI 侧窗口",随 init 下发给前端当徽章分母
   // (CLI 自报对第三方恒 200K,会把手填/联动值顶掉)。只读,不参与任何时序。
-  const linkedWin = resolveLinkedWindowInfo(model);
+  const linkedWin = resolveLinkedWindowInfo(model, sessionRuntimeCtx);
   // r237:这条消息要的思考强度;null = 「默认」(不传强度,由命令行按设置文件定)。冷启传不传 options.effort、复用时热切对账都用它。
   const wantEffort = (effort && VALID_EFFORTS.has(effort)) ? effort : null;
   // r249b:这个工作区 .mcp.json 里未批准、已拒绝的服务器名(排序;只读文件)。进兼容键;冷启时放进命令行层设置
@@ -5000,14 +5483,24 @@ async function handleChatPostInner(req, res, contCtx) {
   // r320:预计算工作区异步 FS 后经私有 Symbol 交给 chatCompatKey(保留 `const reuseKey = chatCompatKey({... genui, ...})` 形态以兼容既有单测源码锁)。
   const wsPre = await precomputeCompatWorkspaceFs(workingDir);
   const initialReuseNoTools = effectiveNoTools;
+  const thirdPartyAutoEnabledNow = readThirdPartyAutoSync();
+  const sessionCompatAms = sessionRuntimeCtx.mode === 'session'
+    ? (!sessionRuntimeCtx.isOfficial && thirdPartyAutoEnabledNow ? '0' : null)
+    : (childEnv.CLAUDE_CODE_AUTO_MODE_SERVER ?? null);
+  const sessionCompatAmm = sessionRuntimeCtx.mode === 'session'
+    ? (!sessionRuntimeCtx.isOfficial && thirdPartyAutoEnabledNow
+      ? (sessionRuntimeCtx.descriptor?.tierModels?.sonnet || model || sessionRuntimeCtx.descriptor?.defaultModel || null)
+      : null)
+    : (childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null);
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt: effectiveAppendSystemPrompt, promptSuggestions,
+    isOfficial: sessionIsOfficial,
     mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
     globalRead, dirs: [...dirSet].sort(),
     maxBudgetUsd: budget,
     acw: compatKeyAcwFingerprint(acwSettings, linkedWin),
-    ams: childEnv.CLAUDE_CODE_AUTO_MODE_SERVER ?? null,
-    amm: childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null,
+    ams: sessionCompatAms,
+    amm: sessionCompatAmm,
     genui,
     headless: internal?.headless === true,
     denyInsteadOfPrompting,
@@ -5034,13 +5527,34 @@ async function handleChatPostInner(req, res, contCtx) {
         try { s.input.close(); } catch {}
         continue;
       }
+      // r376: 单会话服务商绑定态 / 指纹 / 快照 / revision 必须严格一致，穿透 defer 直接淘汰旧槽冷启
+      const providerMismatchOnSlot = (
+        (s.providerMode || 'global') !== sessionRuntimeCtx.mode
+        || (s.providerId || null) !== (sessionRuntimeCtx.providerId || null)
+        || (s.providerFp || '') !== (sessionRuntimeCtx.providerFp || '')
+        || (s.providerSnapshotHash || null) !== (sessionRuntimeCtx.configSnapshotHash || null)
+        || (sessionRuntimeCtx.mode === 'session' && !sessionRuntimeCtx.isOfficial && (
+          !s.providerRouteId
+          || getProviderRevision(sessionRuntimeCtx.providerId) !== s.providerRevision
+        ))
+      );
+      if (providerMismatchOnSlot) {
+        s.replacingForRebuild = true;
+        s.closing = true;
+        if (s.providerRouteId) {
+          try { revokeRouteById(s.providerRouteId, { abortInFlight: true }); } catch {}
+          s.providerRouteId = null;
+        }
+        try { s.input.close(); } catch {}
+        continue;
+      }
       // r214:键与常驻开关都没变的 'defer'(常驻关、为后台任务留着)和收尾宽限里的 'close' 按照常复用,见 reuseModeWithoutDeferral。
       // r372 F1: 保持 chatCompatKey 键序不变，在此额外核对槽位 spawn 时的 suggestOn 与本回合真值表决策是否一致，
       // 不一致则按有活后台任务 'defer' / 无活后台任务 'close' 冷启重建，杜绝第三方双倍扣费与 4s 窗复活。
       const baseReuseMode = reuseModeWithoutDeferral(
         decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),
         { slotCompatKey: s.compatKey, reuseKey, slotKeepAlive: s.keepAlive, wantKeepAlive, inCloseGrace: inBgTaskCloseGrace(s) });
-      const wantSuggestOn = decideTurnPromptSuggest(promptSuggestions).suggestOn;
+      const wantSuggestOn = decideTurnPromptSuggest(promptSuggestions, { isOfficialOverride: sessionIsOfficial }).suggestOn;
       const reuseMode = resolveSlotSuggestReuseMode(baseReuseMode, {
         slotSuggestOn: s.suggestOn,
         wantSuggestOn,
@@ -5571,20 +6085,113 @@ async function handleChatPostInner(req, res, contCtx) {
   }
   // r250:冷启前异步准备(电脑操控运行时等)。没有注册点时零开销、不 await;view 是这次冷启的只读会话视图。
   // 放在入口复核与起进程之前的同步段之前:准备期间若同会话被别的请求占住,后面几道「会话正忙」闸照常回 409。
-  const thirdPartyProvider = !settingsProviderIsOfficial();
+  const thirdPartyProvider = !sessionIsOfficial;
+  // r376: 单会话独立绑定时先按需启动对应协议本地代理、校验 providerRevision、注册隔离路由与构造 29 键覆写层
+  let isolatedRouteReg = null;
+  let providerEnvOverlay = null;
+  const cleanupIsolatedRouteOnAbort = () => {
+    if (isolatedRouteReg?.routeId) {
+      try { revokeRouteById(isolatedRouteReg.routeId, { abortInFlight: true }); } catch {}
+      isolatedRouteReg = null;
+    }
+  };
+  if (sessionRuntimeCtx.mode === 'session') {
+    if (!sessionRuntimeCtx.isOfficial) {
+      const started = await ensureProxyStarted(sessionRuntimeCtx.descriptor.protocol);
+      if (!started.ok) {
+        releaseInternalColdStart(req);
+        dropTurnRecord(turnRecord);
+        return res.status(started.status).json({ ok: false, code: started.code, error: started.error });
+      }
+      if (getProviderRevision(sessionRuntimeCtx.providerId) !== sessionRuntimeCtx.expectedRevision) {
+        releaseInternalColdStart(req);
+        dropTurnRecord(turnRecord);
+        return res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: '服务商配置已变更，请重新确认绑定' });
+      }
+      const reg = registerIsolatedRoute({
+        protocol: sessionRuntimeCtx.descriptor.protocol,
+        boundPort: started.port,
+        providerId: sessionRuntimeCtx.providerId,
+        providerFp: sessionRuntimeCtx.providerFp,
+        upstream: sessionRuntimeCtx.upstreamForProxy,
+        customHeaders: sessionRuntimeCtx.customHeaders,
+        kind: 'session',
+        sessionId: sessionId || effectiveDraftId,
+      });
+      if (!reg.ok) {
+        releaseInternalColdStart(req);
+        dropTurnRecord(turnRecord);
+        return res.status(reg.status).json({ ok: false, code: reg.code, error: reg.error });
+      }
+      isolatedRouteReg = reg;
+      // r376 安全铁律：单会话隔离路由（/p/<capToken> 与 reqSecret）严格经由 options.settings(initialize) 或 0o600 私有 --settings 文件传递，严禁写入 childEnv 或 argv
+      // r376 (M4): 单会话第三方独立按 readThirdPartyAutoSync() 与本会话 descriptor 派生自动审核变量与归因头，绝不透传全局 childEnv.CLAUDE_CODE_AUTO_MODE_*
+      providerEnvOverlay = buildSessionProviderEnvOverlay({
+        runtimeCtx: sessionRuntimeCtx,
+        proxyBaseUrl: reg.proxyBaseUrl,
+        reqSecret: reg.reqSecret,
+        model,
+        promptCacheOn: resolveSnapshotOn(sessionRuntimeCtx),
+        thirdPartyAutoEnabled: readThirdPartyAutoSync(),
+      });
+    } else {
+      providerEnvOverlay = buildSessionProviderEnvOverlay({
+        runtimeCtx: sessionRuntimeCtx,
+        model,
+        promptCacheOn: false,
+      });
+    }
+  }
   let preparedSession = null;
   if (hasRuntimeHook('prepareProcess')) {
-    const draftId = (!sessionId && typeof req.body?.draftId === 'string' && req.body.draftId) ? req.body.draftId : null;
+    const draftId = effectiveDraftId;
     preparedSession = await runPrepareSessionHooks(Object.freeze({
       sessionId: sessionId || null, draftId, cwd: workingDir, model, thirdPartyProvider, guiMode: chosenMode,
       headless: internal?.headless === true,
     }));
   }
-  // prepare 之后被放弃的冷启:通知钩子撤掉它准备的资源(没走到建槽/起进程)。
+  // prepare 之后被放弃的冷启:通知钩子撤掉它准备的资源(没走到建槽/起进程),并回滚已注册路由。
   const abortPreparedSession = () => {
+    cleanupIsolatedRouteOnAbort();
     if (!preparedSession || !hasRuntimeHook('processEnded')) return;
     callRuntimeHook('processEnded', { procId: null, sessionId: sessionId || null, query: null, reason: 'aborted', prepared: preparedSession });
   };
+  // r376 (M2): 经过多个 await（含 prepareProcess）后、进入同步挂载槽位前复核最新绑定一致性与存储/密钥完好；
+  // 期间若发生损坏或绑定漂移/配置变更，立即回滚已建隔离路由并返 409，严禁静默按旧快照挂槽启动。
+  if (sessionId || effectiveDraftId) {
+    let recheckedCtx;
+    try {
+      recheckedCtx = await resolveSessionRuntimeContext({
+        sessionId: sessionId || null,
+        draftId: effectiveDraftId,
+        requestedModel: requestedModel || null,
+      });
+    } catch (err) {
+      abortPreparedSession();
+      releaseInternalColdStart(req);
+      dropTurnRecord(turnRecord);
+      if (isSessionProviderError(err)) {
+        return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      }
+      return res.status(500).json({ ok: false, code: 'SESSION_PROVIDER_RESOLVE_FAILED', error: '复核会话服务商配置失败' });
+    }
+    const bindingDrifted = (
+      recheckedCtx.mode !== sessionRuntimeCtx.mode
+      || (recheckedCtx.providerId || null) !== (sessionRuntimeCtx.providerId || null)
+      || (recheckedCtx.providerFp || '') !== (sessionRuntimeCtx.providerFp || '')
+      || (recheckedCtx.configSnapshotHash || null) !== (sessionRuntimeCtx.configSnapshotHash || null)
+      || Boolean(recheckedCtx.isOfficial) !== Boolean(sessionRuntimeCtx.isOfficial)
+      || (sessionRuntimeCtx.mode === 'session'
+        && !sessionRuntimeCtx.isOfficial
+        && getProviderRevision(sessionRuntimeCtx.providerId) !== sessionRuntimeCtx.expectedRevision)
+    );
+    if (bindingDrifted) {
+      abortPreparedSession();
+      releaseInternalColdStart(req);
+      dropTurnRecord(turnRecord);
+      return res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: '服务商绑定或配置在启动期间已变更，请重新发送' });
+    }
+  }
   // r151d:入口钩子要求的话在建进程之前再核对一次(跨会话自动处理:等旧进程退出 / 冷启准备期间切了档就不起回合、退回排队重判)。
   // 从这里到下面回合开始通知之间没有 await:通过了,回合就按此刻的档位开始。
   const recheckOut = runEntryRecheck(entry);
@@ -5646,12 +6253,13 @@ async function handleChatPostInner(req, res, contCtx) {
   const coldCompatKey = effectiveNoTools !== initialReuseNoTools
     ? chatCompatKey({
       workingDir, appendSystemPrompt: effectiveAppendSystemPrompt, promptSuggestions,
+      isOfficial: sessionIsOfficial,
       mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
       globalRead, dirs: [...dirSet].sort(),
       maxBudgetUsd: budget,
       acw: compatKeyAcwFingerprint(acwSettings, linkedWin),
-      ams: childEnv.CLAUDE_CODE_AUTO_MODE_SERVER ?? null,
-      amm: childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null,
+      ams: sessionCompatAms,
+      amm: sessionCompatAmm,
       genui,
       headless: internal?.headless === true,
       denyInsteadOfPrompting,
@@ -5726,6 +6334,16 @@ async function handleChatPostInner(req, res, contCtx) {
     autoDowngrade: autoGate.downgraded,   // r151a:服务端门控降级,init 到达时补发一条带 reason 的 mode_mismatch
     // r151a:本进程连的是不是第三方端点(T-Y10 两条收紧的前置条件)。provider 一变 settings 指纹就变,不会复用到这个槽。
     thirdPartyProvider,
+    // r376: 单会话服务商隔离元数据（供热复用守卫、孤儿 TTL、路由吊销中止与 /context 复合键使用）
+    providerMode: sessionRuntimeCtx.mode,
+    providerId: sessionRuntimeCtx.providerId || null,
+    providerFp: sessionRuntimeCtx.providerFp || '',
+    providerSnapshotHash: sessionRuntimeCtx.configSnapshotHash || null,
+    providerRouteId: isolatedRouteReg?.routeId || null,
+    providerRevision: sessionRuntimeCtx.expectedRevision || 0,
+    noVisionFn: sessionNoVision,
+    terminateReason: null,
+    draftInFlightHeld: takeDraftInFlightOwnership(),
     // r250:冷启前 prepareProcess 钩子合并出的准备结果(sessionOptions 经 view.prepared 读它)。
     preparedSession,
     startedAt: Date.now(),
@@ -5828,6 +6446,9 @@ async function handleChatPostInner(req, res, contCtx) {
   pushSlotRecentDialogue(slot, 'user', turnPrompt, { uuid: messageUuid });
   slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
   activeProcesses.set(procId, slot);
+  // r376 (M2/M5): 槽位已挂入 activeProcesses（idle:false 接管忙碌态），同步释放冷启短占位并清除待重建标记
+  releaseColdStartEarly?.();
+  if (sessionId) markSessionSlotStarted(sessionId);
   registerLedgerSlot(procId, slot); // r217:向交付账本登记本进程的原生撤回
   // r151q 第 9 项:槽已登记(上面到这里没有 await),内部回合的占住由槽接替,撤掉冷启占位;起的是用户回合就清掉"用户在等"。
   releaseInternalColdStart(req);
@@ -5958,30 +6579,47 @@ async function handleChatPostInner(req, res, contCtx) {
   };
   if (wantEffort) options.effort = wantEffort;
   if (budget) options.maxBudgetUsd = budget;
-  // r249b(接口 3.3) / r312 / r313:达标 CLI(>=2.1.327)走 settingsDelivery:'initialize' 免写临时文件;
-  // 低版本外置 CLI 自动回退 writeSessionSettingsLayer(保持 0600+wx 与失败闭合)。
+  // r249b(接口 3.3) / r312 / r313 / r376:达标 CLI(>=2.1.327)走 settingsDelivery:'initialize' 免写临时文件;
+  // 低版本外置 CLI 回退私有 tmp-settings(含 process.pid、0600+wx，零真实上游密钥)或既有 writeSessionSettingsLayer。
   const acw = acwSettings;
-  const cliLayer = composeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });
+  const cliLayer = composeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer, providerEnvOverlay });
   let sessionSettings = { file: null, error: null };
   let requireSettingsApplied = false;
+  let isPrivateProviderTmpFile = false;
   if (cliLayer !== null) {
     if (delivery.settingsDelivery === 'initialize') {
       options.settings = cliLayer;
       options.settingsDelivery = 'initialize';
-      requireSettingsApplied = Boolean(mcpjsonLayer || permissionsLayer);
+      requireSettingsApplied = Boolean(mcpjsonLayer || permissionsLayer || providerEnvOverlay !== null);
+    } else if (providerEnvOverlay !== null) {
+      try {
+        sessionSettings.file = await writePrivateTmpSettingsFile(cliLayer);
+        isPrivateProviderTmpFile = true;
+        options.extraArgs = { ...(options.extraArgs || {}), settings: sessionSettings.file };
+      } catch (e) {
+        sessionSettings.error = settingsWriteError(e, '单会话服务商隔离临时设置文件');
+      }
     } else {
       sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });
       if (sessionSettings.file) options.extraArgs = { ...(options.extraArgs || {}), settings: sessionSettings.file };
     }
   }
   const acwTmpFile = sessionSettings.file;
+  const cleanupAcwTmpFile = () => {
+    if (!acwTmpFile) return;
+    if (isPrivateProviderTmpFile) {
+      void removeTmpSettingsFileWithRetry(acwTmpFile);
+    } else {
+      try { unlinkSync(acwTmpFile); } catch {}
+    }
+  };
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。
   const disallowedMcpTools = buildDisallowedMcpTools();
   if (disallowedMcpTools.length) options.disallowedTools = disallowedMcpTools;
   // r225 安全:全局可读 = 只读允许规则(会话级,命令行参数来源),不放宽写。复用键里的 gr 照旧区分开关两种进程。
   if (globalRead) options.allowedTools = [GLOBAL_READ_ALLOW_RULE];
-  // 输入预测:统一真值表决定是否走原生 SDK promptSuggestions（旁路增强接管或第三方熔断时 suggestOn=false，零双倍计费与 4s 窗）。
-  const suggestOn = decideTurnPromptSuggest(promptSuggestions).suggestOn;
+  // 输入预测:统一真值表决定是否走原生 SDK promptSuggestions（旁路增强接管或第三方熔断时 suggestOn=false，零双倍计费与 4s 窗；r376 S4 按单会话 sessionIsOfficial 隔离）。
+  const suggestOn = decideTurnPromptSuggest(promptSuggestions, { isOfficialOverride: sessionIsOfficial }).suggestOn;
   slot.suggestOn = suggestOn;
   if (suggestOn) options.promptSuggestions = true;
   // --agent 仅新会话首轮(会话级设定,resume 时传会被拒)。
@@ -6004,7 +6642,7 @@ async function handleChatPostInner(req, res, contCtx) {
   // 退进程(实测 2.1.252),而 settings.json 里的 CARVED_SLATE 对老版本无害,
   // 于是"env 写了但 flag 不能加"是常态,不是异常。extraArgs 用展开合并(上面的 acw
   // settings 键同样是展开写入),两者不互相覆盖。
-  if (snapshotFlagOn(claudePath, resolveSnapshotOn())) {
+  if (snapshotFlagOn(claudePath, resolveSnapshotOn(sessionRuntimeCtx))) {
     options.extraArgs = { ...(options.extraArgs || {}), 'system-prompt-snapshot': 'on' };
   }
   // r113 恢复通道:上面这一问若因冷启动争抢探测失败过(Windows 上 Defender 首扫 +
@@ -6116,7 +6754,24 @@ async function handleChatPostInner(req, res, contCtx) {
   try {
     if (emptyMcpError) throw emptyMcpError; // r345 R7: 零工具空 MCP 配置写盘失败，统一清理槽位与计时器
     if (sessionSettings.error) throw sessionSettings.error; // r249b:带拦截名单的设置文件没写出,不起命令行
+    // r376: 建子进程前与挂载槽位前双点同步复核 providerRevision，防止异步写临时文件期间服务商已变更
+    if (
+      sessionRuntimeCtx.mode === 'session'
+      && !sessionRuntimeCtx.isOfficial
+      && getProviderRevision(sessionRuntimeCtx.providerId) !== sessionRuntimeCtx.expectedRevision
+    ) {
+      throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { code: 'SESSION_PROVIDER_UNAVAILABLE', status: 409, isProviderRevoked: true });
+    }
     q = startQuery();
+    if (
+      sessionRuntimeCtx.mode === 'session'
+      && !sessionRuntimeCtx.isOfficial
+      && getProviderRevision(sessionRuntimeCtx.providerId) !== sessionRuntimeCtx.expectedRevision
+    ) {
+      try { abort.abort(); } catch {}
+      try { q?.close?.(); } catch {}
+      throw Object.assign(new Error('服务商配置已变更，请重新确认绑定'), { code: 'SESSION_PROVIDER_UNAVAILABLE', status: 409, isProviderRevoked: true });
+    }
     slot.query = q;
     if (contCtx.state) contCtx.state.bound = true;
   } catch (err) {
@@ -6128,6 +6783,14 @@ async function handleChatPostInner(req, res, contCtx) {
     if (slot.exitCode === null) slot.exitCode = 1;
     emitSessionIdleIfNeeded(slot);
     activeProcesses.delete(procId);
+    if (slot.providerRouteId) {
+      try { revokeRouteById(slot.providerRouteId, { abortInFlight: true }); } catch {}
+      slot.providerRouteId = null;
+    }
+    if (slot.draftInFlightHeld) {
+      try { clearDraftInFlight(slot.draftInFlightHeld); } catch {}
+      slot.draftInFlightHeld = null;
+    }
     if (typeof slot.internalOnExit === 'function') {
       const fn = slot.internalOnExit;
       slot.internalOnExit = null;
@@ -6142,7 +6805,10 @@ async function handleChatPostInner(req, res, contCtx) {
     try { slot.nulWatcher?.close(); } catch {}
     if (slot.startupTimer) { clearTimeout(slot.startupTimer); slot.startupTimer = null; } // R13:泵没起,超时表也不留
     dropTurnRecord(turnRecord); // R13:进程没起来 = 该 turn 从未送达,撤记录让同 id 重试能重新开始
-    if (acwTmpFile) { try { unlinkSync(acwTmpFile); } catch {} } // 泵未启动,finally 不会跑,就地清理(判官建议)
+    cleanupAcwTmpFile();
+    if (err?.isProviderRevoked) {
+      return res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: err.message });
+    }
     return res.status(500).json({
       ok: false,
       code: 'CHAT_START_FAILED',
@@ -6527,11 +7193,6 @@ async function handleChatPostInner(req, res, contCtx) {
           // 列表仍能把本地未绑定附件 outbox 迁到真实会话，不依赖 server slot 内存寿命。
           if (slot.draftId) {
             try {
-              // r219:目录名与回合结束广播、trustedContextMeta 同一套共用换算(slotProjectDirName:命令行的算法,先取
-              // 真实路径;用建 slot 时存下的那份,那时超时则在这里重算)。不能拿 slot.cwd 直接替换(r49a-③):符号链接、
-              // 大小写不同、超长、分解字符四类路径上那样算出的名字不是命令行存会话的目录,读侧(磁盘上的目录名,按
-              // sameProjectDirName 比较)对不上,恢复索引命中不了。取真实路径仍超时(null)就不记,这个索引本来就是
-              // 尽力而为。win32 上与改前逐字相同(canonicalCwd 后只做替换)。
               const draftProjectHash = await slotProjectDirName(slot);
               if (draftProjectHash !== null) {
                 await recordDraftSessionBinding({
@@ -6740,9 +7401,26 @@ async function handleChatPostInner(req, res, contCtx) {
         try { applyBackgroundSignals(slot, m); } catch (e) { console.warn('[bg] 转到后台簿记异常:', e?.message || e); }
         // r217(接口 3.3):带回退点启动的进程在 system/init 之前给出错误结果 → 删回退点,先发 cgui_rewind_cleared,再照常发这条结果。
         if (rewindStartPending && m.type === 'result' && m.is_error) await clearRewindOnStartFailure(m.errors?.[0] ?? m.result);
-        // r372 F1: 本回合或槽位未启用原生建议时（总闸关/增强旁路接管/第三方熔断/defer 复用），忽略非预期的原生 prompt_suggestion。
-        if (m.type === 'prompt_suggestion' && !(slot.suggestOn && decideTurnPromptSuggest(slot.lastPromptSuggestionsPref).suggestOn)) {
+        // r372 F1 / r376 S4: 本回合或槽位未启用原生建议时（总闸关/增强旁路接管/第三方熔断/defer 复用），忽略非预期的原生 prompt_suggestion。
+        const slotIsOfficial = slot.providerMode === 'session'
+          ? !(slot.thirdPartyProvider === true)
+          : settingsProviderIsOfficial();
+        if (m.type === 'prompt_suggestion' && !(slot.suggestOn && decideTurnPromptSuggest(slot.lastPromptSuggestionsPref, { isOfficialOverride: slotIsOfficial }).suggestOn)) {
           continue;
+        }
+        // r376: 草稿首条消息成功产出 result（非错误、未被路由吊销中止）时，先完成原子迁移再推送 SSE result，
+        // 确保客户端读到 result/done 后立即查到正式会话继承的服务商绑定；首条失败/中断则不迁移、保留草稿。
+        if (m.type === 'result' && slot.draftId && slot.sessionId && !slot.draftBindingMigrated && !m.is_error && slot.terminateReason !== 'route_revoked') {
+          slot.draftBindingMigrated = true;
+          try {
+            await migrateDraftBindingToSession(slot.draftId, slot.sessionId);
+          } catch (error) {
+            console.error('[chat] session provider draft migration failed:', error?.message || error);
+          }
+          if (slot.draftInFlightHeld) {
+            try { clearDraftInFlight(slot.draftInFlightHeld); } catch {}
+            slot.draftInFlightHeld = null;
+          }
         }
         deliverLine(slot, line);
         // r214:后台任务簿记消息(task_* / background_tasks_changed)之后查一次:常驻关、只为后台任务留着的空闲进程,手上不再有
@@ -7083,7 +7761,14 @@ async function handleChatPostInner(req, res, contCtx) {
       slot.pumpFailed = true;
       slot.normalFinishClose = false;
       slot.replacingForRebuild = false;
-      if (!isSelfAbortError(e, abort.signal)) {
+      if (slot.terminateReason === 'route_revoked') {
+        slot.lastResultError = true;
+        deliverLine(slot, JSON.stringify({
+          type: 'error',
+          code: 'SESSION_PROVIDER_UNAVAILABLE',
+          error: ROUTE_REVOKED_ERROR_MESSAGE,
+        }));
+      } else if (!isSelfAbortError(e, abort.signal)) {
         await clearRewindOnStartFailure(e?.message || String(e)); // r217(接口 3.3):启动阶段报错退出 → 删回退点、先发 cgui_rewind_cleared
         // r225:命令行拒收执行前检查的设置时会话起不来,日志带上这份配置便于对照。第 20e 条:只在起进程阶段(吐出 init 之前)写;
         // 会话中途出错不写这一行(报错正文可能是服务商返回的内容,不进 server.log)。
@@ -7093,7 +7778,15 @@ async function handleChatPostInner(req, res, contCtx) {
     } finally {
       clearTimeout(stallTimer); // 看门狗随流关闭,不留孤儿定时器
       slot.touchStallWatchdog = null;
-      if (acwTmpFile) { try { unlinkSync(acwTmpFile); } catch {} } // 压缩窗口覆盖临时文件清理
+      cleanupAcwTmpFile();
+      if (slot.terminateReason === 'route_revoked' && !slot.pumpFailed) {
+        slot.lastResultError = true;
+        deliverLine(slot, JSON.stringify({
+          type: 'error',
+          code: 'SESSION_PROVIDER_UNAVAILABLE',
+          error: ROUTE_REVOKED_ERROR_MESSAGE,
+        }));
+      }
       cancelClose();
       if (lastResultLine) maybeBroadcastTurnComplete(slot, lastResultLine);
       if (slot.retireAfterTurn === true) {
@@ -7185,6 +7878,7 @@ async function handleChatPostInner(req, res, contCtx) {
   if (turnRecord && autoGate.downgraded) turnRecord.permissionModeDowngraded = autoGate.downgraded;
   res.json({
     ok: true, pid: procId, model, runId: procId, delivered: true, status: 'running',
+    ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
     ...(internal ? { turnEpoch: (slot.turnEpoch | 0) + 1 } : {}),
     ...downgradeFields, ...imageAttachFields,
   });
@@ -7196,9 +7890,25 @@ async function handleChatPostInner(req, res, contCtx) {
 // 批准计划后"执行"也走这里(前端把档位切到 acceptEdits)。已结束/无 query 的 slot 跳过。
 // 上下文徽章分母/压缩预警查询:按模型解析真实窗口(与压缩联动同一套 resolveModelWindow,
 // 显示与行为同源)。官方或无解析返回 window:null,前端走本地兜底表。
-router.get('/model-window', (req, res) => {
-  // r103:带上命中的来源级别(1m/fetched/manual/rules|null),徽章弹层据此写清分母出处。
-  const info = resolveDisplayWindowInfo(String(req.query.model || ''));
+router.get('/model-window', async (req, res) => {
+  // r103/r376: 带上命中的来源级别(1m/fetched/manual/rules|null), 支持按 sessionId/draftId 解析会话独立绑定窗口
+  const model = String(req.query.model || '');
+  const sid = typeof req.query.sessionId === 'string' && validateSessionBindingId(req.query.sessionId)
+    ? req.query.sessionId
+    : null;
+  const draftId = !sid && typeof req.query.draftId === 'string' && validateSessionBindingId(req.query.draftId)
+    ? req.query.draftId
+    : null;
+  let runtimeCtx = null;
+  if (sid || draftId) {
+    try {
+      runtimeCtx = await resolveSessionRuntimeContext({ sessionId: sid, draftId, requestedModel: model || null });
+    } catch {
+      // r376 (Judge S1): 绑定失效或存储/密钥损坏时显式标 unavailable，绝不静默回退全局窗口
+      return res.json({ window: null, source: null, unavailable: true });
+    }
+  }
+  const info = resolveDisplayWindowInfo(model, runtimeCtx);
   res.json({ window: info.window, source: info.origin });
 });
 
@@ -8016,8 +8726,17 @@ router.post('/chat/permission-mode', async (req, res) => {
       return res.status(permCeiling.status).json({ ok: false, code: permCeiling.code, error: permCeiling.error });
     }
   }
-  // r151a:服务端对 auto 的门控(INTERFACE Y.3.1 末):第三方 + 总开关没开 → 409,不切任何进程的档位。
-  if (mode === 'auto' && gateAutoPermissionMode('auto', { official: settingsProviderIsOfficial(), enabled: readThirdPartyAutoSync() }).downgraded) {
+  // r151a / r376 (M1): 服务端对 auto 的门控按目标会话独立绑定派生 isOfficial（存活独立绑定槽优先，否则查绑定存储；失效/损坏原样返 409 绝不回退全局）
+  const permProviderRes = await resolveSessionIsOfficialForPermissionMode(sessionId, activeProcesses);
+  if (!permProviderRes.ok) {
+    return res.status(permProviderRes.status).json({
+      ok: false,
+      code: permProviderRes.code,
+      error: permProviderRes.error,
+    });
+  }
+  const sessionIsOfficial = permProviderRes.isOfficial;
+  if (mode === 'auto' && gateAutoPermissionMode('auto', { official: sessionIsOfficial, enabled: readThirdPartyAutoSync() }).downgraded) {
     return res.status(409).json({ ok: false, code: 'THIRD_PARTY_AUTO_DISABLED', error: '第三方 provider 的「自动」档未开启' });
   }
   // r151d 判官 S2:从这里起到新档位记下(下面同步调的 modeChange 通知)之前算"切档进行中" —— 控制请求往返期间槽与最近一次切档
@@ -8025,10 +8744,10 @@ router.post('/chat/permission-mode', async (req, res) => {
   // r151f 修法 5:标记在排队之前就置上(覆盖排队时间);同一会话的切档按发起顺序逐个执行,锁一直拿到应答发出(客户端按发起顺序收到结果)。
   const switchKey = String(sessionId).toLowerCase();
   beginSessionModeSwitch(switchKey);
-  await withSessionModeLock(sessionId, () => respondPermissionModeSwitch(res, sessionId, mode, switchKey));
+  await withSessionModeLock(sessionId, () => respondPermissionModeSwitch(res, sessionId, mode, switchKey, activeProcesses, { sessionIsOfficial }));
 });
 
-export async function respondPermissionModeSwitch(res, sessionId, mode, switchKey, procs = activeProcesses) {
+export async function respondPermissionModeSwitch(res, sessionId, mode, switchKey, procs = activeProcesses, opts = {}) {
   // r345: 锁内二次复核最新支线权限上限（消除等锁期间父会话收紧导致的放宽 TOCTOU 窗口）
   let latestBranchInLock = null;
   try {
@@ -8045,6 +8764,24 @@ export async function respondPermissionModeSwitch(res, sessionId, mode, switchKe
       finishSessionModeSwitch(sessionId, switchKey, null);
       return res.status(ceilInLock.status).json({ ok: false, code: ceilInLock.code, error: ceilInLock.error });
     }
+  }
+  // r376 (M1): 持锁进入后复核当前会话/槽位 isOfficial，确保 auto 门禁与挂起卡重裁与会话绑定一致
+  let sessionIsOfficialInLock = typeof opts?.sessionIsOfficial === 'boolean' ? opts.sessionIsOfficial : null;
+  if (mode === 'auto' || sessionIsOfficialInLock === null) {
+    const lockProv = await resolveSessionIsOfficialForPermissionMode(sessionId, procs);
+    if (!lockProv.ok) {
+      if (mode === 'auto' || typeof opts?.sessionIsOfficial === 'boolean') {
+        finishSessionModeSwitch(sessionId, switchKey, null);
+        return res.status(lockProv.status).json({ ok: false, code: lockProv.code, error: lockProv.error });
+      }
+      sessionIsOfficialInLock = settingsProviderIsOfficial();
+    } else {
+      sessionIsOfficialInLock = lockProv.isOfficial;
+    }
+  }
+  if (mode === 'auto' && gateAutoPermissionMode('auto', { official: sessionIsOfficialInLock, enabled: readThirdPartyAutoSync() }).downgraded) {
+    finishSessionModeSwitch(sessionId, switchKey, null);
+    return res.status(409).json({ ok: false, code: 'THIRD_PARTY_AUTO_DISABLED', error: '第三方 provider 的「自动」档未开启' });
   }
   // r151g 项2:进锁后、开始前快照"此刻界面档位"(能接新消息的进程的 guiMode,取最后一个)。409 = 界面回滚到
   // 这个旧档位,确认档位就记它;快照为 null(切档时没有能接新消息的进程)时不覆盖已有确认档位。
@@ -8100,8 +8837,8 @@ export async function respondPermissionModeSwitch(res, sessionId, mode, switchKe
   // r151g 项2 / r313:复核通过后同步记:代数 +1、确认档位(实际生效档)、清"切档进行中"标记。
   const allFailed = attempted > 0 && delivered === 0;
   finishSessionModeSwitch(sessionId, switchKey, allFailed ? beforeMode : (applied.effectiveMode || mode));
-  // A1 / r313 切档重裁:仅对存活槽位的挂起卡按实际生效档位 effectiveMode 重裁;全拒/全非法时跳过。
-  const tpForRejudge = resolvedMode === 'auto' && !settingsProviderIsOfficial();
+  // A1 / r313 / r376 (M1) 切档重裁:仅对存活槽位的挂起卡按实际生效档位 effectiveMode 与会话级 sessionIsOfficialInLock 重裁;全拒/全非法时跳过。
+  const tpForRejudge = resolvedMode === 'auto' && !sessionIsOfficialInLock;
   if (delivered > 0 || attempted === 0) {
     if (resolvedMode !== 'auto') {
       cleanupSessionAutoDenialState(sessionId, { reason: '权限模式已切出自动档' });
@@ -8352,7 +9089,11 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     const preHit = findBusySlot(procs, request.sessionId);
     if (preHit && !checkActiveSlotStandardScope(req, res, preHit.slot)) return;
     if (preHit && !(await checkActiveSlotSideBranchCompat(req, res, preHit.slot))) return;
-    const plan = planTurnContent(request.content, () => steerModelFor(req.body, request.sessionId, procs));
+    const plan = planTurnContent(
+      request.content,
+      () => steerModelFor(req.body, request.sessionId, procs),
+      preHit?.slot?.noVisionFn ? { noVision: preHit.slot.noVisionFn } : undefined,
+    );
     const { content, imageAttachFields } = plan.read ? await readTurnImages(plan.text) : plan;
     if (request.effort && canPrecheckEffortForSteer(procs, request)) {
       const switching = applyEffortForBusySlot(procs, request.sessionId, request.effort);
@@ -8411,7 +9152,12 @@ const queueHandlers = createQueueHandlers({
   now: () => Date.now(),
   // 读图组装照 /api/chat/steer(handleSteerPost):同步判断要不要读图,只有要读时才返回 Promise。
   prepareContent: (content, { body, sessionId }) => {
-    const plan = planTurnContent(content, () => steerModelFor(body, sessionId, activeProcesses));
+    const busyHit = findBusySlot(activeProcesses, sessionId);
+    const plan = planTurnContent(
+      content,
+      () => steerModelFor(body, sessionId, activeProcesses),
+      busyHit?.slot?.noVisionFn ? { noVision: busyHit.slot.noVisionFn } : undefined,
+    );
     return plan.read ? readTurnImages(plan.text) : plan;
   },
   // r237-2:排队交付与并入推入前热切思考强度(与 /api/chat/steer 同口径)。
@@ -10249,6 +10995,16 @@ router.post('/chat/title', async (req, res) => {
   if (aiTitle) return res.json({ title: aiTitle.slice(0, 60), source: 'jsonl' });
   const slot = titleSlotOf(jsonlSid); // 等的这几秒里进程可能已经退出
   if (!slot) return res.json({ title: '' });
+  // r376 (M5): 原生起标题复用活跃槽位前核验绑定与存储/密钥完好；损坏/失效返 409，陈旧槽位关闭且不向旧服务商发请求
+  try {
+    const chk = await verifyLiveSlotProviderBinding(jsonlSid, slot);
+    if (!chk.matched) return res.json({ title: '' });
+  } catch (err) {
+    if (isSessionProviderError(err)) {
+      return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+    }
+    return res.json({ title: '' });
+  }
   // 新会话在拿到会话编号时就来请求,那时会话记录可能还没落盘,所以没找到的话等完再找一次。
   const sessionFile = file || await findSessionFile(jsonlSid);
   // 1000 字符:与命令行自己那次的素材上限一致,再长对起标题没有增益。
@@ -10387,7 +11143,19 @@ router.post('/chat/btw', async (req, res) => {
   // r235:会话有可用进程(空闲或回合进行中)→ 由它原生回答(askSideQuestionNative)。不起进程,所以不过会话锁;
   // model 不用,命令行用该进程当前的模型。草稿(无 sessionId)、没有可用进程、命令行不认 side_question 时走下面的子进程做法。
   // 原生不流式:成功时一次写出 {delta} 与 {done};失败时流式头还没写,一律回非 200 的 JSON {error},错误契约不变。
-  const live = findUsableSessionSlot(sessionId);
+  let live = findUsableSessionSlot(sessionId);
+  // r376 (M5): 旁问原生快路径复用存活槽位前核验绑定与存储/密钥完好；损坏/失效直接返 409，陈旧槽位立即关闭并走回落重建
+  if (sessionId && live?.slot) {
+    try {
+      const chk = await verifyLiveSlotProviderBinding(sessionId, live.slot);
+      if (!chk.matched) live = null;
+    } catch (err) {
+      if (isSessionProviderError(err)) {
+        return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      }
+      return res.status(500).json({ error: '校验旁问服务商绑定失败' });
+    }
+  }
   if (typeof live?.slot.query?.askSideQuestion === 'function') {
     const ac = new AbortController();
     let settled = false; let timedOut = false; let clientGone = false;
@@ -10435,23 +11203,57 @@ router.post('/chat/btw', async (req, res) => {
       `现在的追问:\n${question}`;
   }
 
-  // r228(方案 1.11):带会话编号的旁问以 --resume 续接这个会话起进程。起进程这一步进会话锁(种类 send:只排队),排在同一会话的
-  // 文件还原、对话回退之后;进程起来、问题写进标准输入就放锁(旁问另带 --fork-session --no-session-persistence,不写这个会话的记录)。
+  // r228(方案 1.11) / r376: 旁问回落子进程接入单会话隔离路由与不可中断旁路锁
+  let btwSideEnv;
+  let proc;
+  let btwRevoked = false;
+  try {
+    btwSideEnv = await prepareIsolatedSideTaskEnv({
+      sessionId: sessionId || null,
+      model: model || null,
+      kind: 'btw',
+      onRevoked: () => {
+        btwRevoked = true;
+        killSideChildAsync(proc);
+      },
+    });
+  } catch (err) {
+    if (isSessionProviderError(err)) {
+      return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+    }
+    return res.status(500).json({ error: '准备旁问运行环境失败' });
+  }
   const btwLockReq = {};
   if (sessionId && isSessionIdShape(sessionId)) {
     const lockBusy = await holdSendOpLock(btwLockReq, sessionId, cwd);
-    if (lockBusy) return res.status(lockBusy.status).json({ code: lockBusy.code, error: lockBusy.error });
+    if (lockBusy) {
+      await btwSideEnv.cleanup();
+      return res.status(lockBusy.status).json({ code: lockBusy.code, error: lockBusy.error });
+    }
   }
-  let proc;
+  if (btwRevoked || btwSideEnv.isRevoked()) {
+    releaseSendOpLock(btwLockReq);
+    await btwSideEnv.cleanup();
+    return res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+  }
   try {
-    proc = claudeSpawn(args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: cwd }) });
+    const btwFinalArgs = btwSideEnv.extraArgs.length ? [...args, ...btwSideEnv.extraArgs] : args;
+    // r376: 旁路子进程隔离路由仅经 0o600 私有 --settings 文件传递，childEnv 零 /p/<capToken> 与 reqSecret
+    const btwChildEnv = cleanChildEnv({ workspaceCwd: cwd });
+    proc = claudeSpawn(btwFinalArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: btwChildEnv });
     // r145 F9:CLI 先退出(没装好 / 秒崩 / 被杀)时,剩余 prompt 写进已关闭的管道 → stdin 以 'error' 事件抛 EPIPE
     // (异步,外面的 try 接不住),不监听就是未捕获异常。CLI 退了 close 照常收尾、回错误,这里吞掉即可。
     proc.stdin?.on('error', () => {});
     proc.stdin.write(wrapBtwInline(composed)); proc.stdin.end();
-  } catch (e) { return res.status(500).json({ error: 'spawn claude failed: ' + e.message }); }
-  finally { releaseSendOpLock(btwLockReq); }
-  if (!proc.pid) { proc.on('error', () => {}); return res.status(500).json({ error: 'claude CLI not found' }); }
+  } catch (e) {
+    await btwSideEnv.cleanup();
+    return res.status(500).json({ error: 'spawn claude failed: ' + e.message });
+  } finally { releaseSendOpLock(btwLockReq); }
+  if (!proc.pid) {
+    proc.on('error', () => {});
+    await btwSideEnv.cleanup();
+    return res.status(500).json({ error: 'claude CLI not found' });
+  }
   // 同 /chat/title:stderr 是 pipe 但只读 stdout,必须排空,否则超 ~64KB 子进程挂死到超时。
   proc.stderr?.resume();
 
@@ -10480,8 +11282,18 @@ router.post('/chat/btw', async (req, res) => {
     if (done) return;
     done = true;
     clearTimeout(timer);
-    try { killProcessTree(proc); } catch {}
+    killSideChildAsync(proc);
+    void btwSideEnv.cleanup();
     if (res.writableEnded || res.destroyed) return;
+    if (btwRevoked || btwSideEnv.isRevoked()) {
+      if (headersSent) {
+        send({ error: ROUTE_REVOKED_ERROR_MESSAGE });
+        res.end();
+      } else {
+        res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+      }
+      return;
+    }
     if (!emitted && resultText) { send({ delta: resultText }); emitted = true; }
     if (emitted) {
       // 流中途 API 错误(cli-stream-json-error-shape:is_error、文案在 result):已发过
@@ -10588,11 +11400,11 @@ function isThirdPartyProvider() {
 // 若会话是第三方 provider(thirdParty=true),按 usage.model 在时间窗内回查最近一次
 // count_tokens 结果,命中且 estimated 就把标记补进 usage(再进 mapSdkContextUsage 透传
 // 到前端);查不到 / 官方 session 原样返回、不打标(宁可不标也不错标)。
-export function applyCountTokensEstimated(usage, thirdParty) {
+export function applyCountTokensEstimated(usage, thirdParty, providerFp = '') {
   if (!thirdParty || !usage || typeof usage !== 'object') return usage;
   const model = typeof usage.model === 'string' ? usage.model : '';
   if (!model) return usage;
-  const outcome = latestCountTokensOutcome(model);
+  const outcome = latestCountTokensOutcome(model, { providerFp });
   if (outcome?.estimated) return { ...usage, estimated: true };
   return usage;
 }
@@ -10809,7 +11621,20 @@ router.get('/context/:sessionId', async (req, res) => {
   // spawn 慢路径(async 等待,前端保持"计算中…"),只有慢路径也失败才报错(错误码分类:
   // 超时=context-cli-timeout / 接口不可用=context-cli-unavailable / 输出无效=
   // context-output-invalid)。进程不在(draft/首轮前/已回收/旧会话)照旧直接走慢路径。
-  for (const slot of meta.slot ? [meta.slot] : []) {
+  let fastContextSlot = meta.slot || null;
+  // r376 (M5): /context 快路复用存活槽位前核验绑定与存储/密钥完好；损坏/失效直接返 409，陈旧槽位立即关闭并走慢路径重建
+  if (fastContextSlot) {
+    try {
+      const chk = await verifyLiveSlotProviderBinding(sessionId, fastContextSlot);
+      if (!chk.matched) fastContextSlot = null;
+    } catch (err) {
+      if (isSessionProviderError(err)) {
+        return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      }
+      return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '校验上下文服务商绑定失败' });
+    }
+  }
+  for (const slot of fastContextSlot ? [fastContextSlot] : []) {
     if (typeof slot.query?.getContextUsage !== 'function') continue;
     try {
       const timeoutError = new Error('context-sdk-timeout');
@@ -10822,7 +11647,11 @@ router.get('/context/:sessionId', async (req, res) => {
         // r31:第三方 provider 的 count_tokens 估算标记由代理层写入共享结果表,SDK
         // getContextUsage() 不透传自定义字段 → 快路按 model 回查,命中且 estimated 就
         // 补进 usage 再映射;官方/查不到不打标(宁可不标也不错标)。
-        const patched = applyCountTokensEstimated(usage, isThirdPartyProvider());
+        const slotThirdParty = slot.providerMode === 'session'
+          ? slot.thirdPartyProvider === true
+          : isThirdPartyProvider();
+        const slotFp = slot.providerMode === 'session' ? (slot.providerFp || '') : '';
+        const patched = applyCountTokensEstimated(usage, slotThirdParty, slotFp);
         const payload = mapSdkContextUsage(patched);
         if (validContextPayload(payload)) return res.json(payload);
         // 映射异常 → 不报错,回落慢路径重算。
@@ -10850,20 +11679,65 @@ router.get('/context/:sessionId', async (req, res) => {
   // meta.model(jsonl 裸 id)只在客户端没传时兜底。safeModelArg 白名单不变。
   const model = safeModelArg(request.model || meta.model);
   if (model) args.push('--model', model);
-  // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器不起(命令行层设置;Windows 经 cmd.exe 时由 claudeSpawn 落成临时文件)
-  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(cwd);
-  if (mcpjsonOff.length) args.push('--settings', JSON.stringify({ disabledMcpjsonServers: mcpjsonOff }));
-  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
+  // r249b / r376: 慢路径上下文统计接入单会话隔离路由与不可中断旁路锁
+  let ctxSideEnv;
   let proc;
+  let ctxRevoked = false;
   try {
-    proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: cwd }), shell: false });
+    ctxSideEnv = await prepareIsolatedSideTaskEnv({
+      sessionId,
+      model: model || null,
+      kind: 'context',
+      onRevoked: () => {
+        ctxRevoked = true;
+        killSideChildAsync(proc);
+      },
+    });
+  } catch (err) {
+    if (isSessionProviderError(err)) {
+      return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+    }
+    return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' });
+  }
+  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(cwd);
+  if (mcpjsonOff.length) {
+    if (ctxSideEnv.envOverlay) {
+      // 合并进单会话隔离临时设置文件，避免传两个 --settings
+      const merged = composeSessionSettingsLayer({
+        mcpjsonLayer: { disabledMcpjsonServers: mcpjsonOff },
+        providerEnvOverlay: ctxSideEnv.envOverlay,
+      });
+      try {
+        const mergedFile = await writePrivateTmpSettingsFile(merged);
+        ctxSideEnv.replaceTmpFile(mergedFile);
+        ctxSideEnv.extraArgs = ['--settings', mergedFile];
+      } catch {
+        await ctxSideEnv.cleanup();
+        return res.json({ available: false, reason: 'SETTINGS_WRITE_FAILED' });
+      }
+    } else {
+      args.push('--settings', JSON.stringify({ disabledMcpjsonServers: mcpjsonOff }));
+    }
+  }
+  if (ctxSideEnv.extraArgs.length) args.push(...ctxSideEnv.extraArgs);
+  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
+  if (ctxRevoked || ctxSideEnv.isRevoked()) {
+    await ctxSideEnv.cleanup();
+    return res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+  }
+  try {
+    // r376: 慢路径子进程隔离路由仅经 0o600 私有 --settings 文件传递，childEnv 零 /p/<capToken> 与 reqSecret
+    const ctxChildEnv = cleanChildEnv({ workspaceCwd: cwd });
+    proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: ctxChildEnv, shell: false });
   } catch (e) {
+    await ctxSideEnv.cleanup();
     // r249b(接口 3.3):带拦截名单的临时设置文件写不出(Windows 经 cmd.exe 时由 claudeSpawn 落盘)→ 命令行没起,按拿不到回
     if (e?.code === 'CLI_SETTINGS_WRITE_FAILED') return res.json({ available: false, reason: 'SETTINGS_WRITE_FAILED' });
     return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' });
   }
   if (!proc.pid) {
     proc.on('error', () => {});
+    await ctxSideEnv.cleanup();
     return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' });
   }
   // 同 /chat/title:stderr 是 pipe 但只读 stdout,必须排空,否则 stderr 超 ~64KB 子进程挂死到超时。
@@ -10880,17 +11754,25 @@ router.get('/context/:sessionId', async (req, res) => {
   const finish = (payload, code = 200) => {
     if (done) return; done = true;
     clearTimeout(timer);
-    try { killProcessTree(proc); } catch {}
+    killSideChildAsync(proc);
     cleanupFork();
-    if (!res.headersSent) res.status(code).json(payload);
+    void ctxSideEnv.cleanup();
+    if (!res.headersSent) {
+      if (ctxRevoked || ctxSideEnv.isRevoked()) {
+        res.status(409).json({ ok: false, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+      } else {
+        res.status(code).json(payload);
+      }
+    }
   };
   const timer = setTimeout(() => finish({ ok: false, code: 'context-cli-timeout', error: '精确上下文计算超时，请稍后重试' }, 504), 30000);
   const abandon = () => {
     if (done || res.writableEnded) return;
     done = true;
     clearTimeout(timer);
-    try { killProcessTree(proc); } catch {}
+    killSideChildAsync(proc);
     cleanupFork();
+    void ctxSideEnv.cleanup();
   };
   req.on('aborted', abandon);
   res.on('close', abandon);

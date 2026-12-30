@@ -12,6 +12,15 @@
 // effort but not translated. Bound to 127.0.0.1 only — no auth, never exposed.
 
 import http from 'node:http';
+import { fetch as undiciFetch } from 'undici';
+import {
+  inspectProxyRequest,
+  writeProxyRejection,
+  buildSafeUpstreamUrl,
+  safeUpstreamFetch,
+  registerProxyLifecycle,
+  isProxyRegistryShuttingDown,
+} from './proxy-route-registry.js';
 import { isCountTokensRequest, estimateInputTokens, recordCountTokensOutcome, resolveModelWindow } from '../utils/context-tokens.js';
 import { lookupModelCapabilities, EFFORT_IDS } from '../utils/model-capabilities.js';
 import { lookupVisionCapability } from '../utils/vision-capability.js';
@@ -269,16 +278,23 @@ const DEEPSEEK_MODEL = /deepseek/i;
 // 判定结果按 `${baseURL}|${model}` 缓存(单条即可:同会话内 model 基本不变,变了按新
 // key 重算,正则代价可忽略;setOpenAIUpstream 换上游后 key 自然失效重算)。
 let noVisionCache = { key: null, val: false };
-// r63:优先用本次请求体里的 model(body.model)。顶栏换模型只走 --model(纯前端 store),
-// 不重调 /api/provider/switch → 模块级 upstream.model 停在切换时刻的 models[0],按它
-// 判定与会话实际模型脱钩(该放行的被剥、该剥的放行,双向误判)。requestModel 缺失
-// (旧调用点零参 / body 无 model)时回落 upstream.model,行为与旧版逐字一致。
-export function upstreamNoVision(requestModel) {
-  if (!upstream?.baseURL) return false;
+// r376 (M3): 分支 A 隔离会话专用有界视觉判定缓存（与全局 upstream / noVisionCache 彻底隔离，防并发串台）
+const ISOLATED_NO_VISION_CACHE_MAX = 256;
+const isolatedNoVisionCache = new Map();
+// r63 / r376: 优先用本次请求体里的 model(body.model) 与本次不可变目标快照 targetUpstream。
+// 缺省 targetUpstream 时回落模块级 upstream（保持旧全局调用向后兼容）；传入非全局 targetUpstream 时
+// 零读写全局 upstream 与单条 noVisionCache。
+export function upstreamNoVision(requestModel, targetUpstream = upstream) {
+  if (!targetUpstream?.baseURL) return false;
   const model = (typeof requestModel === 'string' && requestModel.trim())
-    ? requestModel.trim() : (upstream.model || '');
-  const key = `${upstream.baseURL}|${model}`;
-  if (key === noVisionCache.key) return noVisionCache.val;
+    ? requestModel.trim() : (targetUpstream.model || '');
+  const key = `${targetUpstream.baseURL}|${model}`;
+  const isGlobal = targetUpstream === upstream;
+  if (isGlobal) {
+    if (key === noVisionCache.key) return noVisionCache.val;
+  } else if (isolatedNoVisionCache.has(key)) {
+    return isolatedNoVisionCache.get(key);
+  }
   let val;
   // 主判据:模型名能力表(true=有视觉/false=无视觉/null=查无记录)
   const v = lookupVisionCapability(model);
@@ -286,10 +302,18 @@ export function upstreamNoVision(requestModel) {
     val = !v;
   } else {
     // 兜底:模型查无记录 → 旧 baseURL 正则(原样保留,含 opencode+deepseek 系补判)
-    val = NO_VISION_HOSTS.test(upstream.baseURL)
-      || (OPENCODE_HOST.test(upstream.baseURL) && DEEPSEEK_MODEL.test(model));
+    val = NO_VISION_HOSTS.test(targetUpstream.baseURL)
+      || (OPENCODE_HOST.test(targetUpstream.baseURL) && DEEPSEEK_MODEL.test(model));
   }
-  noVisionCache = { key, val };
+  if (isGlobal) {
+    noVisionCache = { key, val };
+  } else {
+    if (isolatedNoVisionCache.size >= ISOLATED_NO_VISION_CACHE_MAX) {
+      const oldest = isolatedNoVisionCache.keys().next().value;
+      if (oldest !== undefined) isolatedNoVisionCache.delete(oldest);
+    }
+    isolatedNoVisionCache.set(key, val);
+  }
   return val;
 }
 
@@ -310,10 +334,10 @@ function imageBlockToPart(block) {
   return null;
 }
 
-// r63:第三参 model = 本次请求体的 model(见 upstreamNoVision 注释);旧双参调用不变。
-export function anthropicToOpenAIMessages(messages, system, model) {
+// r63/r376: 第三参 model = 本次请求体的 model，第四参 targetUpstream = 本次不可变上游快照(缺省回落全局 upstream)。
+export function anthropicToOpenAIMessages(messages, system, model, targetUpstream = upstream) {
   const out = [];
-  const noVision = upstreamNoVision(model);
+  const noVision = upstreamNoVision(model, targetUpstream);
   const sys = systemToText(system);
   if (sys) out.push({ role: 'system', content: sys });
 
@@ -665,11 +689,11 @@ function normalizeOllamaUsage(json) {
 // metadata。DeepSeek 的 chat/completions 确实有 user_id 参数且用于 KVCache 隔离 —— 正因
 // 如此,补上等于给自己建桶,把跨会话共用的那一个缓存桶切碎,命中率只会掉。Anthropic 口的
 // A5(user_id 归一)是为了把已有的多个桶并成一个,方向相反,不要照搬。
-export function buildOpenAIRequest(body) { // export 仅为可单测(r63 接线哨兵)
+export function buildOpenAIRequest(body, targetUpstream = upstream) { // export 仅为可单测(r63/r376 接线哨兵)
   const req = {
     model: body.model,
-    // r63:透传 body.model —— 视觉判定按本次请求实际模型(而非切换时刻的 upstream.model)
-    messages: anthropicToOpenAIMessages(body.messages, body.system, body.model),
+    // r63/r376: 透传 body.model 与本次不可变 targetUpstream —— 分支 A 视觉判定严禁读全局 upstream
+    messages: anthropicToOpenAIMessages(body.messages, body.system, body.model, targetUpstream),
     // r151a:Anthropic 协议缺省就是非流式,只有明确 stream:true 才流式。CLI 主对话请求明确带 true
     // (不受影响);auto 审核等非流式调用不带 stream 字段,旧判定 `!== false` 把它们按流式转发,
     // CLI 收到事件流判"审核不可用"并拒绝(验证 G 的 g2a)。
@@ -740,15 +764,17 @@ const AUTH_PROBE_MAX_TOKENS = 8; // 与 settings.js PROBE_MAX_TOKENS 同值同�
 // r240 起多了 utils/upstream-errors.js(上游报错的共用处理都在那里)。
 // 只在主请求已经网络失败后调用。返回 null = 探测失败或不是 401/403;
 // 否则 { status, contentType, body: Buffer(≤64KB) }。不记日志,吞掉所有错误。
-export async function probeUpstreamAuth(url, headers, model) {
+export async function probeUpstreamAuth(url, headers, model, { routeEntry = null } = {}) {
   const cleanHeaders = stripInternalPurposeHeader({ ...(headers || {}) });
   const payload = { ...(model ? { model } : {}), max_tokens: AUTH_PROBE_MAX_TOKENS, messages: [{ role: 'user', content: 'ping' }] };
-  const ac = new AbortController();
-  // 计时器覆盖"等响应头 + 读正文"全程:正文卡住也在 8 秒内收场(回 502,不回半截 401)。
-  const timer = setTimeout(() => ac.abort(), AUTH_PROBE_TIMEOUT_MS);
   try {
-    // redirect: 'manual':不跟随跳转,防 3xx 把带 Key 的探测引到别的主机。
-    const r = await fetch(url, { method: 'POST', headers: cleanHeaders, body: JSON.stringify(payload), signal: ac.signal, redirect: 'manual' });
+    const out = await safeUpstreamFetch(
+      url,
+      { method: 'POST', headers: cleanHeaders, body: JSON.stringify(payload) },
+      { routeEntry, timeoutMs: AUTH_PROBE_TIMEOUT_MS, fetchImpl: undiciFetch },
+    );
+    if (out.redirectBlocked || !out.response) return null;
+    const r = out.response;
     // 非 401/403 取消未读正文,释放连接。
     if (r.status !== 401 && r.status !== 403) { await r.body?.cancel().catch(() => {}); return null; }
     const chunks = []; let total = 0;
@@ -771,7 +797,7 @@ export async function probeUpstreamAuth(url, headers, model) {
     }
     // 单块可能超过上限,拼接后再截断。
     return { status: r.status, contentType: r.headers.get('content-type') || '', body: Buffer.concat(chunks).subarray(0, AUTH_PROBE_MAX_BYTES) };
-  } catch { return null; } finally { clearTimeout(timer); }
+  } catch { return null; }
 }
 // ── r178b / r240:第 3 类(上游 200 但根本不是回复)的摘要,以及所有上游报错的提取、归类、清理、打码与
 // 唯一错误出口,都在 utils/upstream-errors.js(两个代理共用)。
@@ -2187,29 +2213,31 @@ function readBody(req) {
 
 async function handle(req, clientRes) {
   const startedAt = Date.now(); // r240:从代理收到请求起计时(超过 10 秒才决定回错误的,一律别重试)
-  // r11-⑨:count_tokens —— OpenAI 协议上游没有等价端点,且本函数原来把任何含
-  // /v1/messages 的 URL 都当生成请求转 chat/completions:count_tokens 会变成一次
-  // 【真实计费的生成调用】且响应缺 input_tokens(实证,精确计算必失败)。这里直接
-  // 本地估算返回(与 CLI 第三方本地估算同口径),请求体不转发到任何地址(红线;
-  // 对 OpenAI 协议"先透传上游"无意义 —— 端点在协议层就不存在,试探只会误打生成)。
-  if (isCountTokensRequest(req.method, req.url)) {
+  const gate = inspectProxyRequest(req, { protocol: 'openai', boundPort });
+  if (gate.action === 'reject') {
+    writeProxyRejection(clientRes, gate);
+    return;
+  }
+  const routeEntry = gate.action === 'isolated' ? gate.entry : null;
+  const effectiveUrl = routeEntry ? gate.strippedUrl : req.url;
+  const effectivePathname = routeEntry ? gate.strippedPathname : gate.rawPathname;
+  const providerFp = routeEntry ? routeEntry.providerFp : '';
+
+  // r11-⑨:count_tokens —— OpenAI 协议上游没有等价端点，直接本地估算返回，不转发到任何地址。
+  if (isCountTokensRequest(req.method, effectiveUrl)) {
     let parsedBody = {};
     try { parsedBody = JSON.parse(await readBody(req)) || {}; } catch {}
     clientRes.writeHead(200, { 'Content-Type': 'application/json' });
-    // r26-G3(契约 C-G3):本地估算打标 estimated:true(响应顶层,不进 token 数字本身),
-    // 前端据此标「(估算)」而非当精确值展示。本端点永远是估算(OpenAI 协议无
-    // count_tokens 等价端点,见上注释),恒带标记。
     const estimatedBody = { ...estimateInputTokens(parsedBody), estimated: true };
-    // r31:估算结果入共享表(estimated:true),快路据其实时补标(见 context-tokens.js 说明)。
-    recordCountTokensOutcome({ model: parsedBody.model, estimated: true, inputTokens: estimatedBody.input_tokens });
+    recordCountTokensOutcome({ providerFp, model: parsedBody.model, estimated: true, inputTokens: estimatedBody.input_tokens });
     clientRes.end(JSON.stringify(estimatedBody));
     return;
   }
-  if (req.method !== 'POST' || !req.url.includes('/v1/messages')) {
+  if (req.method !== 'POST' || !effectivePathname.includes('/v1/messages')) {
     clientRes.writeHead(404); clientRes.end('not found'); return;
   }
-  // 快照 upstream:整个请求(含重试)只用这一份,避免在途切 provider 把请求/key 发错。
-  const up = upstream;
+  // 快照 upstream:分支 A 严格取不可变 routeEntry.upstream（零读模块级 upstream），分支 B 取全局 upstream。
+  const up = routeEntry ? routeEntry.upstream : upstream;
   if (!up) {
     const tr = requestTraceStore.beginRequestTrace({
       protocol: 'openai',
@@ -2230,7 +2258,9 @@ async function handle(req, clientRes) {
     return;
   }
   const useOllamaInit = isOllamaUpstream(up);
-  const openAIUrl = up.baseURL + '/chat/completions';
+  const openAIUrl = routeEntry
+    ? buildSafeUpstreamUrl(up.baseURL, '/chat/completions')
+    : (up.baseURL + '/chat/completions');
   const ollamaUrl = useOllamaInit ? normalizeOllamaChatUrl(up.baseURL) : '';
   const initialTransport = useOllamaInit ? 'ollama_native' : 'openai_chat';
   const initialUrl = useOllamaInit ? ollamaUrl : openAIUrl;
@@ -2238,7 +2268,10 @@ async function handle(req, clientRes) {
     ? up.pool
     : new ApiKeyPool({ primaryKey: up.apiKey, apiKeys: up.apiKeys, strategy: up.keyPoolStrategy });
   const allSecrets = pool.getAllSecrets();
-  const reqSecrets = allSecrets.length ? allSecrets : (up.apiKey ? [up.apiKey] : []);
+  const baseReqSecrets = allSecrets.length ? allSecrets : (up.apiKey ? [up.apiKey] : []);
+  const reqSecrets = routeEntry
+    ? [...new Set([...baseReqSecrets, routeEntry.capToken, routeEntry.reqSecret].filter(Boolean))]
+    : baseReqSecrets;
 
   let rawBodyStr = '';
   try { rawBodyStr = await readBody(req); }
@@ -2301,7 +2334,7 @@ async function handle(req, clientRes) {
   });
   const upstreamBody = effectiveModel === requestedModel ? body : { ...body, model: effectiveModel };
 
-  const oaReq = buildOpenAIRequest(upstreamBody);
+  const oaReq = buildOpenAIRequest(upstreamBody, up);
   const wantStream = oaReq.stream;
   const ollamaInfo = useOllamaInit ? buildOllamaChatRequest(upstreamBody, up) : null;
   const incomingAe = typeof req.headers['accept-encoding'] === 'string'
@@ -2318,7 +2351,7 @@ async function handle(req, clientRes) {
   let onClientClose = null;
   let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
   const ctx = {
-    secrets: allSecrets.length ? allSecrets : [up.apiKey],
+    secrets: reqSecrets.length ? reqSecrets : [up.apiKey],
     startedAt,
     failoverTried: 0,
     allowPreStreamRetry: true,
@@ -2400,43 +2433,27 @@ async function handle(req, clientRes) {
     const serialized = JSON.stringify(payload);
     const ac = new AbortController();
     inflight = ac;
-    let timedOut = false;
-    let t = null;
-    if (clientGone) {
-      ac.abort();
-    } else {
-      t = setTimeout(() => {
-        if (clientGone || ac.signal.aborted) return;
-        timedOut = true;
-        ac.abort();
-      }, timeoutMs);
-    }
-    try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      if (shouldDisableCompression()) headers['accept-encoding'] = 'identity';
-      stripInternalPurposeHeader(headers);
-      return fetch(targetUrl, {
-        method: 'POST',
-        headers,
-        body: serialized,
-        signal: ac.signal,
-        redirect: 'manual',
-      })
-        .finally(() => { if (t !== null) clearTimeout(t); })
-        .catch((err) => {
-          if ((timedOut || isUpstreamHeadersTimeoutError(err)) && !clientGone) {
-            const timeoutErr = new Error(formatUpstreamHeadersTimeoutMessage(timeoutMs), { cause: err });
-            timeoutErr.name = 'TimeoutError';
-            timeoutErr.upstreamHeadersTimeoutMs = timeoutMs;
-            throw timeoutErr;
-          }
-          throw err;
-        });
-    } catch (err) {
-      if (t !== null) clearTimeout(t);
+    if (clientGone) ac.abort();
+    const headers = {
+      ...(routeEntry?.customHeaders || null),
+      'Content-Type': 'application/json',
+    };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    if (shouldDisableCompression()) headers['accept-encoding'] = 'identity';
+    stripInternalPurposeHeader(headers);
+    return safeUpstreamFetch(
+      targetUrl,
+      { method: 'POST', headers, body: serialized },
+      { routeEntry, externalSignal: ac.signal, timeoutMs, fetchImpl: undiciFetch },
+    ).catch((err) => {
+      if ((typeof err?.upstreamHeadersTimeoutMs === 'number' || isUpstreamHeadersTimeoutError(err)) && !clientGone) {
+        const timeoutErr = new Error(formatUpstreamHeadersTimeoutMessage(timeoutMs), { cause: err });
+        timeoutErr.name = 'TimeoutError';
+        timeoutErr.upstreamHeadersTimeoutMs = timeoutMs;
+        throw timeoutErr;
+      }
       throw err;
-    }
+    });
   };
 
   const canTryNextKey = (diag, isFailoverErr = true) => {
@@ -2545,10 +2562,16 @@ async function handle(req, clientRes) {
     });
 
     let upstreamResp;
+    let fetchOutcome;
     try {
-      upstreamResp = await postUpstream(targetUrl, payload, pickedSlot.key, timeoutMs);
+      fetchOutcome = await postUpstream(targetUrl, payload, pickedSlot.key, timeoutMs);
     } catch (err) {
       if (clientGone) return;
+      if (routeEntry?.revoked || err?.code === 'ERR_ROUTE_REVOKED') {
+        trace.finish({ status: 'error', httpStatus: 403, errorCategory: 'route_revoked', errorSummary: 'session route revoked' });
+        writeProxyRejection(clientRes, { status: 403, message: 'Forbidden session route' });
+        return;
+      }
       if (typeof err?.upstreamHeadersTimeoutMs === 'number') {
         // r309: 上游响应头超时绝不触发 probeUpstreamAuth，绝不切 Key
         const headers = buildDiagHeaders({ category: 'headers_timeout' }, failoverTried);
@@ -2564,11 +2587,11 @@ async function handle(req, clientRes) {
         return;
       }
       const kind = fetchFailureKind(err);
-      if (kind === 'reset' && !clientGone) {
-        const probeHeaders = { 'Content-Type': 'application/json' };
+      if (kind === 'reset' && !clientGone && !routeEntry?.revoked) {
+        const probeHeaders = { ...(routeEntry?.customHeaders || null), 'Content-Type': 'application/json' };
         if (pickedSlot.key) probeHeaders.Authorization = `Bearer ${pickedSlot.key}`;
         if (shouldDisableCompression()) probeHeaders['accept-encoding'] = 'identity';
-        const probe = await probeUpstreamAuth(targetUrl, probeHeaders, payload.model);
+        const probe = await probeUpstreamAuth(targetUrl, probeHeaders, payload.model, { routeEntry });
         if (probe) {
           const raw = probe.body.toString('utf8');
           const reason = raw.trim() ? reasonFromBodyText(raw, ctx.secrets) : { message: `upstream authentication failed (HTTP ${probe.status})`, codes: [] };
@@ -2605,6 +2628,20 @@ async function handle(req, clientRes) {
     }
 
     trace.markHeaders();
+
+    if (fetchOutcome.redirectBlocked) {
+      const msg = `上游返回重定向（HTTP ${fetchOutcome.status}），代理已拒绝跟随`;
+      trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'upstream_redirect_blocked', errorSummary: msg });
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: msg,
+        noRetry: true,
+        secrets: ctx.secrets,
+        headers: buildDiagHeaders({ category: 'upstream_redirect_blocked' }, failoverTried),
+      });
+      return;
+    }
+    upstreamResp = fetchOutcome.response;
 
     if (upstreamResp.ok) {
       const outcome = usingOllama
@@ -2681,8 +2718,21 @@ async function handle(req, clientRes) {
         transport: 'openai_chat',
       });
       try {
-        const retryResp = await postUpstream(targetUrl, retryReq, pickedSlot.key, stripTimeoutMs);
+        const retryOutcome = await postUpstream(targetUrl, retryReq, pickedSlot.key, stripTimeoutMs);
         if (clientGone) return;
+        if (retryOutcome.redirectBlocked) {
+          const msg = `上游返回重定向（HTTP ${retryOutcome.status}），代理已拒绝跟随`;
+          trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'upstream_redirect_blocked', errorSummary: msg });
+          sendUpstreamError(clientRes, {
+            status: 502,
+            message: msg,
+            noRetry: true,
+            secrets: ctx.secrets,
+            headers: buildDiagHeaders({ category: 'upstream_redirect_blocked' }, failoverTried),
+          });
+          return;
+        }
+        const retryResp = retryOutcome.response;
         trace.markHeaders();
         if (retryResp.ok) {
           const outcome = await respondOk(retryResp, wantStream, clientRes, body.model, ctx);
@@ -2870,6 +2920,7 @@ export function streamFromWeb(webStream) { // export 仅为可单测
 }
 
 export function startOpenAIProxy(port = resolveConfiguredOpenAIProxyPort() ?? PROXY_PORT) {
+  if (isProxyRegistryShuttingDown()) return Promise.resolve(0);
   if (server && boundPort > 0) return boundPort;
   if (startPromise) return startPromise;
 
@@ -2908,6 +2959,9 @@ export function startOpenAIProxy(port = resolveConfiguredOpenAIProxyPort() ?? PR
     }
 
     const s = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
+    s.keepAliveTimeout = 65_000;
+    s.headersTimeout = 70_000;
+    s.requestTimeout = 0;
     server = s;
     boundPort = 0;
     let retriedEphemeral = false;
@@ -2995,3 +3049,9 @@ export function stopOpenAIProxy() {
   closingPromise = p;
   return p;
 }
+
+registerProxyLifecycle('openai', {
+  start: startOpenAIProxy,
+  stop: stopOpenAIProxy,
+  getPort: getProxyPort,
+});

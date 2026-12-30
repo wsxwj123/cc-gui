@@ -16,7 +16,16 @@
 // Bound to 127.0.0.1 only — no auth, never exposed.
 
 import http from 'node:http';
+import { fetch as undiciFetch } from 'undici';
 import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
+import {
+  inspectProxyRequest,
+  writeProxyRejection,
+  buildSafeUpstreamUrl,
+  safeUpstreamFetch,
+  registerProxyLifecycle,
+  isProxyRegistryShuttingDown,
+} from './proxy-route-registry.js';
 import {
   SUMMARY_NO_DATA_LINES, MESSAGE_UNPROCESSABLE, isPlainObject, summarizeUpstreamBody, extractUpstreamError, isMeaningfulStructuredError, reasonFromBodyText,
   classifyUpstreamError, diagnoseUpstreamError, buildDiagHeaders,
@@ -489,10 +498,20 @@ function applyModelFallbackToBody(body, up) {
 
 async function handle(req, clientRes) {
   const startedAt = Date.now(); // r240:从代理收到请求起计时(超过 10 秒才决定回错误的,一律别重试)
-  const isMessagesPost = req.method === 'POST' && String(req.url || '').split('?')[0] === '/v1/messages';
-  // 快照 upstream:整个请求生命周期只用这一份。否则回合在途(await fetch 前后)时
-  // 用户切 provider 改了模块级 upstream → 同一请求可能被发到新 baseURL / 注入新 token。
-  const up = upstream;
+  const gate = inspectProxyRequest(req, { protocol: 'anthropic', boundPort });
+  if (gate.action === 'reject') {
+    writeProxyRejection(clientRes, gate);
+    return;
+  }
+  const routeEntry = gate.action === 'isolated' ? gate.entry : null;
+  const effectiveUrl = routeEntry ? gate.strippedUrl : req.url;
+  const effectivePathname = routeEntry ? gate.strippedPathname : gate.rawPathname;
+  const effectiveQuery = gate.rawQuery || '';
+  const providerFp = routeEntry ? routeEntry.providerFp : '';
+
+  const isMessagesPost = req.method === 'POST' && effectivePathname === '/v1/messages';
+  // 快照 upstream:分支 A 仅取不可变 routeEntry.upstream（零读模块级 upstream），分支 B 取全局 upstream。
+  const up = routeEntry ? routeEntry.upstream : upstream;
   if (!up) {
     if (isMessagesPost) {
       const tr = requestTraceStore.beginRequestTrace({
@@ -530,7 +549,7 @@ async function handle(req, clientRes) {
   const singleKeyMode = pool.isSingleKeyMode();
   const maxDistinctKeys = singleKeyMode ? 1 : Math.min(pool.getEnabledCount(), MAX_DISTINCT_KEYS_PER_REQ);
 
-  if (isCountTokensRequest(req.method, req.url)) {
+  if (isCountTokensRequest(req.method, effectiveUrl)) {
     const respond = (obj) => {
       clientRes.writeHead(200, { 'Content-Type': 'application/json' });
       clientRes.end(JSON.stringify(obj));
@@ -540,9 +559,8 @@ async function handle(req, clientRes) {
     try {
       const enabledSlots = pool.getEnabledSlots();
       const ctKey = enabledSlots.find((s) => s.isPrimary)?.key || enabledSlots[0]?.key || up.authToken;
-      const ac2 = new AbortController();
-      const t2 = setTimeout(() => ac2.abort(), COUNT_TOKENS_UPSTREAM_TIMEOUT_MS);
       const ctHeaders = {
+        ...(routeEntry?.customHeaders || null),
         'content-type': req.headers['content-type'] || 'application/json',
         'x-api-key': ctKey,
         'authorization': `Bearer ${ctKey}`,
@@ -556,24 +574,35 @@ async function handle(req, clientRes) {
         ctHeaders['accept-encoding'] = 'identity';
       }
       stripInternalPurposeHeader(ctHeaders);
-      const r = await fetch(up.baseURL + req.url, {
-        method: 'POST', headers: ctHeaders, body, signal: ac2.signal, redirect: 'manual',
-      }).finally(() => clearTimeout(t2));
-      if (r.ok) {
-        const upstreamCount = parseUpstreamCountTokens(await r.text());
-        if (upstreamCount) recordCountTokensOutcome({ model: parsedBody.model, estimated: false, inputTokens: upstreamCount.input_tokens });
+      const ctUrl = routeEntry
+        ? buildSafeUpstreamUrl(up.baseURL, effectivePathname, effectiveQuery)
+        : (up.baseURL + effectiveUrl);
+      const ctFetch = await safeUpstreamFetch(
+        ctUrl,
+        { method: 'POST', headers: ctHeaders, body },
+        { routeEntry, timeoutMs: COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, fetchImpl: undiciFetch },
+      );
+      if (!ctFetch.redirectBlocked && ctFetch.response?.ok) {
+        const upstreamCount = parseUpstreamCountTokens(await ctFetch.response.text());
+        if (upstreamCount) recordCountTokensOutcome({ providerFp, model: parsedBody.model, estimated: false, inputTokens: upstreamCount.input_tokens });
         if (upstreamCount) return respond(upstreamCount);
       }
-    } catch { /* 超时/网络错 → 本地估算回退；count_tokens 探测不调用 pool.markFailure */ }
+    } catch { /* 超时/网络错/3xx 拦截 → 本地估算回退；count_tokens 探测不调用 pool.markFailure */ }
     const estimatedBody = { ...estimateInputTokens(parsedBody), estimated: true };
-    recordCountTokensOutcome({ model: parsedBody.model, estimated: true, inputTokens: estimatedBody.input_tokens });
+    recordCountTokensOutcome({ providerFp, model: parsedBody.model, estimated: true, inputTokens: estimatedBody.input_tokens });
     return respond(estimatedBody);
   }
 
   // 仅对 /v1/messages 做规范化(其他端点不动)
   let trace = null;
   let wantStream = false;
-  const secretList = allSecrets.length ? allSecrets : [up.authToken].filter(Boolean);
+  const baseSecretList = allSecrets.length ? allSecrets : [up.authToken].filter(Boolean);
+  const secretList = routeEntry
+    ? [...new Set([...baseSecretList, routeEntry.capToken, routeEntry.reqSecret].filter(Boolean))]
+    : baseSecretList;
+  const url = routeEntry
+    ? buildSafeUpstreamUrl(up.baseURL, effectivePathname, effectiveQuery)
+    : (up.baseURL + effectiveUrl);
   if (isMessagesPost) {
     const rawBytes = Buffer.isBuffer(body) ? body.length : Buffer.byteLength(String(body || ''), 'utf8');
     let origParsed = null;
@@ -585,7 +614,7 @@ async function handle(req, clientRes) {
       protocol: 'anthropic',
       transport: 'anthropic_messages',
       providerName: up.providerName || 'Anthropic 透传代理',
-      upstreamUrl: up.baseURL + req.url,
+      upstreamUrl: url,
       requestedModel: origRequestedModel,
       effectiveModel: effModel,
       requestBody: origParsed,
@@ -595,7 +624,7 @@ async function handle(req, clientRes) {
     });
     origParsed = null;
   }
-  if (body && req.url && req.url.includes('/v1/messages') && req.method === 'POST') {
+  if (body && effectivePathname && effectivePathname.includes('/v1/messages') && req.method === 'POST') {
     // r151m:转发前把 body.model 按当前 provider 的 models/defaultModel 兜底映射,
     // 与下面两个 normalize 同段处理(只改写上游请求体,响应仍透传)。
     body = applyModelFallbackToBody(body, up);
@@ -606,10 +635,8 @@ async function handle(req, clientRes) {
     body = normalizeUserIdInBody(body, up.baseURL);
   }
 
-  // Build a CLEAN header set. The CLI's incoming Authorization / x-api-key carries
-  // the poisoned subscription OAuth token — we DROP it and inject the real provider
-  // token instead. deepseek/mimo/anthropic relays accept either header shape, so we
-  // send both (a server checks one and ignores the other).
+  // Build a CLEAN header set. The CLI's incoming Authorization / x-api-key / Host are
+  // DROPPED and only the immutable provider snapshot credentials are injected upstream.
   const incomingAe = typeof req.headers['accept-encoding'] === 'string'
     ? req.headers['accept-encoding'].trim().toLowerCase()
     : '';
@@ -617,6 +644,7 @@ async function handle(req, clientRes) {
 
   const makeAuthHeaders = (token) => {
     const h = {
+      ...(routeEntry?.customHeaders || null),
       'content-type': req.headers['content-type'] || 'application/json',
       'x-api-key': token,
       'authorization': `Bearer ${token}`,
@@ -627,8 +655,6 @@ async function handle(req, clientRes) {
     if (disableCompression) h['accept-encoding'] = 'identity';
     return stripInternalPurposeHeader(h);
   };
-
-  const url = up.baseURL + req.url;
   // r240/r255/r328: 整池全量凭证打码（含已停用备用 Key）
   const matcher = compileSecretMatcher(secretList);
   let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
@@ -739,25 +765,32 @@ async function handle(req, clientRes) {
     });
 
     let upstreamResp;
+    let fetchOutcome;
     const ac = new AbortController();
     activeAc = ac;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      if (clientGone || ac.signal.aborted) return;
-      timedOut = true;
-      ac.abort();
-    }, timeoutMs);
     try {
-      upstreamResp = await fetch(url, {
-        method: req.method,
-        headers: makeAuthHeaders(pickedSlot.key),
-        body: currentBody,
-        signal: ac.signal,
-        redirect: 'manual',
-      }).finally(() => clearTimeout(timer));
+      fetchOutcome = await safeUpstreamFetch(
+        url,
+        {
+          method: req.method,
+          headers: makeAuthHeaders(pickedSlot.key),
+          body: currentBody,
+        },
+        {
+          routeEntry,
+          externalSignal: ac.signal,
+          timeoutMs,
+          fetchImpl: undiciFetch,
+        },
+      );
     } catch (err) {
       if (clientGone) return;
-      if (timedOut || isUpstreamHeadersTimeoutError(err)) {
+      if (routeEntry?.revoked || err?.code === 'ERR_ROUTE_REVOKED') {
+        trace?.finish({ status: 'error', httpStatus: 403, errorCategory: 'route_revoked', errorSummary: 'session route revoked' });
+        writeProxyRejection(clientRes, { status: 403, message: 'Forbidden session route' });
+        return;
+      }
+      if (typeof err?.upstreamHeadersTimeoutMs === 'number' || isUpstreamHeadersTimeoutError(err)) {
         const msg = formatUpstreamHeadersTimeoutMessage(timeoutMs);
         trace?.finish({ status: 'error', httpStatus: 502, errorCategory: 'headers_timeout', errorSummary: msg });
         sendUpstreamError(clientRes, {
@@ -770,10 +803,11 @@ async function handle(req, clientRes) {
         return;
       }
       const kind = fetchFailureKind(err);
-      if (isMessagesPost && kind === 'reset' && !clientGone) {
+      if (isMessagesPost && kind === 'reset' && !clientGone && !routeEntry?.revoked) {
         let model;
         try { const m = JSON.parse(String(body)).model; if (typeof m === 'string') model = m; } catch {}
         const probeHeaders = {
+          ...(routeEntry?.customHeaders || null),
           'content-type': 'application/json',
           'x-api-key': pickedSlot.key,
           'authorization': `Bearer ${pickedSlot.key}`,
@@ -781,7 +815,10 @@ async function handle(req, clientRes) {
         };
         if (disableCompression) probeHeaders['accept-encoding'] = 'identity';
         stripInternalPurposeHeader(probeHeaders);
-        const probe = await probeUpstreamAuth(up.baseURL + '/v1/messages', probeHeaders, model);
+        const probeUrl = routeEntry
+          ? buildSafeUpstreamUrl(up.baseURL, '/v1/messages')
+          : (up.baseURL + '/v1/messages');
+        const probe = await probeUpstreamAuth(probeUrl, probeHeaders, model, { routeEntry });
         if (probe) {
           const pText = probe.body.toString('utf8');
           const pReason = pText.trim() ? reasonFromBodyText(pText, matcher) : { message: '', codes: [] };
@@ -810,9 +847,21 @@ async function handle(req, clientRes) {
         headers: buildDiagHeaders(diag, failoverTried),
       });
       return;
-    } finally {
-      clearTimeout(timer);
     }
+
+    if (fetchOutcome.redirectBlocked) {
+      const msg = `上游返回重定向（HTTP ${fetchOutcome.status}），代理已拒绝跟随`;
+      trace?.finish({ status: 'error', httpStatus: 502, errorCategory: 'upstream_redirect_blocked', errorSummary: msg });
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: msg,
+        noRetry: true,
+        secrets: matcher,
+        headers: buildDiagHeaders({ category: 'upstream_redirect_blocked' }, failoverTried),
+      });
+      return;
+    }
+    upstreamResp = fetchOutcome.response;
 
     trace?.markHeaders();
     const ct = upstreamResp.headers.get('content-type') || 'application/json';
@@ -2280,6 +2329,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
 }
 
 export function startAnthropicProxy(port = resolveConfiguredAnthropicProxyPort() ?? ANTHROPIC_PROXY_PORT) {
+  if (isProxyRegistryShuttingDown()) return Promise.resolve(0);
   if (server && boundPort > 0) return Promise.resolve(boundPort);
   if (startPromise) return startPromise;
 
@@ -2318,6 +2368,9 @@ export function startAnthropicProxy(port = resolveConfiguredAnthropicProxyPort()
     }
 
     const s = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
+    s.keepAliveTimeout = 65_000;
+    s.headersTimeout = 70_000;
+    s.requestTimeout = 0;
     server = s;
     boundPort = 0;
     let retriedEphemeral = false;
@@ -2403,3 +2456,9 @@ export function stopAnthropicProxy() {
   closingPromise = p;
   return p;
 }
+
+registerProxyLifecycle('anthropic', {
+  start: startAnthropicProxy,
+  stop: stopAnthropicProxy,
+  getPort: getAnthropicProxyPort,
+});
