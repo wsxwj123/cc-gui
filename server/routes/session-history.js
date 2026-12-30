@@ -38,7 +38,10 @@ import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { handoffStateOf, handoffVerdictOf, withdrawUuids, pendingHandoffs } from '../services/handoff-ledger.js';
 import {
   claudeSpawn, cleanChildEnv, safeModelArg, closePersistentForSession, getActiveChatProcesses, rewindProbeLaunch,
+  prepareIsolatedSideTaskEnv,
 } from './chat.js';
+import { isSessionProviderError } from '../services/session-providers.js';
+import { ROUTE_REVOKED_ERROR_MESSAGE } from '../services/proxy-route-registry.js';
 import {
   safeId, sessionFile, projectsRoot, writeJsonlAtomic,
   broadcastSessionFileChange, compactSegmentJsonl,
@@ -707,33 +710,57 @@ function backupMissingText(reason) {
   return '这次运行里没有这份备份的登记（服务端重启过就会这样）；备份文件本身没有被动过，它是与该会话记录同目录、文件名以 .histbak- 结尾的那份副本';
 }
 
-// ── 摘要生成(只服务于 compact-segment 预览)────────────────────────────────
-function generateSegmentSummary(segment, model) {
+// ── 摘要生成(只服务于 compact-segment 预览；r376 接入单会话隔离路由与不可中断旁路锁) ──
+async function generateSegmentSummary(segment, model, sessionId = null) {
   const transcript = renderSegmentTranscript(segment);
-  if (!transcript.trim()) return Promise.resolve('');
+  if (!transcript.trim()) return { ok: true, summary: '' };
   const prompt = `请把下面 <对话></对话> 标签内的一段开发对话压缩成一份信息保全的中文摘要。要求:\n- 保留:任务目标、关键决策与理由、涉及的文件路径与函数名、已完成/未完成事项、重要结论与数据、用户明确的要求与偏好。\n- 省略:寒暄、重复内容、工具调用的过程细节。\n- 用条目式陈述,直接输出摘要本身,不加任何前言或解释。\n\n<对话>\n${transcript}\n</对话>`;
+  let proc = null;
+  let revoked = false;
+  let sideEnv;
+  try {
+    sideEnv = await prepareIsolatedSideTaskEnv({
+      sessionId,
+      model: model || null,
+      kind: 'compact-segment',
+      onRevoked: () => {
+        revoked = true;
+        try { proc?.kill('SIGKILL'); } catch {}
+      },
+    });
+  } catch (err) {
+    if (isSessionProviderError(err)) {
+      return { ok: false, status: err.status, code: err.code, error: err.message };
+    }
+    return { ok: true, summary: '' };
+  }
   return new Promise((resolve) => {
-    let proc;
-    // 每次请求用唯一子目录(同 /chat/title):并发压缩共用固定 cwd 会互相污染。父目录 ~/.claude-gui/compact 须是本人的目录、
-    // 不是链接、权限 0700(utils/own-empty-dir.js);以前放系统临时目录下的固定名字 cgui-compact,多人共用的 /tmp 里别的本机
-    // 用户可以预先建好它(r249a 安全复审建议 2)。父目录不可用时按摘要拿不到处理。
     let compactCwd;
-    try { compactCwd = join(ownDir('compact'), `${process.pid}-${randomUUID()}`); } catch { return resolve(''); }
-    const cleanup = () => { try { rmSync(compactCwd, { recursive: true, force: true }); } catch {} };
+    try { compactCwd = join(ownDir('compact'), `${process.pid}-${randomUUID()}`); }
+    catch {
+      void sideEnv.cleanup();
+      return resolve({ ok: true, summary: '' });
+    }
+    const cleanup = () => {
+      try { rmSync(compactCwd, { recursive: true, force: true }); } catch {}
+      void sideEnv.cleanup();
+    };
     try {
-      // r249b(安全审计建议 6):不加载任何 MCP 服务器(空配置 + 只认它,写法同旁问 buildBtwArgs):自有目录逐级向上仍会读到
-      // 家目录等上级目录的 .mcp.json
       const args = ['-p', '--permission-mode', 'plan', '--no-session-persistence', '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'];
       if (model) args.push('--model', model);
+      if (sideEnv.extraArgs.length) args.push(...sideEnv.extraArgs);
       mkdirSync(compactCwd, { recursive: true }); // 必须同步建目录:spawn 的 cwd 不存在 = 首次必失败
-      proc = claudeSpawn(args, { cwd: compactCwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: compactCwd }) });
-      // r145 F9:CLI 先退出(没装好 / 秒崩 / 被杀)时,剩余 prompt 写进已关闭的管道 → stdin 以 'error' 事件抛 EPIPE
-      // (异步,外面的 try 接不住),不监听就是未捕获异常。摘要拿不到按空处理,吞掉即可。
+      const env = cleanChildEnv({ workspaceCwd: compactCwd });
+      if (sideEnv.envOverlay?.ANTHROPIC_BASE_URL) {
+        env.ANTHROPIC_BASE_URL = sideEnv.envOverlay.ANTHROPIC_BASE_URL;
+        env.ANTHROPIC_AUTH_TOKEN = sideEnv.envOverlay.ANTHROPIC_AUTH_TOKEN || '';
+        env.ANTHROPIC_API_KEY = '';
+      }
+      proc = claudeSpawn(args, { cwd: compactCwd, stdio: ['pipe', 'pipe', 'pipe'], env });
       proc.stdin?.on('error', () => {});
       proc.stdin.write(prompt); proc.stdin.end();
-    } catch { cleanup(); return resolve(''); }
-    // spawn 失败(ENOENT 等)时子进程随后 emit 'error',同样要有监听。
-    if (!proc.pid) { proc.on('error', () => {}); cleanup(); return resolve(''); }
+    } catch { cleanup(); return resolve({ ok: true, summary: '' }); }
+    if (!proc.pid) { proc.on('error', () => {}); cleanup(); return resolve({ ok: true, summary: '' }); }
     proc.stderr?.resume(); // 不排空 stderr 超 64KB 会把子进程写死
     let out = '';
     let done = false;
@@ -742,12 +769,25 @@ function generateSegmentSummary(segment, model) {
       clearTimeout(timer);
       try { proc.kill('SIGKILL'); } catch {}
       cleanup();
-      resolve(out.trim());
+      if (revoked || sideEnv.isRevoked()) {
+        return resolve({ ok: false, status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+      }
+      resolve({ ok: true, summary: out.trim() });
     };
     const timer = setTimeout(finish, 120_000);
     proc.stdout.on('data', (c) => { out += c.toString(); });
     proc.on('close', finish);
-    proc.on('error', () => { if (!done) { done = true; clearTimeout(timer); cleanup(); resolve(''); } });
+    proc.on('error', () => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        cleanup();
+        if (revoked || sideEnv.isRevoked()) {
+          return resolve({ ok: false, status: 409, code: 'SESSION_PROVIDER_UNAVAILABLE', error: ROUTE_REVOKED_ERROR_MESSAGE });
+        }
+        resolve({ ok: true, summary: '' });
+      }
+    });
   });
 }
 
@@ -885,7 +925,11 @@ async function createPreview({ op, sid, projectHash, principal, params, probe, s
     if (hit.kind !== 'record') return compactSegmentAnchorFailure(hit);
     const anchorIdx = hit.index;
     const segment = params.direction === 'before' ? records.slice(0, anchorIdx) : records.slice(anchorIdx);
-    const summary = await generateSegmentSummary(segment, safeModelArg(String(params.model || '').replace(/\[1m\]/i, '')));
+    const sumRes = await generateSegmentSummary(segment, safeModelArg(String(params.model || '').replace(/\[1m\]/i, '')), sid);
+    if (!sumRes.ok) {
+      return { ok: false, status: sumRes.status || 409, code: sumRes.code || 'SESSION_PROVIDER_UNAVAILABLE', error: sumRes.error || ROUTE_REVOKED_ERROR_MESSAGE };
+    }
+    const summary = sumRes.summary;
     if (!summary || summary.length < 20 || /not logged in|please run|api key|unauthor|rate limit|error:|usage:/i.test(summary.slice(0, 200))) {
       // 摘要失败不是"会话问题",是依赖不可用:不写会话,明确让用户重试。
       return { ok: false, status: 503, code: 'SESSION_SUMMARY_UNAVAILABLE', error: '摘要生成失败(模型无输出或返回错误),会话未改动' };

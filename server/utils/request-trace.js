@@ -155,9 +155,13 @@ function applyQuotedRedaction(s, matchers) {
     .replace(matchers.esc, '$1\\"[REDACTED]\\"');
 }
 
+// r376: 隔离转发路径令牌脱敏正则（保守策略：覆盖 /、\/、%2F、%252F 及大小写 P/p，排除 ] 与 } 防吞掉 JSON 闭合符）
+const PROXY_PATH_TOKEN_REDACT_RE = /(?:\/|\\\/|%2[Ff]|%252[Ff])[Pp](?:\/|\\\/|%2[Ff]|%252[Ff])[^/?#\s"'<>),;\]\}]+/g;
+
 export function redactGenericCredentials(input) {
   let s = String(input ?? '');
   if (!s) return s;
+  s = s.replace(PROXY_PATH_TOKEN_REDACT_RE, '/p/[REDACTED]');
   s = s.replace(URL_EMBEDDED_CREDS_RE, '$1[REDACTED]@');
   s = s.replace(URL_ENCODED_EMBEDDED_CREDS_RE, '$1[REDACTED]@');
   s = s.replace(URL_QUERY_SECRET_RE, '$1[REDACTED]');

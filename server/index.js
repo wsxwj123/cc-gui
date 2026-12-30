@@ -9,13 +9,15 @@ import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import fileRewindRoutes from './routes/file-rewind.js';
-import chatRoutes, { queueShutdownDeps, getActiveChatProcesses } from './routes/chat.js';
+import chatRoutes, { queueShutdownDeps, getActiveChatProcesses, abortAllChatSlotsForShutdown } from './routes/chat.js';
+import sessionProvidersRoutes, { sessionProvidersBodyErrorHandler } from './routes/session-providers.js';
+import { setMainServerRef, shutdownAllProxiesAndRoutes } from './services/proxy-route-registry.js';
+import { handleProviderConfigChanged, sweepOrphanTmpSettings } from './services/session-providers.js';
 import { readCommands } from './services/native-catalog.js';
 import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS, RESTART_EXIT_CODE } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
-import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, restoreGeminiProvider, warmupTraceSecrets, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
-import { stopGeminiProxy } from './services/gemini-proxy.js';
+import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, restoreGeminiProvider, warmupTraceSecrets, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection, registerCustomProviderChangedHook } from './routes/settings.js';
 import usageRoutes from './routes/usage.js';
 import subscriptionUsageRoutes from './routes/subscription-usage.js';
 import providerQuotaRoutes from './routes/provider-quota.js';
@@ -107,6 +109,7 @@ import {
 import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
+  isSessionProviderEndpoint,
   isTunnelRestrictedReq,
   localOnlyAndScopeGateMiddleware,
   matchesApiPrefix,
@@ -389,13 +392,14 @@ app.use(['/api/cli-installer', '/api/onboarding', '/api/skills'], (_req, res, ne
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
-// r335/r331/r331b: 确保 /api/tunnel*、/api/remote-hosts*、/api/web-preview* 与 /api/managed-browser* 的全部响应均携带 no-store 头（双轨 OR 匹配）。
+// r335/r331/r331b/r376: 确保 /api/tunnel*、/api/remote-hosts*、/api/web-preview*、/api/managed-browser* 与会话服务商绑定端点的全部响应均携带 no-store 头（双轨 OR 匹配）。
 app.use((req, res, next) => {
   if (
     matchesApiPrefix(req, '/api/tunnel')
     || matchesApiPrefix(req, '/api/remote-hosts')
     || matchesApiPrefix(req, '/api/web-preview')
     || matchesApiPrefix(req, '/api/managed-browser')
+    || isSessionProviderEndpoint(req)
   ) {
     res.setHeader('Cache-Control', 'no-store');
   }
@@ -454,7 +458,7 @@ app.use((req, res, next) => {
     }
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }
-  if (isHeldLocalOnlyRequestEndpoint(req)) {
+  if (isHeldLocalOnlyRequestEndpoint(req) || isSessionProviderEndpoint(req)) {
     res.setHeader('Cache-Control', 'no-store');
     recordAuditEvent({
       event: 'local_only_blocked',
@@ -462,9 +466,32 @@ app.use((req, res, next) => {
       req,
       detail: `${req.method} ${req.normalizedPath || req.originalUrl || req.url}`,
     });
+    if (String(req.method || 'GET').toUpperCase() === 'HEAD') {
+      return res.status(403).end();
+    }
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，远程访问已拦截' });
   }
   res.status(403).json({ error: 'Host not allowed (DNS-rebinding protection)' });
+});
+// r376: 在 L471 隧道 http→https 301、CORS 与鉴权之前，对会话服务商绑定及损坏重置端点执行 !isLocalReq 短路（含外置隧道 HTTP/HTTPS、动态托管全模式、LAN 直连、HEAD/OPTIONS 与路径变形）
+app.use((req, res, next) => {
+  if (!isSessionProviderEndpoint(req)) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  if (isLocalReq(req)) return next();
+  recordAuditEvent({
+    event: 'local_only_blocked',
+    source: isAnyTunnelReq(req) ? 'tunnel' : 'lan',
+    req,
+    detail: `${req.method} ${req.normalizedPath || req.originalUrl || req.url}`,
+  });
+  if (String(req.method || 'GET').toUpperCase() === 'HEAD') {
+    return res.status(403).end();
+  }
+  return res.status(403).json({
+    ok: false,
+    code: 'LOCAL_ONLY',
+    error: '会话服务商绑定接口仅限本机访问',
+  });
 });
 // ── 隧道 http→https 301(修"http 下 Secure cookie 拒存 → 登录死循环")─────────
 // 根因链:CF 边缘 80 端口开着不自动跳转;审计-1 给隧道来源的 cookie 加了 Secure,
@@ -631,6 +658,7 @@ app.use((req, res, next) => {
     || (req.method === 'DELETE' && matchesApiPrefix(req, '/api/automations'))
     || matchesApiPrefix(req, '/api/side-branches')
     || isArtifactRouteScopedJsonParserPath(req)
+    || isSessionProviderEndpoint(req)
   ) {
     return next();
   }
@@ -858,6 +886,9 @@ app.post('/api/restart', (req, res) => {
 });
 
 // API routes
+// r376: 会话级服务商隔离路由（静态 /sessions/provider-bindings/reset 先于动态 :sessionId；全路径 !isLocalReq 双检）
+app.use('/api', sessionProvidersRoutes);
+app.use('/api', sessionProvidersBodyErrorHandler);
 // R25 历史变换(dry-run 预览 → 提交)必须先于 sessions 路由:同一批路径由它作答。
 app.use('/api', sessionHistoryRoutes);
 // r228:文件还原三接口(3.2.1–3.2.3),路径与 sessions 路由不重叠
@@ -1351,6 +1382,11 @@ if (existsSync(clientDist)) {
     },
   }));
   app.get('/{*splat}', async (req, res) => {
+    // r376: 未匹配的 /api/* 路径一律返回 404 JSON，绝不穿透到 SPA index.html 误返 200
+    if (matchesApiPrefix(req, '/api')) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(404).json({ ok: false, code: 'NOT_FOUND', error: 'API route not found' });
+    }
     // Inject a per-request timestamp meta into index.html so the response
     // bytes change every time. This works around browser HTTP-cache stickiness
     // some users hit even with Cache-Control: no-cache (because the previously
@@ -1381,6 +1417,11 @@ await ensureTrustInit();
 // r300: 自动化系统启动恢复（零任务零写盘零定时器；存在历史文件时收敛遗留 running 记录、自愈损坏文件并挂接运行时钩子）。
 try { await bootAutomations(); } catch (e) { console.error('[automations] 启动恢复失败:', e?.message || e); }
 const server = createServer(app);
+setMainServerRef(server);
+registerCustomProviderChangedHook((providerId) => {
+  handleProviderConfigChanged(providerId);
+});
+void sweepOrphanTmpSettings().catch(() => {});
 // Gate the WS handshake with the same rule as the HTTP API: local + no-password
 // pass; external clients need a valid cookie token. Without this an
 // unauthorized phone could still open the live stream after being 401'd on REST.
@@ -1761,7 +1802,7 @@ process.on('unhandledRejection', (reason) => {
 registerShutdownTask('permissions-pending', () => { dropAllPending('服务正在关闭'); }, { phase: 'release' });
 registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
 registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
-registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release' });
+registerShutdownTask('session-provider-proxies', () => shutdownAllProxiesAndRoutes({ abortAllSlots: abortAllChatSlotsForShutdown }), { phase: 'release' });
 registerShutdownTask('web-preview-proxy', () => shutdownWebPreviewProxy(), { phase: 'release' });
 registerShutdownTask('local-file-preview', () => shutdownLocalFilePreviews(), { phase: 'release' });
 registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });

@@ -49,6 +49,24 @@ const LOCAL_ONLY_ANY_METHOD_EXACT = new Set([
 ]);
 
 const SESSION_BACKUP_REVEAL_RE = /^\/api\/sessions\/[^/]+\/backups\/[^/]+\/reveal$/;
+const SESSION_PROVIDER_RE = /^\/api\/sessions\/.+\/provider(?:\/|$)/i;
+const SESSION_PROVIDER_RESET_RE = /^\/api\/sessions\/provider-bindings\/reset(?:\/|$)/i;
+
+/**
+ * r376: 双轨/三轨 OR 判定请求是否命中会话级服务商绑定或损坏重置端点（大小写不敏感、容忍重复斜杠/尾斜杠与任意查询参数）。
+ */
+export function isSessionProviderEndpoint(req) {
+  const candidates = [];
+  if (typeof req?.normalizedPath === 'string' && req.normalizedPath) candidates.push(req.normalizedPath);
+  if (typeof req?.literalPath === 'string' && req.literalPath) candidates.push(req.literalPath);
+  const raw = typeof req?.path === 'string' && req.path ? req.path : (req?.originalUrl || req?.url || '');
+  if (typeof raw === 'string' && raw) candidates.push(raw);
+  for (const c of candidates) {
+    const p = normalizeGatePath(c);
+    if (p && (SESSION_PROVIDER_RE.test(p) || SESSION_PROVIDER_RESET_RE.test(p))) return true;
+  }
+  return false;
+}
 
 function matchPrefix(normPath, prefix) {
   return normPath === prefix || normPath.startsWith(`${prefix}/`);
@@ -269,7 +287,12 @@ export function isAbsoluteLocalOnlyEndpoint(method, rawPath) {
   for (const pref of LOCAL_ONLY_ANY_METHOD_PREFIXES) {
     if (matchPrefix(normPath, pref)) return true;
   }
-  if (LOCAL_ONLY_ANY_METHOD_EXACT.has(normPath) || SESSION_BACKUP_REVEAL_RE.test(normPath)) {
+  if (
+    LOCAL_ONLY_ANY_METHOD_EXACT.has(normPath)
+    || SESSION_BACKUP_REVEAL_RE.test(normPath)
+    || SESSION_PROVIDER_RE.test(normPath)
+    || SESSION_PROVIDER_RESET_RE.test(normPath)
+  ) {
     return true;
   }
 

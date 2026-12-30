@@ -1,0 +1,264 @@
+// r376: 单会话服务商状态指示与切换器（顶栏 / 分屏窗格头复用；零原生 <select>、零全局切换副作用、remoteAuth 双层 Fail-Closed）。
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronDown, Loader2, Server, AlertTriangle } from './Icon.jsx';
+import { AnchoredPopover } from './AnchoredPopover.jsx';
+import { useStore } from '../stores/sessionStore.js';
+import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { mergeProviderLists } from '../utils/providerList.js';
+import { fetchProviderList, getCachedProviderList } from '../utils/providerListFetch.js';
+import { ProviderSourceBadge } from './SessionSelectors.jsx';
+
+const EMPTY_LIST = Object.freeze([]);
+
+function bindingCacheKeyOf(session) {
+  if (!session) return null;
+  if (session.sessionId && !session.draft) return `session:${session.sessionId}`;
+  if (session.draft && session.draftId) return `draft:${session.draftId}`;
+  return null;
+}
+
+export function SessionProviderSelector({
+  session,
+  isStreaming = false,
+  isRestricted = false,
+  compact = false,
+}) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const cacheKey = bindingCacheKeyOf(session);
+  const state = useStore((s) => (cacheKey ? s.sessionProviderByKey?.[cacheKey] || null : null));
+
+  // 双层 Fail-Closed：仅当 remoteAuth 已落定、非公网隧道且明确为本机直连时放行
+  const isLocalAllowed = remoteAuth?.resolved === true
+    && remoteAuth?.viaTunnel !== true
+    && remoteAuth?.isLocal === true
+    && !isRestricted;
+
+  const isDraft = Boolean(session?.draft && !session?.sessionId);
+  const targetId = isDraft ? (session?.draftId || null) : (session?.sessionId || null);
+
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [providerCatalog, setProviderCatalog] = useState(() => {
+    const cached = getCachedProviderList();
+    return cached ? mergeProviderLists(cached) : EMPTY_LIST;
+  });
+  const [catalogErr, setCatalogErr] = useState('');
+  const triggerRef = useRef(null);
+
+  const fetchBinding = useCallback(async () => {
+    if (!isLocalAllowed || !targetId || !cacheKey) return;
+    try {
+      const url = `/api/sessions/${encodeURIComponent(targetId)}/provider${isDraft ? '?draft=true' : ''}`;
+      const r = await fetch(url, { cache: 'no-store' });
+      const d = await r.json().catch(() => null);
+      if (r.ok && d?.ok) {
+        useStore.getState().setSessionProviderState(cacheKey, d);
+        return;
+      }
+      if (r.status === 409 && d?.code === 'SESSION_PROVIDER_STORE_CORRUPT') {
+        useStore.getState().setSessionProviderAlert('store_corrupt');
+        return;
+      }
+      if (r.status === 409 && d?.code === 'PROVIDER_FP_KEY_CORRUPT') {
+        useStore.getState().setSessionProviderAlert('fp_key_corrupt');
+      }
+    } catch {
+      // 网络暂不可用不抛未捕获异常
+    }
+  }, [isLocalAllowed, targetId, cacheKey, isDraft]);
+
+  useEffect(() => {
+    if (!isLocalAllowed || !targetId || !cacheKey) return undefined;
+    void fetchBinding();
+    const onRefresh = () => { void fetchBinding(); };
+    window.addEventListener('cgui:provider-change', onRefresh);
+    window.addEventListener('cgui:session-provider-refresh', onRefresh);
+    return () => {
+      window.removeEventListener('cgui:provider-change', onRefresh);
+      window.removeEventListener('cgui:session-provider-refresh', onRefresh);
+    };
+  }, [isLocalAllowed, targetId, cacheKey, fetchBinding]);
+
+  const loadCatalog = useCallback(() => {
+    fetchProviderList().then((d) => {
+      setProviderCatalog(mergeProviderLists(d));
+      setCatalogErr('');
+    }).catch((err) => {
+      setCatalogErr(err?.message || '服务商列表加载失败');
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!open || !isLocalAllowed) return;
+    loadCatalog();
+  }, [open, isLocalAllowed, loadCatalog]);
+
+  // 非本机态收起任何已展开菜单
+  useEffect(() => {
+    if (!isLocalAllowed && open) setOpen(false);
+  }, [isLocalAllowed, open]);
+
+  const mode = state?.mode === 'session' ? 'session' : 'global';
+  const isBound = mode === 'session';
+  const unavailable = isBound && state?.effective?.available === false;
+  const displayLabel = useMemo(() => {
+    if (!isBound) return '跟随全局';
+    return state?.effective?.name || state?.binding?.providerId || '独立服务商';
+  }, [isBound, state?.effective?.name, state?.binding?.providerId]);
+
+  const selectProvider = async (nextProviderId) => {
+    if (!isLocalAllowed || !targetId || !cacheKey || busy || isStreaming) return;
+    setBusy(true);
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(targetId)}/provider`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: nextProviderId,
+          draft: isDraft,
+        }),
+      });
+      const d = await r.json().catch(() => null);
+      if (r.ok && d?.ok) {
+        useStore.getState().setSessionProviderState(cacheKey, d);
+        setOpen(false);
+        return;
+      }
+      if (r.status === 409 && d?.code === 'SESSION_PROVIDER_STORE_CORRUPT') {
+        useStore.getState().setSessionProviderAlert('store_corrupt');
+        setOpen(false);
+        return;
+      }
+      if (r.status === 409 && d?.code === 'PROVIDER_FP_KEY_CORRUPT') {
+        useStore.getState().setSessionProviderAlert('fp_key_corrupt');
+        setOpen(false);
+        return;
+      }
+      await confirmDialog(d?.error || `切换单会话服务商失败（HTTP ${r.status}）`, { confirmText: '知道了' });
+    } catch (err) {
+      await confirmDialog(`切换单会话服务商失败：${err?.message || '网络异常'}`, { confirmText: '知道了' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 非本机或无目标会话 ID 时禁用（契约 §4：非本机态隐藏或置为不可用）
+  if (!targetId) return null;
+
+  const isDisabled = !isLocalAllowed || busy || isStreaming;
+
+  return (
+    <div className="relative inline-flex items-center shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="session-provider-trigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-disabled={isDisabled ? 'true' : undefined}
+        disabled={isDisabled}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (isDisabled) return;
+          setOpen((v) => !v);
+        }}
+        title={
+          !isLocalAllowed
+            ? '仅限本机访问时切换单会话服务商'
+            : isStreaming
+              ? '当前会话正在生成中，结束后可切换服务商'
+              : unavailable
+                ? (state?.effective?.unavailableReason || '当前会话绑定的服务商已失效，点击重新确认或恢复跟随全局')
+                : isBound
+                  ? `本会话独立使用：${displayLabel}（不影响全局设置）`
+                  : '当前会话跟随全局默认服务商 · 点击可为本会话单独指定服务商'
+        }
+        className={`inline-flex items-center gap-1 rounded-control border transition-colors font-body max-w-[220px] min-w-0 disabled:opacity-45 disabled:cursor-not-allowed ${
+          compact
+            ? 'h-6 px-1.5 text-[length:var(--fs-meta)] leading-[1.2]'
+            : 'h-7 px-2 text-[length:var(--fs-ui)] leading-[1.2]'
+        } ${
+          unavailable
+            ? 'border-error/50 bg-error/10 text-error'
+            : isBound
+              ? 'border-accent/45 bg-accent/10 text-accent hover:bg-accent/15'
+              : 'border-canvas-deep/70 bg-canvas-warm/70 text-ink-muted hover:text-ink cg-hover'
+        }`}
+      >
+        {busy ? (
+          <Loader2 size={14} className="shrink-0 animate-spin" />
+        ) : unavailable ? (
+          <AlertTriangle size={14} className="shrink-0" />
+        ) : (
+          <Server size={14} className="shrink-0" />
+        )}
+        {isBound && <span className="shrink-0 opacity-75">服务商·</span>}
+        <span className="truncate">{displayLabel}</span>
+        {unavailable && <span className="shrink-0 text-[length:var(--fs-meta)]">·失效</span>}
+        <ChevronDown size={12} className="shrink-0 opacity-70" />
+      </button>
+
+      <AnchoredPopover
+        anchorRef={triggerRef}
+        open={open && isLocalAllowed}
+        onRequestClose={() => setOpen(false)}
+        align="right"
+        gap={6}
+        repositionOnScroll
+        aria-label="单会话服务商选择"
+        className="w-[272px] p-1.5"
+      >
+          <div className="px-2 py-1 text-[length:var(--fs-meta)] leading-[1.3] text-ink-faint border-b border-canvas-deep/60 mb-1">
+            单会话服务商（仅作用于当前会话）
+          </div>
+          {unavailable && state?.effective?.unavailableReason && (
+            <div className="mx-1 mb-1 px-2 py-1 rounded bg-error/10 border border-error/30 text-[length:var(--fs-meta)] leading-[1.3] text-error">
+              {state.effective.unavailableReason}
+            </div>
+          )}
+          <div role="listbox" aria-label="单会话服务商选择" className="max-h-[260px] overflow-y-auto space-y-0.5">
+            <button
+              type="button"
+              role="option"
+              aria-selected={!isBound}
+              disabled={busy}
+              onClick={() => void selectProvider(null)}
+              className={`w-full text-left px-2 py-1.5 rounded text-[length:var(--fs-ui)] leading-[1.2] flex items-center gap-2 transition-colors ${
+                !isBound ? 'bg-accent/12 text-accent font-medium' : 'text-ink hover:bg-canvas-warm'
+              }`}
+            >
+              <span className="flex-1 min-w-0 truncate">跟随全局</span>
+              {!isBound && <Check size={14} className="shrink-0" />}
+            </button>
+
+            {catalogErr && (
+              <div className="px-2 py-1.5 text-[length:var(--fs-meta)] text-error">
+                {catalogErr}
+              </div>
+            )}
+
+            {providerCatalog.map((p) => {
+              const selected = isBound && state?.binding?.providerId === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  disabled={busy}
+                  onClick={() => void selectProvider(p.id)}
+                  className={`w-full text-left px-2 py-1.5 rounded text-[length:var(--fs-ui)] leading-[1.2] flex items-center gap-1.5 transition-colors ${
+                    selected ? 'bg-accent/12 text-accent font-medium' : 'text-ink hover:bg-canvas-warm'
+                  }`}
+                >
+                  <span className="flex-1 min-w-0 truncate">{p.name}</span>
+                  <ProviderSourceBadge p={p} />
+                  {selected && <Check size={14} className="shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+        </AnchoredPopover>
+    </div>
+  );
+}

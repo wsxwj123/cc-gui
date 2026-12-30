@@ -2176,6 +2176,22 @@ export const useStore = create((set, get) => ({
   // CLI's Claude-shaped API calls to deepseek/mimo/etc, this tells us the
   // real upstream so pricing.js can charge correctly. Defaults to anthropic.
   currentProvider: { providerHint: 'anthropic', baseUrl: '', model: null },
+  // r376: 单会话服务商绑定内存缓存（按 session:<sid> / draft:<draftId> 分域）与存储/摘要密钥损坏告警状态
+  sessionProviderByKey: {},
+  sessionProviderAlert: null, // null | 'store_corrupt' | 'fp_key_corrupt'
+  setSessionProviderState: (key, data) => {
+    if (typeof key !== 'string' || !key) return;
+    set((s) => ({
+      sessionProviderByKey: {
+        ...s.sessionProviderByKey,
+        [key]: data || null,
+      },
+    }));
+  },
+  clearSessionProviderStates: () => set({ sessionProviderByKey: {} }),
+  setSessionProviderAlert: (kind) => set({
+    sessionProviderAlert: (kind === 'store_corrupt' || kind === 'fp_key_corrupt') ? kind : null,
+  }),
   // r151a:GET /api/auto-audit/status 的应答(第三方 auto 审计:official / enabled / providerId / 审核模型…);
   // null = 还没取到(此时"是不是第三方"沿用 providerHint、总开关按关)。WS auto-audit / third-party-auto 广播刷新。
   autoAuditStatus: null,

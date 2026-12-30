@@ -73,19 +73,29 @@ export function contextTimeoutBudget(knownTokens) {
 // 内存档桥接:proxy 在返回响应前 record,快路拿到 usage 后按 model 在时间窗内回查,
 // 命中且 estimated 就把标记补进 usage 再进 mapSdkContextUsage。官方 provider 不走 proxy,
 // 永不写入,快路自然查不到、绝无误标(宁可不标也不错标)。
-const MAX_COUNT_TOKENS_OUTCOMES = 20;
+const MAX_COUNT_TOKENS_OUTCOMES = 64;
 const COUNT_TOKENS_OUTCOME_TTL_MS = 10_000; // 保留窗:比快路 3s 回查窗宽松,命中率高
-const countTokensOutcomes = [];             // [{ at, model, estimated, inputTokens }],按时间升序
+const countTokensOutcomes = [];             // [{ at, key, providerFp, model, estimated, inputTokens }],按时间升序
+
+export function countTokensOutcomeKey(providerFp, model) {
+  const fp = typeof providerFp === 'string' ? providerFp : '';
+  const m = typeof model === 'string' ? model : '';
+  return `${fp}\0${m}`;
+}
 
 /**
  * 记录一次 count_tokens 结果(代理层返回响应前调用)。
- * model:请求体里的模型名;estimated:该响应是否估算回落;inputTokens:响应的 input_tokens。
+ * r376: 使用 providerFp + '\0' + model 复合键隔离多服务商并发同名模型记录。
  */
-export function recordCountTokensOutcome({ model, estimated, inputTokens }) {
+export function recordCountTokensOutcome({ providerFp = '', model, estimated, inputTokens }) {
   const now = Date.now();
+  const fp = typeof providerFp === 'string' ? providerFp : '';
+  const m = typeof model === 'string' ? model : '';
   countTokensOutcomes.push({
     at: now,
-    model: typeof model === 'string' ? model : '',
+    key: `${fp}\0${m}`,
+    providerFp: fp,
+    model: m,
     estimated: estimated === true,
     inputTokens: Number.isFinite(inputTokens) ? inputTokens : 0,
   });
@@ -96,17 +106,21 @@ export function recordCountTokensOutcome({ model, estimated, inputTokens }) {
 }
 
 /**
- * 回查最近一次 count_tokens 结果(按 model)。默认只在 withinMs(3s)时间窗内查,
- * 时间倒序找最新一条;该 model 的最新记录已超窗 → 返 null(过期不命中)。
- * now 仅供测试注入"未来时刻"模拟过期;正常调用缺省 Date.now()。
+ * 回查最近一次 count_tokens 结果(按 providerFp + '\0' + model 复合键)。
+ * 兼容两种调用形式：
+ *   - latestCountTokensOutcome(`${providerFp}\0${model}`, opts)
+ *   - latestCountTokensOutcome(model, { providerFp, withinMs, now })
  */
-export function latestCountTokensOutcome(model, { withinMs = 3000, now = Date.now() } = {}) {
-  const m = typeof model === 'string' ? model : '';
+export function latestCountTokensOutcome(keyOrModel, { providerFp, withinMs = 3000, now = Date.now() } = {}) {
+  const raw = typeof keyOrModel === 'string' ? keyOrModel : '';
+  const targetKey = providerFp !== undefined
+    ? countTokensOutcomeKey(providerFp, raw)
+    : (raw.includes('\0') ? raw : `\0${raw}`);
   const cutoff = now - withinMs;
   for (let i = countTokensOutcomes.length - 1; i >= 0; i--) {
     const r = countTokensOutcomes[i];
-    if (r.model !== m) continue;
-    if (r.at < cutoff) return null; // 该 model 最新一条都已超窗,更早的必不在窗内
+    if (r.key !== targetKey) continue;
+    if (r.at < cutoff) return null; // 该键最新一条都已超窗,更早的必不在窗内
     return r;
   }
   return null;

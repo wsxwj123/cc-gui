@@ -23,6 +23,7 @@ import { deleteRewindPoint } from '../services/rewind-points.js';
 import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
 import { cancelSessionPredict, markSessionDeletedForPredict } from '../services/input-predict.js';
 import { deleteSessionArtifactStorage } from '../services/artifact-store.js';
+import { deleteSessionProviderBinding } from '../services/session-providers.js';
 
 // Guard against path traversal: projectHash / sessionId arrive from request
 // bodies and queries, then get concatenated into fs paths. A crafted value
@@ -1139,6 +1140,10 @@ export async function deleteSingleSession(projectHash, rawSessionId, {
     await dropSessionBackups(projectsRoot(), projectHash, sid);
     try { await deleteSessionArtifactStorage(projectHash, sid); } catch (e) {
       console.warn(`[artifacts] 删除会话时清理产物目录失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    // r376: 永久删除会话时同步清理该会话的服务商绑定记录（归档不清理，保留解档恢复）
+    try { await deleteSessionProviderBinding(sid); } catch (e) {
+      console.warn(`[session-providers] 删除会话时清理服务商绑定失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
     if (!skipCacheInvalidate) invalidateArchivedSessionsCache();
     if (!skipBroadcast) broadcastSessionFileChange(file, 'unlink');

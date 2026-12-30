@@ -210,6 +210,8 @@ import {
   RemoteControlButton, ProviderSwitcher, ModelSelector, ProviderSourceBadge, AnchoredPopover,
   useModelCatalog, fetchProviderModelCandidates, savePickedProviderModels,
 } from './components/SessionSelectors.jsx';
+import { SessionProviderSelector } from './components/SessionProviderSelector.jsx';
+import { SessionProviderHealthBanner } from './components/SessionProviderHealthBanner.jsx';
 import { mergeProviderLists, rowIsCurrent, parseAvatar, searchMarks } from './utils/providerList.js';
 import { UsagePanel } from './components/UsagePanel.jsx';
 import { HomeUsage } from './components/HomeUsage.jsx';
@@ -3068,6 +3070,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
           <React.Fragment key={paneKey}>
             <div
               data-testid="pane"
+              data-cgui="pane"
               data-pane-index={i}
               data-pane-id={paneKey}
               data-pane-focused={focused ? '1' : '0'}
@@ -6511,9 +6514,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const sid = (typeof explicitSid === 'string' && explicitSid) || getLocalSession()?.sessionId || null;
     if (sid) markSessionSelfWrite(sid);
   }, [getLocalSession]);
+  const sessionProviderBinding = useStore((s) => {
+    const sid = selectedSession?.sessionId;
+    if (sid && !selectedSession?.draft) return s.sessionProviderByKey?.[`session:${sid}`] || null;
+    if (selectedSession?.draft && selectedSession?.draftId) return s.sessionProviderByKey?.[`draft:${selectedSession.draftId}`] || null;
+    return null;
+  });
   const recordSessionProviderNow = useCallback((targetSid) => {
     if (typeof targetSid !== 'string' || !targetSid) return;
     const st = useStore.getState();
+    const bound = st.sessionProviderByKey?.[`session:${targetSid}`];
+    if (bound?.mode === 'session' && bound?.effective?.providerFp) {
+      writeSessionProviderRecord(targetSid, {
+        fp: bound.effective.providerFp,
+        label: bound.effective.name || bound.binding?.providerId || '独立服务商',
+      });
+      setProviderNoticeTick((n) => n + 1);
+      return;
+    }
     const fp = st.currentProvider?.providerFp;
     if (!fp) return;
     const label = resolveProviderNoticeLabel(st.currentProvider, st.providerName);
@@ -6521,6 +6539,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setProviderNoticeTick((n) => n + 1);
   }, []);
   const currentProviderInfo = useMemo(() => {
+    if (sessionProviderBinding?.mode === 'session' && sessionProviderBinding?.effective?.providerFp) {
+      const isOff = sessionProviderBinding.effective.providerId === 'builtin-official';
+      return {
+        providerFp: sessionProviderBinding.effective.providerFp,
+        providerHint: isOff ? 'anthropic' : 'custom',
+        baseUrl: '',
+        protocol: isOff ? 'anthropic' : 'custom',
+        label: sessionProviderBinding.effective.name || sessionProviderBinding.binding?.providerId || '独立服务商',
+      };
+    }
     if (!currentProvider || !currentProvider.providerFp) return null;
     return {
       providerFp: currentProvider.providerFp,
@@ -6529,7 +6557,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       protocol: currentProvider.protocol || 'anthropic',
       label: resolveProviderNoticeLabel(currentProvider, currentProviderName),
     };
-  }, [currentProvider, currentProviderName]);
+  }, [sessionProviderBinding, currentProvider, currentProviderName]);
   useEffect(() => {
     if (!currentProvider?.providerFp) {
       void useStore.getState().fetchProvider();
@@ -6546,6 +6574,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const providerMismatch = useMemo(() => {
     const sid = selectedSession?.sessionId;
     if (!sid || selectedSession?.draft || !messagesOwned) return { mismatch: false };
+    // r376: 独立绑定会话仅以自身绑定指纹为准，不因切换全局默认服务商触发跨环境提醒
+    if (sessionProviderBinding?.mode === 'session') return { mismatch: false };
     const recorded = readSessionProviderRecord(sid);
     const dismissedFp = readDismissedProviderFp(sid);
     return detectProviderMismatch({
@@ -6555,7 +6585,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       sessionModel: rawSessionModel,
       dismissedFp,
     });
-  }, [selectedSession?.sessionId, selectedSession?.draft, messagesOwned, messages.length, currentProviderInfo, rawSessionModel, providerNoticeTick]);
+  }, [selectedSession?.sessionId, selectedSession?.draft, messagesOwned, messages.length, sessionProviderBinding?.mode, currentProviderInfo, rawSessionModel, providerNoticeTick]);
   // r319: 切换会话时重置冲突态并订阅服务端推送的 session-peers 计数
   useEffect(() => {
     const sid = selectedSession?.sessionId;
@@ -10084,6 +10114,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(chatRetryBody),
       })));
       const respJson = await res.json();
+      if (res.status === 409 && respJson?.code === 'SESSION_PROVIDER_STORE_CORRUPT') {
+        useStore.getState().setSessionProviderAlert('store_corrupt');
+      } else if (res.status === 409 && respJson?.code === 'PROVIDER_FP_KEY_CORRUPT') {
+        useStore.getState().setSessionProviderAlert('fp_key_corrupt');
+      }
       if (res.status === 403 && respJson?.code === 'SIDE_BRANCH_PERMISSION_EXCEEDED') {
         if (restoreDraftSendSnapshot(respJson.error || '支线会话的权限档位不能超越所属主会话的权限类别', { tone: 'warn' })) {
           return;
@@ -16623,6 +16658,12 @@ ${statsScopeLabel}`;
 
   const sessionActionsCluster = (
     <div className="flex items-center gap-1 shrink-0">
+      <SessionProviderSelector
+        session={selectedSession}
+        isStreaming={liveVisible && isStreaming}
+        isRestricted={isPaneRestricted}
+        compact={paneCount > 1}
+      />
       <WorktreeSessionPopover
         cwd={parentPath}
         branchHint={selectedSession?.worktreeBranch || null}
@@ -16970,6 +17011,12 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               projectHash={selectedSession?.projectHash || null}
               tabIndex={tabIndex}
               isStreaming={liveVisible && isStreaming}
+              compact
+            />
+            <SessionProviderSelector
+              session={selectedSession}
+              isStreaming={liveVisible && isStreaming}
+              isRestricted={isPaneRestricted}
               compact
             />
             <WorktreeSessionPopover
@@ -23223,6 +23270,7 @@ export default function App() {
       {settingsModalNode}
       {bundleMismatchBanner}
       {oauthMissingBanner}
+      <SessionProviderHealthBanner />
       <CompletionToasts />
       <AttachmentRecoveryNotice />
       <SideBranchNoticeBanner />
