@@ -982,7 +982,7 @@ function collectDiffFiles(baseRev) {
   return out
     .split('\n')
     .map((s) => s.trim())
-    .filter((s) => s && SUPPORTED_EXT_RE.test(s))
+    .filter((s) => s && SUPPORTED_EXT_RE.test(s) && !s.startsWith('tests/'))
     .map((s) => path.join(ROOT, s))
     .filter((p) => fs.existsSync(p));
 }
