@@ -623,5 +623,37 @@ await check('10. R2 回归：run-units-parallel 混合大小写隔离键去重�
   }
 });
 
+await check('11. R3 回归：--files "" 退出码 2 与 check-parallel-lock Windows 盘符绝对 --lock-dir 判定', () => {
+  // 11a) 显式 --files "" 或 --files= 或孤立 --files 必须返回退出码 2，绝不静默回退 --selftest 退 0
+  const gate = path.join(ROOT, 'scripts', 'check-static-safety-gate.mjs');
+  for (const args of [['--files', ''], ['--files='], ['--files', ' , '], ['--files']]) {
+    const r = runNode([gate, ...args]);
+    assert.equal(r.status, 2, `${JSON.stringify(args)} 必须返回退出码 2，实际: ${r.status}`);
+  }
+
+  // 11b) check-parallel-lock.sh 传入 Windows 盘符绝对路径 --lock-dir（正/反斜杠）不拼接 ORIG_PWD 前缀
+  const lockScript = path.join(ROOT, 'scripts', 'check-parallel-lock.sh');
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'r356-u-r3-winlock-'));
+  const git = (args) => execFileSync('git', args, { cwd: tmpRepo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 't@e.com']);
+    git(['config', 'user.name', 'T']);
+    fs.mkdirSync(path.join(tmpRepo, 'tests/acceptance/s'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'tests/acceptance/s/a.mjs'), '1\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+
+    for (const winDir of ['C:/r356-win-locks-probe', 'D:\\r356-win-locks-probe']) {
+      const r = runCmd('bash', [lockScript, 'taskWin', '--lock-dir', winDir], { cwd: tmpRepo });
+      assert.notEqual(r.status, 0);
+      assert.ok(r.stderr.includes(`${winDir}/taskWin.lock`), `stderr 须保留原始 Windows 绝对路径，实际: ${r.stderr}`);
+      assert.ok(!r.stderr.includes(`${tmpRepo}/${winDir}`), `Windows 盘符绝对路径不得拼接 ORIG_PWD 前缀: ${r.stderr}`);
+    }
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
 console.log(`\ncheck-r356-accel-infra: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

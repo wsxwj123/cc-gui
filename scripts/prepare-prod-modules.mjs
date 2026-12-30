@@ -409,7 +409,7 @@ function verifyProjection(outDir, pkg, lock, topLevelSet) {
     if (!topLevelSet.has(dep)) devOnlyTopNames.add(dep);
   }
   for (const [k, meta] of Object.entries(packages)) {
-    if (!k || !meta?.dev) continue;
+    if (!k || (!meta?.dev && !meta?.devOptional)) continue;
     const topName = extractTopLevelPkgName(k);
     if (topName && !topLevelSet.has(topName)) devOnlyTopNames.add(topName);
   }

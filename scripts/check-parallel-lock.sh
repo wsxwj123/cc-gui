@@ -102,11 +102,11 @@ done
 # 任务名白名单：LC_ALL=C 原生 case 整串校验（封堵多行换行/回车注入与 ..）
 validate_task_name "$TASK_NAME" || die "非法任务名（须为单行 ^[A-Za-z0-9][A-Za-z0-9._-]*\$ 且不含 ..）: $TASK_NAME"
 
-# 若调用者传入相对 --lock-dir，先基于调用者原始工作目录固化为绝对路径，再切至仓库根
+# 若调用者传入相对 --lock-dir，先基于调用者原始工作目录固化为绝对路径，再切至仓库根（兼容 POSIX 与 Windows 盘符绝对路径）
 ORIG_PWD="$(pwd)"
 if [ -n "$LOCK_DIR" ]; then
   case "$LOCK_DIR" in
-    /*) ;;
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
     *) LOCK_DIR="${ORIG_PWD}/${LOCK_DIR}" ;;
   esac
 fi
@@ -117,7 +117,7 @@ cd "$REPO_TOP" || die "无法切换至仓库根目录: $REPO_TOP"
 if [ -z "$LOCK_DIR" ]; then
   COMMON_DIR="$(gitq rev-parse --git-common-dir 2>/dev/null)" || die "无法定位 git common dir"
   case "$COMMON_DIR" in
-    /*) ;;
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
     *) COMMON_DIR="$(cd "$COMMON_DIR" && pwd)" ;;
   esac
   MAIN_ROOT="$(dirname "$COMMON_DIR")"

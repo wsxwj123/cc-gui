@@ -1496,7 +1496,7 @@ async function runSelfTest() {
 }
 
 function parseCliArgs(argv) {
-  const opts = { selftest: false, base: null, files: [] };
+  const opts = { selftest: false, base: null, files: [], hasExplicitFiles: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--selftest') {
@@ -1505,11 +1505,15 @@ function parseCliArgs(argv) {
       opts.base = argv[++i];
     } else if (arg.startsWith('--base=')) {
       opts.base = arg.slice('--base='.length);
-    } else if (arg === '--files' && i + 1 < argv.length) {
+    } else if (arg === '--files') {
+      opts.hasExplicitFiles = true;
+      if (i + 1 >= argv.length) throw new Error('--files 缺少文件路径参数');
       opts.files.push(...argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
     } else if (arg.startsWith('--files=')) {
+      opts.hasExplicitFiles = true;
       opts.files.push(...arg.slice('--files='.length).split(',').map((s) => s.trim()).filter(Boolean));
     } else if (!arg.startsWith('-')) {
+      opts.hasExplicitFiles = true;
       opts.files.push(arg);
     } else {
       throw new Error(`未知参数: ${arg}`);
@@ -1520,7 +1524,11 @@ function parseCliArgs(argv) {
 
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
-  if (opts.selftest || (!opts.base && opts.files.length === 0)) {
+  if (opts.hasExplicitFiles && opts.files.length === 0) {
+    console.error('[check-static-safety-gate] ERROR: --files 须提供至少一个有效文件路径');
+    process.exit(2);
+  }
+  if (opts.selftest || (!opts.base && !opts.hasExplicitFiles)) {
     const rc = await runSelfTest();
     process.exit(rc);
   }
