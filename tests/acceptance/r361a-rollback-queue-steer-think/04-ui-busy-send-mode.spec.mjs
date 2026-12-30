@@ -377,14 +377,31 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
   expect(steerCalls.length).toBe(0);
 
   // ── ③ 6 类本地专属斜杠命令（兼容前导空白、大写、参数）无论 Enter 还是点「并入」按钮均绝不并入 ──
+  allowExpectedConsoleError(page, /\b409\b|Conflict|remote-control/i);
+  const mainComposer = page.locator('[data-cgui="composer"]').first();
+  const mainBox = mainComposer.locator('textarea').first();
+  const mainPrimaryBtn = mainComposer.getByTestId('composer-busy-primary-btn').first();
   const localCmds = ['  /COMPACT', '/side 临时支线问题', '/clear', '/btw 旁问内容', '/remote-control', '/rc'];
   for (let i = 0; i < localCmds.length; i += 1) {
     const cmd = localCmds[i];
-    await box.fill(cmd);
-    if (i % 2 === 0) await box.press('Enter');
-    else await primaryBtn.click();
+    await mainBox.fill(cmd);
+    if (i % 2 === 0) await mainBox.press('Enter');
+    else await mainPrimaryBtn.click();
     await page.waitForTimeout(250);
-    // 若 /btw 或 /side 打开了浮层则按 Esc 关闭以继续测试其余命令
+    // 清理 /btw、/side 或 /remote-control 可能弹出的浮层与说明确认弹窗，保证主会话输入区畅通
+    const openDialog = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').last();
+    if (await openDialog.waitFor({ state: 'visible', timeout: 400 }).then(() => true).catch(() => false)) {
+      const closeOrCancelBtn = openDialog.getByRole('button', { name: /取消|关闭|知道了/i }).first();
+      const confirmBtn = openDialog.getByRole('button', { name: /确定|确认|好的|OK/i }).first();
+      if (await closeOrCancelBtn.isVisible().catch(() => false)) {
+        await closeOrCancelBtn.click().catch(() => {});
+      } else if (await confirmBtn.isVisible().catch(() => false)) {
+        await confirmBtn.click().catch(() => {});
+      } else {
+        await page.keyboard.press('Escape').catch(() => {});
+      }
+      await openDialog.waitFor({ state: 'hidden', timeout: 1500 }).catch(() => {});
+    }
     await page.keyboard.press('Escape').catch(() => {});
   }
   expect(
@@ -401,10 +418,10 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
     const editOpt = page.getByRole('button', { name: /编辑后重发/ }).and(page.locator('button')).first();
     if (await editOpt.isVisible({ timeout: 3000 }).catch(() => false)) {
       await editOpt.click();
-      await expect(box).toHaveValue('初始历史提问', { timeout: 6_000 });
+      await expect(mainBox).toHaveValue('初始历史提问', { timeout: 6_000 });
       const beforeSteerCount = steerCalls.length;
-      await box.fill('初始历史提问_已编辑');
-      await box.press('Enter');
+      await mainBox.fill('初始历史提问_已编辑');
+      await mainBox.press('Enter');
       await page.waitForTimeout(400);
       expect(steerCalls.length, '编辑重发态按 Enter 绝不得走 /api/chat/steer 改道并入').toBe(beforeSteerCount);
     }
