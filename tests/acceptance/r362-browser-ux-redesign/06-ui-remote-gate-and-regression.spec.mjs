@@ -27,7 +27,7 @@ test('T22 [B22-UI] 首帧认证未决门禁（零提前探测）与公网隧道�
   const srv = await startUiServer({ tag: 'ui-t22-remote-gate', enableFakeCloudflared: true });
   let edge = null;
   try {
-    // 1) 认证未决态首帧门禁：延迟 /api/auth/status 响应，验证 auth-pending 占位与零受限后端探测
+    // 1) 认证未决态首帧门禁：延迟 /api/auth-status 响应，验证 auth-pending 占位与零受限后端探测
     let restrictedBeforeAuth = 0;
     const isRestrictedApi = (url) => (
       /\/api\/prefs\/browser(\?|$)/.test(url)
@@ -43,7 +43,7 @@ test('T22 [B22-UI] 首帧认证未决门禁（零提前探测）与公网隧道�
 
     let releaseAuthResolve = null;
     const authGate = new Promise((r) => { releaseAuthResolve = r; });
-    await page.route('**/api/auth/status', async (route) => {
+    await page.route('**/api/auth-status', async (route) => {
       await authGate;
       authReleased = true;
       await route.continue();
@@ -54,7 +54,7 @@ test('T22 [B22-UI] 首帧认证未决门禁（零提前探测）与公网隧道�
     await page.waitForTimeout(350);
     expect(restrictedBeforeAuth, '认证状态未决前严禁发起浏览器偏好/开发服务探活/受管接口请求').toBe(0);
     releaseAuthResolve();
-    await page.unroute('**/api/auth/status');
+    await page.unroute('**/api/auth-status');
 
     // 2) 公网受限态：经公网托管隧道边缘代理访问，浏览器面板与设置中心浏览器页双侧 Fail-Closed 零请求
     const tun = await srv.startTunnelAndLogin('standard', 'r362-ui-remote', 'R362!UiRemote#2026', '203.0.113.62');

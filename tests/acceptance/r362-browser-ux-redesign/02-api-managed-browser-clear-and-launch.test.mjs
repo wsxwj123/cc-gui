@@ -210,7 +210,9 @@ test('T05 [B21] POST /api/managed-browser/launch { useHomepage: true } 合法直
     assert.ok(activeTab && String(activeTab.url || '').includes('/home'), `启动后激活标签须直接加载 /home，实际: ${JSON.stringify(tabs1.json)}`);
 
     // 验证后退不会退回 about:blank
-    await srv.api('POST', '/api/managed-browser/back', { profileId: 'default' }).catch(() => {});
+    const backRes = await srv.api('POST', '/api/managed-browser/tabs/back', { profileId: 'default' });
+    assert.notEqual(backRes.status, 404, `既有公开后退接口 /api/managed-browser/tabs/back 不得返回 404: ${backRes.text}`);
+    assert.ok(backRes.status < 500, `后退接口不得返回 5xx: ${backRes.status} ${backRes.text}`);
     await sleep(300);
     const tabsAfterBack = await srv.api('GET', '/api/managed-browser/tabs?profileId=default');
     const activeAfterBack = (tabsAfterBack.json?.tabs || []).find((t) => t.active) || tabsAfterBack.json?.tabs?.[0];
