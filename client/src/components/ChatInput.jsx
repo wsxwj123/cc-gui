@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText, AlertTriangle, GitBranch, FolderOpen } from './Icon.jsx';
 import { basenameFromPath } from '../utils/worktreePrefs.js';
 import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
-import { isImeKeydown } from '../utils/imeGuard.js';
+import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { useXsEnabled, useXsInbox } from '../utils/xsession.js';
 import { visiblePlanItems } from '../utils/plan.js';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
@@ -23,7 +23,7 @@ import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { buildArchivedSessionIdSet, countActiveSideBranchesForFamily } from '../utils/sessionMonitorState.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
-import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
+import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp, HOME_DRAFT_KEY, isLocalOnlyCommand, resolveBusyEnterAction } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
 import { ElapsedTime } from './LoadingBits.jsx';
@@ -353,9 +353,36 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const [queueFolded, setQueueFolded] = useState(true);
   const [userTaHeight, setUserTaHeight] = useState(() => getLayoutDim('compTaH', null));
   const chatMode = useStore((s) => s.chatMode);
+  const busySendMode = useStore((s) => s.busySendMode || 'queue');
+  const [narrowComposer, setNarrowComposer] = useState(false);
   const composerColRef = useRef(null);
   const drawerStackRef = useRef(null);
   const pillsRef = useRef(null);
+  // r361a: 窄窗格与桌面小分屏（<=540px）经单帧 rAF 合批 ResizeObserver 切换属性收起底栏按钮文字，避免 container-type 劫持内部浮层。
+  useEffect(() => {
+    const el = composerColRef.current;
+    if (!el || typeof ResizeObserver !== 'function') return undefined;
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const w = el.clientWidth;
+      if (w > 0) {
+        setNarrowComposer((prev) => {
+          const next = w <= 540;
+          return prev === next ? prev : next;
+        });
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(() => {
+      if (!rafId) rafId = requestAnimationFrame(measure);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, []);
   const xsEnabled = useXsEnabled();
   const xsItems = useXsInbox(sessionId);
   const xsCount = xsEnabled && sessionId ? xsItems.length : 0;
@@ -1048,12 +1075,17 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const handleSend = async (submitOpts = {}) => {
     if (disabled || rcLocked || sendingContextRef.current) return;
     if (attachmentBlockReason(attachments)) return;
+    // r361a: 无论回车还是直接点击「并入」按钮，编辑重发态与 6 类本地命令均不得被改道并入当前回合。
+    const effectiveSteer = Boolean(submitOpts?.steer) && !editingResend && !isLocalOnlyCommand(text);
+    const normalizedSubmitOpts = submitOpts?.steer === effectiveSteer
+      ? submitOpts
+      : { ...submitOpts, steer: effectiveSteer };
     const currentChips = claimMode ? EMPTY_CONTEXT_CHIPS : (useStore.getState().draftContextChips?.[attKey] || EMPTY_CONTEXT_CHIPS);
     if (currentChips.length === 0) {
       const safeText = guardPlainTextAgainstEnvelope(text);
       const built = buildAttachmentMessage(safeText, attachments);
       if (!built) return;
-      dispatchBuiltMessage(built, submitOpts, false);
+      dispatchBuiltMessage(built, normalizedSubmitOpts, false);
       return;
     }
 
@@ -1090,7 +1122,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       });
       const built = buildAttachmentMessage(packed.text, packed.attachments);
       if (!built) return;
-      dispatchBuiltMessage(built, submitOpts, latestChips.length > 0);
+      dispatchBuiltMessage(built, normalizedSubmitOpts, latestChips.length > 0);
     } catch (err) {
       setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
     } finally {
@@ -1191,7 +1223,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     // While the IME is composing (typing Chinese/Japanese/Korean via candidates),
     // Enter commits the candidate — it must NOT send the message or pick a slash
     // command, and arrows navigate the candidate list. Let the IME own all keys.
-    if (e.nativeEvent?.isComposing || e.key === 'Process' || e.keyCode === 229) return;
+    if (isImeReactKeydown(e)) return;
     if (showCommands) {
       // 正在翻历史(historyCursor>=0)时翻出 `/xxx` 会把斜杠菜单顶出来,此时 ↑↓ 必须继续归历史,
       // 否则一翻到 / 开头的条目就再也翻不动。只门控这两个箭头分支:Tab/Enter 补全、Esc 关菜单
@@ -1318,15 +1350,26 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       }
     }
 
-    // 发送语义对齐 CLI 输入队列:裸 Enter 正常提交(忙回合由上层排队),Shift+Enter 换行;
-    // 忙回合的 Cmd/Ctrl+Enter 显式请求无打断并入。空闲时 Cmd/Ctrl+Enter 仍是普通提交。
+    // 发送语义对齐设置项「AI 运行中发送消息默认方式」(queue=排队 / steer=并入):
+    // 空闲态 Enter / Cmd(Ctrl)+Enter 正常提交,Shift+Enter 换行,Alt+Enter 不误触发;
+    // 忙回合下 Enter 走默认方式、Cmd/Ctrl+Enter 临时切换,编辑重发与 6 类本地命令绝不误并入。
     // IME 合成期已在本函数顶部 return,中文候选回车不会误发。stopPropagation 阻止冒泡到 window
     // 上的 plan/权限卡片 Enter 监听(否则那个 Enter 会被吃掉去"批准计划")。
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       e.stopPropagation();
-      const mergeIntoCurrentTurn = isStreaming && (e.metaKey || e.ctrlKey);
-      handleSend({ steer: mergeIntoCurrentTurn });
+      const action = resolveBusyEnterAction({
+        isStreaming,
+        busySendMode,
+        modKey: e.metaKey || e.ctrlKey,
+        editingResend,
+        text,
+        canSteer,
+      });
+      handleSend({
+        steer: action.steer,
+        ...(action.fallbackToQueue ? { steerFallbackNotice: true } : {}),
+      });
     }
   };
 
@@ -1361,7 +1404,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         </div>
       )}
     <div className="chat-input-shell px-4 pt-2 pb-3">
-      <div ref={composerColRef} data-cgui="composer" data-tour={paneIsActive ? 'section-composer' : undefined} className="max-w-[var(--content-max)] mx-auto relative">
+      <div ref={composerColRef} data-cgui="composer" data-composer-narrow={narrowComposer ? '1' : undefined} data-tour={paneIsActive ? 'section-composer' : undefined} className="max-w-[var(--content-max)] mx-auto relative">
         {/* r349 M3 / r355: 外层绝定栈（pointer-events: none 透明外扩区）+ 内层滚动层（非空态 pointer-events: auto 保障溢出滚条可拖拽且 padding 承接投影不裁角，空态经 :empty 归零不拦截背景点击） */}
         <div
           ref={drawerStackRef}
@@ -1795,28 +1838,60 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               </button>
             )}
             <div className="cgui-composer-spacer flex-1 min-w-[8px]" />
-            {isStreaming && (
-              <>
-                <button
-                  data-cgui="queue-btn"
-                  onClick={() => handleSend()}
-                  disabled={sendingContext || !!attachmentBlockReason(attachments) || !canSendNow}
-                  className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 text-[length:var(--fs-ui)] leading-[1.2] font-medium"
-                  title="入队（当前消息发送完后自动发出）"
-                >
-                  <Send size={14} /><span className="cgui-action-label max-md:hidden">入队</span>
-                </button>
-                {onBackground && (
+            {isStreaming && (() => {
+              const primaryAction = busySendMode === 'steer' ? 'steer' : 'queue';
+              const secondaryAction = primaryAction === 'steer' ? 'queue' : 'steer';
+              const baseBlocked = sendingContext || !!attachmentBlockReason(attachments) || !canSendNow;
+              const steerDisabled = baseBlocked || !canSteer;
+              const steerTitle = !canSteer
+                ? '当前回合尚未就绪（正在建立连接或已结束），无法并入；按 Enter 会自动加入排队'
+                : (primaryAction === 'steer'
+                  ? '并入当前回合（Enter），不打断当前生成'
+                  : '临时并入当前回合（Cmd/Ctrl + Enter），不打断当前生成');
+              const queueTitle = primaryAction === 'queue'
+                ? '入队（Enter），当前回复结束后自动发出'
+                : '临时入队（Cmd/Ctrl + Enter），当前回复结束后自动发出';
+              return (
+                <>
                   <button
-                    onClick={onBackground}
-                    className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
-                    title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
+                    type="button"
+                    data-testid="composer-busy-secondary-btn"
+                    data-busy-action={secondaryAction}
+                    onClick={() => handleSend({ steer: secondaryAction === 'steer' })}
+                    disabled={secondaryAction === 'steer' ? steerDisabled : baseBlocked}
+                    className="shrink-0 h-8 px-2.5 max-md:px-2 rounded-full bg-canvas-warm border border-canvas-deep hover:bg-canvas-deep/60 text-ink-soft flex items-center justify-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap"
+                    title={secondaryAction === 'steer' ? steerTitle : queueTitle}
+                    aria-label={secondaryAction === 'steer' ? '临时并入当前回合（Cmd/Ctrl + Enter）' : '临时入队（Cmd/Ctrl + Enter）'}
                   >
-                    <ArrowDownToLine size={14} />
+                    {secondaryAction === 'steer' ? <Zap size={14} className="shrink-0" /> : <Send size={14} className="shrink-0" />}
+                    <span className="cgui-action-label max-md:hidden">{secondaryAction === 'steer' ? '并入' : '入队'}</span>
                   </button>
-                )}
-              </>
-            )}
+                  <button
+                    type="button"
+                    data-cgui="queue-btn"
+                    data-testid="composer-busy-primary-btn"
+                    data-busy-action={primaryAction}
+                    onClick={() => handleSend({ steer: primaryAction === 'steer' })}
+                    disabled={primaryAction === 'steer' ? steerDisabled : baseBlocked}
+                    className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap"
+                    title={primaryAction === 'steer' ? steerTitle : queueTitle}
+                    aria-label={primaryAction === 'steer' ? '并入当前回合（Enter）' : '入队（Enter）'}
+                  >
+                    {primaryAction === 'steer' ? <Zap size={14} className="shrink-0" /> : <Send size={14} className="shrink-0" />}
+                    <span className="cgui-action-label max-md:hidden">{primaryAction === 'steer' ? '并入' : '入队'}</span>
+                  </button>
+                  {onBackground && (
+                    <button
+                      onClick={onBackground}
+                      className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
+                      title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
+                    >
+                      <ArrowDownToLine size={14} />
+                    </button>
+                  )}
+                </>
+              );
+            })()}
             {!working && bgSubagentCount > 0 && onStopBackground && (
               <button
                 data-cgui="stop-background-btn"

@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseJsonl } from '../utils/jsonl-parser.js';
 import { isSessionIdShape, readCurrentBranch, wellFormedRewindPoint, cwdFromHead } from '../services/session-reader.js';
-import { branchFilter, isPromptLine } from '../utils/session-branch.js';
+import { branchFilter, isPromptLine, normUuid } from '../utils/session-branch.js';
 import { isRefId } from '../utils/message-anchor.js';
 import { withSessionOp } from '../services/session-op-lock.js';
 import { withSideRewind, isCheckpointMissingText, SIDE_REWIND_TIMEOUT_MS } from '../services/native-file-rewind.js';
@@ -104,7 +104,9 @@ async function readSessionView(sessionId, file) {
 
 // 编号在视图里、第一次出现的那条是用户提问(不是子代理里的)
 function isPromptInView(view, messageUuid) {
-  const r = view.find((x) => x && typeof x === 'object' && x.uuid === messageUuid);
+  const want = normUuid(messageUuid);
+  if (!want) return false;
+  const r = view.find((x) => x && typeof x === 'object' && normUuid(x.uuid) === want);
   return !!r && r.isSidechain !== true && isPromptLine(r);
 }
 

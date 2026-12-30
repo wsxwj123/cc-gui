@@ -74,7 +74,7 @@ export function groupCoworkBlocks(blocks) {
   for (let i = 0; i < list.length; i++) {
     const b = list[i];
     if (b.type === 'text') {
-      if (!b.content) continue;
+      if (!b.content || (!b.errorText && !String(b.content).trim())) continue;
       flush();
       segs.push({ kind: 'text', key: i, index: i, content: b.content });
       continue;
@@ -352,7 +352,7 @@ export function tailBlockInfo(blocks) {
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const b = list[i];
     if (!b) continue;
-    if (b.type === 'text' && b.content) return { lastType: 'text', lastThinkingText: '' };
+    if (b.type === 'text' && b.content && (b.errorText || String(b.content).trim())) return { lastType: 'text', lastThinkingText: '' };
     if (b.type === 'thinking' && b.content) return { lastType: 'thinking', lastThinkingText: b.content };
     if (b.type === 'tool_use' && b.toolCall) return { lastType: 'tool', lastThinkingText: '' };
   }

@@ -1679,9 +1679,13 @@ function writeStampedLine(slot, line, wfProgressMsg) {
     // 【不进缓冲】,只走下面的 WS 兜底。
     if (!wfProgressMsg) {
       if (slot.earlyLines.length < MAX_EARLY_LINES) slot.earlyLines.push(line);
-      // r68:溢出是静默丢尾。今天不画所以无感,但客户端一旦按快照"种回"正文,重放缺一段
-      // 就成了正文中段悄悄少一块 —— 比空窗更坏。置位,attach 回放前明说一声(见 /stream)。
       else slot.earlyOverflowed = true;
+      if (slot.earlyOverflowed) {
+        slot.earlyLines.push(line);
+        if (slot.earlyLines.length >= MAX_EARLY_LINES + 512) {
+          slot.earlyLines.splice(0, slot.earlyLines.length - MAX_EARLY_LINES);
+        }
+      }
     }
     // 停止链路 #3 兜底:后台化子代理跨回合才完成时,权威终态 task_notification 到达的
     // 时刻往往没有活跃 SSE(per-turn 流已关)——只落 earlyLines 会被下条消息的
@@ -6223,7 +6227,8 @@ async function handleChatPostInner(req, res, contCtx) {
           if (waitMs > 0) slot.retryWaitUntil = retryNow + waitMs;
         }
         armStall(); // 任何入站消息=上游还活着,重置静默计时
-        noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
+        // r361a: command_lifecycle 仅为队列簿记信号，不代表 CLI 已完成 system/init 初始化，避免在 init 前提前放行 POST /api/chat 与 canSteer。
+        if (m.type !== 'command_lifecycle') noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);
         // r217:生命周期状态记进交付账本(接口 3.0.2)。r223(接口 3.6、3.7):登记过的编号推 queue-lifecycle;later 编号开了新一轮
         // 记「排队回合在跑」。进程空闲时 started 照下面的复活守卫立即转忙(isMainAgentTurnActivity 认 started),不等模型输出。
@@ -8641,6 +8646,9 @@ router.get('/chat/:pid/stream', (req, res) => {
     // r191:前缀只含正在写的那一块自己的内容事件,结束标记进不来;之后照旧原样回放缓冲。
     for (const l of openPrefix) { if (!closed) onLine(l); }
     // 回放断连/未 attach 期间缓冲的行(可能含已缓冲的 done → onLine 里收尾)。
+    if (slot.earlyLines.length > MAX_EARLY_LINES) {
+      slot.earlyLines.splice(0, slot.earlyLines.length - MAX_EARLY_LINES);
+    }
     for (const l of slot.earlyLines) { if (!closed) onLine(l); }
   }
   for (const e of slot.earlyErrors) onLine(JSON.stringify({ type: 'error', error: e }));

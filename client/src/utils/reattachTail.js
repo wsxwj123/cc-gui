@@ -22,6 +22,10 @@ function blockFp(type, content) {
   return fp ? `${type}:${fp}` : '';
 }
 
+export function tailBlockFp(type, content) {
+  return blockFp(type, content);
+}
+
 const isInterruptEntry = isInterruptMarker; // r246:打断标记的判定统一在 localNotice.js
 const isPromptEntry = (m) => m?.type === 'user' && !m.steered && !isInterruptEntry(m);
 
@@ -133,6 +137,7 @@ export function tailHistoryIndex(messages) {
 function buildHistoryIndex(list) {
   const uuids = new Set();
   const fps = new Set();
+  const toolIds = new Set();
   let roundStart = 0;
   for (let i = list.length - 1; i >= 0; i--) { if (isPromptEntry(list[i])) { roundStart = i + 1; break; } }
   for (let i = 0; i < list.length; i++) {
@@ -141,15 +146,23 @@ function buildHistoryIndex(list) {
     if (m.uuid) uuids.add(String(m.uuid));
     if (i < roundStart) continue;
     for (const b of (Array.isArray(m.blocks) ? m.blocks : [])) {
-      if (b?.type === 'text' || b?.type === 'thinking') { const k = blockFp(b.type, b.content); if (k) fps.add(k); }
+      if (b?.type === 'text' || b?.type === 'thinking') {
+        const k = blockFp(b.type, b.content);
+        if (k) fps.add(k);
+      } else if (b?.type === 'tool_use' && b.toolCall?.id != null && b.toolCall.id !== '') {
+        toolIds.add(String(b.toolCall.id));
+      }
+    }
+    for (const tc of (Array.isArray(m.toolCalls) ? m.toolCalls : [])) {
+      if (tc?.id != null && tc.id !== '') toolIds.add(String(tc.id));
     }
   }
-  return { uuids, fps };
+  return { uuids, fps, toolIds };
 }
 
 /**
  * 此刻要画的尾巴块(按到达顺序)。blocks = 直播缓冲(未收尾时)或定格的内容;messages = 本窗格的历史列表。
- * 返回 [{ orderIdx, type, content }];不画时返回空数组。
+ * 返回 [{ orderIdx, type, content } | { orderIdx, type: 'tool_use', toolCall }];不画时返回空数组。
  */
 export function visibleTailBlocks(tail, liveBlocks, messages) {
   if (!tail) return [];
@@ -163,8 +176,16 @@ export function visibleTailBlocks(tail, liveBlocks, messages) {
   const out = [];
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (!b || (b.type !== 'text' && b.type !== 'thinking') || !b.content || b.errorText) continue;
+    if (!b || b.errorText) continue;
     const m = tail.meta[i];
+    if (b.type === 'tool_use' && b.toolCall && typeof b.toolCall.name === 'string' && b.toolCall.name) {
+      const tid = b.toolCall.id != null && b.toolCall.id !== '' ? String(b.toolCall.id) : '';
+      if (tid && idx.toolIds.has(tid)) continue;
+      if (m?.uuid && idx.uuids.has(m.uuid)) continue;
+      out.push({ orderIdx: i, type: 'tool_use', toolCall: b.toolCall });
+      continue;
+    }
+    if ((b.type !== 'text' && b.type !== 'thinking') || !b.content) continue;
     if (m?.uuid && idx.uuids.has(m.uuid)) continue;
     const k = blockFp(b.type, b.content);
     if (k && idx.fps.has(k)) continue;

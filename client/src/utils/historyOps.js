@@ -94,8 +94,8 @@ export async function previewHistoryOp(sessionId, op, params = {}, { timeoutMs }
   return { ok: true, status: preview.status, preview: preview.body };
 }
 
-// r217(接口 3.2):停回合要不要带 cancelQueued —— 预览的 report.target 是 turn、fold 或 before-tool(目标已写进记录)时带。
-const CANCEL_QUEUED_TARGETS = Object.freeze(['turn', 'fold', 'before-tool']);
+// r217(接口 3.2) / r361a:停回合要不要带 cancelQueued —— 预览的 report.target 是 turn、fold、before-tool 或 dropped(目标已写进记录)时带。
+const CANCEL_QUEUED_TARGETS = Object.freeze(['turn', 'fold', 'before-tool', 'dropped']);
 export function cancelQueuedFor(preview) {
   return CANCEL_QUEUED_TARGETS.includes(preview?.report?.target);
 }
@@ -109,7 +109,7 @@ export function previewTargetAbsent(preview) {
 // ── r188:回滚类操作「先停、等它停稳、再动磁盘」的两个小步骤(不依赖组件状态,便于单测)──────────
 // 后端在回合进行中一律拒绝裁剪(409 SESSION_RUNNING);回合停下后进程退出时可能再追加一笔收尾记录,
 // 预览与提交之间文件变了会回 409 SESSION_CHANGED。这两种重新预览再提交即可,其它失败不重试。
-export const TRIM_RETRY_CODES = Object.freeze(['SESSION_RUNNING', 'SESSION_CHANGED']);
+export const TRIM_RETRY_CODES = Object.freeze(['SESSION_RUNNING', 'SESSION_CHANGED', 'SESSION_MESSAGE_STARTED_UNPERSISTED']);
 export const STOP_WAIT_MAX_MS = 5000;
 export const TRIM_RETRY_MAX_MS = 6000;
 export const TRIM_RETRY_INTERVAL_MS = 400;
@@ -164,13 +164,16 @@ export async function stopTurnAndWait({ pid, owner = null, fetchImpl, maxWaitMs 
  * 从第一次尝试起最多 maxMs。其它失败与成功都立即返回(runOp 抛出的异常照原样抛出)。
  */
 export async function runHistoryOpSettled(sessionId, op, params = {}, {
-  runOp = runHistoryOp, maxMs = TRIM_RETRY_MAX_MS, intervalMs = TRIM_RETRY_INTERVAL_MS, now = () => Date.now(),
+  runOp = runHistoryOp, maxMs = TRIM_RETRY_MAX_MS, intervalMs = TRIM_RETRY_INTERVAL_MS, now = () => Date.now(), onRetry = null,
 } = {}) {
   const t0 = now();
   for (;;) {
     const r = await runOp(sessionId, op, params);
     if (r?.ok || !TRIM_RETRY_CODES.includes(r?.code)) return r;
     if (now() - t0 + intervalMs > maxMs) return r;
+    if (typeof onRetry === 'function') {
+      try { await onRetry(r); } catch {}
+    }
     await sleepMs(intervalMs);
   }
 }
@@ -180,6 +183,7 @@ const TRIM_FAILURE_REASONS = Object.freeze({
   SESSION_RUNNING: '原因：这一轮还没停下来（会话里可能有后台任务在跑）。稍等几秒再点一次回滚。',
   SESSION_NOT_FOUND: '原因：会话记录里找不到这条消息。',
   SESSION_CHANGED: '原因：裁剪时会话记录还在写入新内容。稍等几秒再点一次回滚。',
+  SESSION_MESSAGE_STARTED_UNPERSISTED: '原因：命令行已开始处理这条消息，但会话记录中尚未落盘。请稍等几秒或刷新会话后再试。',
   // r217(接口 3.2):原生回退的几种失败
   SESSION_REWIND_REJECTED: '原因：命令行拒绝了这次回退（要丢弃的部分含有这一轮之外的内容，例如回合中途并入的消息）。',
   SESSION_REWIND_BEFORE_COMPACT: '原因：这条消息在最近一次压缩之前，命令行只能从压缩之后续接。',

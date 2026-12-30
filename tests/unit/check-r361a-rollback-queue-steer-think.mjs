@@ -1,0 +1,470 @@
+#!/usr/bin/env node
+// r361a-rollback-queue-steer-think 白盒单元测试
+// 覆盖四大核心能力（P0-ROLLBACK-01 / P0-QUEUE-01 / P0-STEER-01 / P0-THINK-01）：
+//   1. session-branch: normUuid 空串防护、droppedPromptUuids 全形态与歧义、fold 父链上溯/多未回答工具/压缩边界/孤儿断链；
+//   2. session-history & historyOps: compact-segment 拒绝已并入锚点（含大小写）、错误码拆分与重试文案；
+//   3. prefs & local-only-gate & steerQueue & sessionStore: busy-send-mode 枚举/动态 homedir/跨 HOME 缓存隔离/BOM/门禁/6 类本地命令/双序号乱序防护；
+//   4. messageAnchor & reattachTail & liveInspect: isSameMessage 哨兵排除与大小写全等交集、tool_use 防早隐与仅活跃轮去重、early_overflow 降级展开与防双份渲染。
+// 运行：node tests/unit/check-r361a-rollback-queue-steer-think.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r361a-unit-')));
+const homeA = path.join(tmpRoot, 'home-a');
+const homeB = path.join(tmpRoot, 'home-b');
+fs.mkdirSync(homeA, { recursive: true });
+fs.mkdirSync(homeB, { recursive: true });
+process.env.HOME = homeA;
+process.env.USERPROFILE = homeA;
+process.env.CLAUDE_CONFIG_DIR = path.join(homeA, '.claude');
+process.env.CGUI_DISABLE_FILE_WATCHER = '1';
+
+const memStorage = new Map();
+globalThis.localStorage = {
+  get length() { return memStorage.size; },
+  key: (i) => [...memStorage.keys()][i] ?? null,
+  getItem: (k) => (memStorage.has(k) ? memStorage.get(k) : null),
+  setItem: (k, v) => { memStorage.set(k, String(v)); },
+  removeItem: (k) => { memStorage.delete(k); },
+  clear: () => memStorage.clear(),
+};
+
+const br = await import('../../server/utils/session-branch.js');
+const hist = await import('../../server/routes/session-history.js');
+const prefsMod = await import('../../server/routes/prefs.js');
+const gate = await import('../../server/services/local-only-gate.js');
+const historyOps = await import('../../client/src/utils/historyOps.js');
+const anchorMod = await import('../../client/src/utils/messageAnchor.js');
+const steerMod = await import('../../client/src/utils/steerQueue.js');
+const tailMod = await import('../../client/src/utils/reattachTail.js');
+const liveInspect = await import('../../client/src/utils/liveInspect.js');
+const streamStatus = await import('../../client/src/utils/streamStatus.js');
+const liveStatus = await import('../../client/src/utils/liveStatus.js');
+const { useStore, readBusySendMode, BUSY_SEND_MODE_STORAGE_KEY } = await import('../../client/src/stores/sessionStore.js');
+
+const rid = () => crypto.randomUUID();
+let clock = Date.parse('2026-12-30T00:00:00.000Z');
+const ts = () => new Date((clock += 1000)).toISOString();
+
+function mkBuilders(sid) {
+  const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: homeA, sessionId: sid, version: '2.1.358', gitBranch: '' };
+  const asstRec = (uuid, parent, content, msgId) => ({ ...base, parentUuid: parent, type: 'assistant', uuid, timestamp: ts(), message: { id: msgId || `msg_${uuid}`, type: 'message', role: 'assistant', content } });
+  return {
+    user: (uuid, parent, content, extra = {}) => ({ ...base, parentUuid: parent, promptId: rid(), type: 'user', message: { role: 'user', content }, uuid, timestamp: ts(), ...extra }),
+    asst: (uuid, parent, text, msgId) => asstRec(uuid, parent, [{ type: 'text', text }], msgId),
+    tool: (uuid, parent, toolId, msgId) => asstRec(uuid, parent, [{ type: 'tool_use', id: toolId, name: 'Bash', input: { command: 'true' } }], msgId),
+    result: (uuid, parent, toolId) => ({ ...base, parentUuid: parent, type: 'user', uuid, timestamp: ts(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'ok' }] } }),
+    hook: (uuid, parent) => ({ ...base, parentUuid: parent, type: 'attachment', uuid, timestamp: ts(), attachment: { type: 'hook_success', hookName: 'h' } }),
+    queued: (uuid, parent, source, text) => ({ ...base, parentUuid: parent, type: 'attachment', uuid, timestamp: ts(), attachment: { type: 'queued_command', prompt: text, ...(source ? { source_uuid: source } : {}) } }),
+    dropped: (uuid, parent, droppedIds) => ({ ...base, parentUuid: parent, type: 'user', rowSource: 'harness', uuid, timestamp: ts(), message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] }, droppedPromptUuids: droppedIds }),
+    boundary: (uuid) => ({ ...base, parentUuid: null, type: 'system', subtype: 'compact_boundary', uuid, timestamp: ts(), content: 'Conversation compacted', isMeta: false }),
+    summary: (uuid, parent) => ({ ...base, parentUuid: parent, type: 'user', uuid, timestamp: ts(), isCompactSummary: true, message: { role: 'user', content: '摘要' } }),
+  };
+}
+const crafted = (pairs) => pairs.map(([type, uuid, extra]) => ({ type, uuid, ...(extra || {}) }));
+
+let passed = 0;
+const failed = [];
+async function check(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  ✓ ${name}`);
+  } catch (err) {
+    failed.push(`${name}: ${err?.message || err}`);
+    console.error(`  ✗ ${name}\n    ${String(err?.stack || err).split('\n').slice(0, 4).join('\n    ')}`);
+  }
+}
+
+console.log('[1. P0-ROLLBACK-01: normUuid & droppedPromptUuids]');
+await check('normUuid 空串防假阳性与大小写归一化', () => {
+  assert.equal(br.normUuid('  AbC-123  '), 'abc-123');
+  assert.equal(br.normUuid('   '), '');
+  assert.equal(br.normUuid(null), '');
+  const sid = rid(); const b = mkBuilders(sid); const [u1, a1] = [rid(), rid()];
+  const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.dropped(rid(), a1, ['', '   '])];
+  const sdk = crafted([['user', u1], ['assistant', a1]]);
+  const r = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: '   ' } });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'SESSION_NOT_FOUND');
+});
+
+await check('droppedPromptUuids 末尾/中间/多编号单宿主/大小写无关与连续双打断', () => {
+  const sid = rid(); const b = mkBuilders(sid);
+  const [u1, a1, hk1, d1, p2a, p2b, hk2, d2, p3, u4, a4] = Array.from({ length: 11 }, rid);
+  const recs = [
+    b.user(u1, null, '1'),
+    b.asst(a1, u1, '1'),
+    b.hook(hk1, a1),
+    b.dropped(d1, hk1, [p2a, p2b]),
+    b.hook(hk2, d1),
+    b.dropped(d2, hk2, [p3]),
+    b.user(u4, d2, '4'),
+    b.asst(a4, u4, '4'),
+  ];
+  const sdk = crafted([['user', u1], ['assistant', a1], ['user', d1], ['user', d2], ['user', u4], ['assistant', a4]]);
+  const r1 = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: p2b.toUpperCase() } });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.kind, 'dropped');
+  assert.equal(r1.targetUuid, d1);
+  assert.equal(r1.forkAtUuid, a1);
+  assert.equal(r1.validated, false);
+  assert.equal(r1.dropsTurnUuid, null);
+
+  const r2 = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: p3 } });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.kind, 'dropped');
+  assert.equal(r2.targetUuid, d2);
+  assert.equal(r2.forkAtUuid, d1, '连续双打断回滚第 2 次应停在前一次打断宿主行 d1');
+});
+
+await check('droppedPromptUuids 首条转 first、/compact 后含/无摘要落点与压缩前/歧义/废弃分支拦截', () => {
+  const sid = rid(); const b = mkBuilders(sid);
+  // 首条被打断
+  const [hk0, d0, p0] = [rid(), rid(), rid()];
+  const rFirst = br.planNativeRewind({
+    records: [b.hook(hk0, null), b.dropped(d0, hk0, [p0])],
+    sdkMessages: crafted([['user', d0]]),
+    params: { uuid: p0 },
+  });
+  assert.equal(rFirst.ok, true);
+  assert.equal(rFirst.kind, 'first');
+  assert.equal(rFirst.forkAtUuid, null);
+
+  // /compact 后有摘要 & 无摘要
+  const [u1, a1, cb, cs, hk1, d1, p1] = Array.from({ length: 7 }, rid);
+  const recsWithSummary = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.boundary(cb), b.summary(cs, cb), b.hook(hk1, cs), b.dropped(d1, hk1, [p1])];
+  const rCs = br.planNativeRewind({
+    records: recsWithSummary,
+    sdkMessages: crafted([['system', cb], ['user', cs], ['user', d1]]),
+    params: { uuid: p1 },
+  });
+  assert.equal(rCs.ok, true);
+  assert.equal(rCs.kind, 'dropped');
+  assert.equal(rCs.forkAtUuid, cs);
+
+  const recsNoSummary = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.boundary(cb), b.hook(hk1, cb), b.dropped(d1, hk1, [p1])];
+  const rCb = br.planNativeRewind({
+    records: recsNoSummary,
+    sdkMessages: crafted([['system', cb], ['user', d1]]),
+    params: { uuid: p1 },
+  });
+  assert.equal(rCb.ok, true);
+  assert.equal(rCb.kind, 'dropped');
+  assert.equal(rCb.forkAtUuid, cb);
+
+  // 压缩前非首条 -> BEFORE_COMPACT；压缩后废弃分支 -> NOT_FOUND；双宿主重复 -> AMBIGUOUS
+  const [dBefore, pBefore, dSide, pSide, dDup1, dDup2, pDup] = Array.from({ length: 7 }, rid);
+  const recsEdge = [
+    b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.dropped(dBefore, a1, [pBefore]),
+    b.boundary(cb), b.summary(cs, cb),
+    b.dropped(dSide, cs, [pSide]),
+    b.dropped(dDup1, cs, [pDup]), b.dropped(dDup2, dDup1, [pDup]),
+  ];
+  const sdkEdge = crafted([['system', cb], ['user', cs], ['user', dDup1], ['user', dDup2]]);
+  assert.equal(br.planNativeRewind({ records: recsEdge, sdkMessages: sdkEdge, params: { uuid: pBefore } }).code, 'SESSION_REWIND_BEFORE_COMPACT');
+  assert.equal(br.planNativeRewind({ records: recsEdge, sdkMessages: sdkEdge, params: { uuid: pSide } }).code, 'SESSION_NOT_FOUND');
+  assert.equal(br.planNativeRewind({ records: recsEdge, sdkMessages: sdkEdge, params: { uuid: pDup } }).code, 'SESSION_ANCHOR_AMBIGUOUS');
+});
+
+console.log('[2. P0-STEER-01: fold 回溯、未回答工具无限上溯与 compact-segment 拒绝]');
+await check('fold 越过 hook_success、连续并入保留前条、连续多条未回答 tool_use 无限上溯与防环', () => {
+  const sid = rid(); const b = mkBuilders(sid);
+  const [u1, t1, hk1, t2, hk2, att1, s1, att2, s2, a2] = Array.from({ length: 10 }, rid);
+  const recs = [
+    b.user(u1, null, '1'),
+    b.tool(t1, u1, 'tu_1'),
+    b.hook(hk1, t1),
+    b.tool(t2, hk1, 'tu_2'),
+    b.hook(hk2, t2),
+    b.queued(att1, hk2, s1, '并入1'),
+    b.queued(att2, att1, s2, '并入2'),
+    b.asst(a2, att2, '答'),
+  ];
+  const sdk = crafted([
+    ['user', u1], ['assistant', t1], ['assistant', t2],
+    ['user', s1, { isQueuedCommand: true }],
+    ['user', s2, { isQueuedCommand: true }],
+    ['assistant', a2],
+  ]);
+  // 回滚第 2 条并入 s2（大写）-> 停在前条并入 att1，保留 s1
+  const rS2 = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: s2.toUpperCase() } });
+  assert.equal(rS2.ok, true);
+  assert.equal(rS2.kind, 'fold');
+  assert.equal(rS2.forkAtUuid, att1);
+  // 回滚第 1 条并入 s1 -> 跳过 hk2、t2(未回答)、hk1、t1(未回答) 一直退到 u1
+  const rS1 = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: s1 } });
+  assert.equal(rS1.ok, true);
+  assert.equal(rS1.kind, 'fold');
+  assert.equal(rS1.forkAtUuid, u1);
+  // 直接断链孤儿 null -> 404 SESSION_NOT_FOUND
+  const orphan = { ...b.queued(rid(), null, rid(), '孤儿'), parentUuid: null };
+  const rOrphan = br.planNativeRewind({
+    records: [b.user(u1, null, '1'), orphan],
+    sdkMessages: crafted([['user', u1], ['user', orphan.attachment.source_uuid, { isQueuedCommand: true }]]),
+    params: { uuid: orphan.attachment.source_uuid },
+  });
+  assert.equal(rOrphan.code, 'SESSION_NOT_FOUND');
+});
+
+await check('compact-segment 拒绝已并入消息（uuid 与 source_uuid 大小写变体均返 400）', () => {
+  const sid = rid(); const b = mkBuilders(sid);
+  const [u1, a1, att, s1, a2] = Array.from({ length: 5 }, rid);
+  const raw = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.queued(att, a1, s1, '并入'), b.asst(a2, att, '2')]
+    .map((x) => JSON.stringify(x)).join('\n') + '\n';
+  for (const id of [att, att.toUpperCase(), s1, s1.toUpperCase()]) {
+    const out = hist.applyHistoryOp('compact-segment', raw, { uuid: id, direction: 'before', model: '' }, { summary: '一段足够长的测试摘要内容用于覆盖校验流程' });
+    assert.equal(out.ok, false);
+    assert.equal(out.status, 400);
+    assert.equal(out.code, 'SESSION_INVALID_INPUT');
+  }
+});
+
+await check('historyOps cancelQueuedFor 含 dropped，trimFailureReason 区分新码', () => {
+  assert.equal(historyOps.cancelQueuedFor({ report: { target: 'dropped' } }), true);
+  assert.equal(historyOps.cancelQueuedFor({ report: { target: 'absent' } }), false);
+  assert.ok(historyOps.TRIM_RETRY_CODES.includes('SESSION_MESSAGE_STARTED_UNPERSISTED'));
+  assert.equal(
+    historyOps.trimFailureReason({ code: 'SESSION_MESSAGE_STARTED_UNPERSISTED', error: 'x' }),
+    '原因：命令行已开始处理这条消息，但会话记录中尚未落盘。请稍等几秒或刷新会话后再试。',
+  );
+});
+
+console.log('[3. P0-QUEUE-01: prefs、动态 homedir、门禁、本地命令与 store 乱序防护]');
+await check('prefs busySendMode 枚举、动态 homedir 切换与跨 HOME 缓存隔离、BOM 解析', async () => {
+  assert.equal(prefsMod.normalizeBusySendMode('steer'), 'steer');
+  assert.equal(prefsMod.normalizeBusySendMode('queue'), 'queue');
+  assert.equal(prefsMod.normalizeBusySendMode('bad'), 'queue');
+  assert.equal(prefsMod.readBusySendModeSync(), 'queue');
+
+  await prefsMod.updatePrefs((p) => { p.busySendMode = 'steer'; p.stallTimeout = '20m'; p.subagentSpawnApproval = true; });
+  assert.equal(prefsMod.readBusySendModeSync(), 'steer');
+  assert.equal(prefsMod.readStallTimeoutSync(), '20m');
+  assert.equal(prefsMod.readSubagentSpawnApprovalSync(), true);
+
+  // 同进程切换 HOME -> B 目录未配置，不得读到 A 目录缓存
+  process.env.HOME = homeB;
+  process.env.USERPROFILE = homeB;
+  assert.equal(prefsMod.readBusySendModeSync(), 'queue');
+  assert.equal(prefsMod.readStallTimeoutSync(), '5m');
+  assert.equal(prefsMod.readSubagentSpawnApprovalSync(), false);
+
+  // UTF-8 BOM 合法解析
+  const dirB = path.join(homeB, '.claude-gui');
+  fs.mkdirSync(dirB, { recursive: true });
+  fs.writeFileSync(path.join(dirB, 'prefs.json'), '\uFEFF' + JSON.stringify({ busySendMode: 'steer' }), 'utf8');
+  assert.equal(prefsMod.readBusySendModeSync(), 'steer');
+  process.env.HOME = homeA;
+  process.env.USERPROFILE = homeA;
+});
+
+await check('local-only-gate 公网受限两档只读放行 GET、双检拦截 PUT 403', () => {
+  assert.equal(gate.isTunnelRestrictedReq, gate.isTunnelRestrictedRead);
+  for (const profile of ['standard', 'readonly-approve']) {
+    assert.equal(gate.evaluateManagedTunnelPolicy(profile, 'GET', '/api/prefs/busy-send-mode').allowed, true, `${profile} GET 放行`);
+    const put = gate.evaluateManagedTunnelPolicy(profile, 'PUT', '/api/prefs/busy-send-mode');
+    assert.equal(put.allowed, false, `${profile} PUT 拦截`);
+    assert.equal(put.code, 'TUNNEL_SCOPE_RESTRICTED');
+  }
+});
+
+await check('steerQueue 6 类本地命令识别与 resolveBusyEnterAction 全路径', () => {
+  for (const cmd of [' /COMPACT', '/clear', '/btw 问题', '/side 支线', '/rc', '/remote-control', 'remote-control']) {
+    assert.equal(steerMod.isLocalOnlyCommand(cmd), true, `应识别为本地命令: ${cmd}`);
+    assert.deepEqual(
+      steerMod.resolveBusyEnterAction({ isStreaming: true, busySendMode: 'steer', modKey: false, text: cmd, canSteer: true }),
+      { steer: false, fallbackToQueue: false },
+    );
+  }
+  assert.equal(steerMod.isLocalOnlyCommand('/sidekick'), false);
+  assert.deepEqual(
+    steerMod.resolveBusyEnterAction({ isStreaming: true, busySendMode: 'queue', modKey: false, text: 'hello', canSteer: true }),
+    { steer: false, fallbackToQueue: false },
+  );
+  assert.deepEqual(
+    steerMod.resolveBusyEnterAction({ isStreaming: true, busySendMode: 'queue', modKey: true, text: 'hello', canSteer: true }),
+    { steer: true, fallbackToQueue: false },
+  );
+  assert.deepEqual(
+    steerMod.resolveBusyEnterAction({ isStreaming: true, busySendMode: 'steer', modKey: false, text: 'hello', canSteer: true }),
+    { steer: true, fallbackToQueue: false },
+  );
+  assert.deepEqual(
+    steerMod.resolveBusyEnterAction({ isStreaming: true, busySendMode: 'steer', modKey: true, text: 'hello', canSteer: true }),
+    { steer: false, fallbackToQueue: false },
+  );
+  assert.deepEqual(
+    steerMod.resolveBusyEnterAction({ isStreaming: true, busySendMode: 'steer', modKey: false, text: 'hello', canSteer: false }),
+    { steer: false, fallbackToQueue: true },
+  );
+  assert.deepEqual(
+    steerMod.resolveBusyEnterAction({ isStreaming: true, busySendMode: 'steer', modKey: false, editingResend: true, text: 'hello', canSteer: true }),
+    { steer: false, fallbackToQueue: false },
+  );
+});
+
+await check('sessionStore busySendMode 纯读不写盘、双序号并发乱序防护与在途 PUT 后补拉', async () => {
+  memStorage.clear();
+  assert.equal(readBusySendMode(), 'queue');
+  assert.equal(memStorage.has(BUSY_SEND_MODE_STORAGE_KEY), false, '纯读不得往空存储写默认值');
+
+  const resolvers = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (url, init = {}) => new Promise((resolve) => {
+    resolvers.push({ url, method: init.method || 'GET', body: init.body, resolve });
+  });
+  try {
+    // 并发两次 GET，先发的晚返回不得覆写后发
+    const g1 = useStore.getState().hydrateBusySendMode();
+    const g2 = useStore.getState().hydrateBusySendMode();
+    assert.equal(resolvers.length, 2);
+    resolvers[1].resolve({ ok: true, status: 200, json: async () => ({ ok: true, value: 'steer' }) });
+    await g2;
+    assert.equal(useStore.getState().busySendMode, 'steer');
+    resolvers[0].resolve({ ok: true, status: 200, json: async () => ({ ok: true, value: 'queue' }) });
+    await g1;
+    assert.equal(useStore.getState().busySendMode, 'steer', '慢 GET 不得覆写最新值');
+
+    // 在途 PUT 期间触发 hydrate 不吞，并在 PUT 完成后自动补拉；且 WS 先于 HTTP 200 到达时不报失败
+    resolvers.length = 0;
+    const pPut = useStore.getState().setBusySendMode('queue');
+    await useStore.getState().hydrateBusySendMode(); // 在途写期间排队标记 pending
+    assert.equal(resolvers.length, 1, '在途 PUT 期间暂缓发 GET');
+    useStore.getState().applyRemoteBusySendMode('queue'); // 模拟 WS 广播先到
+    resolvers[0].resolve({ ok: true, status: 200, json: async () => ({ ok: true, value: 'queue' }) });
+    const putRes = await pPut;
+    assert.equal(putRes.ok, true);
+    assert.equal(useStore.getState().busySendMode, 'queue');
+    // finally 触发的补拉 GET 应已发出
+    assert.equal(resolvers.length, 2, '在途 PUT 完成后自动补拉 hydrate');
+    resolvers[1].resolve({ ok: true, status: 200, json: async () => ({ ok: true, value: 'queue' }) });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+console.log('[4. P0-STEER-01 & P0-THINK-01: isSameMessage、reattachTail 与 liveInspect]');
+await check('isSameMessage 大小写全等交集与哨兵排除', () => {
+  const id = rid();
+  assert.equal(anchorMod.isSameMessage({ uuid: 'att-1', steerUuid: id.toUpperCase() }, { uuid: ` ${id} ` }), true);
+  assert.equal(anchorMod.isSameMessage({ uuid: 'streaming' }, { uuid: 'streaming' }), false, '渲染哨兵不同引用不判同条');
+  assert.equal(anchorMod.isSameMessage({ uuid: 'streaming-0' }, { uuid: 'streaming-0' }), false);
+  assert.equal(anchorMod.isSameMessage({ uuid: 'reattach-tail' }, { uuid: 'reattach-tail' }), false);
+  assert.equal(anchorMod.isSameMessage({ uuid: '' }, { uuid: '' }), false);
+});
+
+await check('reattachTail 放行带 name 的 tool_use、防早隐且仅当前活跃轮次去重（不误杀跨轮 call_0）', () => {
+  const oldTurn = {
+    type: 'turn',
+    uuid: 't-old',
+    blocks: [{ type: 'tool_use', toolCall: { id: 'call_0', name: 'Read', input: {} } }],
+  };
+  const hist1 = [
+    { type: 'user', uuid: 'u1', text: '旧问题' },
+    oldTurn,
+    { type: 'user', uuid: 'u2', text: '新问题' },
+  ];
+  const tail = tailMod.makeReattachTail('s1');
+  const live = [{ type: 'tool_use', toolCall: { id: 'call_0', name: 'Bash', input: { command: 'ls' } } }];
+  // 旧轮有同名 call_0，但当前轮还没有 -> 绝不误杀
+  const vis1 = tailMod.visibleTailBlocks(tail, live, hist1);
+  assert.equal(vis1.length, 1);
+  assert.equal(vis1[0].type, 'tool_use');
+  // 新引用历史刷新尚未包含本轮 call_0 -> 运行中工具不被早隐
+  const vis2 = tailMod.visibleTailBlocks(tail, live, [...hist1]);
+  assert.equal(vis2.length, 1);
+  // 当前轮落盘包含 call_0 -> 同帧去重退场
+  const hist2 = [...hist1, { type: 'turn', uuid: 't-new', blocks: [{ type: 'tool_use', toolCall: { id: 'call_0', name: 'Bash' } }] }];
+  const vis3 = tailMod.visibleTailBlocks(tail, live, hist2);
+  assert.equal(vis3.length, 0);
+});
+
+await check('liveInspect 防双份判定、空思考防注入、并入 legacySlice 与重接历史双去重', () => {
+  // 无并入 legacy 思考/工具 -> TurnBubble 已渲染，底部不双份
+  assert.equal(liveInspect.hasRenderedLiveWorkGroup({ streamingThinking: '思考中' }), true);
+  assert.equal(liveInspect.hasRenderedLiveWorkGroup({ streamingThinking: '思考中', chatMode: true }), false);
+  // 有并入且末段无 group -> 上方未渲染过程组，允许底部展开
+  assert.equal(liveInspect.hasRenderedLiveWorkGroup({
+    liveSteerSegments: [{ blocks: [{ type: 'thinking', content: '旧' }], steer: { steerId: 's1' } }, { blocks: [{ type: 'text', content: '   ' }], steer: null }],
+    streamingThinking: '旧+新',
+  }), false);
+
+  // 并入后缺 legacySlice 不崩、空白思考不注入
+  assert.deepEqual(liveInspect.collectInspectableLiveItems({ segBlocks: [], legacySlice: null }), []);
+  assert.deepEqual(liveInspect.collectInspectableLiveItems({ segBlocks: [], legacySlice: { thinking: '   ', toolCalls: [] } }), []);
+  const steerItems = liveInspect.collectInspectableLiveItems({
+    segBlocks: [],
+    legacySlice: { thinking: '新思考', toolCalls: [{ id: 't_new', name: 'Read' }] },
+  });
+  assert.equal(steerItems.length, 2);
+
+  // 重接降级（early_overflow）按 historyIndex 去重历史已有思考与活跃轮工具
+  const hIdx = tailMod.tailHistoryIndex([
+    { type: 'user', uuid: 'u1', text: 'go' },
+    { type: 'turn', uuid: 'tr1', blocks: [{ type: 'thinking', content: '已有思考' }, { type: 'tool_use', toolCall: { id: 'tu_done', name: 'Bash' } }] },
+  ]);
+  const deduped = liveInspect.collectInspectableLiveItems({
+    blocks: [
+      { type: 'thinking', content: '已有思考' },
+      { type: 'thinking', content: '新增思考' },
+      { type: 'tool_use', toolCall: { id: 'tu_done', name: 'Bash' } },
+      { type: 'tool_use', toolCall: { id: 'tu_live', name: 'Read' } },
+    ],
+    segBlocks: null,
+    historyIndex: hIdx,
+  });
+  assert.deepEqual(deduped.map((x) => (x.type === 'thinking' ? x.content : x.toolCall.id)), ['新增思考', 'tu_live']);
+});
+
+await check('session-branch: sdkMessages 含 stop_hook_summary(system) 时 fold 回溯越过它落回 tool_result', () => {
+  const u1 = rid();
+  const tu = rid();
+  const tr = rid();
+  const sh = rid();
+  const hk = rid();
+  const att = rid();
+  const src = rid();
+  const a2 = rid();
+  const records = [
+    { type: 'user', uuid: u1, parentUuid: null, message: { role: 'user', content: '主提问' } },
+    { type: 'assistant', uuid: tu, parentUuid: u1, message: { id: 'm_tu', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: {} }] } },
+    { type: 'user', uuid: tr, parentUuid: tu, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] } },
+    { type: 'system', subtype: 'stop_hook_summary', uuid: sh, parentUuid: tr },
+    { type: 'attachment', uuid: hk, parentUuid: sh, attachment: { type: 'hook_success' } },
+    { type: 'attachment', uuid: att, parentUuid: hk, attachment: { type: 'queued_command', source_uuid: src, prompt: '并入' } },
+    { type: 'assistant', uuid: a2, parentUuid: att, message: { id: 'm_a2', role: 'assistant', content: [{ type: 'text', text: '答' }] } },
+  ];
+  // 模拟 includeSystemMessages: true 的 sdkMessages（包含 stop_hook_summary）
+  const sdkMessages = [
+    { type: 'user', uuid: u1 },
+    { type: 'assistant', uuid: tu },
+    { type: 'user', uuid: tr },
+    { type: 'system', subtype: 'stop_hook_summary', uuid: sh },
+    { type: 'user', uuid: src, isQueuedCommand: true },
+    { type: 'assistant', uuid: a2 },
+  ];
+  const p = br.planNativeRewind({ records, sdkMessages, params: { uuid: src.toUpperCase() } });
+  assert.equal(p.ok, true);
+  assert.equal(p.kind, 'fold');
+  assert.equal(p.forkAtUuid, tr, '须越过 system/stop_hook_summary 落在 tool_result 上');
+});
+
+await check('streamStatus & liveStatus: 尾部纯空白 text 块不切断 WorkGroup 也不误判正文输出', () => {
+  const blocks = [
+    { type: 'thinking', content: '思考中' },
+    { type: 'tool_use', toolCall: { id: 't1', name: 'Read', input: { file_path: 'a.txt' } } },
+    { type: 'text', content: '   \n\t  ' },
+  ];
+  const segs = streamStatus.groupCoworkBlocks(blocks);
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].kind, 'group');
+  assert.equal(streamStatus.tailBlockInfo(blocks).lastType, 'tool');
+  assert.equal(liveStatus.isLiveLineHostedByGroup({ blocks, stopping: false, compacting: false, chatMode: false }), true);
+});
+
+fs.rmSync(tmpRoot, { recursive: true, force: true });
+console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
+if (failed.length) process.exit(1);

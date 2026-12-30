@@ -232,6 +232,9 @@ export function isTunnelRestrictedRead(req) {
   return false;
 }
 
+/** r361a: 语义化别名（判定来源与受限隧道档位，不区分 HTTP Method），供写路由入口执行公网受限双检。 */
+export const isTunnelRestrictedReq = isTunnelRestrictedRead;
+
 // ── 2. 动态托管隧道分级访问策略（lan-parity / standard / readonly-approve） ───
 // standard 档非只读接口采用严格 Fail-Closed 显式白名单：
 // 仅放行契约 §1.3 规定的常规会话交互、排队/中止/转向、单次审批、附件上传与非配置类会话重命名/置顶；
@@ -275,6 +278,7 @@ const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/permissions/pending',
   '/api/agents/active',
   '/api/prefs/display-name',
+  '/api/prefs/busy-send-mode',
 ]);
 
 const READONLY_APPROVE_READ_PREFIXES = [

@@ -15,14 +15,22 @@ const ERR_TOOL_NOT_FOUND = { status: 404, code: 'SESSION_NOT_FOUND', error: '会
 const fail = (e) => ({ ok: false, ...e });
 
 // ── 记录形态(接口 3.0.1) ────────────────────────────────────────────────────
+export const normUuid = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '');
 const isObj = (r) => !!r && typeof r === 'object';
 const isNumbered = (r) => isObj(r) && typeof r.uuid === 'string' && r.uuid !== '' && NUMBERED_TYPES.has(r.type);
 const isConversation = (r) => isNumbered(r) && (r.type === 'user' || r.type === 'assistant')
   && r.isMeta !== true && r.isSidechain !== true && !r.teamName;
 const isCompactBoundary = (r) => isObj(r) && r.type === 'system' && r.subtype === 'compact_boundary';
 const isQueuedAttachment = (r) => isNumbered(r) && r.type === 'attachment' && r.attachment?.type === 'queued_command';
+const isDroppedHostRecord = (r) => isNumbered(r) && r.isSidechain !== true
+  && Array.isArray(r.droppedPromptUuids) && r.droppedPromptUuids.length > 0;
 // 并入编号:attachment.source_uuid,没有(或为空)时取附件自己的 uuid(与开发包把它转成消息时取的编号一致)。
 const foldIdOf = (r) => (typeof r.attachment?.source_uuid === 'string' && r.attachment.source_uuid) ? r.attachment.source_uuid : r.uuid;
+const isInBranchRecord = (r, inBranch) => {
+  const ru = normUuid(r?.uuid);
+  const fu = isQueuedAttachment(r) ? normUuid(foldIdOf(r)) : '';
+  return (!!ru && inBranch.has(ru)) || (!!fu && inBranch.has(fu));
+};
 
 /** 提问行(r217 接口 3.0.1)。r223 起读历史的 mergedUuids 与核对证据(session-reader.js)也用这一份。 */
 export function isPromptLine(r) {
@@ -48,29 +56,45 @@ function indexRecords(records) {
   const idx = {
     list,
     segStart: 0,                 // 最后一段的起点:最后一条压缩边界的位置,没有时为 0(整份文件)
-    posOf: new Map(),            // 编号 → 第一条带编号记录的位置
-    childrenOf: new Map(),       // parentUuid → [子记录位置]
-    queuedPosOf: new Map(),      // 并入附件的 uuid / 并入编号 → 附件位置
+    posOf: new Map(),            // 归一化编号 → 第一条带编号记录的位置
+    childrenOf: new Map(),       // 归一化 parentUuid → [子记录位置]
+    queuedPosOf: new Map(),      // 归一化并入附件 uuid / 并入编号 → 附件位置
+    droppedHostsOf: new Map(),   // 归一化被丢弃提问编号 → [宿主记录位置]
     firstPromptPos: -1,          // 文件里第一条提问行的位置
   };
   for (let i = 0; i < list.length; i++) {
     const r = list[i];
     if (isCompactBoundary(r)) idx.segStart = i;
     if (!isNumbered(r)) continue;
-    if (!idx.posOf.has(r.uuid)) idx.posOf.set(r.uuid, i);
-    if (typeof r.parentUuid === 'string' && r.parentUuid) {
-      const kids = idx.childrenOf.get(r.parentUuid);
-      if (kids) kids.push(i); else idx.childrenOf.set(r.parentUuid, [i]);
+    const rk = normUuid(r.uuid);
+    if (rk && !idx.posOf.has(rk)) idx.posOf.set(rk, i);
+    const pk = normUuid(r.parentUuid);
+    if (pk) {
+      const kids = idx.childrenOf.get(pk);
+      if (kids) kids.push(i); else idx.childrenOf.set(pk, [i]);
     }
     if (isQueuedAttachment(r)) {
-      for (const id of [r.uuid, foldIdOf(r)]) if (!idx.queuedPosOf.has(id)) idx.queuedPosOf.set(id, i);
+      for (const id of [r.uuid, foldIdOf(r)]) {
+        const k = normUuid(id);
+        if (k && !idx.queuedPosOf.has(k)) idx.queuedPosOf.set(k, i);
+      }
+    }
+    if (isDroppedHostRecord(r)) {
+      const uniq = new Set(r.droppedPromptUuids.map(normUuid).filter(Boolean));
+      for (const dk of uniq) {
+        const hosts = idx.droppedHostsOf.get(dk);
+        if (hosts) hosts.push(i); else idx.droppedHostsOf.set(dk, [i]);
+      }
     }
     if (idx.firstPromptPos < 0 && isPromptLine(r)) idx.firstPromptPos = i;
   }
   return idx;
 }
 
-const recordOf = (idx, uuid) => (idx.posOf.has(uuid) ? idx.list[idx.posOf.get(uuid)] : undefined);
+const recordOf = (idx, uuid) => {
+  const k = normUuid(uuid);
+  return k && idx.posOf.has(k) ? idx.list[idx.posOf.get(k)] : undefined;
+};
 const parentOf = (idx, r) => (typeof r?.parentUuid === 'string' && r.parentUuid ? recordOf(idx, r.parentUuid) : undefined);
 
 // 开发包读取失败(接口 3.0.3 第 5 步):不是数组(调用方读取抛错时传 null),或 0 条而最后一段里有普通对话记录。
@@ -83,7 +107,10 @@ function sdkFailure(idx, sdkMessages) {
 
 function sdkUuidSet(sdkMessages) {
   const set = new Set();
-  for (const m of sdkMessages) if (isObj(m) && typeof m.uuid === 'string' && m.uuid) set.add(m.uuid);
+  for (const m of sdkMessages) {
+    const k = isObj(m) ? normUuid(m.uuid) : '';
+    if (k) set.add(k);
+  }
   return set;
 }
 
@@ -110,8 +137,10 @@ export function sdkDirOf(records) {
 
 /** 这个编号(带编号记录的 uuid 或并入编号)第一次出现的位置是否在最后一段之前;文件里没有时 false。供 3.1.4 的 forkAtBeforeLastSegment 用。 */
 export function isBeforeLastSegment(records, uuid) {
+  const k = normUuid(uuid);
+  if (!k) return false;
   const idx = indexRecords(records);
-  const pos = idx.posOf.get(uuid) ?? idx.queuedPosOf.get(uuid);
+  const pos = idx.posOf.get(k) ?? idx.queuedPosOf.get(k);
   return pos !== undefined && pos < idx.segStart;
 }
 
@@ -133,7 +162,12 @@ export function sdkBranchForeignTo(records, sdkMessages) {
   const idx = indexRecords(records);
   const got = sdkUuidSet(sdkMessages);
   for (const uuid of got) if (!idx.posOf.has(uuid) && !idx.queuedPosOf.has(uuid)) return true;
-  for (let i = idx.list.length - 1; i >= 0; i--) if (isConversation(idx.list[i])) return !got.has(idx.list[i].uuid);
+  for (let i = idx.list.length - 1; i >= 0; i--) {
+    if (isConversation(idx.list[i])) {
+      const k = normUuid(idx.list[i].uuid);
+      return !k || !got.has(k);
+    }
+  }
   return false;
 }
 
@@ -147,7 +181,10 @@ export function branchHasPrompt(records, sdkMessages) {
 function pointLive(point, idx, sdkMessages) {
   if (!isObj(point) || !isRefId(point.forkAtUuid) || !isRefId(point.leafUuid)) return false;
   if (sdkFailure(idx, sdkMessages)) return false;
-  return leafUuidOf(sdkMessages) === point.leafUuid && idx.posOf.has(point.forkAtUuid);
+  const lf = normUuid(leafUuidOf(sdkMessages));
+  const pl = normUuid(point.leafUuid);
+  const pf = normUuid(point.forkAtUuid);
+  return !!lf && lf === pl && !!pf && idx.posOf.has(pf);
 }
 
 /** 回退点的记录级有效性(接口 3.0.6):按开发包求出的末端仍等于记下的 leafUuid,且 forkAtUuid 是文件里某条带编号记录的 uuid。 */
@@ -171,23 +208,24 @@ export function branchFilter(records, { sdkMessages = null, rewindPoint = null }
     return { records: idx.list, hiddenUuids: hidden, leafUuid: null };
   }
   const inBranch = sdkUuidSet(sdkMessages);
-  const inU = (r) => inBranch.has(r.uuid) || (isQueuedAttachment(r) && inBranch.has(foldIdOf(r)));
+  const inU = (r) => isInBranchRecord(r, inBranch);
   const { list, segStart } = idx;
+  const hiddenNorm = new Set();
 
   // 沿 parentUuid 往上能否碰到当前分支上的记录。按编号记住结论,长的废弃分支不重复走;遇到环当作走到头。
   const reaches = new Map();
   const reachesBranch = (startUuid) => {
     const path = [];
-    let uuid = startUuid;
+    let uuid = normUuid(startUuid);
     let result = false;
-    while (typeof uuid === 'string' && uuid) {
+    while (uuid) {
       if (reaches.has(uuid)) { result = reaches.get(uuid); break; }
       const r = recordOf(idx, uuid);
       if (!r) break;
       if (inU(r)) { result = true; break; }
       if (path.includes(uuid)) break;
       path.push(uuid);
-      uuid = r.parentUuid;
+      uuid = normUuid(r.parentUuid);
     }
     for (const id of path) reaches.set(id, result);
     return result;
@@ -195,17 +233,21 @@ export function branchFilter(records, { sdkMessages = null, rewindPoint = null }
 
   // 只有最后一段里的记录会被去掉;stopAtBranch 为真时,遇到当前分支上的记录就停(它和它的后代都不算)。
   const hideDescendants = (rootUuids, stopAtBranch) => {
-    const stack = [...rootUuids];
+    const stack = rootUuids.map(normUuid).filter(Boolean);
     const visited = new Set();
     while (stack.length) {
-      const uuid = stack.pop();
-      if (visited.has(uuid)) continue;
-      visited.add(uuid);
-      for (const i of idx.childrenOf.get(uuid) || []) {
+      const key = stack.pop();
+      if (visited.has(key)) continue;
+      visited.add(key);
+      for (const i of idx.childrenOf.get(key) || []) {
         const child = list[i];
         if (stopAtBranch && inU(child)) continue;
-        if (i >= segStart) hidden.add(child.uuid);
-        stack.push(child.uuid);
+        const ck = normUuid(child.uuid);
+        if (i >= segStart) {
+          hidden.add(child.uuid);
+          if (ck) hiddenNorm.add(ck);
+        }
+        if (ck) stack.push(ck);
       }
     }
   };
@@ -214,14 +256,19 @@ export function branchFilter(records, { sdkMessages = null, rewindPoint = null }
   for (let i = segStart; i < list.length; i++) {
     const r = list[i];
     if (!isConversation(r) || inU(r)) continue;
-    if (reachesBranch(r.parentUuid)) { hidden.add(r.uuid); sideRoots.push(r.uuid); }
+    if (reachesBranch(r.parentUuid)) {
+      hidden.add(r.uuid);
+      const rk = normUuid(r.uuid);
+      if (rk) hiddenNorm.add(rk);
+      sideRoots.push(r.uuid);
+    }
   }
   hideDescendants(sideRoots, true);
   if (rewindPoint && pointLive(rewindPoint, idx, sdkMessages)) hideDescendants([rewindPoint.forkAtUuid], false);
 
   const leafUuid = leafUuidOf(sdkMessages);
   if (!hidden.size) return { records: list, hiddenUuids: hidden, leafUuid };
-  const kept = list.filter((r, i) => !(i >= segStart && isNumbered(r) && hidden.has(r.uuid)));
+  const kept = list.filter((r, i) => !(i >= segStart && isNumbered(r) && hiddenNorm.has(normUuid(r.uuid))));
   return { records: kept, hiddenUuids: hidden, leafUuid };
 }
 
@@ -229,13 +276,16 @@ export function branchFilter(records, { sdkMessages = null, rewindPoint = null }
 // 返回 { first:最早那条, uuids:从 r 往上的编号 }。遇到环即停。
 function replyOf(idx, r) {
   const uuids = [r.uuid];
+  const seen = new Set([normUuid(r.uuid)]);
   let first = r;
   const msgId = r.message?.id;
   while (msgId) {
     const up = parentOf(idx, first);
-    if (!up || up.type !== 'assistant' || up.message?.id !== msgId || uuids.includes(up.uuid)) break;
+    const uk = up ? normUuid(up.uuid) : '';
+    if (!up || up.type !== 'assistant' || up.message?.id !== msgId || !uk || seen.has(uk)) break;
     first = up;
     uuids.push(up.uuid);
+    seen.add(uk);
   }
   return { first, uuids };
 }
@@ -256,6 +306,56 @@ function hasUnansweredToolUse(idx, replyUuids, before) {
   return toolIds.some((id) => !answered.has(id));
 }
 
+// r361a: fold(queued_command) 与 dropped(droppedPromptUuids 宿主) 共用的父链上溯：
+// 跳过不在当前分支的非对话附着行，遇 compact_boundary 按目标所在段决定落点/拒绝，
+// 遇未回答 tool_use 的 assistant 回复以 while+seen 持续安全上溯直至合法前序分支节点或链顶转 first。
+function resolveNonTurnForkParent(idx, startRecord, startPos, inBranch, L, dStart, { orphanNullAsNotFound = false } = {}) {
+  const startParentKey = normUuid(startRecord?.parentUuid);
+  if (orphanNullAsNotFound && !startParentKey) return { error: ERR_NOT_FOUND };
+  if (startParentKey && !idx.posOf.has(startParentKey)) return { error: ERR_NOT_FOUND };
+  const inLastSegment = startPos >= idx.segStart;
+  let cur = parentOf(idx, startRecord);
+  let nextDStart = dStart;
+  const seen = new Set();
+  const startKey = normUuid(startRecord?.uuid);
+  if (startKey) seen.add(startKey);
+  while (cur) {
+    const curKey = normUuid(cur.uuid);
+    if (!curKey || seen.has(curKey)) return { error: ERR_NOT_FOUND };
+    seen.add(curKey);
+    if (isCompactBoundary(cur)) {
+      return inLastSegment ? { forkAtUuid: cur.uuid, dStart: nextDStart } : { error: ERR_BEFORE_COMPACT };
+    }
+    if (isInBranchRecord(cur, inBranch)) {
+      if (cur.type === 'assistant') {
+        const reply = replyOf(idx, cur);
+        if (hasUnansweredToolUse(idx, reply.uuids, L.slice(0, nextDStart))) {
+          const starts = reply.uuids
+            .map((u) => {
+              const uk = normUuid(u);
+              return uk ? L.findIndex((m) => normUuid(m.uuid) === uk) : -1;
+            })
+            .filter((i) => i >= 0);
+          if (starts.length) nextDStart = Math.min(nextDStart, ...starts);
+          for (const u of reply.uuids) {
+            const uk = normUuid(u);
+            if (uk) seen.add(uk);
+          }
+          const nextParentKey = normUuid(reply.first?.parentUuid);
+          if (nextParentKey && !idx.posOf.has(nextParentKey)) return { error: ERR_NOT_FOUND };
+          cur = parentOf(idx, reply.first);
+          continue;
+        }
+      }
+      return { forkAtUuid: cur.uuid, dStart: nextDStart };
+    }
+    const nextParentKey = normUuid(cur.parentUuid);
+    if (nextParentKey && !idx.posOf.has(nextParentKey)) return { error: ERR_NOT_FOUND };
+    cur = parentOf(idx, cur);
+  }
+  return { kind: 'first', forkAtUuid: null, dStart: 0 };
+}
+
 /**
  * 原生回退计划(接口 3.0.4,判定按顺序、先命中先返回)。params 为 { uuid }、{ fromTimestamp }、{ toolUseId } 之一;
  * displayed 为读历史返回的消息数组(页面可见性检查用);seenUuids 为数组或 undefined(undefined 时不查可见性)。
@@ -264,37 +364,45 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
   const idx = indexRecords(records);
   const L = Array.isArray(sdkMessages) ? sdkMessages.filter((m) => isObj(m) && m.type !== 'system') : [];
   const inBranch = Array.isArray(sdkMessages) ? sdkUuidSet(sdkMessages) : new Set();
+  // r361a: 回溯 fold / dropped 父链时，必须仅停留在有效对话分支节点（L 不含 stop_hook_summary 等 system 杂项；
+  // compact_boundary 在 resolveNonTurnForkParent 内已优先单独识别），防止 CLI 拒接 --resume-session-at <stop_hook_summary>。
+  const inBranchForFork = sdkUuidSet(L);
   const leafUuid = leafUuidOf(sdkMessages);
   const isPromptMsg = (m) => typeof m.uuid === 'string' && isPromptLine(recordOf(idx, m.uuid));
   const p = isObj(params) ? params : {};
 
   let kind;
   let targetUuid;
-  let target = null;   // turn:目标提问行 R;before-tool:含该工具调用的 assistant 记录 X
+  let target = null;   // turn:目标提问行 R;before-tool:含该工具调用的 assistant 记录 X;dropped:打断丢弃宿主行
+  let targetPos = -1;  // fold / dropped 宿主记录在 idx.list 的位置
   let fold = null;     // fold:并入附件
   let dStart = -1;     // 丢弃段 D 在 L 里的起点
   let notFound = ERR_NOT_FOUND;
 
   // ① 目标定位
   if (typeof p.uuid === 'string') {
-    const anchor = p.uuid;
+    const anchorNorm = normUuid(p.uuid);
+    if (!anchorNorm) return fail(ERR_NOT_FOUND);
+    const anchor = p.uuid.trim();
     targetUuid = anchor;
     const hits = [];
-    L.forEach((m, i) => { if (m.uuid === anchor && isPromptMsg(m)) hits.push(i); });
+    L.forEach((m, i) => { if (normUuid(m.uuid) === anchorNorm && isPromptMsg(m)) hits.push(i); });
     if (hits.length) {
       // 开发包读取时同一编号只留一条,L 里数不出重复:另数会话记录文件里这个编号的提问行(接口 3.0.4 补充约定)
       let promptLines = 0;
-      for (const r of idx.list) if (isObj(r) && r.uuid === anchor && isPromptLine(r)) promptLines++;
+      for (const r of idx.list) if (isObj(r) && normUuid(r.uuid) === anchorNorm && isPromptLine(r)) promptLines++;
       if (hits.length > 1 || promptLines > 1) return fail(ERR_AMBIGUOUS);
-      kind = 'turn'; target = recordOf(idx, anchor); dStart = hits[0];
+      kind = 'turn'; target = recordOf(idx, anchorNorm); targetUuid = target.uuid; dStart = hits[0];
     } else {
       // r223(接口 3.8):命令行把排着的几条合成一个提问时,提问行只用最后一条的编号,其余几条的交付编号记在它的
       // mergedSendUuids。锚点是这样的编号、且那条提问行在 L 中 → 按那条提问行 turn 定位(回退以合批行为单位);
       // 这样的提问行多于一条(按记录行数,与上面数提问行同一口径)→ 歧义。
       const merged = [];
       for (const r of idx.list) {
-        if (!isNumbered(r) || !isPromptLine(r) || !Array.isArray(r.mergedSendUuids) || !r.mergedSendUuids.includes(anchor)) continue;
-        const i = L.findIndex((m) => m.uuid === r.uuid);
+        if (!isNumbered(r) || !isPromptLine(r) || !Array.isArray(r.mergedSendUuids)) continue;
+        if (!r.mergedSendUuids.some((u) => normUuid(u) === anchorNorm)) continue;
+        const rk = normUuid(r.uuid);
+        const i = rk ? L.findIndex((m) => normUuid(m.uuid) === rk) : -1;
         if (i >= 0) merged.push(i);
       }
       if (merged.length > 1) return fail(ERR_AMBIGUOUS);
@@ -303,27 +411,97 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
       }
     }
     if (!kind) {
-      const att = idx.queuedPosOf.has(anchor) ? idx.list[idx.queuedPosOf.get(anchor)] : null;
-      const iFold = att ? L.findIndex((m) => m.isQueuedCommand === true && (m.uuid === att.uuid || m.uuid === foldIdOf(att))) : -1;
+      const qPos = idx.queuedPosOf.get(anchorNorm);
+      const att = qPos !== undefined ? idx.list[qPos] : null;
+      const attKey = att ? normUuid(att.uuid) : '';
+      const foldKey = att ? normUuid(foldIdOf(att)) : '';
+      const iFold = att ? L.findIndex((m) => m.isQueuedCommand === true && (
+        (!!attKey && normUuid(m.uuid) === attKey) || (!!foldKey && normUuid(m.uuid) === foldKey)
+      )) : -1;
       if (iFold >= 0) {
-        kind = 'fold'; fold = att; dStart = iFold;
-      } else {
-        let pos = idx.posOf.get(anchor) ?? idx.queuedPosOf.get(anchor);
-        if (pos === undefined) {
-          // r223:锚点只在不在 L 中的提问行的 mergedSendUuids 里(那条提问行在已回退掉的分支上,或在最近一次压缩之前)
-          // → 结果与直接用那条提问行自己的编号作锚点相同;这样的提问行多于一条(按记录行数,与上面同一口径)→ 歧义。
-          const carriers = idx.list.filter((r) => isNumbered(r) && isPromptLine(r) && Array.isArray(r.mergedSendUuids) && r.mergedSendUuids.includes(anchor));
-          if (carriers.length > 1) return fail(ERR_AMBIGUOUS);
-          if (carriers.length === 1) {
-            targetUuid = carriers[0].uuid;
-            pos = idx.posOf.get(targetUuid) ?? idx.queuedPosOf.get(targetUuid);
+        const foldPos = attKey ? idx.posOf.get(attKey) : undefined;
+        if (typeof foldPos !== 'number') return fail(ERR_NOT_FOUND);
+        if (foldPos < idx.segStart) return fail(ERR_BEFORE_COMPACT);
+        kind = 'fold';
+        fold = att;
+        targetPos = foldPos;
+        targetUuid = attKey === anchorNorm ? att.uuid : foldIdOf(att);
+        dStart = iFold;
+      }
+    }
+    if (!kind) {
+      const hosts = idx.droppedHostsOf.get(anchorNorm) || [];
+      if (hosts.length > 1) return fail(ERR_AMBIGUOUS);
+      if (hosts.length === 1) {
+        const hPos = hosts[0];
+        const hostRec = idx.list[hPos];
+        const hostKey = normUuid(hostRec.uuid);
+        const iDrop = hostKey ? L.findIndex((m) => normUuid(m.uuid) === hostKey) : -1;
+        if (iDrop >= 0) {
+          if (hPos < idx.segStart) {
+            if (idx.firstPromptPos < 0 || hPos < idx.firstPromptPos) {
+              kind = 'first'; targetUuid = hostRec.uuid; dStart = 0;
+            } else {
+              return fail(ERR_BEFORE_COMPACT);
+            }
+          } else {
+            kind = 'dropped'; target = hostRec; targetPos = hPos; targetUuid = hostRec.uuid; dStart = iDrop;
+          }
+        } else {
+          if (hPos >= idx.segStart) return fail(ERR_NOT_FOUND);
+          let isHeadOfMain = false;
+          if (idx.firstPromptPos < 0) {
+            const pKey0 = normUuid(hostRec.parentUuid);
+            let cur = parentOf(idx, hostRec);
+            const seenUp = new Set([hostKey]);
+            let clean = !pKey0 || !!cur;
+            while (clean && cur) {
+              const ck = normUuid(cur.uuid);
+              if (!ck || seenUp.has(ck) || isCompactBoundary(cur) || isConversation(cur) || isDroppedHostRecord(cur)) {
+                clean = false;
+                break;
+              }
+              seenUp.add(ck);
+              const np = normUuid(cur.parentUuid);
+              if (np && !idx.posOf.has(np)) { clean = false; break; }
+              cur = parentOf(idx, cur);
+            }
+            isHeadOfMain = clean;
+          }
+          if (isHeadOfMain) {
+            kind = 'first'; targetUuid = hostRec.uuid; dStart = 0;
+          } else {
+            return fail(ERR_BEFORE_COMPACT);
           }
         }
-        if (pos === undefined) kind = 'absent';
-        else if (pos >= idx.segStart) return fail(ERR_NOT_FOUND);
-        else if (pos === idx.firstPromptPos) { kind = 'first'; dStart = 0; }
-        else return fail(ERR_BEFORE_COMPACT);
       }
+    }
+    if (!kind) {
+      let pos = idx.posOf.get(anchorNorm) ?? idx.queuedPosOf.get(anchorNorm);
+      if (pos !== undefined) {
+        const hitRec = idx.list[pos];
+        if (hitRec && isQueuedAttachment(hitRec)) {
+          targetUuid = normUuid(hitRec.uuid) === anchorNorm ? hitRec.uuid : foldIdOf(hitRec);
+        } else if (hitRec && typeof hitRec.uuid === 'string') {
+          targetUuid = hitRec.uuid;
+        }
+      }
+      if (pos === undefined) {
+        // r223:锚点只在不在 L 中的提问行的 mergedSendUuids 里(那条提问行在已回退掉的分支上,或在最近一次压缩之前)
+        // → 结果与直接用那条提问行自己的编号作锚点相同;这样的提问行多于一条(按记录行数,与上面同一口径)→ 歧义。
+        const carriers = idx.list.filter((r) => isNumbered(r) && isPromptLine(r)
+          && Array.isArray(r.mergedSendUuids) && r.mergedSendUuids.some((u) => normUuid(u) === anchorNorm));
+        if (carriers.length > 1) return fail(ERR_AMBIGUOUS);
+        if (carriers.length === 1) {
+          targetUuid = carriers[0].uuid;
+          const ck = normUuid(targetUuid);
+          pos = ck ? (idx.posOf.get(ck) ?? idx.queuedPosOf.get(ck)) : undefined;
+        }
+      }
+      if (pos === undefined) kind = 'absent';
+      else if (pos >= idx.segStart) return fail(ERR_NOT_FOUND);
+      else if (pos === idx.firstPromptPos) { kind = 'first'; dStart = 0; }
+      else return fail(ERR_BEFORE_COMPACT);
     }
   } else if (typeof p.fromTimestamp === 'string') {
     const from = Date.parse(p.fromTimestamp);
@@ -346,10 +524,10 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
     idx.list.forEach((r, i) => { if (hasTool(r)) positions.push(i); });
     if (!positions.length) return fail(ERR_TOOL_NOT_FOUND);
     // 同一个工具调用出现在多条记录里时,优先取当前分支上的那条
-    const xPos = positions.find((i) => inBranch.has(idx.list[i].uuid)) ?? positions[0];
+    const xPos = positions.find((i) => inBranch.has(normUuid(idx.list[i].uuid))) ?? positions[0];
     target = idx.list[xPos];
     targetUuid = target.uuid;
-    if (inBranch.has(target.uuid)) kind = 'before-tool';
+    if (inBranch.has(normUuid(target.uuid))) kind = 'before-tool';
     else if (xPos < idx.segStart) return fail(ERR_BEFORE_COMPACT);
     else return fail(ERR_TOOL_NOT_FOUND);
   } else {
@@ -362,8 +540,9 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
     let stop = parentOf(idx, target);
     const seen = new Set();
     while (stop && stop.type === 'user' && (stop.isMeta === true || stop.isCompactSummary === true)
-      && typeof stop.promptId === 'string' && stop.promptId && stop.promptId === target.promptId && !seen.has(stop.uuid)) {
-      seen.add(stop.uuid);
+      && typeof stop.promptId === 'string' && stop.promptId && stop.promptId === target.promptId
+      && !seen.has(normUuid(stop.uuid))) {
+      seen.add(normUuid(stop.uuid));
       stop = parentOf(idx, stop);
     }
     if (!stop) { kind = 'first'; dStart = 0; }
@@ -374,19 +553,34 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
     // 没完成的调用一起丢(用户 2026-11-30 定的「往前多退一步」);只退这一步。
     const reply = forkAtUuid && stop.type === 'assistant' ? replyOf(idx, stop) : null;
     if (reply && hasUnansweredToolUse(idx, reply.uuids, L.slice(0, dStart))) {
-      const starts = reply.uuids.map((u) => L.findIndex((m) => m.uuid === u)).filter((i) => i >= 0);
+      const starts = reply.uuids.map((u) => {
+        const uk = normUuid(u);
+        return uk ? L.findIndex((m) => normUuid(m.uuid) === uk) : -1;
+      }).filter((i) => i >= 0);
       dStart = Math.min(dStart, ...starts);
       if (!(typeof reply.first.parentUuid === 'string' && reply.first.parentUuid)) { kind = 'first'; dStart = 0; forkAtUuid = null; }
       else if (isCompactBoundary(parentOf(idx, reply.first))) return fail(ERR_BEFORE_COMPACT);
       else forkAtUuid = reply.first.parentUuid;
     }
   } else if (kind === 'fold') {
-    forkAtUuid = fold.parentUuid ?? null;
+    const res = resolveNonTurnForkParent(idx, fold, targetPos, inBranchForFork, L, dStart, { orphanNullAsNotFound: true });
+    if (res.error) return fail(res.error);
+    if (res.kind === 'first') { kind = 'first'; forkAtUuid = null; dStart = 0; }
+    else { forkAtUuid = res.forkAtUuid; dStart = res.dStart; }
+  } else if (kind === 'dropped') {
+    const res = resolveNonTurnForkParent(idx, target, targetPos, inBranchForFork, L, dStart, { orphanNullAsNotFound: false });
+    if (res.error) return fail(res.error);
+    if (res.kind === 'first') { kind = 'first'; forkAtUuid = null; dStart = 0; }
+    else { forkAtUuid = res.forkAtUuid; dStart = res.dStart; }
   } else if (kind === 'before-tool') {
     // 整条回复(同一 message.id、沿 parentUuid 相连的 assistant 记录)一起丢:只丢一部分时命令行续接会按 message.id / tool_use_id 接回
     const { first, uuids: replyUuids } = replyOf(idx, target);
-    const starts = replyUuids.map((u) => L.findIndex((m) => m.uuid === u)).filter((i) => i >= 0);
-    dStart = starts.length ? Math.min(...starts) : L.findIndex((m) => m.uuid === target.uuid);
+    const starts = replyUuids.map((u) => {
+      const uk = normUuid(u);
+      return uk ? L.findIndex((m) => normUuid(m.uuid) === uk) : -1;
+    }).filter((i) => i >= 0);
+    const tk = normUuid(target.uuid);
+    dStart = starts.length ? Math.min(...starts) : (tk ? L.findIndex((m) => normUuid(m.uuid) === tk) : -1);
     if (!(typeof first.parentUuid === 'string' && first.parentUuid)) { kind = 'first'; dStart = 0; }
     else if (isCompactBoundary(parentOf(idx, first))) return fail(ERR_BEFORE_COMPACT);
     else forkAtUuid = first.parentUuid;
@@ -401,7 +595,8 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
   let validated = false;
   let dropsTurnUuid = null;
   if (kind === 'turn') {
-    const extra = D.some((m) => m.isQueuedCommand === true || (m.uuid !== target.uuid && m.type === 'user' && isPromptMsg(m)));
+    const tk = normUuid(target.uuid);
+    const extra = D.some((m) => m.isQueuedCommand === true || (normUuid(m.uuid) !== tk && m.type === 'user' && isPromptMsg(m)));
     if (!extra) { validated = true; dropsTurnUuid = target.uuid; }
   }
 
@@ -410,12 +605,14 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
   //    并入消息在读历史里是 steered:true 的 user 消息(uuid 为附件自己的编号、steerUuid 为并入编号),开发包的
   //    isQueuedCommand 消息用并入编号:两个编号都拿来与 D、seenUuids 对(页面对读历史里的并入用 uuid,对在途并入用并入编号)。
   if (seenUuids !== undefined && seenUuids !== null && kind !== 'absent') {
-    const seen = new Set(Array.isArray(seenUuids) ? seenUuids : []);
-    const dropped = new Set(D.map((m) => m.uuid));
+    const seen = new Set((Array.isArray(seenUuids) ? seenUuids : []).map(normUuid).filter(Boolean));
+    const dropped = new Set(D.map((m) => normUuid(m.uuid)).filter(Boolean));
     for (const m of Array.isArray(displayed) ? displayed : []) {
       if (!isObj(m)) continue;
       const queued = m.isQueuedCommand === true || m.steered === true;
-      const ids = queued && typeof m.steerUuid === 'string' && m.steerUuid ? [m.uuid, m.steerUuid] : [m.uuid];
+      const ids = (queued && typeof m.steerUuid === 'string' && m.steerUuid ? [m.uuid, m.steerUuid] : [m.uuid])
+        .map(normUuid)
+        .filter(Boolean);
       if (!ids.some((id) => dropped.has(id))) continue;
       const asked = queued || (m.type === 'user' && isPromptMsg(m));
       if (asked && !ids.some((id) => seen.has(id))) return fail(ERR_VIEW_STALE);

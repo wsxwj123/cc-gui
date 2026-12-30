@@ -92,6 +92,18 @@ await t('4b SESSION_RUNNING 重试到时限仍失败 → 对应原因', async ()
   assert.equal(trimFailureReason(r), RUNNING);
 });
 
+await t('4c SESSION_MESSAGE_STARTED_UNPERSISTED 纳入重试并在耗尽后返回专用原因（非 SESSION_CHANGED）', async () => {
+  let calls = 0;
+  const r = await runHistoryOpSettled('sid', 'trim', {}, {
+    runOp: async () => { calls += 1; return failed('SESSION_MESSAGE_STARTED_UNPERSISTED', '这条消息命令行已经开始处理，但尚未写入会话记录，请稍候重试'); },
+    maxMs: 6,
+    intervalMs: 2,
+  });
+  assert.ok(calls >= 2, `应重试过,实际 ${calls} 次`);
+  assert.equal(trimFailureReason(r), '原因：命令行已开始处理这条消息，但会话记录中尚未落盘。请稍等几秒或刷新会话后再试。');
+  assert.notEqual(trimFailureReason(r), CHANGED);
+});
+
 // ── 5. App.jsx:两处提示都把原因接在第一句之后,其余不变 ─────────────────────────
 const A = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
 const RB = A.slice(A.indexOf('const handleRollback = useCallback'), A.indexOf('useEffect(() => { handleRollbackRef.current = handleRollback; }'));
@@ -114,8 +126,9 @@ const R217_REASONS = {
   SESSION_REWIND_BEFORE_COMPACT: '原因：这条消息在最近一次压缩之前，命令行只能从压缩之后续接。',
   SESSION_REWIND_UNSUPPORTED: '原因：当前命令行版本不支持原生回退，请升级到 2.1.318 或更新的版本。',
   SESSION_REWIND_UNCONFIRMED: '原因：命令行没有确认这次回退，请稍后再试。',
-  SESSION_REWIND_MISMATCH: '原因：命令行与 CC-GUI 对当前对话的判断不一致，请重新打开这个会话后再试。',
+  SESSION_REWIND_MISMATCH: '原因：命令行与桌面客户端对当前对话的判断不一致，请重新打开这个会话后再试。',
   SESSION_VIEW_STALE: '原因：会话里有页面还没显示的新内容，请重新打开这个会话后再回退。',
+  SESSION_MESSAGE_STARTED_UNPERSISTED: '原因：命令行已开始处理这条消息，但会话记录中尚未落盘。请稍等几秒或刷新会话后再试。',
 };
 await t('6a 六个新代码各有专门原因句,不夹后端原文与 detail', () => {
   for (const [code, want] of Object.entries(R217_REASONS)) {

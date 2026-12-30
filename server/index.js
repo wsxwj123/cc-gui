@@ -101,6 +101,7 @@ import {
 import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
+  isTunnelRestrictedReq,
   localOnlyAndScopeGateMiddleware,
   matchesApiPrefix,
   pathNormalizationMiddleware,
@@ -1244,6 +1245,19 @@ app.use((err, req, res, next) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
       return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: '请求体必须为合法 JSON 对象' });
+    }
+  }
+  if (matchesApiPrefix(req, '/api/prefs/busy-send-mode')) {
+    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400)) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      if (!isAuthorized(req)) {
+        return res.status(401).json({ error: 'unauthorized', authRequired: true });
+      }
+      if (isTunnelRestrictedReq(req)) {
+        return res.status(403).json({ ok: false, code: 'TUNNEL_SCOPE_RESTRICTED', error: '当前公网访问模式禁止修改此偏好设置' });
+      }
+      return res.status(400).json({ ok: false, code: 'BUSY_SEND_MODE_INVALID', error: 'value 必须是 queue / steer 之一' });
     }
   }
   if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingReq(req)) {

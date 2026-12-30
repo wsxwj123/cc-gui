@@ -122,13 +122,14 @@ import {
 import { MessageBubble } from './components/MessageBubble.jsx';
 import { MarkdownRenderer } from './components/MarkdownRenderer.jsx';
 import { GenuiActionProvider, useGenuiActionCapability } from './genui/host/action-context.jsx';
-import { TurnBubble, StripRoundContext, LiveHostContext } from './components/TurnBubble.jsx';
+import { TurnBubble, StripRoundContext, LiveHostContext, WorkTimelineItems } from './components/TurnBubble.jsx';
 import { SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchControlBar, SideBranchNoticeBanner } from './components/SideBranchUi.jsx';
 
 // r345: /side <首句> 创建支线并打开目标窗格后，新窗格挂载时自动发送首句的瞬态映射（sidLower -> prompt）。
 const pendingSideBranchInitialPrompt = new Map();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
-import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
+import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, tailHistoryIndex, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
+import { hasRenderedLiveWorkGroup, collectInspectableLiveItems } from './utils/liveInspect.js';
 import {
   stripSummary, tailBlockInfo, latestToolTitles,
   promoteLiveWorkGroupBucket, clearLiveWorkGroupBucket, commitLiveWorkGroupBucketToTurns,
@@ -296,7 +297,7 @@ import { quotaValueText } from './utils/quotaFormat.js';
 import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling } from './utils/pricing.js';
 import { extractToolResultText, toolResultFromBlock, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
 import { rebuildTodosFromTaskCalls } from './utils/todos.js';
-import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey, isAutoContinueItem } from './utils/steerQueue.js';
+import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey, isAutoContinueItem, isLocalOnlyCommand } from './utils/steerQueue.js';
 import { QUEUE_NOTICE, reviewEvidenceUuids } from './utils/nativeQueue.js';
 import { leaveSessionNotice, mergeDraftText, takeSessionNotice, migrateNoticeOwner } from './utils/sessionNotice.js';
 import { imageAttachNoticeText } from './utils/imageAttachNotice.js';
@@ -304,7 +305,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex, turnFingerprint, TAKEOVER_TS_EPS_MS } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
-import { findRetryUserMessage, hasLocalWithdrawal, isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
+import { findRetryUserMessage, hasLocalWithdrawal, isLocallyWithdrawn, isSameMessage, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -5077,26 +5078,74 @@ function streamingLineLabel({ blocks = [], thinking, text, toolCalls = [], sawMo
   return liveStatusLabel({ stopping, compacting, pendingTool, pendingTitle, lastType, lastThinkingText, text: !!text, thinking: !!thinking, sawModelOutput });
 }
 
-function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamStart, lastUpdateAt = null, sawModelOutput = true, stopping = false, compacting = false, tokenRate = null }) {
+function StreamingStatusLine({
+  blocks = [],
+  thinking,
+  text,
+  toolCalls,
+  streamStart,
+  lastUpdateAt = null,
+  sawModelOutput = true,
+  stopping = false,
+  compacting = false,
+  tokenRate = null,
+  inspectItems = null,
+  inspectScopeKey = '',
+  onRetryTool = null,
+}) {
   const showChatAvatar = useStore((s) => s.showChatAvatar);
+  const chatMode = useStore((s) => s.chatMode);
   const label = streamingLineLabel({ blocks, thinking, text, toolCalls, sawModelOutput, stopping, compacting });
   const rateText = formatTokenRate(tokenRate);
+  const canExpand = !chatMode && Array.isArray(inspectItems) && inspectItems.length > 0;
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    setExpanded(false);
+  }, [inspectScopeKey, canExpand]);
+  const lastInspectItem = canExpand ? inspectItems[inspectItems.length - 1] : null;
+  const inspectLiveBlock = (!stopping && lastInspectItem?.type === 'thinking') ? lastInspectItem : null;
+  const rowContent = (
+    <>
+      <LiveStatusLine label={label} startedAt={streamStart} className="min-w-0" />
+      {rateText && (
+        <span
+          data-testid="live-tok-rate"
+          className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-soft"
+          title="当前流式输出速率"
+        >
+          {rateText}
+        </span>
+      )}
+      {/* 只有 reattach 分支传 lastUpdateAt(它那边没有流式气泡,唯一的活体指示就是这行) */}
+      {lastUpdateAt && <LastUpdateAgo getAt={lastUpdateAt} />}
+    </>
+  );
   // 有头像态缩进 50px(34px 头像 + 16px gap)对齐正文列；无头像态左缘 0px 对齐。
   return (
     <div className="px-6 -mt-2 pb-3 animate-fade-in">
-      <div className={`max-w-[var(--content-max)] mx-auto flex items-center gap-2 ${showChatAvatar ? 'pl-[50px]' : ''} min-w-0`}>
-        <LiveStatusLine label={label} startedAt={streamStart} className="min-w-0" />
-        {rateText && (
-          <span
-            data-testid="live-tok-rate"
-            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-soft"
-            title="当前流式输出速率"
-          >
-            {rateText}
-          </span>
+      <div className={`max-w-[var(--content-max)] mx-auto ${showChatAvatar ? 'pl-[50px]' : ''} min-w-0`}>
+        {canExpand ? (
+          <>
+            <button
+              type="button"
+              data-testid="streaming-status-toggle"
+              aria-expanded={expanded ? 'true' : 'false'}
+              onClick={() => setExpanded((v) => !v)}
+              className="cg-fold w-full flex items-center gap-2 -ml-1.5 pl-1.5 pr-2 py-1 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer min-w-0"
+            >
+              {rowContent}
+            </button>
+            {expanded && (
+              <div data-testid="streaming-status-panel" className="pl-3 pr-2 pt-1 pb-2 animate-fade-in">
+                <WorkTimelineItems items={inspectItems} liveBlock={inspectLiveBlock} onRetryTool={onRetryTool} />
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="flex items-center gap-2 min-w-0">
+            {rowContent}
+          </div>
         )}
-        {/* 只有 reattach 分支传 lastUpdateAt(它那边没有流式气泡,唯一的活体指示就是这行) */}
-        {lastUpdateAt && <LastUpdateAgo getAt={lastUpdateAt} />}
       </div>
     </div>
   );
@@ -6789,6 +6838,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const [rollbackBusyRef] = useState(createRollbackBusyRef); // r196:写 .current 时同步后台排空读的回退令牌
   // 引导消息的流式切口必须在所有发送入口之前声明：队列按钮与 Cmd/Ctrl+Enter 共用。
   const steerAnchorRef = useRef({});
+  const steerLegacyOffsetRef = useRef({});
   // r308:本回合已被命令行在工具边界吸收(queue-lifecycle started/absorbed)出队、
   // 但回合仍在直播中的并入消息;快照与监听归 handleSend 流闭包独占,此 state 仅负责当前窗格渲染。
   // steerItemCacheRef 按小写 steerId 缓存已交付条目原文与附件(LRU 上限 64),供 WS 先于 HTTP 到达时即时命中。
@@ -6804,6 +6854,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, []);
   const streamingBlocksRef = useRef(EMPTY_ARRAY);
   useEffect(() => { streamingBlocksRef.current = streamingBlocks; }, [streamingBlocks]);
+  // r361a: 同步追踪 legacy 思考与工具数组，供 steerQueueItem 落切口时零延迟快照当前偏移。
+  const streamingThinkingRef = useRef('');
+  streamingThinkingRef.current = streamingThinking;
+  const streamingToolCallsRef = useRef(EMPTY_ARRAY);
+  streamingToolCallsRef.current = streamingToolCalls;
   // H 转后台:用户主动把前台回合转后台(只断本端 SSE,进程照跑)。被 abort 的
   // handleSend finally 读它跳过排队消息外发——回合还在服务端跑,此刻外发会对同一
   // jsonl 双写。finally 末尾复位。
@@ -8292,7 +8347,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const uuid = promote ? r.body?.uuid : r.item?.delivery?.uuid;
       onQueueDelivered(queueKey, item, { uuid, body: r.body });
       if (uuid && paneStillOn(queueKey)) {
-        steerAnchorRef.current[uuid.toLowerCase()] = streamingBlocksRef.current.length;
+        const lower = uuid.toLowerCase();
+        steerAnchorRef.current[lower] = streamingBlocksRef.current.length;
+        steerLegacyOffsetRef.current[lower] = {
+          thinkingSnapshot: streamingThinkingRef.current || '',
+          thinkingLen: (streamingThinkingRef.current || '').length,
+          toolIds: new Set((streamingToolCallsRef.current || []).map((t) => t?.id).filter(Boolean).map(String)),
+          toolCount: (streamingToolCallsRef.current || []).length,
+        };
         rememberSteerCache(uuid, {
           steerId: uuid,
           text: item.text,
@@ -8492,10 +8554,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       stampQueueOwner(queued); // r196
       onQueued?.(queued);
       autoMoveOnBusyEnter(opts, hiddenUserMessage); // r198
-      // r223:先入队保底(上面),再交给命令行。Cmd/Ctrl+Enter → 并入当前轮(mode:'now',写在已有 now 条目之后,调 /api/chat/steer);
-      // Enter → 交付器按条件与先进先出以 later 交给命令行(接口 3.1),不满足条件的留本地待发,行为与改动前相同。
-      if (opts.steer && !hiddenUserMessage && !rollbackBusyFor(rollbackBusyRef.current, sessionQueueKey)) void steerQueueItem(sessionQueueKey, queued.queueId);
-      else void runDeliverer(sessionQueueKey);
+      // r223 / r361a:先入队保底(上面),再交给命令行。默认或显式并入且非本地专属命令 → 并入当前轮;
+      // 本地命令无论默认设置如何一律排队;回合未就绪回落排队时给出明确提示。
+      if (opts.steer && !hiddenUserMessage && !isLocalOnlyCommand(prompt) && !rollbackBusyFor(rollbackBusyRef.current, sessionQueueKey)) {
+        void steerQueueItem(sessionQueueKey, queued.queueId);
+      } else {
+        if (opts.steerFallbackNotice) showQueueNotice(sessionQueueKey, '当前回合尚未就绪，已改为加入排队');
+        void runDeliverer(sessionQueueKey);
+      }
       return;
     }
 
@@ -8562,6 +8628,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!reattachPid) {
       roundUuidsRef.current = new Set();
       streamRunIdRef.current += 1;
+      steerLegacyOffsetRef.current = {};
     }
     // r251:速率缓存只记本流新收到的 uuid(重接不清 roundUuidsRef,不能拿它整批写缓存,否则历史回合被覆写成同一速率)
     const streamOwnUuids = new Set();
@@ -9467,20 +9534,31 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         if (prev.sig === null) { histFreshRef.current = { at: prev.at, sig }; return; } // 首次只记基线
         if (sig !== prev.sig) histFreshRef.current = { at: Date.now(), sig };
       };
+      let pendingForceHistRefresh = false;
       const refreshHistIfDue = (force) => {
-        if (histRefreshInFlight) return;
+        if (histRefreshInFlight) {
+          if (force) pendingForceHistRefresh = true;
+          return;
+        }
         // r68:种回的流由直播气泡实时画,历史被 sinceTs 整段截掉 —— 刷了也不显示,纯白发请求。
         if (!shouldRefreshHist({ isReattach: !!reattachPid && !seeded, now: Date.now(), lastAt: lastHistRefreshAt, force })) return;
         const _sid = streamSid, _ph = streamOwnerPh;
         if (!_sid || !_ph) return;
         lastHistRefreshAt = Date.now();
         histRefreshInFlight = true;
-        // fire-and-forget:刷新失败不影响流本身。force 撞上在途请求时被跳过也无妨 ——
-        // finally 的落盘轮询本来就会再拉一次收尾。
+        // fire-and-forget:刷新失败不影响流本身。若在途期间收到新的 force 刷新（如 assistant/tool_result 落盘），
+        // 结束后立即补刷一次，防止重接态工具/思考落盘交接延迟或双份残留。
         try {
           Promise.resolve(fetchMessagesForTab(_sid, _ph, { silent: true }))
             .catch(() => {})
-            .finally(() => { histRefreshInFlight = false; noteHistApplied(); });
+            .finally(() => {
+              histRefreshInFlight = false;
+              noteHistApplied();
+              if (pendingForceHistRefresh) {
+                pendingForceHistRefresh = false;
+                refreshHistIfDue(true);
+              }
+            });
         } catch { histRefreshInFlight = false; }
       };
       // r191:没有快照的重接起流即重读一次历史 —— 后台续跑那条路页面手里的历史是旧的(欠账 R186-3)。
@@ -10431,10 +10509,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 } catch {}
               }
             } else if (ev.type === 'content_block_stop') {
-              // r191:主回合的块写完了。无快照重接里给尾巴记上「这一块写完了」,正文 / 思考块写完时强制刷新一次历史。
+              // r191 / r361a:主回合的块写完了。立即冲刷已完结块到视图，消除 rAF 延迟；无快照重接里给尾巴记上「这一块写完了」,
+              // 正文 / 思考块写完时强制刷新一次历史; tool_use 块此时仅表示入参 JSON 结束、工具仍在执行,仅触发刷新历史,不标记无 uuid 早退。
+              commitStream.flush();
               const block = blocks[ev.index];
               if (block && block.orderIdx != null && (block.type === 'text' || block.type === 'thinking')) {
                 if (tailLive) { const _h = getLocalMessages(); const _oi = block.orderIdx; tailUpd((t) => tailMarkBlockDone(t, _oi, _h)); }
+                refreshHistIfDue(true);
+              } else if (block && block.type === 'tool_use') {
                 refreshHistIfDue(true);
               }
             } else if (ev.type === 'message_stop') {
@@ -12549,6 +12631,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
+        steerLegacyOffsetRef.current = {};
         // R13:上一条流的连接状态/运行身份都属于刚切走的那个 owner,不能挂在新会话上。
         setStreamConnNotice(null);
         setStreamRunId(null);
@@ -12748,16 +12831,52 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // B 目录、trim 用错 hash(对齐 handleSend/FileReviewPanel 的会话优先口径)。
     const cwd = sel?.projectPath || proj?.path;
     const projectHash = sel?.projectHash || proj?.hash;
-    let idxInChat = chatMessages.findIndex((m) => m.uuid === msg.uuid);
-    let idxInStore = messages.findIndex((m) => m.uuid === msg.uuid);
-    // uuid 失配兜底:流式期间点"重新编辑"拿到的是 chat-user-<ts> 临时气泡,回合
-    // finalize 后 chatMessages 被清、历史换成 CLI uuid → 两处 findIndex 均 -1 →
-    // 原来直接 return 把用户已改的文本吞掉(输入框已清)。
-    // r216:按消息编号回落匹配 —— 命令行把它写成了提问行的 uuid(历史里 uuid === messageUuid),本地气泡也带着它。
-    // 原来按页面时间与会话记录时间逐字相等匹配,两边是两台设备的时钟,几乎对不上。
-    if (idxInChat === -1 && idxInStore === -1 && msg.messageUuid) {
-      idxInStore = messages.findIndex((m) => m.uuid === msg.messageUuid);
-      idxInChat = chatMessages.findIndex((m) => m.messageUuid === msg.messageUuid);
+    // r361a: 彻底消除跨 await 闭包陈旧（handleSteerRollback 刚拉回历史、文件预演弹窗或编辑重发期间消息刚落盘），
+    // 所有索引、锚点、seenUuids/withdrawUuids 均按最新 getLocalMessages() / chatMessagesRef.current 动态重算。
+    const normLow = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+    let effectiveMsg = msg;
+    const freshLists = () => ({
+      curMsgs: getLocalMessages() || [],
+      curChat: chatMessagesRef.current || [],
+    });
+    const findIndices = (target) => {
+      const { curMsgs, curChat } = freshLists();
+      return {
+        curMsgs,
+        curChat,
+        idxInStore: curMsgs.findIndex((m) => isSameMessage(m, target)),
+        idxInChat: curChat.findIndex((m) => isSameMessage(m, target)),
+      };
+    };
+    const isTransientBubble = (m) => !m || (typeof m.uuid === 'string' && m.uuid.startsWith('chat-'))
+      || (m.steered === true && !(getLocalMessages() || []).some((h) => h === m));
+    // 编辑后重发若目标仍是尚未落盘的在途并入气泡，先静默尝试解析最新落盘孪生。
+    if (resendText && effectiveMsg?.steered === true && !freshLists().curMsgs.some((m) => isSameMessage(m, effectiveMsg))) {
+      const resolved = await resolveSteerAnchor(effectiveMsg.steerUuid || effectiveMsg.uuid);
+      if (resolved) {
+        effectiveMsg = {
+          ...effectiveMsg,
+          ...resolved,
+          steered: true,
+          text: resolved.text || effectiveMsg.text,
+          attachments: (Array.isArray(resolved.attachments) && resolved.attachments.length) ? resolved.attachments : effectiveMsg.attachments,
+          displayText: resolved.displayText !== undefined ? resolved.displayText : effectiveMsg.displayText,
+        };
+      }
+    }
+    let { idxInChat, idxInStore } = findIndices(effectiveMsg);
+    if (idxInStore >= 0 && isTransientBubble(effectiveMsg)) {
+      const hit = freshLists().curMsgs[idxInStore];
+      if (hit) {
+        effectiveMsg = {
+          ...effectiveMsg,
+          ...hit,
+          steered: effectiveMsg.steered === true || hit.steered === true,
+          text: hit.text || effectiveMsg.text,
+          attachments: (Array.isArray(hit.attachments) && hit.attachments.length) ? hit.attachments : effectiveMsg.attachments,
+          displayText: hit.displayText !== undefined ? hit.displayText : effectiveMsg.displayText,
+        };
+      }
     }
     // r228(接口 3.1.2–3.1.4):文件还原走命令行自己的备份(utils/fileRewindFlow.js),这里只给它注入弹框与提示。
     //   rbRunning:确认框弹出那一刻本窗格这个会话是否有回合在跑(取法同 startPid;切走了按不在跑算)。
@@ -12794,7 +12913,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       setPendingEditRollback({ msg, targetKey: rbKey });
     };
 
-    const truncateUi = () => {
+    const truncateUi = (wantForkRaw = null) => {
       // r118:回滚把尾部从 jsonl 裁掉了 —— 暂存里的副本已不代表现实,留着会在切回时被补回来。
       dropUserStash(queueKeyFor(sel));
       dropStashedLocalNotices(queueKeyFor(sel)); // r246:裁掉记录后,暂存的本地提示同样不再代表现实
@@ -12802,13 +12921,29 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 并记墓碑。回合进行中回滚时,被中止那条流的半截已在等停止期间进表(停止时刻晚于截断点),在这里删掉;
       // 它若迟到才写表,起流时刻早于墓碑,会被拒收。
       for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) dropRetainedSince(k, rbCutTs);
-      if (idxInStore !== -1) {
-        setLocalMessages(messages.slice(0, idxInStore));
+      // r361a: 重读最新快照并结合服务端实际回退点 forkAtUuid（非空才匹配）对 curMsgs 与 curChat 对称截断，
+      // 确保未回答 tool_use 多退一步裁掉的回复在刷新历史返回前同一帧即零残留。
+      const latest = findIndices(effectiveMsg);
+      const wantFork = normLow(wantForkRaw);
+      const forkStoreIdx = wantFork
+        ? latest.curMsgs.findIndex((m) => normLow(m?.uuid) === wantFork || normLow(m?.steerUuid) === wantFork)
+        : -1;
+      const cutStore = (latest.idxInStore >= 0 && forkStoreIdx >= 0)
+        ? Math.min(latest.idxInStore, forkStoreIdx + 1)
+        : (latest.idxInStore >= 0 ? latest.idxInStore : (forkStoreIdx >= 0 ? forkStoreIdx + 1 : -1));
+      const forkChatIdx = wantFork
+        ? latest.curChat.findIndex((m) => normLow(m?.uuid) === wantFork || normLow(m?.messageUuid) === wantFork || normLow(m?.steerUuid) === wantFork)
+        : -1;
+      const cutChat = (latest.idxInChat >= 0 && forkChatIdx >= 0)
+        ? Math.min(latest.idxInChat, forkChatIdx + 1)
+        : (latest.idxInChat >= 0 ? latest.idxInChat : (forkChatIdx >= 0 ? forkChatIdx + 1 : -1));
+      if (cutStore >= 0) {
+        setLocalMessages(latest.curMsgs.slice(0, cutStore));
         setChatMessages((prev) => prev.filter((m) => m.type === 'btw')); // 保留旁问气泡(本地注记)
-      } else if (idxInChat !== -1) {
+      } else if (cutChat >= 0) {
         // 保留旁问:回滚首条(draft,消息还在 chatMessages)走此支,原 slice 会连 btw 一起切掉。
         // 对齐 CLI 原生语义 —— /btw 是不落盘的临时 fork,主会话回滚与旁问物理无关,任何回滚都保留旁问(#6)。
-        setChatMessages((prev) => prev.filter((m, i) => i < idxInChat || m.type === 'btw'));
+        setChatMessages((prev) => prev.filter((m, i) => i < cutChat || m.type === 'btw'));
       }
     };
 
@@ -12905,7 +13040,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
     // r217(接口 3.2):并入气泡(还在命令行队列里,读历史与本地列表里都没有它)不走下面这个出口,照样按 ①–⑤ 回退,
     // 锚点为并入编号(trimAnchorForMessage 取它的 uuid)。
-    const steerTarget = msg.steered === true;
+    const steerTarget = effectiveMsg.steered === true;
     if (idxInChat === -1 && idxInStore === -1 && !steerTarget) {
       // 仍找不到目标消息:不能静默丢弃用户已编辑的重发文本(输入框已被 handleSend 清空)。
       // 有重发文本就当普通消息发出去,别让它凭空消失。透传 options(附件 meta 等)。
@@ -12930,8 +13065,34 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r216:撤回在途气泡的交付(见 try 开头);提交结束时按结果 settle,没走到那一步的出口在 finally 里按「没有裁剪成功」收尾。
     // r217:页面显示过的、目标及其后的用户消息编号(预览与提交带同一份)与要撤回的在途气泡编号,在第一个等待点之前取。
     // 目标是还在命令行队列里的并入气泡(两处列表都没有它)时,seenUuids 取它及其后的并入编号(第四个参数,见 seenUuidsFrom)。
-    const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages, renderLiveSteerItemsRef.current);
-    const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);
+    let rbSeenUuids = null;
+    let rbWithdrawUuids = null;
+    let trimAnchor = null;
+    let body = null;
+    const refreshTargetSnapshot = () => {
+      const snap = findIndices(effectiveMsg);
+      idxInStore = snap.idxInStore;
+      idxInChat = snap.idxInChat;
+      if (idxInStore >= 0 && isTransientBubble(effectiveMsg)) {
+        const hit = snap.curMsgs[idxInStore];
+        if (hit) {
+          effectiveMsg = {
+            ...effectiveMsg,
+            ...hit,
+            steered: effectiveMsg.steered === true || hit.steered === true,
+            text: hit.text || effectiveMsg.text,
+            attachments: (Array.isArray(hit.attachments) && hit.attachments.length) ? hit.attachments : effectiveMsg.attachments,
+            displayText: hit.displayText !== undefined ? hit.displayText : effectiveMsg.displayText,
+          };
+        }
+      }
+      rbSeenUuids = seenUuidsFrom(effectiveMsg, snap.curChat, snap.curMsgs, renderLiveSteerItemsRef.current);
+      rbWithdrawUuids = withdrawUuidsFrom(effectiveMsg, snap.curChat, liveSteerItemsRef.current);
+      trimAnchor = trimAnchorForMessage(effectiveMsg);
+      body = trimAnchor ? { projectHash, ...trimAnchor, ...(rbSeenUuids ? { seenUuids: rbSeenUuids } : {}) } : null;
+      return snap;
+    };
+    refreshTargetSnapshot();
     let deliveryWithdrawal = null;
     const rbBusy = { key: rbKey }; // 只对发起回退的会话生效(会话被裁空转草稿时下面同步换键)
     rollbackBusyRef.current = rbBusy;
@@ -12940,7 +13101,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r216:回退的是还没写进记录的在途气泡 → 先撤回它的交付:那次发送若还停在 POST 之前,就在交付门前等提交结果,
     // 提交成功(含「本来就不在」)就不再发出;已经发出 POST 的,由服务端的撤回登记保证判定之后不再交给命令行。
     // 本页面没登记这个编号(那次发送已结束)时什么都不做。
-    if (msg.messageUuid && typeof msg.uuid === 'string' && msg.uuid.startsWith('chat-')) deliveryWithdrawal = withdrawDelivery(msg.messageUuid);
+    if (effectiveMsg.messageUuid && typeof effectiveMsg.uuid === 'string' && effectiveMsg.uuid.startsWith('chat-')) {
+      deliveryWithdrawal = withdrawDelivery(effectiveMsg.messageUuid);
+    }
 
     //    r216:按消息编号定位(trimAnchorForMessage)。已写进记录的消息用记录 uuid;在途气泡(chat-user-…)用发送时交给命令行
     //    的 messageUuid —— 命令行把它原样写成提问行的 uuid。两样都没有(旧页面留下的 chat- 气泡)不发请求,按「找不到这条消息」
@@ -12951,15 +13114,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let wipedAway = false; // r146b:会话被裁空(sessionReset)时窗格已切走 —— 见下方切走分支
     // r206:裁剪请求已成功、之后「会话被裁空 → 转成新草稿」那几步出错(磁盘已经裁好,不算裁剪失败)。
     let trimFollowupFailed = false;
-    const trimAnchor = trimAnchorForMessage(msg);
-    const body = trimAnchor ? { projectHash, ...trimAnchor, ...(rbSeenUuids ? { seenUuids: rbSeenUuids } : {}) } : null;
     // r228(方案 1.4):①预览、②停回合合成 prepareConversation。需要还原文件的模式在文件确认之后、真还原之前调它(作为
     // runFileRewindFlow 的 beforeRestore;预览失败 → 返回 false,文件不动);没走到那一步的(仅回退消息、清单为空、没有备份、
     // 文件这一步没成后选了「只回退对话」)在文件流程之后调。只调一次。(局部改动,函数体沿用原缩进。)
     let rbPreview = null;
     let convPrepared = false;
+    let turnStoppedForRb = false;
     const prepareConversation = async () => {
     convPrepared = true;
+    refreshTargetSnapshot();
     // ① 预览:失败即结束(不停回合、不撤回、不还原文件),原因按失败结果写。
     if (sel?.sessionId && projectHash) {
       if (!body) {
@@ -12975,9 +13138,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       }
     }
     // ② 停回合:中止本地流、记进「已停进程」、清后台标记(r211 起与「Checkpoint 时间线」共用 stopTurnForRollback),
-    //    发带身份的硬停并等回话。
-    if (!trimFailed && stillHere()) {
-      await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });
+    //    发带身份的硬停并等回话。r361a: 预览为 absent 时服务端 settleAbsent 直接按交付账本判定且不要求停回合，
+    //    不提前硬停（避免把已 started 但未落盘的回合强行打断掩盖 SESSION_MESSAGE_STARTED_UNPERSISTED 或误撤后方排队），
+    //    仅当后续提交重试遇到 SESSION_RUNNING（目标在重试窗内落盘）或提交成功后即将重发时再按需补停。
+    if (!trimFailed && stillHere() && !previewTargetAbsent(rbPreview)) {
+      turnStoppedForRb = true;
+      await stopTurnForRollback({
+        pid: startPid,
+        ownerKey: rbKey,
+        sessionId: sel?.sessionId,
+        withdrawUuids: rbWithdrawUuids,
+        cancelQueued: cancelQueuedFor(rbPreview),
+      });
     }
     // r228:预览说这条消息本来就不在会话记录里 → 文件流程不真还原(它没有单独的文件备份),提交失败时文件不会已被还原。
     if (!trimFailed && previewTargetAbsent(rbPreview)) return 'absent';
@@ -12989,12 +13161,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     //   原有的裁剪失败分支提示。重做整轮(softFiles)不弹框,预演失败时照原来「没有快照就只回退对话」处理。仅回退消息不走这一步。
     // r246(R245-1):目标是会话第一条提问(已加载历史里第一条提问,且左边没有更早的页)时,确认框写明回退后会新建会话。
     // 判不准(历史没读全、目标是还没写进记录的气泡)不加这一行,由结束提示说明。
-    const rbFirstPromptEntry = (Array.isArray(messages) ? messages : []).find((m) => m?.type === 'user' && !m.steered && !isInterruptMarker(m));
-    const rbFirstPrompt = !historyHasMoreRef.current && !!msg?.uuid && rbFirstPromptEntry?.uuid === msg.uuid;
+    const rbFirstPromptEntry = freshLists().curMsgs.find((m) => m?.type === 'user' && !m.steered && !isInterruptMarker(m));
+    const rbFirstPrompt = !historyHasMoreRef.current && !!effectiveMsg?.uuid && isSameMessage(rbFirstPromptEntry, effectiveMsg);
     const fileKind = mode === 'both' ? ((resendText && typeof resendText === 'object') ? 'edit' : 'both') : null;
     let rbFileNote = ''; // 文件这一步的结果句(已还原 / 未改动),对话提交成功后接在提示里,两种「不重发」的黄字也带上
     let rbFileRestored = false; // 文件已还原:对话提交若失败,提示改说「文件已还原，但对话没有回退」
-    if (fileKind && sel?.sessionId && projectHash && trimAnchor) {
+    // r361a: 已并入消息无独立文件检查点，「编辑后重发」菜单副文案已写明不回退工作区文件，跳过必然 404 的 /rewind-files；
+    // 「回退消息和文件」(fileKind === 'both')仍完整走 runFileRewindFlow 弹出无文件备份二次确认框并保护主提问改动。
+    if (fileKind && !(fileKind === 'edit' && steerTarget) && sel?.sessionId && projectHash && trimAnchor) {
       const fr = await runFileRewindFlow({
         sessionId: sel.sessionId, projectHash, messageUuid: trimAnchor.uuid, kind: fileKind, cwd: cwd || '',
         running: rbRunning, ui: rbFileUi, beforeRestore: prepareConversation, silent: softFiles, firstPrompt: rbFirstPrompt,
@@ -13009,13 +13183,29 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!convPrepared) await prepareConversation();
     // ③ 提交。r206:只有提交请求本身抛异常才算裁剪失败。请求回来之后的页面处理放在下面另一个 try 里 —— 转草稿那几步抛错
     //    不说成「裁剪失败、会话记录没有改动」。
+    let tr = null;
     if (!trimFailed && sel?.sessionId && projectHash) {
-      let tr = null;
+      refreshTargetSnapshot();
       try {
-        // r188:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)—— 刚停下的回合还在收尾窗里、
-        // 或进程退出时又追加了一笔收尾记录。不以「本窗格发过停止」为前提。
+        // r188:遇 SESSION_RUNNING / SESSION_CHANGED / SESSION_MESSAGE_STARTED_UNPERSISTED 重新预览再提交(最多约 6 秒)——
+        // 刚停下的回合还在收尾窗里、或进程退出时又追加了一笔收尾记录。不以「本窗格发过停止」为前提。
         markSelfWrite(sel.sessionId);
-        tr = await runHistoryOpSettled(sel.sessionId, 'trim', body);
+        tr = await runHistoryOpSettled(sel.sessionId, 'trim', body, {
+          onRetry: async (retryRes) => {
+            if (retryRes?.code === 'SESSION_RUNNING' && !turnStoppedForRb && stillHere()) {
+              turnStoppedForRb = true;
+              refreshTargetSnapshot();
+              const pidNow = activeProcRef.current || backgroundPidRef.current || startPid;
+              await stopTurnForRollback({
+                pid: pidNow,
+                ownerKey: rbKey,
+                sessionId: sel?.sessionId,
+                withdrawUuids: rbWithdrawUuids,
+                cancelQueued: true,
+              });
+            }
+          },
+        });
         markSelfWrite(sel.sessionId);
         if (!tr.ok) { trimFailed = true; trimFailure = tr; }
       } catch { trimFailed = true; if (!trimFailure) trimFailure = { thrown: true }; }
@@ -13052,9 +13242,29 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r216:提交结束(预览就失败的也在这里)→ 撤回的那次发送据此拦下(成功,含「本来就不在」:report.absent,按普通成功处理)
     // 或照常发出。与上面的结果之间只有同步的转草稿处理,没有等待。
     deliveryWithdrawal?.settle(!trimFailed);
-    // r217(接口 3.2):回退的是并入气泡 → 成功后(含「本来就不在」)排队里这条并入条目去掉:它已撤回或被丢弃,接下来按模式
-    // 重发或回填,不留一个已撤回却仍显示「已并入」(或被对账翻成待复核)的条目。失败时不动,按排队栏现有规则对账。
-    if (!trimFailed && steerTarget) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), msg.steerUuid || msg.uuid);
+    // r361a: 提交成功后、释放 rollbackBusyRef 之前执行受截断后续排队的两路径两态清理（absent 经 /api/chat/queue/withdraw 补撤已交付项并移除本地待发项）。
+    if (!trimFailed && sel?.sessionId) {
+      const submitAbsent = tr?.data?.report?.target === 'absent';
+      await useStore.getState().cleanupRolledBackTailQueue(queueKeyFor(sel), {
+        anchorUuid: trimAnchor?.uuid || effectiveMsg.steerUuid || effectiveMsg.uuid,
+        tailUuids: rbWithdrawUuids || [],
+        absentTarget: submitAbsent,
+        sessionId: sel.sessionId,
+        steerTarget,
+        anchorTs: Number.isFinite(rbCutTs) ? rbCutTs : 0,
+      });
+    }
+    // r217(接口 3.2) / r361a:回退的是并入气泡 → 成功后(含「本来就不在」)按 steerUuid 与 uuid 双键去重清理排队与内存已吸收列表。
+    if (!trimFailed && steerTarget) {
+      const dropIds = [...new Set([effectiveMsg.steerUuid, effectiveMsg.uuid, msg.steerUuid, msg.uuid].filter((v) => typeof v === 'string' && v.trim()))];
+      for (const did of dropIds) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), did);
+      const dropLowSet = new Set(dropIds.map((v) => v.trim().toLowerCase()));
+      setAbsorbedSteers((prev) => {
+        if (!Array.isArray(prev) || !prev.length) return prev;
+        const next = prev.filter((it) => !dropLowSet.has(normLow(it?.steerId)));
+        return next.length === prev.length ? prev : (next.length ? next : EMPTY_ARRAY);
+      });
+    }
 
     // r228(接口 3.1.4):对话提交成功 → 结束提示接上文件这一步的结果句(重做整轮照原来不提示)。仍在本会话时等重发真正发出(重发的
     // 气泡出现)那一刻再显示(见下方 resendSentRef),没有可重发的内容时在最后显示;切走、放弃重发时随留给本会话的提示一起给出。
@@ -13114,6 +13324,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
 
     // 3) 在跑的回合已在破坏性阶段开头停下(r188);这里只清本窗格的流式显示。
+    // r361a: 若因 absent 预览未提前停回合且此时仍有活跃进程，提交与补撤已完成，准备重发前补停回合（不带 cancelQueued 防覆盖核对态）。
+    if (!turnStoppedForRb && stillHere() && mode !== 'edit') {
+      const pidAfterAbsent = activeProcRef.current || backgroundPidRef.current || startPid;
+      if (pidAfterAbsent) {
+        turnStoppedForRb = true;
+        await stopTurnForRollback({
+          pid: pidAfterAbsent,
+          ownerKey: rbKey,
+          sessionId: sel?.sessionId,
+          withdrawUuids: null,
+          cancelQueued: false,
+        });
+      }
+    }
     updateStreaming(false);
     setStreamingText('');
     setStreamingThinking('');
@@ -13124,7 +13348,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setStreamHistCutoff(null); // BF-1:流已中止,截断随之作废(重发会设新的)
 
     // 4) trim UI
-    truncateUi();
+    truncateUi(tr?.data?.report?.forkAtUuid);
     // r188:回退已完成,撤掉「正在停止」那条提示(只在当前显示的仍是它时撤,文件侧的提示不动)。
     setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE ? null : cur));
 
@@ -13181,7 +13405,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r216:没走到裁剪(没有会话编号、停回合或还原文件时抛错)的出口按「没有裁剪成功」放行那次发送;已 settle 过的这里是空操作。
       deliveryWithdrawal?.settle(false);
     }
-  }, [chatMessages, messages, fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, resendReplacing, paneStillOn, stopTurnForRollback, setPendingEditRollback]);
+  }, [fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, getLocalMessages, resolveSteerAnchor, resendReplacing, paneStillOn, stopTurnForRollback, setPendingEditRollback]);
   useEffect(() => { handleRollbackRef.current = handleRollback; }, [handleRollback]);
 
   // r211 / r228:「检查点」下拉回到检查点。桌面(会话头 ⋮)与手机抽屉(经 CHECKPOINT_RESTORE_EVENT 交给本窗格)两个入口
@@ -13543,6 +13767,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
+        steerLegacyOffsetRef.current = {};
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
         try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
 
@@ -13911,25 +14136,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // steer 气泡用 ref 取最新渲染函数,避免闭包过期。
   const renderSteerBubbleRef = useRef(renderSteerBubble);
   renderSteerBubbleRef.current = renderSteerBubble;
-  // r191:重接尾巴。独立小组件、不并进历史回合(历史列表不随流逐帧重渲);退场在渲染期算,
-  // 与历史换上新内容同一帧。headless:与那一轮接着往下写,不另起摘要行。
-  const reattachTailView = useMemo(() => {
-    if (!reattachTail || reattachTail.owner !== sessionQueueKey) return null;
+  // r191 / r361a:重接尾巴可见块（放行思考、正文与运行中 tool_use）。先于 reattachEntries 算，供 reattachHostUuid 与互斥宿主共用。
+  const reattachTailBlocks = useMemo(() => {
+    if (!reattachTail || reattachTail.owner !== sessionQueueKey) return EMPTY_ARRAY;
     const vis = visibleTailBlocks(reattachTail, streamingBlocks, messages);
-    if (!vis.length) return null;
-    return (
-      <div data-turn-role="reattach-tail">
-        <StripRoundContext.Provider value={{ forceOpen: true, headless: true, summary: null }}>
-          <TurnBubble turn={{
-            uuid: 'reattach-tail', type: 'turn', timestamp: new Date().toISOString(), model: streamingModel,
-            text: [], thinking: [], toolCalls: [],
-            blocks: vis.map((b) => ({ type: b.type, content: b.content })),
-            usage: null,
-          }} />
-        </StripRoundContext.Provider>
-      </div>
-    );
-  }, [reattachTail, streamingBlocks, messages, sessionQueueKey, streamingModel]);
+    if (!vis.length) return EMPTY_ARRAY;
+    return vis.map((b) => (b.type === 'tool_use'
+      ? { type: 'tool_use', toolCall: b.toolCall }
+      : { type: b.type, content: b.content }));
+  }, [reattachTail, streamingBlocks, messages, sessionQueueKey]);
   const isSessionReadOnly = Boolean(selectedSession?.archived || isPaneRestricted);
   const liveTurnUserAttachments = useMemo(
     () => buildTurnUserAttachmentsMap([...peerPlacement.list, ...renderChat], sessionWorkspaceRoot).latestActivePaths,
@@ -14002,7 +14217,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 与重接尾巴({!liveTurnVisible && reattachTailView}),同样按页面顺序补进条目:兜底气泡记成用户消息条目,尾巴记成尾巴条目。
   // 判定遇到它们返回 null,实时行退回底部独立状态行(画在两者之后),不再挂在它们上面那个历史回合的头行上、落到页面中间。
   // 尾巴元素每个流式片段都换身份,依赖里只放「尾巴画没画」的布尔值,免得这个记忆化每帧重算。
-  const reattachTailShown = !liveTurnVisible && reattachTailView != null;
+  const reattachTailShown = !liveTurnVisible && reattachTailBlocks.length > 0;
   const reattachStreamToolIds = useMemo(() => {
     if (!(liveVisible && isStreaming && reattachStream)) return EMPTY_ARRAY;
     if (!streamingToolCalls.length) return streamToolResultIds;
@@ -14062,6 +14277,89 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     reattach: true, stopping, compacting: liveCompacting,
     label: reattachLabelUse, startedAt: reattachStartedAt, headExtra: reattachHeadExtra,
   } : null), [reattachHostUuid, stopping, liveCompacting, reattachLabelKey, reattachStartedAt, reattachHeadExtra]); // eslint-disable-line react-hooks/exhaustive-deps
+  // r361a (P0-THINK-01): 无快照重接尾巴的互斥实时状态行宿主（严格 && !reattachHostUuid 防双宿主）。
+  // 当尾巴包含思考/工具工作组且未产出正文时，尾巴自身 WorkGroup 头行承载唯一实时状态行，直接点击即可展开。
+  const reattachTailHosted = !liveTurnVisible && !reattachHostUuid && reattachTailBlocks.length > 0
+    && isLiveLineHostedByGroup({ blocks: reattachTailBlocks, stopping, compacting: liveCompacting, chatMode: liveChatMode });
+  const reattachTailLabel = reattachTailHosted ? streamingLineLabel({
+    blocks: reattachTailBlocks, thinking: streamingThinking, text: streamingText, toolCalls: streamingToolCalls,
+    sawModelOutput, stopping, compacting: liveCompacting,
+  }) : null;
+  const reattachTailLabelUse = reattachTailLabel && reattachTailLabel.phase !== 'connecting' ? reattachTailLabel : null;
+  const reattachTailLabelKey = reattachTailLabelUse
+    ? `${reattachTailLabelUse.phase}\u0000${reattachTailLabelUse.verb}\u0000${reattachTailLabelUse.object || ''}`
+    : '';
+  const reattachTailHostValue = useMemo(() => (reattachTailHosted ? {
+    reattach: true, stopping, compacting: liveCompacting,
+    label: reattachTailLabelUse, startedAt: reattachStartedAt, headExtra: reattachHeadExtra,
+  } : null), [reattachTailHosted, stopping, liveCompacting, reattachTailLabelKey, reattachStartedAt, reattachHeadExtra]); // eslint-disable-line react-hooks/exhaustive-deps
+  const reattachTailView = useMemo(() => {
+    if (!reattachTailBlocks.length) return null;
+    const bubble = (
+      <TurnBubble turn={{
+        uuid: 'reattach-tail', type: 'turn', timestamp: new Date().toISOString(), model: streamingModel,
+        text: [], thinking: [], toolCalls: [],
+        blocks: reattachTailBlocks,
+        usage: null,
+      }} />
+    );
+    return (
+      <div data-turn-role="reattach-tail">
+        <StripRoundContext.Provider value={{ forceOpen: true, headless: true, summary: null }}>
+          {reattachTailHostValue
+            ? <LiveHostContext.Provider value={reattachTailHostValue}>{bubble}</LiveHostContext.Provider>
+            : bubble}
+        </StripRoundContext.Provider>
+      </div>
+    );
+  }, [reattachTailBlocks, streamingModel, reattachTailHostValue]);
+  // r361a (P0-THINK-01): 并入后非 partial legacy 切口偏移切片与底部 StreamingStatusLine 可展开条目（零双份渲染）。
+  const tailLegacySlice = useMemo(() => {
+    if (!Array.isArray(liveSteerSegments) || !liveSteerSegments.length) return null;
+    let lastCutId = '';
+    for (let i = liveSteerSegments.length - 1; i >= 0; i -= 1) {
+      const sid = liveSteerSegments[i]?.steer?.steerId;
+      if (typeof sid === 'string' && sid.trim()) { lastCutId = sid.trim().toLowerCase(); break; }
+    }
+    const off = lastCutId ? steerLegacyOffsetRef.current[lastCutId] : null;
+    if (!off) return null;
+    const nextThinking = streamingThinking.startsWith(off.thinkingSnapshot)
+      ? streamingThinking.slice(off.thinkingLen)
+      : (streamingThinking !== off.thinkingSnapshot ? streamingThinking : '');
+    const nextToolCalls = streamingToolCalls.filter((tc, idx) => (
+      tc && (tc.id ? !off.toolIds.has(String(tc.id)) : idx >= off.toolCount)
+    ));
+    return { thinking: nextThinking, toolCalls: nextToolCalls };
+  }, [liveSteerSegments, streamingThinking, streamingToolCalls]);
+  const inspectScopeKey = `${sessionQueueKey}:${streamRunId || streamStartRef.current || ''}`;
+  const normalUpperHasWorkGroup = useMemo(() => hasRenderedLiveWorkGroup({
+    liveSteerSegments,
+    streamingBlocks,
+    streamingThinking,
+    streamingToolCalls,
+    chatMode: liveChatMode,
+  }), [liveSteerSegments, streamingBlocks, streamingThinking, streamingToolCalls, liveChatMode]);
+  const normalInspectItems = useMemo(() => {
+    if (!liveTurnVisible || liveLineHosted || normalUpperHasWorkGroup) return null;
+    return collectInspectableLiveItems({
+      blocks: streamingBlocks,
+      thinking: streamingThinking,
+      toolCalls: streamingToolCalls,
+      segBlocks: liveSteerSegments ? (liveSteerSegments[liveSteerSegments.length - 1]?.blocks || []) : null,
+      legacySlice: liveSteerSegments ? tailLegacySlice : null,
+    });
+  }, [liveTurnVisible, liveLineHosted, normalUpperHasWorkGroup, streamingBlocks, streamingThinking, streamingToolCalls, liveSteerSegments, tailLegacySlice]);
+  const reattachInspectItems = useMemo(() => {
+    if (!(liveVisible && isStreaming && reattachStream && !reattachHostUuid && !reattachTailHosted)) return null;
+    if (reattachTailView !== null) return null;
+    return collectInspectableLiveItems({
+      blocks: streamingBlocks,
+      thinking: streamingThinking,
+      toolCalls: streamingToolCalls,
+      segBlocks: null,
+      historyIndex: tailHistoryIndex(messages),
+    });
+  }, [liveVisible, isStreaming, reattachStream, reattachHostUuid, reattachTailHosted, reattachTailView, streamingBlocks, streamingThinking, streamingToolCalls, messages]);
 
   // r148 P6:会话汇总(费用 / 工具调用数 / 用过的模型)记忆化 —— 只在消息列表、provider 或查价数据变了才重算。
   // 原来这三样在下面的提前 return 之后做普通计算:会话组件每渲染一次(流式时每帧一次)就把全部历史消息
@@ -15529,7 +15827,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   <LiveHostContext.Provider value={liveHostValue}>
                     {liveStreamBubble}
                   </LiveHostContext.Provider>
-                  {/* r157:状态行被最后一个工作组的头行承载时,底部不再另起一行 */}
+                  {/* r157 / r361a:状态行被最后一个工作组的头行承载时,底部不再另起一行;未承载且上方无过程组时支持点击展开 */}
                   {!liveLineHosted && (
                     <StreamingStatusLine
                       blocks={streamingBlocks}
@@ -15540,6 +15838,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                       stopping={stopping}
                       compacting={liveCompacting}
                       tokenRate={liveTokenRate}
+                      inspectItems={normalInspectItems}
+                      inspectScopeKey={inspectScopeKey}
                     />
                   )}
                 </>
@@ -15585,8 +15885,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               )}
               {/* reattach 唯一的活体指示:气泡与 Connecting 都关掉了,只留这一行状态
                   (在做什么 + 已用时长),否则历史卡两次刷新之间界面完全静止,像卡死。
-                  r186:那一轮在历史里的回合最后一个工作组头行承载了状态行时,这里不再另起一行。 */}
-              {liveVisible && isStreaming && reattachStream && !reattachHostUuid && (
+                  r186 / r361a:那一轮在历史里的回合或重接尾巴最后一个工作组头行承载了状态行时,这里不再另起一行;
+                  降级无尾巴(early_overflow/stream_gap)时若流中已有思考/工具,支持点击展开且按历史双去重。 */}
+              {liveVisible && isStreaming && reattachStream && !reattachHostUuid && !reattachTailHosted && (
                 <StreamingStatusLine
                   blocks={streamingBlocks}
                   thinking={streamingThinking}
@@ -15597,6 +15898,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   sawModelOutput={sawModelOutput}
                   stopping={stopping}
                   compacting={!!liveStatus?.compacting}
+                  inspectItems={reattachInspectItems}
+                  inspectScopeKey={inspectScopeKey}
                 />
               )}
               {/* 等待状态行(G):压缩中/API 重试/限流等待的明确说明。与 StreamingStatusLine
@@ -20086,11 +20389,20 @@ export default function App() {
   // 审计批A6:ws-reconnected 时重跑 —— 断线期间的 custom/auto-titles、context-1m
   // 广播已永久丢失,重连补拉一次收敛(与权限卡/列表对账同构;hydrate 均幂等)。
   useEffect(() => {
-    const hydrate = () => { useStore.getState().hydrateCustomTitles(); useStore.getState().hydrateAutoTitles(); useStore.getState().hydrateContext1m(); useStore.getState().hydrateDisplayName(); useStore.getState().hydrateSidebarView(); useStore.getState().hydrateSideBranches(); };
+    if (authLocked) return undefined;
+    const hydrate = () => {
+      useStore.getState().hydrateCustomTitles();
+      useStore.getState().hydrateAutoTitles();
+      useStore.getState().hydrateContext1m();
+      useStore.getState().hydrateDisplayName();
+      useStore.getState().hydrateSidebarView();
+      useStore.getState().hydrateSideBranches();
+      useStore.getState().hydrateBusySendMode();
+    };
     hydrate();
     window.addEventListener('cgui:ws-reconnected', hydrate);
     return () => window.removeEventListener('cgui:ws-reconnected', hydrate);
-  }, []);
+  }, [authLocked]);
 
   // R13:serverEpoch 是"当前服务实例"的身份,进程重启必变,而重启必然断开 WS —— 重连即重取,
   // 免得重启后的下一次发送被 409 TURN_SERVER_CHANGED 打回(启动那一份在这里顺带取)。

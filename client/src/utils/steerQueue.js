@@ -89,12 +89,30 @@ export function isDeliveryBarrier(item) {
 //      `cmd === '/btw' || cmd.startsWith('/btw ')`,cmd 为去空白后转小写):正常不会进队列;万一在队列里(旧条目),
 //      留本地由窗格经 handleSend 处理,交给命令行只会得到「isn't available in this environment」。
 // /goal 只在发出时多画一条乐观目标条(parseGoalCommand),命令行照常处理,记录到达后目标条照旧从历史显示,所以交给命令行。
-const SEND_PATH_SLASH_RE = /^\/(?:compact|clear)\b/;
+const LOCAL_ONLY_SLASH_RE = /^\/(?:compact|clear|btw|side|remote-control|rc)(?:$|\s)/i;
+const LOCAL_ONLY_BARE_RC_RE = /^remote-control(?:$|\s)/i;
 export function isLocalOnlyCommand(text) {
   const t = String(text || '').trim();
-  if (SEND_PATH_SLASH_RE.test(t)) return true;
-  const cmd = t.toLowerCase();
-  return cmd === '/remote-control' || cmd === '/rc' || cmd === 'remote-control' || cmd === '/btw' || cmd.startsWith('/btw ');
+  return LOCAL_ONLY_SLASH_RE.test(t) || LOCAL_ONLY_BARE_RC_RE.test(t);
+}
+
+// r361a: 运行中按 Enter / Cmd(Ctrl)+Enter 的发送动作决策（纯函数，覆盖默认方式、例外保护与无活跃回合安全回落排队）。
+export function resolveBusyEnterAction({
+  isStreaming = false,
+  busySendMode = 'queue',
+  modKey = false,
+  editingResend = false,
+  text = '',
+  canSteer = true,
+} = {}) {
+  if (!isStreaming || editingResend || isLocalOnlyCommand(text)) {
+    return { steer: false, fallbackToQueue: false };
+  }
+  const wantSteer = busySendMode === 'steer' ? !modKey : !!modKey;
+  if (wantSteer && !modKey && !canSteer) {
+    return { steer: false, fallbackToQueue: true };
+  }
+  return { steer: wantSteer, fallbackToQueue: false };
 }
 
 // 可交给命令行的条目种类:排除隐藏续跑(hidden / hiddenUserMessage,含取回占位槽)、跨会话「处理」(opts.xsProcess)、

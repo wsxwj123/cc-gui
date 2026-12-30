@@ -38,7 +38,7 @@ import {
   resolveAndMigrateFontScale,
   applyFontScaleToDocument,
 } from '../utils/fontScale.js';
-import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
+import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, isMsgUuid, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
 import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, RECONCILE_MAX_WAIT_MS, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
 import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder, DEFAULT_SIDEBAR_FILTERS } from '../utils/projectPanel.js';
@@ -1691,6 +1691,23 @@ async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, myToken, g
   }
 }
 
+export const BUSY_SEND_MODE_STORAGE_KEY = 'cgui-busy-send-mode';
+export const DEFAULT_BUSY_SEND_MODE = 'queue';
+const VALID_BUSY_SEND_MODES = new Set(['queue', 'steer']);
+export function readBusySendMode(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  if (!storage || typeof storage.getItem !== 'function') return DEFAULT_BUSY_SEND_MODE;
+  try {
+    const raw = storage.getItem(BUSY_SEND_MODE_STORAGE_KEY);
+    return typeof raw === 'string' && VALID_BUSY_SEND_MODES.has(raw) ? raw : DEFAULT_BUSY_SEND_MODE;
+  } catch {
+    return DEFAULT_BUSY_SEND_MODE;
+  }
+}
+let busySendModeWriteSeq = 0;
+let busySendModeReadSeq = 0;
+let busySendModeInFlightPuts = 0;
+let pendingBusySendModeHydrate = false;
+
 export const useStore = create((set, get) => ({
   // Data
   projects: [],
@@ -1706,6 +1723,70 @@ export const useStore = create((set, get) => ({
   // r151a:GET /api/auto-audit/status 的应答(第三方 auto 审计:official / enabled / providerId / 审核模型…);
   // null = 还没取到(此时"是不是第三方"沿用 providerHint、总开关按关)。WS auto-audit / third-party-auto 广播刷新。
   autoAuditStatus: null,
+  // r361a: AI 运行中发送消息默认方式（queue=排队 / steer=并入，默认 queue），经 /api/prefs/busy-send-mode 持久化与 WS 同步。
+  busySendMode: readBusySendMode(),
+  applyRemoteBusySendMode: (value) => {
+    if (typeof value !== 'string' || !VALID_BUSY_SEND_MODES.has(value)) return;
+    busySendModeWriteSeq += 1;
+    try { localStorage.setItem(BUSY_SEND_MODE_STORAGE_KEY, value); } catch {}
+    set({ busySendMode: value });
+  },
+  hydrateBusySendMode: async () => {
+    if (busySendModeInFlightPuts > 0) {
+      pendingBusySendModeHydrate = true;
+      return;
+    }
+    const myRead = ++busySendModeReadSeq;
+    const snapWrite = busySendModeWriteSeq;
+    try {
+      const res = await fetch('/api/prefs/busy-send-mode', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      const val = data?.value;
+      if (typeof val !== 'string' || !VALID_BUSY_SEND_MODES.has(val)) return;
+      if (busySendModeInFlightPuts === 0 && myRead === busySendModeReadSeq && snapWrite === busySendModeWriteSeq) {
+        try { localStorage.setItem(BUSY_SEND_MODE_STORAGE_KEY, val); } catch {}
+        set({ busySendMode: val });
+      }
+    } catch { /* 网络暂不可用，等待重连或下次打开设置 */ }
+  },
+  setBusySendMode: async (value) => {
+    if (typeof value !== 'string' || !VALID_BUSY_SEND_MODES.has(value)) {
+      return { ok: false, status: 400, code: 'BUSY_SEND_MODE_INVALID', error: 'value 必须是 queue / steer 之一' };
+    }
+    const myWrite = ++busySendModeWriteSeq;
+    busySendModeInFlightPuts += 1;
+    try {
+      const res = await fetch('/api/prefs/busy-send-mode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || null,
+          error: data?.error || `保存失败（HTTP ${res.status}）`,
+        };
+      }
+      const confirmed = typeof data?.value === 'string' && VALID_BUSY_SEND_MODES.has(data.value) ? data.value : value;
+      if (myWrite === busySendModeWriteSeq) {
+        try { localStorage.setItem(BUSY_SEND_MODE_STORAGE_KEY, confirmed); } catch {}
+        set({ busySendMode: confirmed });
+      }
+      return { ok: true, value: confirmed };
+    } catch {
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: '网络错误，请重试' };
+    } finally {
+      busySendModeInFlightPuts = Math.max(0, busySendModeInFlightPuts - 1);
+      if (busySendModeInFlightPuts === 0 && pendingBusySendModeHydrate) {
+        pendingBusySendModeHydrate = false;
+        void get().hydrateBusySendMode();
+      }
+    }
+  },
   // r344 / r352: 响应式远端/公网访问态（Fail-Closed：未落定前 resolved=false, isLocal=false），
   // 由 App.jsx 与 SettingsPanel.jsx 的 /api/auth-status 同步写入，消除首帧 Fail-Open 与静态 window 读滞后。
   remoteAccessProfile: null,
@@ -4832,6 +4913,136 @@ export const useStore = create((set, get) => ({
       return { messageQueue: nextQueue };
     });
     return removed;
+  },
+  // r361a (P0-ROLLBACK-01 / B05): 回退提交成功后、释放 rollbackBusyRef 前的受截断后续排队清理。
+  // - 子路径 A（目标重试窗内落盘，!absentTarget）：服务端步骤 6c 已撤回在途排队，前端仅清残留本地副本；
+  // - 子路径 B（absentTarget === true）：服务端 settleAbsent 仅撤目标自身，前端按两态分流：
+  //   ① 已交付后续项经 POST /api/chat/queue/withdraw 分批补撤（cancelled/beforeHandoff 移除，started 保留对账，unknown/错转 reconcile）；
+  //   ② 尚在本地待发的受截断后续项直接移除（不误删 kept、认领中、后台在途或目标之前的条目）。
+  cleanupRolledBackTailQueue: async (sessionKey, {
+    anchorUuid = '',
+    tailUuids = [],
+    absentTarget = false,
+    sessionId = null,
+    steerTarget = false,
+    anchorTs = 0,
+  } = {}) => {
+    if (!sessionKey) return;
+    const norm = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+    const anchorLow = norm(anchorUuid);
+    const tailSet = new Set((Array.isArray(tailUuids) ? tailUuids : []).map(norm).filter((u) => u && u !== anchorLow));
+    const itemHasAnyUuid = (item, set) => {
+      if (!item || !set.size) return false;
+      if (set.has(norm(item.steerId))) return true;
+      if (isDelivered(item)) {
+        if (set.has(norm(item.delivery.uuid))) return true;
+        if (Array.isArray(item.delivery.prev) && item.delivery.prev.some((u) => set.has(norm(u)))) return true;
+      } else if (Array.isArray(item.formerDeliveryUuids) && item.formerDeliveryUuids.some((u) => set.has(norm(u)))) {
+        return true;
+      }
+      return false;
+    };
+    if (!absentTarget) {
+      for (const u of tailSet) get().dropRolledBackSteer(sessionKey, u);
+      return;
+    }
+    const snap = get().messageQueue[sessionKey] || [];
+    if (!snap.length) return;
+    const anchorSet = anchorLow ? new Set([anchorLow]) : new Set();
+    const anchorIdx = anchorLow ? snap.findIndex((it) => itemHasAnyUuid(it, anchorSet)) : -1;
+    // 注意：当服务端 settleAbsent 撤回目标并广播 cancelled 后，orderQueue 会将已取消的本地目标排到
+    // 仍处于 delivered 态的后方排队项之后，因此不可单纯依赖数组下标 i > anchorIdx，而应以入队时刻 queuedAt 为主判据。
+    const anchorItem = anchorIdx >= 0 ? snap[anchorIdx] : null;
+    const refTs = Number.isFinite(anchorItem?.queuedAt) && anchorItem.queuedAt > 0
+      ? anchorItem.queuedAt
+      : (anchorTs > 0 ? anchorTs : 0);
+    const deliveredTargets = [];
+    const localRemoveIds = new Set();
+    for (let i = 0; i < snap.length; i += 1) {
+      const it = snap[i];
+      if (!it || it.claimDraft || it.steerState === 'bg-sending') continue;
+      if (anchorIdx >= 0 && i === anchorIdx) continue;
+      if (anchorLow && itemHasAnyUuid(it, anchorSet)) continue;
+      const afterByTime = refTs > 0
+        ? (Number.isFinite(it.queuedAt) ? it.queuedAt >= refTs - 1000 : !steerTarget)
+        : !steerTarget;
+      const inTail = itemHasAnyUuid(it, tailSet) || (anchorIdx >= 0 && i > anchorIdx) || afterByTime;
+      if (!inTail) continue;
+      if (isDelivered(it)) {
+        deliveredTargets.push(it);
+      } else if (it.steerState !== 'kept') {
+        localRemoveIds.add(it.queueId);
+      }
+    }
+    const removeDeliveredIds = new Set();
+    const reconcileDeliveredIds = new Set();
+    if (deliveredTargets.length > 0 && sessionId) {
+      const validUuids = [];
+      const seenUuid = new Set();
+      for (const it of deliveredTargets) {
+        for (const rawU of deliveryUuids(it)) {
+          const low = norm(rawU);
+          if (isMsgUuid(low) && !seenUuid.has(low)) {
+            seenUuid.add(low);
+            validUuids.push(low);
+          }
+        }
+      }
+      const removedUuids = new Set();
+      const startedUuids = new Set();
+      const unknownUuids = new Set();
+      for (let i = 0; i < validUuids.length; i += QUEUE_UUIDS_MAX) {
+        const batch = validUuids.slice(i, i + QUEUE_UUIDS_MAX);
+        const res = await requestWithdraw({ sessionId, uuids: batch });
+        const body = withdrawResultOf(res);
+        if (!body) {
+          for (const u of batch) unknownUuids.add(u);
+          continue;
+        }
+        for (const u of (Array.isArray(body.beforeHandoff) ? body.beforeHandoff : [])) removedUuids.add(norm(u));
+        for (const u of (Array.isArray(body.cancelled) ? body.cancelled : [])) removedUuids.add(norm(u));
+        for (const u of (Array.isArray(body.started) ? body.started : [])) startedUuids.add(norm(u));
+        for (const u of (Array.isArray(body.unknown) ? body.unknown : [])) unknownUuids.add(norm(u));
+      }
+      for (const it of deliveredTargets) {
+        const uuids = deliveryUuids(it).map(norm).filter(isMsgUuid);
+        if (!uuids.length) {
+          reconcileDeliveredIds.add(it.queueId);
+          continue;
+        }
+        if (uuids.some((u) => startedUuids.has(u))) continue; // started: 交由历史刷新对账，不硬删
+        if (uuids.some((u) => unknownUuids.has(u)) || !uuids.every((u) => removedUuids.has(u))) {
+          reconcileDeliveredIds.add(it.queueId);
+        } else {
+          removeDeliveredIds.add(it.queueId);
+        }
+      }
+    } else if (deliveredTargets.length > 0) {
+      for (const it of deliveredTargets) reconcileDeliveredIds.add(it.queueId);
+    }
+    if (!localRemoveIds.size && !removeDeliveredIds.size && !reconcileDeliveredIds.size) return;
+    set((s) => {
+      const list = s.messageQueue[sessionKey] || [];
+      let changed = false;
+      const nextList = [];
+      for (const it of list) {
+        if (!it || it.claimDraft || it.steerState === 'bg-sending') { nextList.push(it); continue; }
+        if (!isDelivered(it) && localRemoveIds.has(it.queueId)) { changed = true; continue; }
+        if (isDelivered(it) && removeDeliveredIds.has(it.queueId)) { changed = true; continue; }
+        if (isDelivered(it) && reconcileDeliveredIds.has(it.queueId)) {
+          if (it.delivery.state !== 'reconcile') {
+            changed = true;
+            nextList.push({ ...it, delivery: { ...it.delivery, state: 'reconcile' } });
+            continue;
+          }
+        }
+        nextList.push(it);
+      }
+      if (!changed) return s;
+      const nextQueue = { ...s.messageQueue, [sessionKey]: nextList };
+      if (!persistQueueSnapshot(nextQueue, true)) return s;
+      return { messageQueue: nextQueue };
+    });
   },
   // r196:给刚入队的条目补写入队快照 owner(按 queueId,先落盘核验;返回写没写成)。窗格入队那句的写法被源码守卫锁着,
   // 快照在同一个同步段里另写一次。

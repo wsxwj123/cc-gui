@@ -205,6 +205,7 @@ import { ImageLightbox } from './ImageLightbox.jsx';
 //   - summarize before / summarize after
 // onAction is invoked with { mode: 'message'|'both'|'edit'|'files'|'summarize-before'|'summarize-after' }.
 function RollbackMenu({ message, onAction }) {
+  const isSteered = message?.steered === true;
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState(null); // {top,right} viewport coords
   const wrapRef = useRef(null);
@@ -317,7 +318,9 @@ function RollbackMenu({ message, onAction }) {
         <RotateCcw size={14} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
           <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">回退消息和文件</div>
-          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">还原写文件、改文件工具改过的文件，裁剪会话，再次发送本条</div>
+          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
+            {isSteered ? '仅回退此条并入后的对话，不回退工作区文件' : '还原写文件、改文件工具改过的文件，裁剪会话，再次发送本条'}
+          </div>
         </div>
       </button>
       <button
@@ -327,39 +330,56 @@ function RollbackMenu({ message, onAction }) {
         <Pencil size={14} className="text-accent mt-0.5 shrink-0" />
         <div>
           <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">编辑后重发</div>
-          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">自动回退文件，文本回到输入框</div>
+          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
+            {isSteered ? '仅回退此条并入后的对话，文本回到输入框' : '自动回退文件，文本回到输入框'}
+          </div>
         </div>
       </button>
-      {/* r228(接口 3.1.1):只还原文件,对话不动(走命令行自己的文件备份) */}
+      {/* r228(接口 3.1.1):只还原文件,对话不动(走命令行自己的文件备份);r361a:已并入消息无独立文件检查点,明确禁用 */}
       <button
-        onClick={() => { onAction({ mode: 'files' }); setOpen(false); }}
-        className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
+        type="button"
+        disabled={isSteered}
+        title={isSteered ? '已并入消息无独立文件备份，请在所属主提问上还原文件' : undefined}
+        onClick={() => { if (isSteered) return; onAction({ mode: 'files' }); setOpen(false); }}
+        className={`w-full text-left px-3 py-2.5 flex items-start gap-2 ${isSteered ? 'opacity-45 cursor-not-allowed' : 'hover:bg-canvas-warm'}`}
       >
         <FileDiff size={14} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
           <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">只还原文件</div>
-          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">把写文件、改文件工具改过的文件还原到这条消息发送前，对话保持原样</div>
+          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
+            {isSteered ? '已并入消息无独立文件备份，请在所属主提问上还原文件' : '把写文件、改文件工具改过的文件还原到这条消息发送前，对话保持原样'}
+          </div>
         </div>
       </button>
       <div className="border-t border-canvas-deep" />
       <button
-        onClick={() => { onAction({ mode: 'summarize-before' }); setOpen(false); }}
-        className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
+        type="button"
+        disabled={isSteered}
+        title={isSteered ? '已并入消息不支持分段摘要，请在所属主提问上操作' : undefined}
+        onClick={() => { if (isSteered) return; onAction({ mode: 'summarize-before' }); setOpen(false); }}
+        className={`w-full text-left px-3 py-2.5 flex items-start gap-2 ${isSteered ? 'opacity-45 cursor-not-allowed' : 'hover:bg-canvas-warm'}`}
       >
         <Archive size={14} className="text-accent mt-0.5 shrink-0" />
         <div>
           <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">压缩此前对话</div>
-          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">此条之前的对话替换为 AI 摘要，此条及之后保留，降低上下文占用</div>
+          <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">
+            {isSteered ? '已并入消息不支持分段摘要，请在所属主提问上操作' : '此条之前的对话替换为 AI 摘要，此条及之后保留，降低上下文占用'}
+          </div>
         </div>
       </button>
       <button
-        onClick={() => { onAction({ mode: 'summarize-after' }); setOpen(false); }}
-        className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
+        type="button"
+        disabled={isSteered}
+        title={isSteered ? '已并入消息不支持分段摘要，请在所属主提问上操作' : undefined}
+        onClick={() => { if (isSteered) return; onAction({ mode: 'summarize-after' }); setOpen(false); }}
+        className={`w-full text-left px-3 py-2.5 flex items-start gap-2 ${isSteered ? 'opacity-45 cursor-not-allowed' : 'hover:bg-canvas-warm'}`}
       >
         <Scissors size={14} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
           <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">总结后回退到此处</div>
-          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">回退到此条之前，此条及之后的对话压缩为摘要保留在上下文中</div>
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
+            {isSteered ? '已并入消息不支持分段摘要，请在所属主提问上操作' : '回退到此条之前，此条及之后的对话压缩为摘要保留在上下文中'}
+          </div>
         </div>
       </button>
     </div>
