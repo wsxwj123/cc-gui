@@ -20,6 +20,7 @@ import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import {
   composePanelProjects,
   nestSideBranches,
+  excludeNestedSessions,
   sessionQueryMatchHashes,
   sortProjectRows,
   flattenSessionRows,
@@ -1583,6 +1584,19 @@ export function UnifiedSidebar() {
     pendingPermissionSessionIds, unreadSessionIds, xsPendingBySession,
   ]);
 
+  // r359 P1-PINNED-DEDUPE-01: 顶部「置顶」分区实际展示的单会话小写 ID 集合（仅当顶部置顶区已渲染且非删除中才剔除重复项；
+  // 归档/筛选未进顶部置顶区的置顶会话不在本集合中，绝不会被凭空隐藏；取消置顶后自动恢复回原项目列表）。
+  const pinnedSingleShownIds = useMemo(() => {
+    if (!hiddenLoaded) return EMPTY_SET;
+    const list = pinnedView.sessions;
+    if (!Array.isArray(list) || list.length === 0) return EMPTY_SET;
+    const set = new Set();
+    for (const s of list) {
+      if (s?.sessionId && !pendingIds.has(s.sessionId)) set.add(String(s.sessionId).toLowerCase());
+    }
+    return set.size > 0 ? set : EMPTY_SET;
+  }, [hiddenLoaded, pinnedView.sessions, pendingIds]);
+
   const flatNested = useMemo(() => {
     if (view.groupMode !== 'single') {
       return {
@@ -1590,6 +1604,7 @@ export function UnifiedSidebar() {
         childrenByParent: new Map(),
         archivedParentBranchIds: new Set(),
         forceExpandIds: new Set(),
+        excludedTopCount: 0,
       };
     }
     const combined = [];
@@ -1602,7 +1617,7 @@ export function UnifiedSidebar() {
       }
     }
     combined.sort((a, b) => (Date.parse(b.lastActivity || '') || 0) - (Date.parse(a.lastActivity || '') || 0));
-    return nestSideBranches({
+    const nested = nestSideBranches({
       allSessions: combined,
       sideBranchesById,
       pinned: EMPTY_SET,
@@ -1613,9 +1628,11 @@ export function UnifiedSidebar() {
       predicate: branchCriteriaPredicate,
       prevChildrenCache: flatBranchChildrenCacheRef.current,
     });
+    return excludeNestedSessions(nested, pinnedSingleShownIds);
   }, [
     view.groupMode, singleCandidateHashes, sessionsByProject, pendingIds, sideBranchesById,
     q, titleOf, sidebarFilters.archivedOnly, branchBasePredicate, branchCriteriaPredicate,
+    pinnedSingleShownIds,
   ]);
   const flatSessions = flatNested.topSessions;
 
@@ -1645,19 +1662,26 @@ export function UnifiedSidebar() {
         predicate: branchCriteriaPredicate,
         prevChildrenCache: pinnedSingleBranchChildrenCacheRef.current,
       });
-      for (const [pid, kids] of nested.childrenByParent) childrenBySid.set(pid, kids);
-      for (const bid of nested.archivedParentBranchIds) archivedParentBranchIds.add(bid);
-      for (const fid of nested.forceExpandIds) forceExpandIds.add(fid);
+      // r359: 若母会话与子支线同时置顶，从母会话挂接列表中剔除已单独置顶的子支线，避免置顶区内部重复出现；
+      // 保留置顶母会话下挂未置顶子支线在搜索/筛选命中时的自动展开标识（r345 B16）。
+      const deduped = excludeNestedSessions(nested, pinnedSingleShownIds);
+      for (const [pid, kids] of deduped.childrenByParent) childrenBySid.set(pid, kids);
+      for (const bid of deduped.archivedParentBranchIds) archivedParentBranchIds.add(bid);
+      for (const fid of nested.forceExpandIds) {
+        if (deduped.childrenByParent.has(fid)) forceExpandIds.add(fid);
+      }
     }
     return { childrenBySid, archivedParentBranchIds, forceExpandIds };
   }, [
     pinnedSectionCollapsed, pinnedView.sessions, sessionsByProject, pendingIds,
     sideBranchesById, q, titleOf, sidebarFilters.archivedOnly, branchBasePredicate, branchCriteriaPredicate,
+    pinnedSingleShownIds,
   ]);
 
-  const computeGroupSessions = useCallback((projectList, openSet, cacheMap) => {
+  const computeGroupSessions = useCallback((projectList, openSet, cacheMap, excludeIds = null) => {
     const map = new Map();
     const hiddenAutoMap = new Map();
+    const excludedPinnedMap = new Map();
     const childrenByHash = new Map();
     const archivedParentIdsByHash = new Map();
     const forceExpandByHash = new Map();
@@ -1683,13 +1707,17 @@ export function UnifiedSidebar() {
         predicate: branchCriteriaPredicate,
         prevChildrenCache: cacheMap,
       });
-      map.set(hash, nested.topSessions);
+      const deduped = excludeIds && excludeIds.size > 0
+        ? excludeNestedSessions(nested, excludeIds)
+        : nested;
+      map.set(hash, deduped.topSessions);
       hiddenAutoMap.set(hash, hiddenAuto);
-      childrenByHash.set(hash, nested.childrenByParent);
-      archivedParentIdsByHash.set(hash, nested.archivedParentBranchIds);
-      forceExpandByHash.set(hash, nested.forceExpandIds);
+      if (deduped.excludedTopCount > 0) excludedPinnedMap.set(hash, deduped.excludedTopCount);
+      childrenByHash.set(hash, deduped.childrenByParent);
+      archivedParentIdsByHash.set(hash, deduped.archivedParentBranchIds);
+      forceExpandByHash.set(hash, deduped.forceExpandIds);
     }
-    return { map, hiddenAutoMap, childrenByHash, archivedParentIdsByHash, forceExpandByHash };
+    return { map, hiddenAutoMap, excludedPinnedMap, childrenByHash, archivedParentIdsByHash, forceExpandByHash };
   }, [
     sessionsByProject, sideBranchesById, sidebarFilters.archivedOnly, archivedOpen, q, titleOf, pendingIds,
     showAutomationSessions, branchBasePredicate, branchCriteriaPredicate,
@@ -1698,26 +1726,28 @@ export function UnifiedSidebar() {
   const {
     map: groupSessionsByHash,
     hiddenAutoMap: groupHiddenAutoByHash,
+    excludedPinnedMap: groupExcludedPinnedByHash,
     childrenByHash: groupBranchChildrenByHash,
     archivedParentIdsByHash: groupArchivedParentBranchByHash,
     forceExpandByHash: groupForceExpandByHash,
   } = useMemo(
     () => (view.groupMode === 'single'
-      ? { map: new Map(), hiddenAutoMap: new Map(), childrenByHash: new Map(), archivedParentIdsByHash: new Map(), forceExpandByHash: new Map() }
-      : computeGroupSessions(sortedRows, expandedSet, branchChildrenCacheRef.current)),
-    [view.groupMode, computeGroupSessions, sortedRows, expandedSet],
+      ? { map: new Map(), hiddenAutoMap: new Map(), excludedPinnedMap: new Map(), childrenByHash: new Map(), archivedParentIdsByHash: new Map(), forceExpandByHash: new Map() }
+      : computeGroupSessions(sortedRows, expandedSet, branchChildrenCacheRef.current, pinnedSingleShownIds)),
+    [view.groupMode, computeGroupSessions, sortedRows, expandedSet, pinnedSingleShownIds],
   );
   const {
     map: pinnedGroupSessionsByHash,
     hiddenAutoMap: pinnedGroupHiddenAutoByHash,
+    excludedPinnedMap: pinnedGroupExcludedPinnedByHash,
     childrenByHash: pinnedBranchChildrenByHash,
     archivedParentIdsByHash: pinnedArchivedParentBranchByHash,
     forceExpandByHash: pinnedForceExpandByHash,
   } = useMemo(
     () => (pinnedSectionCollapsed
-      ? { map: new Map(), hiddenAutoMap: new Map(), childrenByHash: new Map(), archivedParentIdsByHash: new Map(), forceExpandByHash: new Map() }
-      : computeGroupSessions(pinnedView.projects, pinnedExpandedSet, pinnedBranchChildrenCacheRef.current)),
-    [pinnedSectionCollapsed, computeGroupSessions, pinnedView.projects, pinnedExpandedSet],
+      ? { map: new Map(), hiddenAutoMap: new Map(), excludedPinnedMap: new Map(), childrenByHash: new Map(), archivedParentIdsByHash: new Map(), forceExpandByHash: new Map() }
+      : computeGroupSessions(pinnedView.projects, pinnedExpandedSet, pinnedBranchChildrenCacheRef.current, pinnedSingleShownIds)),
+    [pinnedSectionCollapsed, computeGroupSessions, pinnedView.projects, pinnedExpandedSet, pinnedSingleShownIds],
   );
 
   // 三区可见会话采集与去重（置顶项目子列表 + 置顶单会话区 + 主列表/单列表），排除 draft / accessDenied / pendingIds
@@ -2653,6 +2683,7 @@ export function UnifiedSidebar() {
                   const hasArchiveToggle = archivedCount != null && (activeCount > 0 || archivedCount > 0);
                   const groupSessions = pinnedGroupSessionsByHash.get(hash) || EMPTY_ARRAY;
                   const hiddenAutoCount = pinnedGroupHiddenAutoByHash.get(hash) || 0;
+                  const excludedPinnedCount = pinnedGroupExcludedPinnedByHash.get(hash) || 0;
                   return (
                     <div key={`pin-proj:${hash}`}>
                       <div className="relative group">
@@ -2736,7 +2767,9 @@ export function UnifiedSidebar() {
                             </div>
                           ) : groupSessions.length === 0 ? (
                             <div className="px-3 py-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
-                              {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
+                              {excludedPinnedCount > 0 && !errByProject[hash]
+                                ? '全部会话已置顶，见顶部「置顶」区'
+                                : emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
                             </div>
                           ) : groupSessions.map((session) => {
                             const sidLow = session.sessionId?.toLowerCase() || '';
@@ -2931,6 +2964,8 @@ export function UnifiedSidebar() {
               <span className="inline-flex items-center gap-1.5">
                 <Loader2 size={14} className="animate-spin" />正在加载会话…
               </span>
+            ) : (!flatAccessEntry && flatNested.excludedTopCount > 0) ? (
+              '全部会话已置顶，见顶部「置顶」区'
             ) : emptyHint(hiddenOnly ? '所有工作区都已隐藏' : '暂无会话', flatAccessEntry, { hiddenAutoCount: flatHiddenAutoCount })}
           </div>
         )}
@@ -2946,6 +2981,7 @@ export function UnifiedSidebar() {
           const hasArchiveToggle = archivedCount != null && (activeCount > 0 || archivedCount > 0);
           const groupSessions = groupSessionsByHash.get(hash) || EMPTY_ARRAY;
           const hiddenAutoCount = groupHiddenAutoByHash.get(hash) || 0;
+          const excludedPinnedCount = groupExcludedPinnedByHash.get(hash) || 0;
           return (
             <div key={hash} className="border-b border-canvas-deep/25">
               <div className="relative group">
@@ -3038,7 +3074,9 @@ export function UnifiedSidebar() {
                     </div>
                   ) : groupSessions.length === 0 ? (
                     <div className="px-3 py-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
-                      {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
+                      {excludedPinnedCount > 0 && !errByProject[hash]
+                        ? '全部会话已置顶，见顶部「置顶」区'
+                        : emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
                     </div>
                   ) : groupSessions.map((session) => {
                     const sidLow = session.sessionId?.toLowerCase() || '';

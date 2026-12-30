@@ -921,6 +921,7 @@ export function nestSideBranches({
 
   const childrenByParent = new Map(); // parentSidLower -> stable session[]
   const forceExpandIds = new Set(); // parentSidLower
+  const broughtByChildIds = new Set(); // parentSidLower（自身未命中搜索/筛选，仅因带出子支线而推入）
   const topSessions = [];
 
   for (const s of topCandidates) {
@@ -944,6 +945,7 @@ export function nestSideBranches({
       }
     } else if (hitKids.length > 0) {
       topSessions.push(s);
+      broughtByChildIds.add(sidLow);
       childrenByParent.set(sidLow, reuseStableBranchArray(prevChildrenCache, sidLow, hitKids));
       forceExpandIds.add(sidLow);
     }
@@ -957,6 +959,87 @@ export function nestSideBranches({
     childrenByParent,
     archivedParentBranchIds,
     forceExpandIds,
+    broughtByChildIds,
     emptyChildren: EMPTY_BRANCH_CHILDREN,
+  };
+}
+
+/**
+ * r359: 在支线嵌套完成后，剔除已在顶部「置顶」单会话区展示的会话，避免在原项目文件夹/置顶项目/单列表中重复出现。
+ * - 先完成 nestSideBranches 再剔除：已置顶母会话的支线子会话不会脱巢浮到原项目顶层；
+ * - 若某个支线子会话本身被单独置顶，也一并从其母会话的子列表中剔除，避免展开后重复；
+ * - 搜索/筛选态下仅因带出子支线而强行留下的母会话（broughtByChildIds），若所有可见子支线均已被剔除，
+ *   同步移出该幽灵母会话及其 forceExpandIds（不计入 excludedTopCount）；
+ * - 统一以小写 sessionId 判重（与 sideBranchesById / childrenByParent 口径一致）；
+ * - excludedIds 为空时零开销原样返回，保持所有引用稳定。
+ */
+export function excludeNestedSessions(nested, excludedIds) {
+  if (!nested || !excludedIds || excludedIds.size === 0) {
+    return { ...nested, excludedTopCount: 0 };
+  }
+  const lowerExcluded = new Set();
+  for (const id of excludedIds) {
+    if (typeof id === 'string' && id) lowerExcluded.add(id.toLowerCase());
+  }
+  if (lowerExcluded.size === 0) {
+    return { ...nested, excludedTopCount: 0 };
+  }
+
+  const broughtByChildIds = nested.broughtByChildIds instanceof Set ? nested.broughtByChildIds : null;
+  const orphanParents = new Set();
+
+  let childrenByParent = nested.childrenByParent;
+  if (childrenByParent && childrenByParent.size > 0) {
+    let changed = false;
+    const nextMap = new Map();
+    for (const [pid, kids] of childrenByParent) {
+      const kept = Array.isArray(kids)
+        ? kids.filter((k) => !k?.sessionId || !lowerExcluded.has(String(k.sessionId).toLowerCase()))
+        : [];
+      if (kept.length !== (kids?.length || 0)) changed = true;
+      if (kept.length > 0) {
+        nextMap.set(pid, kept.length === kids.length ? kids : kept);
+      } else if (broughtByChildIds && broughtByChildIds.has(pid)) {
+        orphanParents.add(pid);
+      }
+    }
+    if (changed) childrenByParent = nextMap;
+  }
+
+  const origTop = Array.isArray(nested.topSessions) ? nested.topSessions : [];
+  const topSessions = [];
+  let excludedTopCount = 0;
+  for (const s of origTop) {
+    const sidLow = typeof s?.sessionId === 'string' ? s.sessionId.toLowerCase() : '';
+    if (sidLow && lowerExcluded.has(sidLow)) {
+      excludedTopCount += 1;
+      continue;
+    }
+    if (sidLow && orphanParents.has(sidLow)) {
+      continue;
+    }
+    topSessions.push(s);
+  }
+
+  let forceExpandIds = nested.forceExpandIds;
+  if (forceExpandIds && forceExpandIds.size > 0 && (orphanParents.size > 0 || excludedTopCount > 0)) {
+    let feChanged = false;
+    const nextFe = new Set();
+    for (const fid of forceExpandIds) {
+      if (orphanParents.has(fid) || lowerExcluded.has(fid)) {
+        feChanged = true;
+      } else {
+        nextFe.add(fid);
+      }
+    }
+    if (feChanged) forceExpandIds = nextFe;
+  }
+
+  return {
+    ...nested,
+    topSessions,
+    childrenByParent,
+    forceExpandIds,
+    excludedTopCount,
   };
 }

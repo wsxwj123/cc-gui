@@ -209,6 +209,7 @@ const K5_LISTENERS = [
   { file: 'client/src/hooks/useVisualAnnotationSession.js', what: '可视化标注会话 5 级单层 Esc 退场(r347)', within: 'export function useVisualAnnotationSession(', anchor: 'const onKeyDown = (e) =>', action: 'setToolbarOpen(false)' },
   { file: 'client/src/components/GuideTour.jsx', what: '功能指引浮层 Esc 关闭与左右方向键翻页(r352 M9)', within: 'export function GuideTour(', anchor: 'const onGuideKeydown = (e) =>', action: 'onClose?.()', extraTokens: ['ArrowRight', 'ArrowLeft'] },
   { file: 'client/src/components/ChatInput.jsx', what: '会话监控向上抽屉 Esc 单层退场(r349)', within: 'function ChatInput(', anchor: 'const onDrawerEsc = (e) =>', action: 'setMonitorOpen(false)' },
+  { file: 'client/src/components/SkinPanel.jsx', what: '皮肤导入与 AI 生成对话框 Esc 关闭(r359)', within: 'function SkinManagerDialog(', anchor: 'const onEsc = (e) =>', action: 'handleClose()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

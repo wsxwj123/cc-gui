@@ -1553,7 +1553,7 @@ function classifyTool(name) {
  * (见下);本函数对它的作用仍只是"不当作真实首条/标题"。
  */
 function isLocalCommandEcho(text) {
-  return /^\s*<(local-command-(caveat|stdout|stderr)|command-(name|message|args)|task-notification|cgui-tool-retry)\b/.test(text);
+  return /^\s*<(local-command-(caveat|stdout|stderr)|command-(name|message|args)|task-notification|agent-message|cgui-tool-retry)\b/.test(text);
 }
 
 // ── r151b T-X5:跨会话消息的读取端投影(接口 X.3.3「历史消息」)─────────────────────────────
@@ -1635,18 +1635,55 @@ export function coordinatorMessageOf(record) {
 // 返回 null = 按人工消息处理。
 const TASK_NOTIFICATION_ENVELOPE = /^\s*<task-notification\b[\s\S]*<\/task-notification>\s*$/;
 const TASK_NOTIFICATION_FIELD = /<(task-id|status)\b/;
-function classifyTaskNotification(text, declaredKind = null) {
+const AGENT_MSG_OPEN = '<agent-message';
+const AGENT_MSG_CLOSE = '</agent-message>';
+const AGENT_MSG_FROM_RE = /\bfrom\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
+
+/**
+ * 线性 O(n) 匹配完整 `<agent-message ...>...</agent-message>` 信封（零回溯抗 ReDoS）。
+ * 支持无属性或带任意属性（含 `from="..."` / `from='...'` / 无引号 `from=...`）。
+ * 命中时返回 `{ fromAgent, body }`；否则返回 null。
+ */
+function parseAgentMessageEnvelope(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(AGENT_MSG_OPEN) || !trimmed.endsWith(AGENT_MSG_CLOSE)) return null;
+  const nextCh = trimmed[AGENT_MSG_OPEN.length];
+  if (nextCh !== '>' && !/\s/.test(nextCh || '')) return null;
+  const openEnd = trimmed.indexOf('>', AGENT_MSG_OPEN.length);
+  if (openEnd < AGENT_MSG_OPEN.length) return null;
+  const closeStart = trimmed.length - AGENT_MSG_CLOSE.length;
+  if (closeStart < openEnd + 1) return null;
+  const openAttrs = trimmed.slice(AGENT_MSG_OPEN.length, openEnd);
+  if (openAttrs.includes('<')) return null;
+  const fromMatch = AGENT_MSG_FROM_RE.exec(openAttrs);
+  const fromAgent = (fromMatch?.[1] ?? fromMatch?.[2] ?? fromMatch?.[3] ?? '').trim() || null;
+  const body = trimmed.slice(openEnd + 1, closeStart);
+  return { fromAgent, body };
+}
+
+export function classifyTaskNotification(text, declaredKind = null) {
   // 协议明说这是人发的(origin.kind='human' / commandMode='prompt' / 带 source_uuid):
   // 全文照旧当人工消息,哪怕它粘贴了一整封信封(合同:人工来源时不隐藏)。
   if (declaredKind === 'human') return null;
   const raw = typeof text === 'string' ? text : '';
+  const agentEnv = parseAgentMessageEnvelope(raw);
+  const declaredAgent = declaredKind === 'agent-message';
+  if (declaredAgent || agentEnv) {
+    return {
+      noticeKind: 'agent-message',
+      fromAgent: agentEnv?.fromAgent || null,
+      confirmed: declaredAgent,
+      status: null,
+    };
+  }
   const declared = declaredKind === 'task-notification';
   const wellFormed = TASK_NOTIFICATION_ENVELOPE.test(raw) && TASK_NOTIFICATION_FIELD.test(raw);
   if (!declared && !wellFormed) return null;
   return {
     confirmed: declared,
-    status: raw.match(/<status>\s*([^<]*?)\s*<\/status>/)?.[1] || null,
-    taskId: raw.match(/<task-id>\s*([^<]*?)\s*<\/task-id>/)?.[1] || null,
+    status: raw.match(/<status>([^<]*)<\/status>/)?.[1]?.trim() || null,
+    taskId: raw.match(/<task-id>([^<]*)<\/task-id>/)?.[1]?.trim() || null,
   };
 }
 
@@ -2461,7 +2498,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         // /compact 等控制命令保持隐藏,不回归"斜杠命令多出隐藏消息"旧 bug。
         const cmdPrompt = reconstructCommandPrompt(text, { bareToName: !sawRealUser });
         const shownText = cmdPrompt || text;
-        if (shownText && (cmdPrompt || !isLocalCommandEcho(text))) {
+        // 经 classifyTaskNotification 判定非系统通知（返回 null）后，仍以 <task-notification / <agent-message 开头的文本
+        // 属于人工消息（人工粘贴、半闭合标签或信封后附提问等），不得再被 isLocalCommandEcho 二次吞没。
+        const isHumanNoticeLike = /^\s*<(task-notification|agent-message)\b/.test(text);
+        if (shownText && (cmdPrompt || isHumanNoticeLike || !isLocalCommandEcho(text))) {
           // This is a real user prompt — flush previous turn and start new user message
           flushTurn();
           userPromptsSinceFlush += 1;
@@ -2716,7 +2756,9 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       // source_uuid —— 协议字段说了算,不靠"缺 source_uuid"或"包含标签"猜。
       const declared = a.commandMode === 'task-notification'
         ? 'task-notification'
-        : (a.commandMode === 'prompt' || a.source_uuid) ? 'human' : null;
+        : a.commandMode === 'agent-message'
+          ? 'agent-message'
+          : (a.commandMode === 'prompt' || a.source_uuid) ? 'human' : null;
       const notification = prompt.trim() ? classifyTaskNotification(prompt, declared) : null;
       if (notification) {
         // 通知写在折叠点(回合中间)→ 与 user 形态同口径:切段保住位置,不合成人工气泡。

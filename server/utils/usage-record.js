@@ -8,7 +8,7 @@
  * 这里要保持纯函数。CLI 新增合成标签时两处一起改。
  * 刻意不收的:`<bash-input>`(用户敲的 `!` 命令)、`<pasted_content>`(用户粘贴)—— 那是用户发的。
  */
-export const SYNTHETIC_USER_ECHO_RE = /^\s*<(local-command-(caveat|stdout|stderr)|command-(name|message|args)|task-notification|cgui-tool-retry)\b/;
+export const SYNTHETIC_USER_ECHO_RE = /^\s*<(local-command-(caveat|stdout|stderr)|command-(name|message|args)|task-notification|agent-message|cgui-tool-retry)\b/;
 
 /** 回显判定用的文本:字符串本身,或数组里第一个 text 块的文本;都没有 → null。 */
 function echoProbeText(content) {
