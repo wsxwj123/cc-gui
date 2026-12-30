@@ -1112,8 +1112,8 @@ export async function verifyBaseRef(root, baseRef, { signal, timeoutMs = 5000 } 
 /**
  * 解析主仓的 `worktree list --porcelain` 输出。
  */
-export async function listWorktrees(root, { signal, timeoutMs = 10_000, platform = process.platform } = {}) {
-  const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: timeoutMs, signal });
+export async function listWorktrees(root, { signal, timeoutMs = 10_000, platform = process.platform, killTreeOnTimeout = false } = {}) {
+  const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: timeoutMs, signal, killTreeOnTimeout });
   const trees = [];
   let cur = null;
   for (const rawLine of out.stdout.split('\n')) {
@@ -1290,8 +1290,8 @@ export async function createManagedWorktree({
         reason: 'unmanaged_branch',
       });
     }
-    try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000, signal }); } catch {}
-    const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000) });
+    try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000, signal, killTreeOnTimeout }); } catch {}
+    const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000), killTreeOnTimeout });
     const inUse = trees.some((t) => !t.prunable && t.branch === branch);
     if (inUse) {
       throw makeOpError('AUTO_WORKTREE_CREATE_FAILED', 409, `managed branch still checked out: ${branch}`, {
@@ -1416,7 +1416,7 @@ export async function removeManagedWorktree({
   let mainBranch = givenMainBranch;
   if (!listed || mainBranch === null) {
     try {
-      const trees = await listWorktrees(root, { signal, timeoutMs: 10_000 });
+      const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000), killTreeOnTimeout });
       if (mainBranch === null) mainBranch = trees.find((t) => t.isMain)?.branch || null;
       if (!listed) {
         const canonWt = await canonicalizePathWithMissingTail(wtPath);

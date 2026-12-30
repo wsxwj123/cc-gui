@@ -33,8 +33,8 @@ export function isPromptOverPreview(prompt) {
 
 export function isRemoteAuthRestricted(remoteAuth) {
   if (!remoteAuth || remoteAuth.resolved !== true) return true;
-  if (remoteAuth.isLocal === true) return false;
   if (remoteAuth.viaTunnel === true) return remoteAuth.accessProfile !== 'lan-parity';
+  if (remoteAuth.isLocal === true) return false;
   return remoteAuth.viaTunnel !== false;
 }
 

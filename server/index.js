@@ -464,14 +464,22 @@ app.use((req, res, next) => {
   res.status(403).json({ error: 'Host not allowed (DNS-rebinding protection)' });
 });
 // r366: 子会话提案前置 CORS 预检（位于公网登录态、令牌校验与全局无条件跨源拦截之前）。
-// 仅当 isTauriHost() === true && isLocalReq(req) 且 Origin 精确命中 Tauri 三源白名单时放行 OPTIONS 返 204 并附精确 ACAO + Vary: Origin，
+// 遵循全站「拒绝 OR、放行 AND + !hasDotDotSegment」规范：仅当 isTauriHost() === true && isLocalReq(req)
+// 且 Origin 精确命中 Tauri 三源白名单且 normalizedPath 与 literalPath 双轨 AND 命中（且无 .. 段）时放行 OPTIONS 返 204 并附精确 ACAO + Vary: Origin，
 // 严格不下发 Access-Control-Allow-Credentials；非本机请求交由后续公网鉴权与 local-only-gate 裁决。
 app.use((req, res, next) => {
   if (!matchesApiPrefix(req, '/api/subsession-proposals')) return next();
   res.setHeader('Cache-Control', 'no-store');
   if (!isLocalReq(req)) return next();
   const origin = req.headers.origin;
-  if (isTauriHost() && isTauriDesktopOrigin(origin)) {
+  const isCanonicalProposalPath = (p) => (
+    typeof p === 'string'
+    && (p === '/api/subsession-proposals' || p.startsWith('/api/subsession-proposals/'))
+  );
+  const dualTrackAllowed = req.hasDotDotSegment !== true
+    && isCanonicalProposalPath(req.normalizedPath)
+    && isCanonicalProposalPath(req.literalPath);
+  if (isTauriHost() && isTauriDesktopOrigin(origin) && dualTrackAllowed) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     if (req.method === 'OPTIONS') {

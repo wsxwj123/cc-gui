@@ -940,8 +940,9 @@ export async function evaluateCanUseWorktree(parentCwd) {
   if (!dirTrusted) return false;
   const pre = await resolveWorktreeTrustPrecheck(parentCwd).catch(() => null);
   if (!pre || pre.kind === 'untrusted_abnormal') return false;
+  if (pre.kind === 'not_git') return false;
+  if (pre.trusted !== true || !pre.candidateRoot) return false;
   if (pre.kind === 'linked_worktree') {
-    if (pre.trusted !== true || !pre.candidateRoot) return false;
     const mainTrusted = await isWorkspaceTrusted(pre.candidateRoot).catch(() => false);
     if (!mainTrusted) return false;
   }
@@ -1244,7 +1245,7 @@ async function rollbackStartingExternalResources({
     }
   } catch {}
   for (const osPid of osPids) {
-    try { await killTreeFn(osPid, { timeoutMs: 2000 }); } catch {}
+    try { await killTreeFn(osPid, { escalateMs: 2000 }); } catch {}
   }
 
   // ② 删未完成 side-branches 映射
@@ -1868,13 +1869,24 @@ export async function createProposalFromMcp(rawArgs, {
     for (const rid of phase1.removedIds || []) broadcastProposalRemove(pid, rid, { homeKey });
 
     needGlobalEvict = true;
-    // 第二阶段：全机单飞队列清理并预占（按会话计数去重 reservedFileParents，同会话并发不退化为 0/1）
-    let capEvents = [];
+    // 第二阶段：全机单飞队列清理并预占（按会话计数去重 reservedFileParents；await 后循环同步复检消除与并发 phase1 的微任务间隙）
+    const capEvents = [];
     const reservedOk = await withGlobalCapQueue(homeKey, async () => {
-      const alreadyHasShardOrReserve = st.shardMap.has(pid) || (st.reservedFileParents.get(pid) || 0) > 0;
-      const ev = await evictGlobalCapacityIfNeeded(homeKey, pid, { needNewShard: !alreadyHasShardOrReserve });
-      capEvents = ev.broadcastEvents;
-      if (!ev.ok) return false;
+      const isGlobalCapSatisfiedNow = () => {
+        const needNew = !st.shardMap.has(pid) && (st.reservedFileParents.get(pid) || 0) === 0;
+        const shardsOk = !needNew || effectiveGlobalShardCount(st) < GLOBAL_SHARD_LIMIT;
+        const propsOk = effectiveGlobalProposalCount(st) < GLOBAL_PROPOSAL_LIMIT;
+        return shardsOk && propsOk;
+      };
+      let rounds = 0;
+      while (!isGlobalCapSatisfiedNow() && rounds < 4) {
+        rounds += 1;
+        const needNewShard = !st.shardMap.has(pid) && (st.reservedFileParents.get(pid) || 0) === 0;
+        const ev = await evictGlobalCapacityIfNeeded(homeKey, pid, { needNewShard });
+        if (ev.broadcastEvents?.length) capEvents.push(...ev.broadcastEvents);
+        if (!ev.ok) return false;
+      }
+      if (!isGlobalCapSatisfiedNow()) return false;
       st.reservedProposals += 1;
       didReserveProposal = true;
       if (!st.shardMap.has(pid)) {
@@ -2453,15 +2465,21 @@ export async function startProposalById(proposalId, rawBody, {
 
     let mainRootReal = null;
     if (rec.useWorktree) {
-      // r366 R2-重要 3: 前置纯 FS 零 git 派生门禁，异常 .git/软链在调用任何 git 命令前即返 403 WORKSPACE_NOT_TRUSTED
+      // r366 R3-重要 1: 前置纯 FS 零 git 派生门禁，按全部形态固定分支收口：
+      // 1) !wtPre 或 untrusted_abnormal -> 403 WORKSPACE_NOT_TRUSTED；
+      // 2) not_git -> 400 NOT_GIT_REPO（不调 findGitRoot）；
+      // 3) 其余所有仓库形态强制要求 wtPre.trusted === true && wtPre.candidateRoot，linked_worktree 追加复核主仓根信任。
       const wtPre = await resolveWorktreeTrustPrecheck(parentCwd).catch(() => null);
       if (!wtPre || wtPre.kind === 'untrusted_abnormal') {
         throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '工作区 Git 元数据异常或不可信，已拒绝创建 Worktree');
       }
+      if (wtPre.kind === 'not_git') {
+        throw new ProposalError(400, 'NOT_GIT_REPO', '母会话目录不是有效的 Git 仓库');
+      }
+      if (wtPre.trusted !== true || !wtPre.candidateRoot) {
+        throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '工作区仓库或主目录尚未获用户信任');
+      }
       if (wtPre.kind === 'linked_worktree') {
-        if (wtPre.trusted !== true || !wtPre.candidateRoot) {
-          throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '关联 Worktree 或其主仓库尚未获用户信任');
-        }
         const preMainTrusted = await isWorkspaceTrusted(wtPre.candidateRoot).catch(() => false);
         if (!preMainTrusted) {
           throw new ProposalError(403, 'WORKSPACE_NOT_TRUSTED', '关联 Worktree 所属主仓库尚未获用户信任');

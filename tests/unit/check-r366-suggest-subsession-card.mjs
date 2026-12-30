@@ -18,7 +18,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const origHome = process.env.HOME;
@@ -1191,6 +1191,357 @@ try {
     const wsHookSrc = fs.readFileSync(path.join(root, 'client/src/hooks/useWebSocket.js'), 'utf8');
     const pendingPingGuards = wsHookSrc.match(/if \(ws\._cguiTauriAuthPending\) return;/g) || [];
     assert.ok(pendingPingGuards.length >= 2, '心跳与 visibilitychange 的 ping 均须在 _cguiTauriAuthPending 期间跳过');
+  });
+
+  // ── 19. R3-重要 1: 伪造普通文件 .git (non_worktree_git) / 未直信 main_repo / not_git 零 git 派生拦截 ──
+  await test('19. R3-重要 1 伪造普通文件 .git、未直信 main_repo 与 not_git 全形态零 git 派生收口', async () => {
+    const wtOpsMod = await import('../../server/services/worktree-ops.js');
+    const capDir = path.join(tmpHome, '.claude-gui', 'subsession-proposals');
+    fs.rmSync(capDir, { recursive: true, force: true });
+    fs.mkdirSync(capDir, { recursive: true, mode: 0o700 });
+    proposals._resetSubsessionProposalsForTest();
+    await proposals.loadSubsessionProposals();
+
+    // (a) 未直信目录伪造普通文件 .git 指向已信任真实主仓（non_worktree_git + trusted: false）
+    const trustedMain = path.join(tmpHome, 'r366-trusted-main-target');
+    fs.mkdirSync(trustedMain, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: trustedMain, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: trustedMain, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: trustedMain, stdio: 'ignore' });
+    fs.writeFileSync(path.join(trustedMain, 'README.md'), 'init\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: trustedMain, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: trustedMain, stdio: 'ignore' });
+    const realTrustedMain = fs.realpathSync(trustedMain);
+    const trustedMainInfo = await trust.trustOf(realTrustedMain, { fresh: true });
+    await trust.trustWorkspace(realTrustedMain, trustedMainInfo.root);
+
+    const fakeDotGitDir = path.join(tmpHome, 'r366-fake-dotgit-file');
+    fs.mkdirSync(fakeDotGitDir, { recursive: true });
+    const realFakeDir = fs.realpathSync(fakeDotGitDir);
+    fs.writeFileSync(path.join(realFakeDir, '.git'), `gitdir: ${path.join(realTrustedMain, '.git')}\n`, { mode: 0o600 });
+
+    const preFake = await wtOpsMod.resolveWorktreeTrustPrecheck(realFakeDir);
+    assert.equal(preFake.kind, 'non_worktree_git', '伪造普通文件 .git 必须识别为 non_worktree_git');
+    assert.equal(preFake.trusted, false, '未直信目录的 non_worktree_git 必须 trusted === false');
+    assert.equal(await proposals.evaluateCanUseWorktree(realFakeDir), false, '伪造普通文件 .git 的 canUseWorktree 必须为 false');
+    const fakeSid = crypto.randomUUID();
+    seedParentSession(tmpHome, realFakeDir, fakeSid);
+    const fakeProp = await proposals.createProposalFromMcp(
+      { title: '伪造dotgit文件', prompt: 'block non_worktree_git', use_worktree: true },
+      { parentSessionId: fakeSid, runId: 'fakegit-1', turnEpoch: 1, cwd: realFakeDir, guiMode: 'default' },
+    );
+    const fakeItem = (await proposals.listProposalsForParent(fakeSid)).find((x) => x.id === fakeProp.proposal_id);
+    await assert.rejects(
+      () => proposals.startProposalById(fakeItem.id, { userConfirmed: true, nonce: fakeItem.nonce, expectedUpdatedAt: fakeItem.updatedAt }),
+      (e) => e?.status === 403 && e?.code === 'WORKSPACE_NOT_TRUSTED',
+    );
+    assert.equal(proposals.verifyProposalNonce(fakeItem.id, fakeItem.nonce), true, '拦截后必须保留原 nonce');
+
+    // (b) 未信任父级 Git 仓内的已信任子目录（main_repo 命中但主仓根未信任 -> trusted: false）
+    const untrustedRepo = path.join(tmpHome, 'r366-untrusted-parent-repo');
+    const trustedSub = path.join(untrustedRepo, 'trusted-subdir');
+    fs.mkdirSync(trustedSub, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: untrustedRepo, stdio: 'ignore' });
+    const realSub = fs.realpathSync(trustedSub);
+    // 仅信任子目录而不信任父主仓（直接向 ~/.claude.json 写子目录条目，确保父仓库根本身未信任）
+    const claudeJsonPath = path.join(tmpHome, '.claude.json');
+    const cj = fs.existsSync(claudeJsonPath) ? JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8')) : {};
+    cj.projects = cj.projects || {};
+    cj.projects[realSub] = { hasTrustDialogAccepted: true };
+    delete cj.projects[fs.realpathSync(untrustedRepo)];
+    fs.writeFileSync(claudeJsonPath, JSON.stringify(cj, null, 2), { mode: 0o600 });
+    await trust.trustOf(realSub, { fresh: true });
+    await trust.trustOf(fs.realpathSync(untrustedRepo), { fresh: true });
+
+    const preMainUntrusted = await wtOpsMod.resolveWorktreeTrustPrecheck(realSub);
+    assert.equal(preMainUntrusted.kind, 'main_repo');
+    assert.equal(preMainUntrusted.trusted, false);
+    assert.equal(await proposals.evaluateCanUseWorktree(realSub), false, '父级 main_repo 未信任时 canUseWorktree 必须为 false');
+    const subSid = crypto.randomUUID();
+    seedParentSession(tmpHome, realSub, subSid);
+    const subProp = await proposals.createProposalFromMcp(
+      { title: '未直信主仓子目录', prompt: 'block untrusted main_repo', use_worktree: true },
+      { parentSessionId: subSid, runId: 'untrust-main', turnEpoch: 1, cwd: realSub, guiMode: 'default' },
+    );
+    const subItem = (await proposals.listProposalsForParent(subSid)).find((x) => x.id === subProp.proposal_id);
+    await assert.rejects(
+      () => proposals.startProposalById(subItem.id, { userConfirmed: true, nonce: subItem.nonce, expectedUpdatedAt: subItem.updatedAt }),
+      (e) => e?.status === 403 && e?.code === 'WORKSPACE_NOT_TRUSTED',
+    );
+
+    // (c) 纯非 Git 已信任目录（not_git -> 零 git 派生直接返 400 NOT_GIT_REPO）
+    const plainDir = path.join(tmpHome, 'r366-plain-nogit-dir');
+    fs.mkdirSync(plainDir, { recursive: true });
+    const realPlain = fs.realpathSync(plainDir);
+    const plainTrust = await trust.trustOf(realPlain, { fresh: true });
+    await trust.trustWorkspace(realPlain, plainTrust.root);
+    const prePlain = await wtOpsMod.resolveWorktreeTrustPrecheck(realPlain);
+    assert.equal(prePlain.kind, 'not_git');
+    assert.equal(await proposals.evaluateCanUseWorktree(realPlain), false, 'not_git 的 canUseWorktree 必须为 false');
+    const plainSid = crypto.randomUUID();
+    seedParentSession(tmpHome, realPlain, plainSid);
+    const plainProp = await proposals.createProposalFromMcp(
+      { title: '非Git目录', prompt: 'block not_git', use_worktree: true },
+      { parentSessionId: plainSid, runId: 'nogit-1', turnEpoch: 1, cwd: realPlain, guiMode: 'default' },
+    );
+    const plainItem = (await proposals.listProposalsForParent(plainSid)).find((x) => x.id === plainProp.proposal_id);
+    await assert.rejects(
+      () => proposals.startProposalById(plainItem.id, { userConfirmed: true, nonce: plainItem.nonce, expectedUpdatedAt: plainItem.updatedAt }),
+      (e) => e?.status === 400 && e?.code === 'NOT_GIT_REPO',
+    );
+
+    // (d) 静态序守卫：evaluateCanUseWorktree 与 startProposalById 两处均在 findGitRoot 之前完成 not_git 与 wtPre.trusted !== true 收口
+    const propSrc = fs.readFileSync(path.join(root, 'server/services/subsession-proposals.js'), 'utf8');
+    const evalIdx = propSrc.indexOf('export async function evaluateCanUseWorktree(');
+    const evalFindIdx = propSrc.indexOf('await findGitRoot(parentCwd)', evalIdx);
+    const evalSlice = propSrc.slice(evalIdx, evalFindIdx);
+    assert.ok(evalSlice.includes("if (pre.kind === 'not_git') return false;"));
+    assert.ok(evalSlice.includes('if (pre.trusted !== true || !pre.candidateRoot) return false;'));
+
+    const startWtIdx = propSrc.indexOf('const wtPre = await resolveWorktreeTrustPrecheck(parentCwd)');
+    const startFindIdx = propSrc.indexOf('await findGitRoot(parentCwd)', startWtIdx);
+    const startSlice = propSrc.slice(startWtIdx, startFindIdx);
+    assert.ok(startSlice.includes("if (wtPre.kind === 'not_git')"));
+    assert.ok(startSlice.includes('if (wtPre.trusted !== true || !wtPre.candidateRoot)'));
+  });
+
+  // ── 20. R3-重要 2: detached 进程组、escalateMs 参数名修正与 listWorktrees 透传 killTreeOnTimeout ──
+  await test('20. R3-重要 2 runGitSpawnWithTreeKill detached、escalateMs 修正与 listWorktrees 透传 killTreeOnTimeout', async () => {
+    const lgSrc = fs.readFileSync(path.join(root, 'server/services/launch-gate.js'), 'utf8');
+    assert.ok(
+      lgSrc.includes("detached: process.platform !== 'win32'"),
+      'runGitSpawnWithTreeKill 必须在非 Windows 下设置 detached: true 使子进程成为独立进程组首',
+    );
+    assert.ok(
+      lgSrc.includes('killTreeByPidAsync(child.pid, { escalateMs: 3000 })'),
+      'runGitSpawnWithTreeKill 须传 escalateMs 而非无效的 timeoutMs',
+    );
+    assert.equal(lgSrc.includes('killTreeByPidAsync(child.pid, { timeoutMs'), false);
+
+    const propSrc = fs.readFileSync(path.join(root, 'server/services/subsession-proposals.js'), 'utf8');
+    assert.ok(
+      propSrc.includes('killTreeFn(osPid, { escalateMs: 2000 })'),
+      'rollbackStartingExternalResources 须传 escalateMs 而非无效的 timeoutMs',
+    );
+    assert.equal(propSrc.includes('killTreeFn(osPid, { timeoutMs'), false);
+
+    const wtOpsSrc = fs.readFileSync(path.join(root, 'server/services/worktree-ops.js'), 'utf8');
+    assert.ok(
+      wtOpsSrc.includes('export async function listWorktrees(root, { signal, timeoutMs = 10_000, platform = process.platform, killTreeOnTimeout = false } = {})'),
+      'listWorktrees 须支持接收 killTreeOnTimeout',
+    );
+    assert.ok(
+      wtOpsSrc.includes("gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: timeoutMs, signal, killTreeOnTimeout })"),
+      'listWorktrees 须向 gitIn 透传 killTreeOnTimeout',
+    );
+    assert.ok(
+      wtOpsSrc.includes('listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000), killTreeOnTimeout })'),
+      'removeManagedWorktree 调 listWorktrees 须透传 killTreeOnTimeout',
+    );
+  });
+
+  // ── 21. R3-重要 3 & 建议 1: 异常混合快照先判 viaTunnel + Tauri 前置 CORS 拒绝含 .. 路径 ──
+  await test('21. R3-重要 3/建议 1 异常混合快照 Fail-Closed 与 Tauri 前置 CORS 拒绝含 .. 路径', async () => {
+    const cardSrc = fs.readFileSync(path.join(root, 'client/src/components/SubsessionProposalCard.jsx'), 'utf8');
+    const fnMatch = /export function isRemoteAuthRestricted\(remoteAuth\)\s*\{[\s\S]*?\n\}/.exec(cardSrc);
+    assert.ok(fnMatch);
+    const fnBody = fnMatch[0].replace(/^export function isRemoteAuthRestricted\(remoteAuth\)\s*\{/, '').replace(/\}$/, '');
+    const isRestricted = new Function('remoteAuth', fnBody);
+
+    // R3-重要 3: isLocal=true 与 viaTunnel=true 异常混合快照必须先判 viaTunnel -> standard 返 true
+    assert.equal(
+      isRestricted({ resolved: true, isLocal: true, viaTunnel: true, accessProfile: 'standard' }),
+      true,
+      '异常混合快照 { isLocal: true, viaTunnel: true, accessProfile: standard } 必须 Fail-Closed 返 true',
+    );
+    assert.equal(
+      isRestricted({ resolved: true, isLocal: true, viaTunnel: true, accessProfile: 'lan-parity' }),
+      false,
+    );
+
+    // R3-建议 1: 隔离 Tauri 后端实测含 .. 路径的 OPTIONS 不得获发 ACAO 且必须返 403 PROPOSAL_ORIGIN_DENIED
+    const pickFreePort = async () => {
+      for (let p = 6780; p <= 6798; p += 1) {
+        const ok = await new Promise((resolve) => {
+          const s = net.createServer();
+          s.once('error', () => resolve(false));
+          s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+        });
+        if (ok) return p;
+      }
+      throw new Error('无可用隔离测试端口');
+    };
+    const rawHttp = (port, method, urlPath, headers = {}) => new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolve({ status: res.statusCode, headers: res.headers, text, json });
+        });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    const tauriHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r366-tauri-dotdot-'));
+    const port = await pickFreePort();
+    const preloadHref = pathToFileURL(path.join(root, 'tests/unit/q8-helpers/cu-preload.mjs')).href;
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) {
+      if (k === 'CGUI_TAURI' || k === 'CU_TEST_HOME' || /^(ANTHROPIC_|CLAUDE_CODE_|CUA_)/.test(k)) delete env[k];
+    }
+    Object.assign(env, {
+      HOME: tauriHome,
+      USERPROFILE: tauriHome,
+      CU_TEST_HOME: tauriHome,
+      CGUI_TAURI: '1',
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      CGUI_DISABLE_FILE_WATCHER: '1',
+      CGUI_OPEN_BROWSER: '0',
+    });
+    const child = spawn(process.execPath, ['--import', preloadHref, path.join(root, 'server/index.js')], {
+      cwd: root,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let errBuf = '';
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr.on('data', (d) => { errBuf += d.toString(); });
+    try {
+      const deadline = Date.now() + 20_000;
+      while (!out.includes('cc-gui server READY')) {
+        if (child.exitCode !== null) throw new Error(`隔离 Tauri 后端提前退出 code=${child.exitCode}: ${errBuf.slice(-400)}`);
+        if (Date.now() > deadline) throw new Error(`隔离 Tauri 后端启动超时: ${errBuf.slice(-400)}`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      // 合法路径仍返 204 + ACAO 且无 ACAC
+      const okOpt = await rawHttp(port, 'OPTIONS', '/api/subsession-proposals', {
+        host: `127.0.0.1:${port}`,
+        origin: 'tauri://localhost',
+      });
+      assert.equal(okOpt.status, 204);
+      assert.equal(okOpt.headers['access-control-allow-origin'], 'tauri://localhost');
+      assert.equal(okOpt.headers['access-control-allow-credentials'], undefined);
+
+      // 含 .. 穿越路径必须拒返 403 且绝不下发 ACAO
+      for (const badPath of [
+        '/api/subsession-proposals/../health',
+        '/api/subsession-proposals/%2e%2e/health',
+      ]) {
+        const badOpt = await rawHttp(port, 'OPTIONS', badPath, {
+          host: `127.0.0.1:${port}`,
+          origin: 'tauri://localhost',
+        });
+        assert.equal(badOpt.status, 403, `含 .. 路径 ${badPath} 须返 403，实际 ${badOpt.status}: ${badOpt.text}`);
+        assert.equal(badOpt.headers['access-control-allow-origin'], undefined, `含 .. 路径 ${badPath} 严禁下发 ACAO`);
+      }
+    } finally {
+      if (child.exitCode === null) {
+        try { child.kill('SIGTERM'); } catch {}
+        const end = Date.now() + 3000;
+        while (child.exitCode === null && Date.now() < end) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (child.exitCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }
+      fs.rmSync(tauriHome, { recursive: true, force: true });
+    }
+  });
+
+  // ── 22. R3-建议 2: withGlobalCapQueue phase2 循环同步复检与并发满额不超 300/50 ──
+  await test('22. R3-建议 2 withGlobalCapQueue 阶段 2 循环同步复检保证并发不超 300 条 / 50 分片上限', async () => {
+    const capDir = path.join(tmpHome, '.claude-gui', 'subsession-proposals');
+    fs.rmSync(capDir, { recursive: true, force: true });
+    fs.mkdirSync(capDir, { recursive: true, mode: 0o700 });
+    proposals._resetSubsessionProposalsForTest();
+
+    const now = Date.now();
+    const makeRec = (ownerSid, idx, status = 'proposed') => ({
+      id: `prop_${ownerSid.replace(/-/g, '').slice(0, 8)}_${String(idx).padStart(3, '0')}`,
+      parentSessionId: ownerSid.toLowerCase(),
+      title: `c-${idx}`,
+      summary: '',
+      prompt: 'p',
+      promptTruncated: false,
+      context: 'fresh',
+      useWorktree: false,
+      model: null,
+      effort: null,
+      permissionMode: null,
+      edited: false,
+      status,
+      childSessionId: null,
+      childProjectHash: null,
+      childDeleted: false,
+      lastTurnStatus: null,
+      lastTurnErrorCode: null,
+      firstTurnSettled: false,
+      worktreeBranch: null,
+      completionSummary: null,
+      completionSummaryTruncated: false,
+      handoffText: null,
+      errorCode: null,
+      createdAt: now - 20_000 + idx,
+      updatedAt: now - 20_000 + idx,
+      expiresAt: now + proposals.PROPOSAL_TTL_MS,
+      parentDeleted: false,
+    });
+
+    // 铺满 50 个分片（49 个普通会话 + 1 个全 dismissed 冷分片，共 299 条 + 1 条可回收 = 300 条）
+    const encHash = encodeProjectDir(realCwd);
+    for (let s = 0; s < 49; s += 1) {
+      const sid = crypto.randomUUID();
+      // 49 个分片共 296 条：前 2 个含 1 条 dismissed，其余均为不可回收 proposed
+      const count = s < 2 ? 7 : 6; // 2*7 + 47*6 = 14 + 282 = 296
+      const recs = Array.from({ length: count }, (_, i) => makeRec(sid, i, (s < 2 && i === 0) ? 'dismissed' : 'proposed'));
+      fs.writeFileSync(path.join(capDir, `${sid.toLowerCase()}.json`), JSON.stringify({
+        version: 1,
+        parentSessionId: sid.toLowerCase(),
+        parentProjectHash: encHash,
+        parentCwd: realCwd,
+        proposals: recs,
+      }), { mode: 0o600 });
+    }
+    const coldSid = crypto.randomUUID();
+    fs.writeFileSync(path.join(capDir, `${coldSid.toLowerCase()}.json`), JSON.stringify({
+      version: 1,
+      parentSessionId: coldSid.toLowerCase(),
+      parentProjectHash: encHash,
+      parentCwd: realCwd,
+      proposals: Array.from({ length: 4 }, (_, i) => makeRec(coldSid, i, 'dismissed')),
+    }), { mode: 0o600 }); // 296 + 4 = 300 条，共 50 分片
+    await proposals.loadSubsessionProposals();
+
+    // 并发由 2 个全新母会话同时抢占创建多条提案，校验绝不突破 300 条与 50 分片上限且预占零泄漏
+    const newSidA = crypto.randomUUID();
+    const newSidB = crypto.randomUUID();
+    seedParentSession(tmpHome, workspaceDir, newSidA);
+    seedParentSession(tmpHome, workspaceDir, newSidB);
+    const settled = await Promise.allSettled([
+      proposals.createProposalFromMcp({ title: '并发A1', prompt: 'a1' }, { parentSessionId: newSidA, runId: 'rA', turnEpoch: 1, cwd: realCwd, guiMode: 'default' }),
+      proposals.createProposalFromMcp({ title: '并发A2', prompt: 'a2' }, { parentSessionId: newSidA, runId: 'rA', turnEpoch: 2, cwd: realCwd, guiMode: 'default' }),
+      proposals.createProposalFromMcp({ title: '并发B1', prompt: 'b1' }, { parentSessionId: newSidB, runId: 'rB', turnEpoch: 1, cwd: realCwd, guiMode: 'default' }),
+      proposals.createProposalFromMcp({ title: '并发B2', prompt: 'b2' }, { parentSessionId: newSidB, runId: 'rB', turnEpoch: 2, cwd: realCwd, guiMode: 'default' }),
+    ]);
+    assert.ok(settled.some((r) => r.status === 'fulfilled'), '应至少有并发提案回收冷分片后成功创建');
+    const stNow = proposals._getSubsessionProposalInternalStateForTest();
+    let totalProps = 0;
+    for (const m of stNow.shardMap.values()) totalProps += m.count;
+    assert.ok(totalProps <= proposals.GLOBAL_PROPOSAL_LIMIT, `并发创建后总条数须 <= 300，实际 ${totalProps}`);
+    assert.ok(stNow.shardMap.size <= proposals.GLOBAL_SHARD_LIMIT, `并发创建后总分片数须 <= 50，实际 ${stNow.shardMap.size}`);
+    assert.equal(stNow.reservedProposals, 0, '并发结束后 reservedProposals 必须归零');
+    assert.equal(stNow.reservedFileParents.size, 0, '并发结束后 reservedFileParents 必须归零');
+
+    const propSrc = fs.readFileSync(path.join(root, 'server/services/subsession-proposals.js'), 'utf8');
+    assert.ok(propSrc.includes('while (!isGlobalCapSatisfiedNow() && rounds < 4)'), 'phase2 必须在 withGlobalCapQueue 内循环同步复检上限');
   });
 } finally {
   proposals._resetSubsessionProposalsForTest();

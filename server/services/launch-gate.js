@@ -48,6 +48,7 @@ function runGitSpawnWithTreeKill(fullArgs, execOpts = {}) {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide,
       env,
+      detached: process.platform !== 'win32',
     });
 
     const outChunks = [];
@@ -69,7 +70,7 @@ function runGitSpawnWithTreeKill(fullArgs, execOpts = {}) {
 
     const terminateTree = () => {
       if (child.pid) {
-        void killTreeByPidAsync(child.pid, { timeoutMs: 3000 }).catch(() => {});
+        void killTreeByPidAsync(child.pid, { escalateMs: 3000 }).catch(() => {});
       } else {
         try { child.kill('SIGKILL'); } catch {}
       }
