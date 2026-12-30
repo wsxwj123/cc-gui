@@ -27,7 +27,7 @@ import { useStreamProgressStore } from '../stores/streamProgressStore.js';
 import { sessionHistoryCache } from '../utils/sessionHistoryCache.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
-import { forkTitleFor, beginFork, endFork } from '../utils/forkTitle.js';
+import { triggerForkFlow } from './ForkChoiceModal.jsx';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import {
   composePanelProjects,
@@ -114,7 +114,7 @@ import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 // (提升,求值前可用)或组件渲染期才解引用的 live binding;本模块顶层不调用它们。
 import {
   newDraftId, formatPath, formatPathShort, finalizeSessionAgents,
-  StatusDot, GlobalSearchResults, DeleteButton, SessionItem, FORK_RUNNING_CONFIRM,
+  StatusDot, GlobalSearchResults, DeleteButton, SessionItem,
   adoptFork, importGitState, GitInitBanner,
 } from '../App.jsx';
 import { removeInputHistory } from '../utils/inputHistory.js';
@@ -1167,32 +1167,9 @@ export function UnifiedSidebar() {
     }
   };
   const handleFork = async (session, project) => {
-    if (useStore.getState().runningSessionIds.has(session.sessionId)) {
-      if (!(await confirmDialog(FORK_RUNNING_CONFIRM, { confirmText: '继续分支' }))) return;
-    }
-    // r222:同一源会话已有分叉在进行时忽略重复点击(与消息级分叉共用登记);标题在请求前算好随请求发出。
-    if (!beginFork(session.sessionId)) return;
-    setForking(session.sessionId);
-    try {
-      const title = forkTitleFor(useStore.getState(), session);
-      const res = await fetch('/api/fork', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: session.sessionId, projectHash: session.projectHash, title }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.newSessionId) {
-        confirmDialog('分支失败：' + (data.error || res.status));
-        return;
-      }
-      const fork = {
-        sessionId: data.newSessionId, projectHash: session.projectHash,
-        projectPath: session.projectPath, firstPrompt: session.firstPrompt,
-        model: session.model, messageCount: session.messageCount,
-      };
+    const isRunning = useStore.getState().runningSessionIds.has(session.sessionId);
+    const openForkedInPane = (fork) => {
       const st = useStore.getState();
-      adoptFork(st, session, data.newSessionId, title);
-      selectProjectIfNeeded(project);
-      refreshProjectSessions(session.projectHash);
       if (st.splitMode) {
         const idx = st.activeTabIndex;
         st.setPaneSession(idx, fork);
@@ -1203,12 +1180,59 @@ export function UnifiedSidebar() {
         st.setActiveTabIndex(1);
         st.fetchMessages(fork.sessionId, fork.projectHash, { tab: 1 });
       }
-    } catch (err) {
-      confirmDialog('分支失败：' + err.message);
-    } finally {
-      endFork(session.sessionId);
-      setForking(null);
-    }
+    };
+    await triggerForkFlow({
+      session,
+      project,
+      anchor: null,
+      isRunning,
+      confirmText: '继续分支',
+      failPrefix: '分支失败：',
+      onForkStart: (sid) => setForking(sid),
+      onForkEnd: () => setForking(null),
+      onInPlaceSuccess: ({ newSessionId, title }) => {
+        const fork = {
+          sessionId: newSessionId,
+          projectHash: session.projectHash,
+          projectPath: session.projectPath,
+          firstPrompt: session.firstPrompt,
+          model: session.model,
+          messageCount: session.messageCount,
+        };
+        const st = useStore.getState();
+        adoptFork(st, session, newSessionId, title);
+        selectProjectIfNeeded(project);
+        refreshProjectSessions(session.projectHash);
+        openForkedInPane(fork);
+      },
+      onWorktreeSuccess: async ({ newSessionId, title, projectHash: wtHash, projectPath: wtPath, worktree }) => {
+        const st = useStore.getState();
+        adoptFork(st, session, newSessionId, title);
+        await st.fetchProjects();
+        const stAfter = useStore.getState();
+        stAfter.ensureProjectExpanded(wtHash);
+        stAfter.fetchSessions(wtHash, { silent: true });
+        stAfter.fetchSessionsForPanel(wtHash);
+        const wtProj = stAfter.projects.find((p) => p.hash === wtHash)
+          || { hash: wtHash, path: wtPath, isWorktree: true, sessionCount: 1, lastActivity: new Date().toISOString() };
+        selectProjectIfNeeded(wtProj);
+        const fork = {
+          sessionId: newSessionId,
+          projectHash: wtHash,
+          projectPath: wtPath,
+          cwd: wtPath,
+          firstPrompt: session.firstPrompt,
+          model: session.model,
+          messageCount: session.messageCount,
+          isWorktree: true,
+          worktreeBranch: worktree?.branch || null,
+        };
+        openForkedInPane(fork);
+        stAfter.showWorktreeNotice(
+          worktree?.branch ? `已在独立分支 ${worktree.branch} 创建分叉会话` : '已在独立工作树创建分叉会话',
+        );
+      },
+    });
   };
 
   // ── 删除 + 撤销倒计时(原 SessionList 逻辑)。落实时机新语义(G22):

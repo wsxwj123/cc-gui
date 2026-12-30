@@ -1,8 +1,8 @@
 import { homedir, tmpdir } from 'os';
 import nodePath, { join, dirname, basename } from 'path';
-import { readdirSync, realpathSync, realpath as fsRealpath } from 'fs';
+import { constants as fsConstants, readdirSync, realpathSync, realpath as fsRealpath } from 'fs';
 import {
-  realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise, stat as statPromise,
+  realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise, stat as statPromise, open as openPromise,
 } from 'fs/promises';
 import { parseJsonl } from './jsonl-parser.js';
 import { readRegularFileCapped } from './read-capped.js';
@@ -558,15 +558,40 @@ function createdAtMs(st) {
 
 // projects/<目录名>/.cgui-meta.json 的登记 { cwd, addedAt }:cwd 没有、读不了、不是非空字符串时整份 null;
 // addedAt 是添加工作区时写入的毫秒时间戳(settings.js 写 Date.now()),不是有限数时 null。
-// r249d:只读普通文件、限量读(命名管道不等写端、设备文件不会读不完);不是普通文件或超过上限按读不了。
+// r249d/r373: 前置 lstat 拒软链（兼容 Windows）+ POSIX O_NOFOLLOW|O_NONBLOCK 打开后 fh.stat() 二次复核常规文件与上限，
+// 剥前导 UTF-8 BOM 并校验解析结果为普通对象且 cwd 为非空字符串。
 const SIDECAR_MAX_BYTES = 1024 * 1024;
+const SIDECAR_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK || 0) | (fsConstants.O_NOFOLLOW || 0);
 async function readSidecarMeta(projectDir) {
+  const metaPath = join(projectDir, '.cgui-meta.json');
+  let fh = null;
   try {
-    const meta = JSON.parse(await readRegularFileCapped(join(projectDir, '.cgui-meta.json'), SIDECAR_MAX_BYTES));
-    if (typeof meta?.cwd !== 'string' || !meta.cwd) return null;
+    const preSt = await lstatPromise(metaPath);
+    if (preSt.isSymbolicLink() || !preSt.isFile() || preSt.size > SIDECAR_MAX_BYTES) return null;
+    fh = await openPromise(metaPath, SIDECAR_OPEN_FLAGS);
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > SIDECAR_MAX_BYTES) return null;
+    const chunks = [];
+    let total = 0;
+    for (let want = st.size + 1; total <= SIDECAR_MAX_BYTES; want = 64 * 1024) {
+      const buf = Buffer.allocUnsafe(Math.min(want, SIDECAR_MAX_BYTES + 1 - total));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (!bytesRead) break;
+      chunks.push(buf.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    if (total > SIDECAR_MAX_BYTES) return null;
+    const rawText = Buffer.concat(chunks, total).toString('utf8').replace(/^\uFEFF/, '');
+    const meta = JSON.parse(rawText);
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta) || Object.getPrototypeOf(meta) !== Object.prototype) {
+      return null;
+    }
+    if (typeof meta.cwd !== 'string' || !meta.cwd.trim()) return null;
     return { cwd: meta.cwd, addedAt: Number.isFinite(meta.addedAt) ? meta.addedAt : null };
   } catch {
     return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
   }
 }
 
@@ -1431,4 +1456,28 @@ export function isPathWithinRoot(realRoot, realTarget, platform = process.platfo
   const pathMod = isWin ? nodePath.win32 : nodePath;
   const rel = pathMod.relative(rootNorm, targetNorm);
   return rel !== '' && !rel.startsWith('..') && !pathMod.isAbsolute(rel);
+}
+
+/**
+ * r373: 跨平台严格子路径校验（不允许相等，强制分隔符边界，防同前缀逃逸）。
+ * 先剥离 Windows 长路径前缀（含 `\\?\UNC\`）并按平台规范化（Windows 统一 `\` 转小写，macOS 做 NFC）。
+ */
+export function isStrictChildPath(target, baseDir, platform = process.platform) {
+  if (typeof target !== 'string' || typeof baseDir !== 'string' || !target || !baseDir) return false;
+  if (target.includes('\0') || baseDir.includes('\0')) return false;
+  const isWin = platform === 'win32';
+  const sepChar = isWin ? '\\' : '/';
+  const normalize = (p) => {
+    const stripped = stripWin32LongPrefix(p);
+    if (isWin) {
+      return nodePath.win32.resolve(stripped.replace(/\//g, '\\')).toLowerCase();
+    }
+    const resolved = nodePath.posix.resolve(stripped.replace(/\\/g, '/'));
+    return platform === 'darwin' ? resolved.normalize('NFC') : resolved;
+  };
+  const normBase = normalize(baseDir);
+  const normTarget = normalize(target);
+  if (!normBase || !normTarget || normTarget === normBase) return false;
+  const prefix = normBase.endsWith(sepChar) ? normBase : `${normBase}${sepChar}`;
+  return normTarget.startsWith(prefix);
 }

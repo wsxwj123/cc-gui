@@ -211,7 +211,7 @@ function InterruptNotice() {
 // r244d:hideCost —— 子代理页面传 true,回合用量行只显示 token 与命中率、不显示金额(金额只在任务卡上);主会话不传,页面不变。
 // r307:liveActiveUuid —— 重接时当前正在运行的助手回合 uuid(含聊天模式/末段正文/停止中/压缩中/带尾巴场景),
 // 透传给对应 TurnBubble 的 isLiveTurn,用于隐藏未完成回合的中间态用量与重做按钮。
-export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, onOpenSideBranch = null, onQuoteToParent = null, retryActiveUuid, hiddenSendIds = null, liveActiveUuid = null, liveHostUuid = null, liveHostValue = null, hideCost = false, isReadOnly = false }) {
+export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, forkDisabled = false, onOpenSideBranch = null, onQuoteToParent = null, retryActiveUuid, hiddenSendIds = null, liveActiveUuid = null, liveHostUuid = null, liveHostValue = null, hideCost = false, isReadOnly = false }) {
   // r352 M14: 单趟 O(N) 预计算每回合用户附件路径集合（含主提问 + steered 并入），供 Read 内联媒体去重
   const turnUserAttachments = useMemo(() => buildTurnUserAttachmentsMap(messages), [messages]);
   // BK-6:此前每行内联 `(toolCall) => onRetryTool(msg, toolCall)` 每次渲染新建箭头
@@ -266,7 +266,7 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
         // 恒传包装函数会让子代理页面多出一个点了没反应的按钮;主会话恒传,行为不变。
         ? (
           <LiveHostContext.Provider value={liveHostUuid && msg.uuid === liveHostUuid ? liveHostValue : null}>
-            <TurnBubble turn={msg} onRetry={onRetryTurn} onRetryTool={onRetryTool ? getToolCb(msg) : undefined} onFork={onFork}
+            <TurnBubble turn={msg} onRetry={onRetryTurn} onRetryTool={onRetryTool ? getToolCb(msg) : undefined} onFork={onFork} forkDisabled={forkDisabled}
               onOpenSideBranch={onOpenSideBranch} onQuoteToParent={onQuoteToParent}
               retryActive={retryActiveUuid === msg.uuid}
               hiddenSendNotices={(hiddenSendIds && msg.uuid && hiddenSendIds.get(msg.uuid)) || null}
@@ -283,7 +283,8 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
             // compatible、切点就是这条记录本身),效果与普通人工消息逐字一致。
             // 分叉仍旧不开(它按"真·用户提问"找回合边界,attachment 不是提问)。
             onRollback={msg.type === 'user' ? onRollback : undefined}
-            onFork={msg.type === 'user' && !msg.steered ? onFork : undefined} />}
+            onFork={msg.type === 'user' && !msg.steered ? onFork : undefined}
+            forkDisabled={forkDisabled} />}
     </div>
     );
   });

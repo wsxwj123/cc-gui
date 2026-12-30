@@ -1094,7 +1094,7 @@ function UsageDisplay({ message, hideCost = false }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch, onQuoteToParent, retryActive, hiddenSendNotices = null, isLiveTurn = false, isLiveOrRecent = false, userAttachmentPaths = null, isReadOnly = false, hideCost = false }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, forkDisabled = false, onOpenSideBranch, onQuoteToParent, retryActive, hiddenSendNotices = null, isLiveTurn = false, isLiveOrRecent = false, userAttachmentPaths = null, isReadOnly = false, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const showChatAvatar = useStore((s) => s.showChatAvatar);
@@ -1491,9 +1491,10 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
                   {onFork && (
                     <button
                       type="button"
-                      onClick={() => onFork(turn.uuid)}
-                      className={TURN_ACTION_ICON_BTN_CLS}
-                      title="分叉：从这条回复分叉出一条新线（只保留到此为止的上下文，丢弃其后对话，原会话不动）"
+                      disabled={forkDisabled || undefined}
+                      onClick={forkDisabled ? undefined : () => onFork(turn.uuid)}
+                      className={forkDisabled ? `${TURN_ACTION_ICON_BTN_CLS} opacity-40 cursor-not-allowed` : TURN_ACTION_ICON_BTN_CLS}
+                      title={forkDisabled ? '当前公网受限模式暂不支持分叉会话' : '分叉：从这条回复分叉出一条新线（只保留到此为止的上下文，丢弃其后对话，原会话不动）'}
                       aria-label="分叉"
                     >
                       <GitBranch size={14} />

@@ -296,7 +296,7 @@ function RollbackMenu({ message, onAction }) {
     <div
       ref={menuRef}
       style={{ position: 'fixed', left: coords.left, top: coords.top, width: coords.w || 256, transform: `translate(-100%, ${coords.ty})`, zIndex: 9999 }}
-      className="max-w-[calc(var(--app-w,100vw)-16px)] max-h-[min(80vh,calc(var(--app-h,100dvh)-2rem))] overflow-y-auto py-1 rounded-lg shadow-popover bg-canvas border border-canvas-deep animate-glass-rise"
+      className="max-w-[calc(var(--app-w,100vw)-16px)] max-h-[min(calc(var(--app-h,100dvh)*0.8),calc(var(--app-h,100dvh)-2rem))] overflow-y-auto py-1 rounded-lg shadow-popover bg-canvas border border-canvas-deep animate-glass-rise"
     >
       <div className="px-3 py-2 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
         回滚此消息
@@ -653,7 +653,7 @@ function UsageDisplay({ message }) {
   );
 }
 
-export function MessageBubble({ message, onRollback, onFork }) {
+export function MessageBubble({ message, onRollback, onFork, forkDisabled = false }) {
   const isUser = message.role === 'user';
   const showChatAvatar = useStore((s) => s.showChatAvatar);
   const chatMode = useStore((s) => s.chatMode);
@@ -765,8 +765,12 @@ export function MessageBubble({ message, onRollback, onFork }) {
                   </button>
                 )}
                 {onFork && (
-                  <button onClick={() => onFork(message.uuid)} title="从这条消息分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)"
-                    className="flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint hover:text-accent hover:bg-[var(--cg-hover)] transition-colors">
+                  <button
+                    type="button"
+                    disabled={forkDisabled || undefined}
+                    onClick={forkDisabled ? undefined : () => onFork(message.uuid)}
+                    title={forkDisabled ? '当前公网受限模式暂不支持分叉会话' : '从这条消息分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)'}
+                    className={`flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint hover:text-accent hover:bg-[var(--cg-hover)] transition-colors${forkDisabled ? ' opacity-40 cursor-not-allowed' : ''}`}>
                     <GitBranch size={14} /><span className="cgui-action-label hidden md:inline">分叉</span>
                   </button>
                 )}

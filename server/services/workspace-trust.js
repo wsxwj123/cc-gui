@@ -271,17 +271,37 @@ export function recordTrustedManagedWorktree(wtReal, mainRootReal, platform = pr
 }
 
 /**
- * r366: 幂等撤销单个派生受管 Worktree 的进程内托管信任（绝不撤销主仓根，绝不写盘）。
+ * r366 / r373: 幂等撤销单个派生受管 Worktree 的进程内托管信任（同时清理词法与 realpath 键，绝不撤销主仓根，绝不写盘）。
  */
 export function revokeTrustedManagedWorktree(wtReal, { mainRootReal = null, platform = process.platform } = {}) {
   if (typeof wtReal !== 'string' || !wtReal) return false;
-  const wtKey = trustKey(wtReal, platform);
-  if (!wtKey) return false;
-  if (typeof mainRootReal === 'string' && mainRootReal) {
-    const mainKey = trustKey(mainRootReal, platform);
-    if (wtKey === mainKey) return false;
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const collectKeys = (p) => {
+    const keys = new Set();
+    if (typeof p !== 'string' || !p) return keys;
+    const rawKey = trustKey(p, platform);
+    if (rawKey) keys.add(rawKey);
+    try {
+      const resolvedKey = trustKey(pathMod.resolve(stripWin32LongPrefix(p)), platform);
+      if (resolvedKey) keys.add(resolvedKey);
+    } catch {}
+    if (!skipJudgment(p, platform)) {
+      try {
+        const real = fs.realpathSync.native(p);
+        const realKey = trustKey(real, platform);
+        if (realKey) keys.add(realKey);
+      } catch {}
+    }
+    return keys;
+  };
+  const mainKeys = collectKeys(mainRootReal);
+  const wtKeys = collectKeys(wtReal);
+  let removed = false;
+  for (const k of wtKeys) {
+    if (mainKeys.has(k)) continue;
+    if (managedWorktreeInternal.delete(k)) removed = true;
   }
-  return managedWorktreeInternal.delete(wtKey);
+  return removed;
 }
 
 /** 同步版(只看本次运行已知的结果:缓存、快照、家目录本次运行),给起进程的统一入口兜底用;不起子命令。 */
@@ -446,11 +466,19 @@ export async function isManagedWorktreeTrustedForInternal({
 }
 
 /** 未信任时的统一 403 返回体。 */
-export function notTrustedBody(info, { nativeRequired = false, directory = null } = {}) {
+export function notTrustedBody(info, { nativeRequired = false, directory = null, canTrustInPlace } = {}) {
   const dir = info?.directory || directory || null;
+  const trust = {
+    directory: dir,
+    root: info?.root || dir,
+    isHome: !!info?.isHome,
+    rootIsHome: !!info?.rootIsHome,
+    nativeRequired: !!nativeRequired,
+  };
+  if (typeof canTrustInPlace === 'boolean') trust.canTrustInPlace = canTrustInPlace;
   return {
     ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: MESSAGES.NOT_TRUSTED,
-    trust: { directory: dir, root: info?.root || dir, isHome: !!info?.isHome, rootIsHome: !!info?.rootIsHome, nativeRequired: !!nativeRequired },
+    trust,
   };
 }
 /** 路由用的门禁:已信任 → null;否则 { status:403, body }。nativeRequired:只认命令行里的记录(远程控制)。 */

@@ -424,7 +424,8 @@ import { classifyStopTargets } from './utils/stopTargets.js';
 import { SCROLL_SAVED_AT_BOTTOM, advanceScrollTransaction, beginScrollTransaction, clampScrollTop, keyRequestsReading, parseSavedScroll, resizeScrollTop, scrollPersistAllowed, scrollValueToWrite, setIfChanged, shouldPauseAutoScroll, shouldShowReturnToBottom } from './utils/scroll.js';
 import { resolveSessionTitle, resolveLatestSessionTitle, resolveSubagentBreadcrumb, findLoadedSession, sessionRowTooltip } from './utils/sessionTitle.js';
 import { resolveOwnedAgent } from './utils/agentOwner.js';
-import { forkTitleFor, beginFork, endFork } from './utils/forkTitle.js';
+import { FORK_RUNNING_CONFIRM, canForkByAuth } from './utils/forkTitle.js';
+import { ForkChoiceModalHost, triggerForkFlow } from './components/ForkChoiceModal.jsx';
 import { listboxKeyAction, listboxOpenIndex } from './utils/listboxKeyboard.js';
 import { createStreamCommit } from './utils/streamCommit.js';
 import { subscribeAgentsActive, fetchAgentsActiveFresh, setAgentsActiveBeforeFetch } from './utils/agentsActivePoller.js';
@@ -3420,6 +3421,7 @@ export const SessionItem = React.memo(function SessionItem({
   const autoTitle = useStore((s) => s.autoTitles[session.sessionId]);
   const setCustomTitle = useStore((s) => s.setCustomTitle);
   const runningSessionIds = useStore((s) => s.runningSessionIds);
+  const sessionRemoteAuth = useStore((s) => s.remoteAuth);
   // 会话列表 model 徽章:优先当前 pin(用户在该会话切了 model/provider 即时生效),回落 session.model
   // (后端已取 jsonl 最后一条 assistant 的 model 非首条;但「切了还没发新消息」时它仍是旧值)。
   // primitive selector 只订阅本条 pin,不因 setModelFor 换整个 map 引用而触发全列表重渲。
@@ -3683,7 +3685,8 @@ export const SessionItem = React.memo(function SessionItem({
             <AnchoredPopover anchorRef={menuBtnRef} open={menuOpen} onRequestClose={() => setMenuOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-44 py-1" data-testid="session-actions-menu">
               {(() => {
                 const isMobileMenu = typeof window !== 'undefined' && window.innerWidth < 768;
-                const canCreateBranchNow = canCreateSideBranchByAuth(useStore.getState().remoteAuth);
+                const canCreateBranchNow = canCreateSideBranchByAuth(sessionRemoteAuth);
+                const canForkNow = canForkByAuth(sessionRemoteAuth);
                 const items = [
                   { act: 'pin', icon: <Pin size={14} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
                   { act: 'rename', icon: <Pencil size={14} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
@@ -3704,7 +3707,14 @@ export const SessionItem = React.memo(function SessionItem({
                   },
                   { act: 'split', icon: <Columns2 size={14} className="text-ink-faint" />, label: '分屏打开', disabled: isDraft, vis: 'hidden md:flex', run: () => onOpenSplit?.(session) },
                   { act: 'side-branch', icon: <GitBranch size={14} className={creatingBranch ? 'text-accent animate-spin' : 'text-accent/80'} />, label: '新建支线会话', disabled: isDraft || creatingBranch || !canCreateBranchNow, run: () => onCreateSideBranch?.(session) },
-                  { act: 'fork', icon: <GitBranch size={14} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
+                  {
+                    act: 'fork',
+                    icon: <GitBranch size={14} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />,
+                    label: '分支会话',
+                    disabled: isDraft || forking || !canForkNow,
+                    title: !canForkNow ? '当前公网受限模式暂不支持分叉会话' : undefined,
+                    run: () => onFork(session),
+                  },
                   ...(isMobileMenu ? [{ act: 'archive', icon: isArchived ? <ArchiveRestore size={14} className="text-accent" /> : <ArchiveBoxDown size={14} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', vis: 'flex md:hidden', run: () => onArchive(session) }] : []),
                 ];
                 return (
@@ -3716,6 +3726,7 @@ export const SessionItem = React.memo(function SessionItem({
                         role="menuitem"
                         data-testid={`session-actions-${it.act}`}
                         disabled={it.disabled}
+                        title={it.title}
                         onClick={(e) => { e.stopPropagation(); setMenuOpen(false); it.run(); }}
                         className={`w-full ${it.vis || 'flex'} items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body hover:bg-canvas-warm disabled:opacity-40 transition-colors`}
                       >
@@ -3766,11 +3777,8 @@ export const SessionItem = React.memo(function SessionItem({
   );
 });
 
-// 分支正在运行的会话时的确认文案(侧栏分支按钮与消息级分叉共用)。分支 = 复制 jsonl,
-// 只拿得到当前已落盘的内容:进行中的回合还没写完,子代理更不会跟着过去(它们的
-// tool_use.id 虽被复制,进程仍归源会话)。分支也不会停掉源会话。
-export const FORK_RUNNING_CONFIRM =
-  '该会话正在运行。分支只复制当前已落盘的内容,正在进行的回合与子代理不会带入分支,也不会因分支而停止。确定分支?';
+// 分支正在运行的会话时的确认文案（源定义迁至 utils/forkTitle.js，这里保持 re-export 兼容）。
+export { FORK_RUNNING_CONFIRM };
 
 // fork 命名+配置继承(侧栏分支按钮与消息级分叉共用)。标题「<源标题>分支N」由调用方在请求前用
 // forkTitleFor(utils/forkTitle.js)算好:服务端已让开发包把它写进新会话记录,这里写偏好用同一个值(r222)。
@@ -14939,40 +14947,70 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 分叉即等价)。live/流式气泡的 uuid(streaming / chat-*)不在 jsonl 里,一律当整会话分叉。
   const forkCurrentSession = useCallback(async (upToUuid) => {
     const st = useStore.getState();
+    if (!canForkByAuth(st.remoteAuth)) return;
     const sess = st.paneSessions?.[tabIndex];
     if (!sess?.sessionId) { await confirmDialog('草稿会话尚未开始,无法分叉'); return; }
     // 本入口分支的永远是【本窗格】这条会话:直接读本窗格的运行态。两个都要看 ——
     // 只查 streamingRef 会漏"转后台"那半(v0.2.191 漏判律)。
-    if (streamingRef.current || backgroundPidRef.current) {
-      if (!(await confirmDialog(FORK_RUNNING_CONFIRM, { confirmText: '继续分叉' }))) return;
-    }
+    const isRunning = Boolean(streamingRef.current || backgroundPidRef.current);
     const anchor = (typeof upToUuid === 'string' && !upToUuid.startsWith('chat-') && upToUuid !== 'streaming') ? upToUuid : null;
-    // r222:同一源会话已有分叉在进行时忽略重复点击;标题在请求前算好随请求发出(服务端写进新会话记录)。
-    if (!beginFork(sess.sessionId)) return;
-    try {
-      const title = forkTitleFor(useStore.getState(), sess);
-      const res = await fetch('/api/fork', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sess.sessionId, projectHash: sess.projectHash, ...(anchor ? { upToUuid: anchor } : {}), title }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.newSessionId) { await confirmDialog('分叉失败：' + (data.error || res.status)); return; }
-      const fork = { sessionId: data.newSessionId, projectHash: sess.projectHash, projectPath: sess.projectPath, firstPrompt: sess.firstPrompt, model: sess.model };
-      // 与侧栏分支按钮同待遇:标题「分支N」标识 + 继承 model/effort/权限。之前这里
-      // 三样全缺 → 用户分不清窗口里是不是 fork(标题一模一样),列表也迟迟不出现。
-      adoptFork(st, sess, data.newSessionId, title);
-      // r146 R5:await 之后按窗格当前位置写(确认弹窗 / 请求期间关掉左边窗格,位置号会左移)。
-      const _pi = paneIndexNow();
-      if (_pi < 0) return;
-      const st2 = useStore.getState();
-      if (_pi === 0 && st2.paneCount === 1) st2.setSelectedSession(fork);
-      else st2.setPaneSession(_pi, fork);
-      // 锚点分叉的历史被截断,必须重拉;不拉的话窗格还挂着源会话的完整消息列表
-      st2.fetchMessages(data.newSessionId, sess.projectHash, { tab: _pi, silent: true });
-      // 列表立刻可见:打包版禁用了文件 watcher,新 jsonl 不会自动触发侧栏刷新
-      if (st.selectedProject?.hash === sess.projectHash) st.fetchSessions(sess.projectHash, { silent: true });
-    } catch (e) { await confirmDialog('分叉失败：' + String(e.message || e)); }
-    finally { endFork(sess.sessionId); }
+
+    await triggerForkFlow({
+      session: sess,
+      project: null,
+      anchor,
+      isRunning,
+      confirmText: '继续分叉',
+      failPrefix: '分叉失败：',
+      onInPlaceSuccess: ({ newSessionId, title }) => {
+        const stCur = useStore.getState();
+        const fork = {
+          sessionId: newSessionId,
+          projectHash: sess.projectHash,
+          projectPath: sess.projectPath,
+          firstPrompt: sess.firstPrompt,
+          model: sess.model,
+        };
+        adoptFork(stCur, sess, newSessionId, title);
+        // r146 R5: await 之后按窗格当前位置写（确认弹窗 / 请求期间关掉左边窗格，位置号会左移）。
+        const _pi = paneIndexNow();
+        if (_pi < 0) return;
+        const st2 = useStore.getState();
+        if (_pi === 0 && st2.paneCount === 1) st2.setSelectedSession(fork);
+        else st2.setPaneSession(_pi, fork);
+        st2.fetchMessages(newSessionId, sess.projectHash, { tab: _pi, silent: true });
+        if (st2.selectedProject?.hash === sess.projectHash) st2.fetchSessions(sess.projectHash, { silent: true });
+      },
+      onWorktreeSuccess: async ({ newSessionId, title, projectHash: wtHash, projectPath: wtPath, worktree }) => {
+        const stCur = useStore.getState();
+        adoptFork(stCur, sess, newSessionId, title);
+        await stCur.fetchProjects();
+        const stAfter = useStore.getState();
+        stAfter.ensureProjectExpanded(wtHash);
+        stAfter.fetchSessions(wtHash, { silent: true });
+        stAfter.fetchSessionsForPanel(wtHash);
+        const _pi = paneIndexNow();
+        if (_pi >= 0) {
+          const fork = {
+            sessionId: newSessionId,
+            projectHash: wtHash,
+            projectPath: wtPath,
+            cwd: wtPath,
+            firstPrompt: sess.firstPrompt,
+            model: sess.model,
+            isWorktree: true,
+            worktreeBranch: worktree?.branch || null,
+          };
+          const st2 = useStore.getState();
+          if (_pi === 0 && st2.paneCount === 1) st2.setSelectedSession(fork);
+          else st2.setPaneSession(_pi, fork);
+          st2.fetchMessages(newSessionId, wtHash, { tab: _pi, silent: true });
+        }
+        useStore.getState().showWorktreeNotice(
+          worktree?.branch ? `已在独立分支 ${worktree.branch} 创建分叉会话` : '已在独立工作树创建分叉会话',
+        );
+      },
+    });
   }, [tabIndex, paneIndexNow]);
   const stableRetryTool = useCallback((turn, toolCall) => handleRetryToolRef.current?.(turn, toolCall), []);
   const stableRollback = useCallback((msg, opts) => handleRollbackRef.current?.(msg, opts), []);
@@ -17420,6 +17458,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               {(() => {
                 const canOpenBranch = canCreateSideBranchByAuth(paneRemoteAuth);
                 const msgListOpenBranch = canOpenBranch ? openSideBranchAtTurn : null;
+                const forkDisabledByAuth = !canForkByAuth(paneRemoteAuth);
                 if (canFoldInherited && inheritedExpanded) {
                   let lastInhIdx = -1;
                   for (let k = peerPlacement.list.length - 1; k >= 0; k -= 1) {
@@ -17437,6 +17476,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                             onRetryTool={stableRetryTool}
                             onRollback={stableRollback}
                             onFork={forkCurrentSession}
+                            forkDisabled={forkDisabledByAuth}
                             onOpenSideBranch={msgListOpenBranch}
                             onQuoteToParent={currentSideBranch ? quoteToParent : null}
                             retryActiveUuid={retryActiveUuid}
@@ -17455,6 +17495,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                             onRetryTool={stableRetryTool}
                             onRollback={stableRollback}
                             onFork={forkCurrentSession}
+                            forkDisabled={forkDisabledByAuth}
                             onOpenSideBranch={msgListOpenBranch}
                             onQuoteToParent={currentSideBranch ? quoteToParent : null}
                             retryActiveUuid={retryActiveUuid}
@@ -17476,6 +17517,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                     onRetryTool={stableRetryTool}
                     onRollback={stableRollback}
                     onFork={forkCurrentSession}
+                    forkDisabled={forkDisabledByAuth}
                     onOpenSideBranch={msgListOpenBranch}
                     onQuoteToParent={currentSideBranch ? quoteToParent : null}
                     retryActiveUuid={retryActiveUuid}
@@ -23212,6 +23254,7 @@ export default function App() {
         <AttachmentRecoveryNotice />
         <SideBranchNoticeBanner />
         <OnboardingWizard />
+      <ForkChoiceModalHost />
         <WorktreeNoticeBanner />
         <MobileUpdateModalHost
           updateNotice={updateNotice}
@@ -23355,6 +23398,7 @@ export default function App() {
         </div>
       )}
       <OnboardingWizard />
+      <ForkChoiceModalHost />
       {onboardingBgNotice && !onboardingOpen && (
         <button
           type="button"

@@ -1225,11 +1225,14 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
       });
     }
   } else if (isTunnelRestrictedRead(req)) {
-    // 静态外置隧道：写/清理/导出与非白名单只读 query 均拦 403 LOCAL_ONLY
-    const blockedWrite = isRestrictedArtifactWriteEndpoint(req.method, normPath)
+    // 静态外置隧道：POST /api/fork 与写/清理/导出及非白名单只读 query 均拦 403 LOCAL_ONLY
+    const isStaticForkWrite = String(req.method || '').toUpperCase() === 'POST'
+      && (normPath === '/api/fork' || literalPath === '/api/fork');
+    const blockedWrite = isStaticForkWrite
+      || isRestrictedArtifactWriteEndpoint(req.method, normPath)
       || (literalPath !== normPath && isRestrictedArtifactWriteEndpoint(req.method, literalPath));
     const qCheck = blockedWrite
-      ? { ok: false, reason: 'restricted_write' }
+      ? { ok: false, reason: isStaticForkWrite ? 'fork_restricted' : 'restricted_write' }
       : checkStrictArtifactReadQuery(req.method, normPath, literalPath, req);
     if (blockedWrite || !qCheck.ok) {
       res.setHeader('Cache-Control', 'no-store');

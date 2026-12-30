@@ -182,6 +182,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/ControlFeedSettingsCard.jsx', what: '总控推送受信任 Ed25519 公钥输入框(r377)', anchor: 'data-testid="control-feed-pubkey-input"', action: 'handleSaveForm()' },
   { file: 'client/src/components/SubsessionProposalCard.jsx', what: '子会话建议卡标题编辑框(r366)', anchor: 'data-testid="proposal-edit-title-input"', action: 'saveEdit()' },
   { file: 'client/src/components/SubsessionProposalCard.jsx', what: '子会话建议卡指令正文编辑框 Esc 取消(r366)', anchor: 'data-testid="proposal-edit-prompt-input"', action: 'cancelEditor()', keyToken: 'Escape' },
+  { file: 'client/src/components/ForkChoiceModal.jsx', what: '分叉弹窗自定义分支名称输入框(r373)', anchor: 'data-testid="fork-worktree-name-input"', action: 'submitChoice()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -222,6 +223,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/ChatInput.jsx', what: '会话监控向上抽屉 Esc 单层退场(r349)', within: 'function ChatInput(', anchor: 'const onDrawerEsc = (e) =>', action: 'setMonitorOpen(false)' },
   { file: 'client/src/components/SkinPanel.jsx', what: '皮肤导入与 AI 生成对话框 Esc 关闭(r359)', within: 'function SkinManagerDialog(', anchor: 'const onEsc = (e) =>', action: 'handleClose()' },
   { file: 'client/src/components/SubsessionProposalCard.jsx', what: '子会话建议批量启动汇总确认弹层 Esc 关闭(r366)', within: 'function BatchStartConfirmDialog(', anchor: 'const onEsc = (e) =>', action: 'onClose()' },
+  { file: 'client/src/components/ForkChoiceModal.jsx', what: '分叉方式选择弹窗 Esc 关闭(r373)', within: 'export default function ForkChoiceModal(', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {
