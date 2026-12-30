@@ -1173,6 +1173,69 @@ await check('R3 源码与行为守卫：handleSteerRollback 归属复查、early
   assert.deepEqual(useStore.getState().messageQueue[sk], []);
 });
 
+await check('R4 终审收口回归：补停后 stillHere 守卫、cleanup 后条件清 absorbedSteers、带 delivery 的 kept 不撤回与 foldPos=qPos 防偏移', async () => {
+  const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /withdrawUuids: null,\s*cancelQueued: false,\s*\}\);\s*if \(!stillHere\(\)\) \{[\s\S]{0,420}leaveForOwner\(\{ notes: diskNotes, trimOk: true, wiped: sessionWasReset \}\);\s*return;\s*\}/);
+  assert.match(appSrc, /if \(stillHere\(\)\) \{\s*setAbsorbedSteers\(\(prev\) => \{/);
+  assert.match(appSrc, /setPendingEditRollback\(\{ msg: effectiveMsg, targetKey: rbKey \}\);/);
+  assert.match(appSrc, /String\(steerId\)\.trim\(\)\.toLowerCase\(\)/);
+
+  // 带 delivery 的 kept 条目绝不进入 requestWithdraw 收集循环
+  const t0 = 1_790_000_000_000;
+  const sk = `sess-r4-kept-${rid().slice(0, 8)}`;
+  const uAnchor = rid();
+  const uKeptDeliv = rid();
+  let withdrawCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/chat/queue/withdraw')) withdrawCalls += 1;
+    return { ok: true, status: 200, json: async () => ({ ok: true, beforeHandoff: [], cancelled: [], started: [], unknown: [] }) };
+  };
+  try {
+    useStore.setState((s) => ({
+      messageQueue: {
+        ...s.messageQueue,
+        [sk]: [
+          { queueId: 'qA', text: 'anchor', queuedAt: t0, formerDeliveryUuids: [uAnchor] },
+          { queueId: 'qKeptDeliv', text: 'kept-delivered', queuedAt: t0 + 100, steerState: 'kept', delivery: { uuid: uKeptDeliv, mode: 'later', state: 'queued', at: t0 + 100 } },
+        ],
+      },
+    }));
+    await useStore.getState().cleanupRolledBackTailQueue(sk, {
+      anchorUuid: uAnchor, tailUuids: [], absentTarget: true, sessionId: sk, steerTarget: false, anchorTs: t0,
+    });
+    assert.equal(withdrawCalls, 0, '带 delivery 的 kept 项绝不得发起 requestWithdraw');
+    assert.deepEqual((useStore.getState().messageQueue[sk] || []).map((x) => x.queueId), ['qA', 'qKeptDeliv']);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // foldPos = qPos：压缩前出现同 uuid 的非 queued_command 畸形记录时，末段唯一 queued_command 不被 idx.posOf 偏移错判为压缩前
+  const sid = rid();
+  const b = mkBuilders(sid);
+  const [dupUuid, cb, s1, u1, a1, src, a2] = Array.from({ length: 7 }, rid);
+  const recs = [
+    b.hook(dupUuid, null), // 压缩前畸形同 uuid 非 queued_command 记录
+    b.boundary(cb),
+    b.summary(s1, cb),
+    b.user(u1, s1, '压缩后提问'),
+    b.asst(a1, u1, '回复1'),
+    b.queued(dupUuid, a1, src, '末段并入'),
+    b.asst(a2, dupUuid, '回复2'),
+  ];
+  const sdk = crafted([
+    ['user', s1],
+    ['user', u1],
+    ['assistant', a1],
+    ['user', src, { isQueuedCommand: true }],
+    ['assistant', a2],
+  ]);
+  const r = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: src } });
+  assert.equal(r.ok, true, `foldPos=qPos 应精准定位末段附件而非被压缩前同 uuid 偏移: ${JSON.stringify(r)}`);
+  assert.equal(r.kind, 'fold');
+  assert.equal(r.forkAtUuid, a1);
+});
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
 if (failed.length) process.exit(1);

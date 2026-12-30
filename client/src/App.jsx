@@ -12663,9 +12663,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (expectedOwnerKey && queueKeyFor(sel) !== expectedOwnerKey) return null;
     try { await fetchMessagesForTab(sel.sessionId, sel.projectHash, { silent: true }); } catch { return null; }
     if (ownerKey && !paneStillOn(ownerKey)) return null;
-    const want = String(steerId).toLowerCase();
+    const want = String(steerId).trim().toLowerCase();
     return getLocalMessages().find((m) => m?.type === 'user'
-      && (String(m.uuid || '').toLowerCase() === want || String(m.steerUuid || '').toLowerCase() === want)) || null;
+      && (String(m.uuid || '').trim().toLowerCase() === want || String(m.steerUuid || '').trim().toLowerCase() === want)) || null;
   }, [fetchMessagesForTab, getLocalMessages, getLocalSession, paneStillOn]);
 
   // r217(接口 3.2):读历史里已有它 → 照旧按落盘记录回退。还没有(还在命令行队列里)→ 同样按 ①–⑤ 回退这条气泡本身,锚点
@@ -13062,7 +13062,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ...(unpacked.chips.length ? { chips: unpacked.chips } : {}),
         },
       }));
-      setPendingEditRollback({ msg, targetKey: rbKey });
+      setPendingEditRollback({ msg: effectiveMsg, targetKey: rbKey });
     };
 
     const truncateUi = (wantForkRaw = null) => {
@@ -13413,11 +13413,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const dropIds = [...new Set([effectiveMsg.steerUuid, effectiveMsg.uuid, msg.steerUuid, msg.uuid].filter((v) => typeof v === 'string' && v.trim()))];
       for (const did of dropIds) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), did);
       const dropLowSet = new Set(dropIds.map((v) => v.trim().toLowerCase()));
-      setAbsorbedSteers((prev) => {
-        if (!Array.isArray(prev) || !prev.length) return prev;
-        const next = prev.filter((it) => !dropLowSet.has(normLow(it?.steerId)));
-        return next.length === prev.length ? prev : (next.length ? next : EMPTY_ARRAY);
-      });
+      if (stillHere()) {
+        setAbsorbedSteers((prev) => {
+          if (!Array.isArray(prev) || !prev.length) return prev;
+          const next = prev.filter((it) => !dropLowSet.has(normLow(it?.steerId)));
+          return next.length === prev.length ? prev : (next.length ? next : EMPTY_ARRAY);
+        });
+      }
     }
 
     // r228(接口 3.1.4):对话提交成功 → 结束提示接上文件这一步的结果句(重做整轮照原来不提示)。仍在本会话时等重发真正发出(重发的
@@ -13490,6 +13492,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           withdrawUuids: null,
           cancelQueued: false,
         });
+        if (!stillHere()) {
+          for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) {
+            dropRetainedSince(k, rbCutTs);
+            dropUserStash(k);
+            dropStashedLocalNotices(k);
+          }
+          setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE && cur.ownerKey === rbKey ? null : cur));
+          if (rbEndNote) diskNotes.push(rbEndNote);
+          leaveForOwner({ notes: diskNotes, trimOk: true, wiped: sessionWasReset });
+          return;
+        }
       }
     }
     updateStreaming(false);

@@ -4966,7 +4966,7 @@ export const useStore = create((set, get) => ({
     const localRemoveIds = new Set();
     for (let i = 0; i < snap.length; i += 1) {
       const it = snap[i];
-      if (!it || it.claimDraft || it.steerState === 'bg-sending') continue;
+      if (!it || it.claimDraft || it.steerState === 'bg-sending' || it.steerState === 'kept') continue;
       if (anchorIdx >= 0 && i === anchorIdx) continue;
       if (anchorLow && itemHasAnyUuid(it, anchorSet)) continue;
       // 同源 anchorItem.queuedAt 与双方有效时间戳存在时按时间严格保序；同毫秒及缺 queuedAt 的下标保序严格限定在同一分组

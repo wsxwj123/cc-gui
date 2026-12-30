@@ -424,7 +424,7 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
         (!!attKey && normUuid(m.uuid) === attKey) || (!!foldKey && normUuid(m.uuid) === foldKey)
       )) : -1;
       if (iFold >= 0) {
-        const foldPos = attKey ? idx.posOf.get(attKey) : undefined;
+        const foldPos = qPos;
         if (typeof foldPos !== 'number') return fail(ERR_NOT_FOUND);
         if (foldPos < idx.segStart) return fail(ERR_BEFORE_COMPACT);
         kind = 'fold';
