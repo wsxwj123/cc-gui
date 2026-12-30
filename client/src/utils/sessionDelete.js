@@ -56,6 +56,19 @@ export function isRecentlyDeleted(sessionId, now = Date.now()) {
   return typeof ts === 'number' && (now - ts) <= RECENTLY_DELETED_TTL_MS;
 }
 
+export function markSessionsRecentlyDeleted(sessionIds, now = Date.now()) {
+  const list = Array.isArray(sessionIds) ? sessionIds : [sessionIds];
+  pruneExpiredRecentlyDeleted(now);
+  let count = 0;
+  for (const raw of list) {
+    const key = normSid(raw);
+    if (!key) continue;
+    recentlyDeletedIds.set(key, now);
+    count += 1;
+  }
+  return count;
+}
+
 /**
  * 永久删除指定会话（支线或普通会话），成功后执行全量本地清理与安全窗格清出。
  * @param {{ sessionId: string, projectHash: string, archived?: boolean, parentSessionId?: string }} session

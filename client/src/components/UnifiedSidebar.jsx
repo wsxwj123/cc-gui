@@ -62,6 +62,7 @@ import {
   deleteSessionPermanently,
   registerPendingUndoCanceller,
   cancelPendingUndo,
+  markSessionsRecentlyDeleted,
 } from '../utils/sessionDelete.js';
 
 const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange }) {
@@ -1510,6 +1511,7 @@ export function UnifiedSidebar() {
         const st = useStore.getState();
         const delIds = succeeded.map((x) => x.sessionId).filter(Boolean);
         const delLowSet = new Set(delIds.map((id) => id.toLowerCase()));
+        markSessionsRecentlyDeleted(delIds);
 
         for (const item of succeeded) {
           const sid = item.sessionId;
@@ -1521,7 +1523,9 @@ export function UnifiedSidebar() {
           }
           cancelPendingUndo(sid);
           completionTracker.forget(sid);
+          st.clearSessionStopped?.(sid);
           st.clearQueue?.(sid);
+          st.clearRoundAbnormal?.(sid);
           removeInputHistory(localStorage, sid);
           dropRetained(sid);
           try { finalizeSessionAgents(sid); } catch {}

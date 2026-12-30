@@ -11,6 +11,7 @@ import { handleXsWsEvent } from '../utils/xsession.js';
 import { useAutomationStore } from '../stores/automationStore.js';
 import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 import { completionTracker } from '../utils/sessionDots.js';
+import { isRecentlyDeleted } from '../utils/sessionDelete.js';
 
 // r194:回合完成浮条。会话名与侧栏同一口径:会话对象按编号到已加载的会话列表里找(所在工作区那一组优先,
 // 见 utils/sessionTitle.js 的 findLoadedSession)。原来只在当前选中工作区的旧槽 st.sessions 里找,
@@ -525,6 +526,9 @@ export function useWebSocket() {
               if (typeof data.path === 'string'
                   && (data.path.includes('/projects/') || data.path.includes('\\projects\\'))
                   && data.path.endsWith('.jsonl')) {
+                const base = data.path.split(/[/\\]/).pop() || '';
+                const fileSid = base.endsWith('.jsonl') ? base.slice(0, -6) : '';
+                if (fileSid && (useStore.getState().pendingDeleteSessions?.has(fileSid) || isRecentlyDeleted(fileSid))) break;
                 window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: data.path } }));
               }
               break;
@@ -711,6 +715,8 @@ export function useWebSocket() {
               // r68:回合真结束 ⇒ 该会话的直播快照作废(历史已全量,再种回就是双份)。
               // 这条广播是唯一可靠信号:服务端在 result 时无条件发,不依赖本端有没有 SSE 在线。
               dropStreamSnapshot(sid);
+              // r363: 已永久删除或删除中的会话忽略晚到的回合完成广播，避免触发 404 拉取与误标未读
+              if (st.pendingDeleteSessions?.has(sid) || isRecentlyDeleted(sid)) break;
               // CM-3:任何回合完成都刷新侧栏会话列表 —— 新会话的首个回合在此被广播到**所有**
               // 连接的客户端(手机/电脑),于是另一端无需"退出再进项目"就能看到新会话。
               // 原来只靠文件 watcher 轮询(2.5s、大目录易漏/滞后),跨设备常不刷新(用户报告)。

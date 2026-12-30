@@ -4,6 +4,7 @@ import { TopbarSessionSlotContext } from './utils/topbarSlot.js';
 import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust, cancelWorkspaceTrustPrompt } from './utils/workspaceTrust'; // r249a
 import { useStreamProgressStore } from './stores/streamProgressStore.js';
 import { sanitizeProgressText, formatTaskProgressUsage } from './utils/streamProgress.js';
+import { isRecentlyDeleted } from './utils/sessionDelete.js';
 
 // Stable empty array reference for zustand selectors — prevents React error
 // #185 (Maximum update depth exceeded) caused by returning fresh `[]` on
@@ -5774,6 +5775,10 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       setCoreCount(0);
       return undefined;
     }
+    if (useStore.getState().pendingDeleteSessions?.has(sessionId) || isRecentlyDeleted(sessionId)) {
+      setCoreCount(0);
+      return undefined;
+    }
     const ctrl = new AbortController();
     fetch(
       `/api/sessions/${encodeURIComponent(sessionId)}/artifacts?projectHash=${encodeURIComponent(projectHash)}`,
@@ -6942,6 +6947,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const onChange = async (e) => {
       const p = e?.detail?.path || '';
       if (!p.endsWith(`/${selectedSession.sessionId}.jsonl`)) return;
+      if (useStore.getState().pendingDeleteSessions?.has(selectedSession.sessionId) || isRecentlyDeleted(selectedSession.sessionId)) return;
       if (rollbackBusyFor(rollbackBusyRef.current, selectedSession.sessionId)) {
         // 每 250ms 复查一次标记;期间再来的通知并进这一次。切会话 / 卸载时由下面的清理撤掉。
         if (!deferTimer) deferTimer = setTimeout(() => { deferTimer = null; onChange(e); }, 250);
@@ -11693,7 +11699,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // otherwise we'd fetch the old session into the now-current tab and clear
           // the wrong session's local messages.
           if (getLocalSession()?.sessionId !== finalizeSid) break;
-          if (useStore.getState().pendingDeleteSessions?.has(finalizeSid)) break;
+          if (useStore.getState().pendingDeleteSessions?.has(finalizeSid) || isRecentlyDeleted(finalizeSid)) break;
           if (!isCurrentTurn()) break; // 同会话已开新回合:保护 turn-2 在途本地消息
           // PEEK persisted WITHOUT committing to the store. A mid-round jsonl
           // (text+tool written, trailing text C not yet) must NEVER render — if we

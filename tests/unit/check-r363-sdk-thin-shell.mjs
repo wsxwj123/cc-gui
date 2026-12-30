@@ -438,6 +438,44 @@ await check('M2-5: computePendingSessions 过滤已归档、纯 WS 未展开兜�
   assert.equal(res.items[3].projectHash, null, '缺失 projectHash 保持安全 null');
 });
 
+await check('M2-6: markSessionsRecentlyDeleted 与 isRecentlyDeleted 10s 窗口短路守卫', async () => {
+  const {
+    markSessionsRecentlyDeleted,
+    isRecentlyDeleted,
+    RECENTLY_DELETED_TTL_MS,
+  } = await import('../../client/src/utils/sessionDelete.js');
+
+  const t0 = 1_700_000_000_000;
+  const marked = markSessionsRecentlyDeleted(['AbC-Del-1', '  def-del-2  ', '', null], t0);
+  assert.equal(marked, 2, '应忽略空项并统计 2 条有效 sessionId');
+  assert.equal(isRecentlyDeleted('abc-del-1', t0), true, '小写归一化应命中刚删除会话');
+  assert.equal(isRecentlyDeleted('DEF-DEL-2', t0 + RECENTLY_DELETED_TTL_MS), true, '10s 边界内应持续命中');
+  assert.equal(isRecentlyDeleted('abc-del-1', t0 + RECENTLY_DELETED_TTL_MS + 1), false, '超过 10s TTL 应自动过期');
+
+  // 验证即使 pendingDeleteSessions 已释放，fetchMessages 在 10s 保护窗口内也必须短路且零请求
+  const liveSid = 'r363-batch-del-guard-sid';
+  markSessionsRecentlyDeleted([liveSid], Date.now());
+  const prevPane = useStore.getState().paneSessions?.[0] || null;
+  useStore.getState().setPaneSession(0, { sessionId: liveSid, projectHash: 'p-guard' });
+  useStore.getState().unmarkSessionDeleting?.([liveSid]);
+  assert.equal(useStore.getState().pendingDeleteSessions?.has(liveSid), false);
+
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error('should not fetch recently deleted session');
+  };
+  try {
+    const ok = await useStore.getState().fetchMessages(liveSid, 'p-guard', { tab: 0, silent: true });
+    assert.equal(ok, false, 'recentlyDeleted 会话触发 fetchMessages 须短路返回 false');
+    assert.equal(fetchCalls, 0, 'recentlyDeleted 会话绝不得发出 /messages 请求');
+  } finally {
+    globalThis.fetch = origFetch;
+    useStore.getState().setPaneSession(0, prevPane);
+  }
+});
+
 rmSync(fakeHome, { recursive: true, force: true });
 console.log(`\ncheck-r363-sdk-thin-shell: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

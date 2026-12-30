@@ -113,6 +113,7 @@ export async function waitForPendingCanvasRecompose(key) {
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
 import { createStreamCommit } from '../utils/streamCommit.js';
 import { freeInputHistoryAndRetry } from '../utils/inputHistory.js';
+import { isRecentlyDeleted } from '../utils/sessionDelete.js';
 import {
   HISTORY_LOADED_MAX,
   HISTORY_PAGE_SIZE,
@@ -6011,7 +6012,7 @@ export const useStore = create((set, get) => ({
     // 回滚在 stillHere() 之前发出的旧 sid fetch)若也领号,会把新会话在飞的有效请求判过期
     // —— 新响应被丢、旧响应又被 pane 守卫丢掉 → tab0 可能永久转圈。不匹配就直接返回,不领号。
     if (!sessionId || get().paneSessions[tab]?.sessionId !== sessionId) return false;
-    if (get().pendingDeleteSessions?.has(sessionId)) return false;
+    if (get().pendingDeleteSessions?.has(sessionId) || isRecentlyDeleted(sessionId)) return false;
     // r168:侧栏点击已拉一次、会话面板「切过来就加载」再拉一次 = 每次切换必有一条被作废的
     // 请求,后端工作量翻倍。opts.skipIfInFlight(只给切换那一刻用):本窗格本会话已有一条
     // 仍有效的刷新在路上就不再重复发。回合结束对账等刷新必须拿新数据,不传这个选项。
@@ -6166,6 +6167,7 @@ export const useStore = create((set, get) => ({
     const paging = st.historyPagingByTab?.[tab] || null;
     if (!paging || paging.sessionId !== sessionId || paging.loading || paging.capped || !paging.hasMore) return false;
     if (st.paneSessions[tab]?.sessionId !== sessionId) return false;
+    if (st.pendingDeleteSessions?.has(sessionId) || isRecentlyDeleted(sessionId)) return false;
     const cursor = Number.isInteger(paging.beforeCursor) ? paging.beforeCursor : null;
     if (cursor === null || cursor <= 0) return false;
     const req = nextHistoryRequestSeq(get().historyReqSeqByTab, tab, sessionId, 'older');
