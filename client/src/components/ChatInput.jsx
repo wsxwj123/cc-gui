@@ -1841,7 +1841,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             {isStreaming && (() => {
               const primaryAction = busySendMode === 'steer' ? 'steer' : 'queue';
               const secondaryAction = primaryAction === 'steer' ? 'queue' : 'steer';
-              const baseBlocked = sendingContext || !!attachmentBlockReason(attachments) || !canSendNow;
+              const baseBlocked = disabled || rcLocked || sendingContext || !!attachmentBlockReason(attachments) || !canSendNow;
               const steerDisabled = baseBlocked || !canSteer;
               const steerTitle = !canSteer
                 ? '当前回合尚未就绪（正在建立连接或已结束），无法并入；按 Enter 会自动加入排队'

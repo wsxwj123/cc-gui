@@ -1670,6 +1670,20 @@ function queueLiveSubagentUsage(slot, line) {
     .catch(() => {});
 }
 
+// r361a: 离线 earlyLines 缓冲写入（严格互斥滑窗，溢出后按 512 批量摊销裁剪至 MAX_EARLY_LINES，绝不双写）。
+export function pushEarlyLine(slot, line) {
+  if (!slot || !Array.isArray(slot.earlyLines)) return;
+  if (!slot.earlyOverflowed && slot.earlyLines.length < MAX_EARLY_LINES) {
+    slot.earlyLines.push(line);
+  } else {
+    slot.earlyOverflowed = true;
+    slot.earlyLines.push(line);
+    if (slot.earlyLines.length >= MAX_EARLY_LINES + 512) {
+      slot.earlyLines.splice(0, slot.earlyLines.length - MAX_EARLY_LINES);
+    }
+  }
+}
+
 // 实际投递(投影已在 deliverLine 做完,这里的 line 就是最终要发出去的那条已盖章行)。
 function writeStampedLine(slot, line, wfProgressMsg) {
   if (slot.listeners.size) { for (const fn of slot.listeners) { try { fn(line); } catch {} } }
@@ -1677,16 +1691,7 @@ function writeStampedLine(slot, line, wfProgressMsg) {
     // 工作流进度行是每 ~10s 一份的全量快照(73 助手档 45–125KB/条)。重放旧快照没有价值
     // (下一份马上就到),却能把 5000 行的 earlyLines 撑到几百 MB 常驻 —— 故这类行
     // 【不进缓冲】,只走下面的 WS 兜底。
-    if (!wfProgressMsg) {
-      if (slot.earlyLines.length < MAX_EARLY_LINES) slot.earlyLines.push(line);
-      else slot.earlyOverflowed = true;
-      if (slot.earlyOverflowed) {
-        slot.earlyLines.push(line);
-        if (slot.earlyLines.length >= MAX_EARLY_LINES + 512) {
-          slot.earlyLines.splice(0, slot.earlyLines.length - MAX_EARLY_LINES);
-        }
-      }
-    }
+    if (!wfProgressMsg) pushEarlyLine(slot, line);
     // 停止链路 #3 兜底:后台化子代理跨回合才完成时,权威终态 task_notification 到达的
     // 时刻往往没有活跃 SSE(per-turn 流已关)——只落 earlyLines 会被下条消息的
     // `s.earlyLines = []` 清掉(或无人再读),前端卡片永远"工作中"。此处额外走全局 WS
@@ -8454,6 +8459,7 @@ export function parseAfterSeq(raw) {
 export function replayEventLog(slot, afterSeq, onLine) {
   for (const ev of (slot.eventLog || [])) if (ev.seq > afterSeq) onLine(ev.line);
   slot.earlyLines.length = 0;
+  slot.earlyOverflowed = false;
 }
 
 // 盖章行的尾部形状(stampRunEvent 注入的那两个键),识别与取值共用一份。
@@ -8611,7 +8617,7 @@ export function streamCursorGate(req, res, slot) {
   // 游标早于保留窗 = 缺了一段(客户端要的是 seq>游标,而最老的只剩 firstSeq)。明说缺的是
   // 哪一段再关流:客户端据此清掉未核对的临时文本、转历史恢复,不把拼接的正文当完整内容。
   if (cur.afterSeq !== null && firstSeq !== null && cur.afterSeq < firstSeq - 1) {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
     // R13:这条也不裸写 —— 与其余事件同一套盖章(runId+单调 seq)与同一套 id 行;runId 由
     // 盖章补上,载荷只带合同要求的 firstSeq/lastSeq(这条只回当前连接,不进环形窗)。
     res.write(sseFrame(stampStreamNotice(slot, JSON.stringify({ type: 'stream_gap', firstSeq, lastSeq }))));
@@ -8643,11 +8649,12 @@ router.get('/chat/:pid/stream', (req, res) => {
   // Safe write — 客户端中途断连后 res 不可写,写入会同步抛 EPIPE;吞掉避免崩进程。
   let closed = false;
   let keepAlive = null;
+  let tailFlusher = null;
   const safeWrite = (data) => {
     if (closed || !res.writable) return false;
-    try { res.write(data); return true; } catch { closed = true; return false; }
+    try { res.write(data); return true; } catch { closed = true; tailFlusher?.cancel(); return false; }
   };
-  const tailFlusher = createSseTailFlusher(() => safeWrite(': \n\n'));
+  tailFlusher = createSseTailFlusher(() => safeWrite(': \n\n'));
   const safeEnd = () => {
     if (closed) return;
     closed = true;
@@ -8657,6 +8664,9 @@ router.get('/chat/:pid/stream', (req, res) => {
   };
 
   // 每一行消息:写给 client;若是 done 事件则收尾 SSE。
+  // 同步回放阶段(replayBatching)暂缓逐行重排定时器，回放结束统一调一次 tailFlusher.onDataWritten()。
+  let replayBatching = true;
+  let replayWrote = false;
   const onLine = (line) => {
     // R13:唯一写出口 —— 已盖章行原样发,流级通知在这里补章(见 stampStreamNotice)
     if (!safeWrite(sseFrame(stampStreamNotice(slot, line)))) return;
@@ -8664,7 +8674,10 @@ router.get('/chat/:pid/stream', (req, res) => {
     if (line.startsWith('{"type":"done"')) {
       try { if (JSON.parse(line).type === 'done') { safeEnd(); return; } } catch {}
     }
-    if (!closed) tailFlusher.onDataWritten();
+    if (!closed) {
+      if (replayBatching) replayWrote = true;
+      else tailFlusher.onDataWritten();
+    }
   };
   // r313:ephemeral 实时帧(长 Hook 30s 心跳)不走 stampStreamNotice,省略 id: 行与 seq 字段直接写出。
   onLine.ephemeral = (line) => {
@@ -8701,6 +8714,8 @@ router.get('/chat/:pid/stream', (req, res) => {
   // slot.idle 只在收尾的常驻分支置真(finishSlot 会清掉,与 pumpEnded 互斥);复用常驻进程开新回合时
   // POST /api/chat 返回前已把槽标为忙,正常发送后接流不受影响。上一行补过 done 时 closed 已为真,不会补两次。
   if (!closed && slot.idle) emitPumpEndedDone(slot, onLine);
+  replayBatching = false;
+  if (!closed && replayWrote) tailFlusher.onDataWritten();
 
   if (!closed) {
     // SSE 心跳:大会话首 token 前可能 20s+,空闲连接会被网络/WebView 掐断造成假"无返回"。

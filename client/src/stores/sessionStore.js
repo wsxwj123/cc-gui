@@ -4953,7 +4953,8 @@ export const useStore = create((set, get) => ({
     // 注意：当服务端 settleAbsent 撤回目标并广播 cancelled 后，orderQueue 会将已取消的本地目标排到
     // 仍处于 delivered 态的后方排队项之后，因此不可单纯依赖数组下标 i > anchorIdx，而应以入队时刻 queuedAt 为主判据。
     const anchorItem = anchorIdx >= 0 ? snap[anchorIdx] : null;
-    const refTs = Number.isFinite(anchorItem?.queuedAt) && anchorItem.queuedAt > 0
+    const hasAnchorQueuedAt = Number.isFinite(anchorItem?.queuedAt) && anchorItem.queuedAt > 0;
+    const refTs = hasAnchorQueuedAt
       ? anchorItem.queuedAt
       : (anchorTs > 0 ? anchorTs : 0);
     const deliveredTargets = [];
@@ -4963,8 +4964,12 @@ export const useStore = create((set, get) => ({
       if (!it || it.claimDraft || it.steerState === 'bg-sending') continue;
       if (anchorIdx >= 0 && i === anchorIdx) continue;
       if (anchorLow && itemHasAnyUuid(it, anchorSet)) continue;
+      // 同源 anchorItem.queuedAt 严格用 >（同毫秒由数组下标 i > anchorIdx 保序），绝不用负向容差误伤 1s 内先入队的前序消息；
+      // 跨源 anchorTs（如目标已离队）用 >= 覆盖紧随其后的排队项，同样不向前回溯。
       const afterByTime = refTs > 0
-        ? (Number.isFinite(it.queuedAt) ? it.queuedAt >= refTs - 1000 : !steerTarget)
+        ? (Number.isFinite(it.queuedAt)
+          ? (hasAnchorQueuedAt ? it.queuedAt > refTs : it.queuedAt >= refTs)
+          : !steerTarget)
         : !steerTarget;
       const inTail = itemHasAnyUuid(it, tailSet) || (anchorIdx >= 0 && i > anchorIdx) || afterByTime;
       if (!inTail) continue;

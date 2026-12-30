@@ -157,6 +157,26 @@ export function freezeSteerAnchorAtStreamPoint(state, uuid, cursor, { knownSteer
 }
 
 /**
+ * 深克隆 legacy 偏移映射（返回无原型对象并独立复制 toolIds Set），供直播快照存/取隔离使用。
+ */
+export function cloneSteerLegacyOffsets(src) {
+  const out = Object.create(null);
+  if (!src || typeof src !== 'object') return out;
+  for (const k of Object.keys(src)) {
+    const v = src[k];
+    if (!v || typeof v !== 'object') continue;
+    const snap = typeof v.thinkingSnapshot === 'string' ? v.thinkingSnapshot : '';
+    out[k] = {
+      thinkingSnapshot: snap,
+      thinkingLen: Number.isInteger(v.thinkingLen) ? v.thinkingLen : snap.length,
+      toolIds: new Set(v.toolIds instanceof Set ? v.toolIds : (Array.isArray(v.toolIds) ? v.toolIds : [])),
+      toolCount: Number.isInteger(v.toolCount) ? v.toolCount : 0,
+    };
+  }
+  return out;
+}
+
+/**
  * 并入请求明确未进入 steering 态时清理未冻结预锚点；已被吸收冻结的锚点保留不动。
  * @returns {boolean} 是否实际清理
  */

@@ -22,7 +22,7 @@ const isConversation = (r) => isNumbered(r) && (r.type === 'user' || r.type === 
   && r.isMeta !== true && r.isSidechain !== true && !r.teamName;
 const isCompactBoundary = (r) => isObj(r) && r.type === 'system' && r.subtype === 'compact_boundary';
 const isQueuedAttachment = (r) => isNumbered(r) && r.type === 'attachment' && r.attachment?.type === 'queued_command';
-const isDroppedHostRecord = (r) => isNumbered(r) && r.isSidechain !== true
+export const isDroppedHostRecord = (r) => isNumbered(r) && r.isSidechain !== true
   && Array.isArray(r.droppedPromptUuids) && r.droppedPromptUuids.length > 0;
 // 并入编号:attachment.source_uuid,没有(或为空)时取附件自己的 uuid(与开发包把它转成消息时取的编号一致)。
 const foldIdOf = (r) => (typeof r.attachment?.source_uuid === 'string' && r.attachment.source_uuid) ? r.attachment.source_uuid : r.uuid;
@@ -324,7 +324,9 @@ function resolveNonTurnForkParent(idx, startRecord, startPos, inBranch, L, dStar
     if (!curKey || seen.has(curKey)) return { error: ERR_NOT_FOUND };
     seen.add(curKey);
     if (isCompactBoundary(cur)) {
-      return inLastSegment ? { forkAtUuid: cur.uuid, dStart: nextDStart } : { error: ERR_BEFORE_COMPACT };
+      const boundaryPos = idx.posOf.get(curKey);
+      const isLatestBoundary = boundaryPos !== undefined && boundaryPos >= idx.segStart;
+      return (inLastSegment && isLatestBoundary) ? { forkAtUuid: cur.uuid, dStart: nextDStart } : { error: ERR_BEFORE_COMPACT };
     }
     if (isInBranchRecord(cur, inBranch)) {
       if (cur.type === 'assistant') {
@@ -436,10 +438,28 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
         const hPos = hosts[0];
         const hostRec = idx.list[hPos];
         const hostKey = normUuid(hostRec.uuid);
+        const isCleanHeadBeforePrompt = () => {
+          const pKey0 = normUuid(hostRec.parentUuid);
+          let cur = parentOf(idx, hostRec);
+          const seenUp = new Set([hostKey]);
+          let clean = !pKey0 || !!cur;
+          while (clean && cur) {
+            const ck = normUuid(cur.uuid);
+            if (!ck || seenUp.has(ck) || isCompactBoundary(cur) || isConversation(cur) || isDroppedHostRecord(cur)) {
+              clean = false;
+              break;
+            }
+            seenUp.add(ck);
+            const np = normUuid(cur.parentUuid);
+            if (np && !idx.posOf.has(np)) { clean = false; break; }
+            cur = parentOf(idx, cur);
+          }
+          return clean;
+        };
         const iDrop = hostKey ? L.findIndex((m) => normUuid(m.uuid) === hostKey) : -1;
         if (iDrop >= 0) {
           if (hPos < idx.segStart) {
-            if (idx.firstPromptPos < 0 || hPos < idx.firstPromptPos) {
+            if (idx.firstPromptPos >= 0 ? hPos < idx.firstPromptPos : isCleanHeadBeforePrompt()) {
               kind = 'first'; targetUuid = hostRec.uuid; dStart = 0;
             } else {
               return fail(ERR_BEFORE_COMPACT);
@@ -451,22 +471,7 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
           if (hPos >= idx.segStart) return fail(ERR_NOT_FOUND);
           let isHeadOfMain = false;
           if (idx.firstPromptPos < 0) {
-            const pKey0 = normUuid(hostRec.parentUuid);
-            let cur = parentOf(idx, hostRec);
-            const seenUp = new Set([hostKey]);
-            let clean = !pKey0 || !!cur;
-            while (clean && cur) {
-              const ck = normUuid(cur.uuid);
-              if (!ck || seenUp.has(ck) || isCompactBoundary(cur) || isConversation(cur) || isDroppedHostRecord(cur)) {
-                clean = false;
-                break;
-              }
-              seenUp.add(ck);
-              const np = normUuid(cur.parentUuid);
-              if (np && !idx.posOf.has(np)) { clean = false; break; }
-              cur = parentOf(idx, cur);
-            }
-            isHeadOfMain = clean;
+            isHeadOfMain = isCleanHeadBeforePrompt();
           }
           if (isHeadOfMain) {
             kind = 'first'; targetUuid = hostRec.uuid; dStart = 0;

@@ -27,7 +27,7 @@ import {
   PREV_PROMPT_UUID_FORMAT_ERROR, PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR,
 } from '../utils/message-anchor.js';
 import {
-  planNativeRewind, classifyRewindFailure, sdkDirOf, isBeforeLastSegment, leafUuidOf, sdkReadFailureOf, branchHasPrompt, isRewindPointLive, normUuid,
+  planNativeRewind, classifyRewindFailure, sdkDirOf, isBeforeLastSegment, leafUuidOf, sdkReadFailureOf, branchHasPrompt, isRewindPointLive, normUuid, isPromptLine, isDroppedHostRecord,
 } from '../utils/session-branch.js';
 import {
   rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
@@ -214,8 +214,10 @@ async function planRewind({ sid, projectHash, params }) {
   try { buf = await readFile(filePath); } catch { buf = null; }
   if (!buf) {
     // 会话文件读不到:请求编号在交付账本里属于本会话、或已登记撤回 → 按「本来就不在」继续(接口 3.1.2)
-    const st = anchor.uuid ? handoffStateOf(anchor.uuid) : null;
-    if (!st || !((st.known && st.sessionId === sid) || isMessageWithdrawn(anchor.uuid))) {
+    const rawU = typeof anchor.uuid === 'string' ? anchor.uuid.trim() : '';
+    const st = rawU ? handoffStateOf(rawU) : null;
+    const withdrawn = rawU ? (isMessageWithdrawn(rawU) || isMessageWithdrawn(rawU.toLowerCase())) : false;
+    if (!st || !((st.known && st.sessionId === sid) || withdrawn)) {
       return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话不存在' };
     }
   }
@@ -329,14 +331,16 @@ function rewindReport(op, params, plan, probed) {
 // 无终态且进程还活着(d)→ 原生撤回并等终态;无终态且进程已收尾(e)→ 没经过中止、或中止已满 10 秒才登记。
 // 从读账本到登记之间没有 await:发送接口的推入点也在同步段里先查登记,两边在同一个事件循环里互斥。
 async function settleAbsent(sid, uuid) {
-  const st = handoffStateOf(uuid);
-  if (st.known && st.sessionId === sid && !handoffVerdictOf(uuid) && !st.slotAlive) {
+  const raw = typeof uuid === 'string' ? uuid.trim() : '';
+  const low = raw.toLowerCase();
+  const st = handoffStateOf(raw);
+  if (st.known && st.sessionId === sid && !handoffVerdictOf(raw) && !st.slotAlive) {
     const quiet = st.endedAt !== null && (!st.endedByAbort || Date.now() - st.endedAt >= ABORTED_SLOT_SETTLE_MS);
     if (!quiet) return unconfirmedFailure();
-    markMessageWithdrawn(uuid);
+    if (!markMessageWithdrawn(raw) && low !== raw) markMessageWithdrawn(low);
     return { ok: true };
   }
-  const out = await withdrawUuids(sid, [uuid]);
+  const out = await withdrawUuids(sid, [raw]);
   if (out.beforeHandoff.length || out.cancelled.length) return { ok: true };
   if (out.started.length) {
     return {
@@ -382,6 +386,9 @@ async function recheckAfterClose(sid, projectHash, state) {
 }
 
 const COMPACT_SEGMENT_QUEUED_ERROR = '已并入消息不支持分段摘要压缩，请选用所属主提问';
+const COMPACT_SEGMENT_DROPPED_ERROR = '已中断未落盘消息不支持分段摘要压缩，请选用有效提问锚点';
+const COMPACT_SEGMENT_NON_PROMPT_ERROR = '分段摘要压缩锚点必须为用户提问记录';
+
 function locateCompactSegmentAnchor(records, rawUuid) {
   const want = normUuid(rawUuid);
   if (!want) return { kind: 'missing' };
@@ -392,12 +399,35 @@ function locateCompactSegmentAnchor(records, rawUuid) {
       && (normUuid(r.uuid) === want || normUuid(r.attachment.source_uuid) === want)) {
       return { kind: 'queued', index: i, record: r };
     }
+    if (isDroppedHostRecord(r)) {
+      if (normUuid(r.uuid) === want || r.droppedPromptUuids.some((u) => normUuid(u) === want)) {
+        return { kind: 'dropped', index: i, record: r };
+      }
+    }
   }
   for (let i = 0; i < records.length; i += 1) {
     const r = records[i];
-    if (r && normUuid(r.uuid) === want) return { kind: 'record', index: i, record: r };
+    if (r && normUuid(r.uuid) === want) {
+      if (r.isSidechain === true || !isPromptLine(r)) {
+        return { kind: 'non-prompt', index: i, record: r };
+      }
+      return { kind: 'record', index: i, record: r };
+    }
   }
   return { kind: 'missing' };
+}
+
+function compactSegmentAnchorFailure(hit) {
+  if (hit.kind === 'queued') {
+    return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_QUEUED_ERROR };
+  }
+  if (hit.kind === 'dropped') {
+    return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_DROPPED_ERROR };
+  }
+  if (hit.kind === 'non-prompt') {
+    return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_NON_PROMPT_ERROR };
+  }
+  return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
 }
 
 const OPS = {  trim: {
@@ -496,12 +526,7 @@ const OPS = {  trim: {
     apply(raw, params, extra = {}) {
       const records = parseJsonl(raw);
       const hit = locateCompactSegmentAnchor(records, params.uuid);
-      if (hit.kind === 'queued') {
-        return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_QUEUED_ERROR };
-      }
-      if (hit.kind !== 'record') {
-        return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
-      }
+      if (hit.kind !== 'record') return compactSegmentAnchorFailure(hit);
       const summary = extra.summary;
       if (!summary) {
         return { ok: false, status: 503, code: SESSION_OPERATION_TIMEOUT, error: '摘要未生成,请重新预览' };
@@ -856,12 +881,7 @@ async function createPreview({ op, sid, projectHash, principal, params, probe, s
   if (def.needsSummary) {
     const records = parseJsonl(raw);
     const hit = locateCompactSegmentAnchor(records, params.uuid);
-    if (hit.kind === 'queued') {
-      return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: COMPACT_SEGMENT_QUEUED_ERROR };
-    }
-    if (hit.kind !== 'record') {
-      return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
-    }
+    if (hit.kind !== 'record') return compactSegmentAnchorFailure(hit);
     const anchorIdx = hit.index;
     const segment = params.direction === 'before' ? records.slice(0, anchorIdx) : records.slice(anchorIdx);
     const summary = await generateSegmentSummary(segment, safeModelArg(String(params.model || '').replace(/\[1m\]/i, '')));

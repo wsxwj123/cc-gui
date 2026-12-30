@@ -621,10 +621,12 @@ export function WorkTimelineItems({ items, liveBlock = null, onRetryTool = null 
     <ToolTimelineVariantContext.Provider value="timeline">
       <div className="cgui-work-timeline space-y-2" data-work-timeline="">
         {list.map((b, i) => {
+          if (!b) return null;
           if (b.type === 'thinking') {
             return <TimelineThinkingBlock key={`th-${i}`} content={b.content} live={b === liveBlock} />;
           }
           const tc = b.toolCall;
+          if (!tc) return null;
           const rich = renderRichToolCard(tc);
           return (
             <div key={tc.id || `t-${i}`} data-entry-state={entryStateOf(tc)}>

@@ -160,15 +160,19 @@ export async function stopTurnAndWait({ pid, owner = null, fetchImpl, maxWaitMs 
 }
 
 /**
- * 跑一次历史操作;遇 SESSION_RUNNING / SESSION_CHANGED 时隔 intervalMs 重新预览再提交,
- * 从第一次尝试起最多 maxMs。其它失败与成功都立即返回(runOp 抛出的异常照原样抛出)。
+ * 跑一次历史操作;遇 SESSION_RUNNING / SESSION_CHANGED / SESSION_MESSAGE_STARTED_UNPERSISTED 时隔 intervalMs 重新预览再提交,
+ * 从第一次尝试起最多 maxMs。支持 params 为函数或 options.getParams 动态读取最新请求体，确保 onRetry 刷新后的锚点/seenUuids 生效。
+ * 其它失败与成功都立即返回(runOp 抛出的异常照原样抛出)。
  */
 export async function runHistoryOpSettled(sessionId, op, params = {}, {
-  runOp = runHistoryOp, maxMs = TRIM_RETRY_MAX_MS, intervalMs = TRIM_RETRY_INTERVAL_MS, now = () => Date.now(), onRetry = null,
+  runOp = runHistoryOp, maxMs = TRIM_RETRY_MAX_MS, intervalMs = TRIM_RETRY_INTERVAL_MS, now = () => Date.now(), onRetry = null, getParams = null,
 } = {}) {
   const t0 = now();
   for (;;) {
-    const r = await runOp(sessionId, op, params);
+    const currentParams = typeof params === 'function'
+      ? params()
+      : (typeof getParams === 'function' ? getParams() : params);
+    const r = await runOp(sessionId, op, currentParams);
     if (r?.ok || !TRIM_RETRY_CODES.includes(r?.code)) return r;
     if (now() - t0 + intervalMs > maxMs) return r;
     if (typeof onRetry === 'function') {

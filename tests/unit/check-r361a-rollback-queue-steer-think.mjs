@@ -592,6 +592,222 @@ await check('chat.js createSseTailFlusher：防抖合并 burst 并在静默期�
   assert.match(appSrc, /if \(block\.id && block\.input && typeof block\.input === 'object'\) \{\s*let oi = -1;/);
 });
 
+console.log('[5. R1 审计返修回归：大小写透传、账本/撤回兼容、滑窗防双写、动态重试体、锚点隔离、compact-segment 与队列后序]');
+await check('file-rewind: 大写 messageUuid 透传磁盘原始 diskUuid 给下游执行者且拒绝非提问行', async () => {
+  const { createFileRewindRouter } = await import('../../server/routes/file-rewind.js');
+  const expressMod = await import('express');
+  const httpMod = await import('node:http');
+  const cfgDir = path.join(tmpRoot, 'fr-cfg');
+  const sid = rid();
+  const ph = 'proj-r361a-case';
+  const sessDir = path.join(cfgDir, 'projects', ph);
+  fs.mkdirSync(sessDir, { recursive: true });
+  const diskPromptUuid = rid();
+  const asstUuid = rid();
+  const b = mkBuilders(sid);
+  const recs = [
+    b.user(diskPromptUuid, null, '原始提问'),
+    b.asst(asstUuid, diskPromptUuid, '原始回复'),
+  ];
+  fs.writeFileSync(path.join(sessDir, `${sid}.jsonl`), recs.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+  const seenLive = [];
+  const app = expressMod.default();
+  app.use(expressMod.default.json());
+  app.use('/api', createFileRewindRouter({
+    configDir: () => cfgDir,
+    withSessionOp: async (_file, _op, fn) => fn(),
+    liveRewind: async (_sid, msgUuid, opts) => {
+      seenLive.push({ msgUuid, opts });
+      return { ok: true, result: { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 } };
+    },
+  }));
+  const server = httpMod.createServer(app);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const port = server.address().port;
+    const res1 = await fetch(`http://127.0.0.1:${port}/api/sessions/${sid.toUpperCase()}/rewind-files`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectHash: ph, messageUuid: diskPromptUuid.toUpperCase(), dryRun: true }),
+    });
+    const d1 = await res1.json();
+    assert.equal(res1.status, 200, JSON.stringify(d1));
+    assert.equal(seenLive.length, 1);
+    assert.equal(seenLive[0].msgUuid, diskPromptUuid, '必须透传落盘原始 diskUuid 而非大写入参');
+
+    const res2 = await fetch(`http://127.0.0.1:${port}/api/sessions/${sid}/rewind-files`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectHash: ph, messageUuid: asstUuid.toUpperCase(), dryRun: true }),
+    });
+    const d2 = await res2.json();
+    assert.equal(res2.status, 404);
+    assert.equal(d2.code, 'MESSAGE_NOT_FOUND');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+await check('handoff-ledger: 大写 UUID 命中账本 started / 按原键取消队列 / beforeHandoff 真实落撤回表', async () => {
+  const lg = await import('../../server/services/handoff-ledger.js');
+  const ma = await import('../../server/utils/message-anchor.js');
+  lg.__resetHandoffLedger();
+  ma.__resetMessageWithdrawals();
+  const sid = rid();
+  const uStarted = rid();
+  const uQueued = rid();
+  const uBefore = rid();
+  const cancelledIds = [];
+  lg.registerSlot('p-case', {
+    sessionId: sid,
+    cancel: async (id) => { cancelledIds.push(id); return true; },
+  });
+  assert.equal(lg.beginHandoff(uStarted, { sessionId: sid, procId: 'p-case' }), true);
+  lg.noteLifecycle({ type: 'command_lifecycle', command_uuid: uStarted, state: 'started' });
+  assert.equal(lg.handoffStateOf(uStarted.toUpperCase()).known, true);
+  assert.equal(lg.handoffVerdictOf(uStarted.toUpperCase()), 'started');
+  const wStarted = await lg.withdrawUuids(sid, [uStarted.toUpperCase()]);
+  assert.equal(wStarted.started.length, 1);
+  assert.equal(wStarted.beforeHandoff.length, 0);
+
+  assert.equal(lg.beginHandoff(uQueued, { sessionId: sid, procId: 'p-case' }), true);
+  const wQueued = await lg.withdrawUuids(sid, [uQueued.toUpperCase()]);
+  assert.equal(wQueued.cancelled.length, 1);
+  assert.deepEqual(cancelledIds, [uQueued], '调用 CLI cancel 必须传递账本原始键');
+  assert.equal(ma.isMessageWithdrawn(uQueued), true, '撤回后小写标准键必须登记进撤回表');
+
+  const wBefore = await lg.withdrawUuids(sid, [uBefore.toUpperCase()]);
+  assert.equal(wBefore.beforeHandoff.length, 1);
+  assert.equal(ma.isMessageWithdrawn(uBefore), true, 'beforeHandoff 大写 UUID 须真实登记小写撤回键');
+  assert.equal(lg.beginHandoff(uBefore, { sessionId: sid, procId: 'p-case' }), false, '已撤回编号不可再次推入');
+  lg.__resetHandoffLedger();
+  ma.__resetMessageWithdrawals();
+});
+
+await check('chat.js pushEarlyLine 严格互斥滑窗零双写 + replayEventLog 清空 earlyOverflowed', async () => {
+  const chatMod = await import('../../server/routes/chat.js');
+  const slot = { earlyLines: [], earlyOverflowed: false, eventLog: [] };
+  for (let i = 1; i <= 5000; i += 1) chatMod.pushEarlyLine(slot, `L${i}`);
+  assert.equal(slot.earlyOverflowed, false);
+  assert.equal(slot.earlyLines.length, 5000);
+  // 第 5001 帧触发溢出，严格仅追加 1 次（长度 5001 而非 5002）
+  chatMod.pushEarlyLine(slot, 'L5001');
+  assert.equal(slot.earlyOverflowed, true);
+  assert.equal(slot.earlyLines.length, 5001);
+  assert.equal(slot.earlyLines[4999], 'L5000');
+  assert.equal(slot.earlyLines[5000], 'L5001');
+  // 续写至 5512 触发批量摊销裁剪回 5000 且无任何重复
+  for (let i = 5002; i <= 5512; i += 1) chatMod.pushEarlyLine(slot, `L${i}`);
+  assert.equal(slot.earlyLines.length, 5000);
+  assert.equal(slot.earlyLines[0], 'L513');
+  assert.equal(slot.earlyLines[4999], 'L5512');
+  assert.equal(new Set(slot.earlyLines).size, 5000);
+  // replayEventLog 清空 earlyLines 时同步清 earlyOverflowed
+  slot.eventLog.push({ seq: 1, line: '{"type":"x"}' });
+  const got = [];
+  chatMod.replayEventLog(slot, 0, (l) => got.push(l));
+  assert.equal(got.length, 1);
+  assert.equal(slot.earlyLines.length, 0);
+  assert.equal(slot.earlyOverflowed, false);
+});
+
+await check('historyOps runHistoryOpSettled: 支持 () => body 与 getParams 在 onRetry 后读取最新 body', async () => {
+  for (const mode of ['fn-param', 'getParams-opt']) {
+    let body = { uuid: 'u-old', seenUuids: ['u-old'] };
+    const received = [];
+    const runOp = async (_sid, _op, p) => {
+      received.push({ ...p, seenUuids: [...(p.seenUuids || [])] });
+      return received.length === 1 ? { ok: false, code: 'SESSION_MESSAGE_STARTED_UNPERSISTED' } : { ok: true };
+    };
+    const onRetry = () => { body = { uuid: 'u-new', seenUuids: ['u-old', 'u-new'] }; };
+    const res = mode === 'fn-param'
+      ? await historyOps.runHistoryOpSettled('s1', 'trim', () => body, { runOp, onRetry, intervalMs: 1, maxMs: 500 })
+      : await historyOps.runHistoryOpSettled('s1', 'trim', body, { runOp, onRetry, getParams: () => body, intervalMs: 1, maxMs: 500 });
+    assert.equal(res.ok, true, mode);
+    assert.deepEqual(received.map((x) => x.uuid), ['u-old', 'u-new'], mode);
+    assert.deepEqual(received[1].seenUuids, ['u-old', 'u-new'], mode);
+  }
+});
+
+await check('liveInspect cloneSteerLegacyOffsets 深克隆与原型隔离 + App.jsx 锚点清理守卫', () => {
+  const src = Object.create(null);
+  src.s1 = { thinkingSnapshot: 'abc', thinkingLen: 3, toolIds: new Set(['t1']), toolCount: 1 };
+  const cloned = liveInspect.cloneSteerLegacyOffsets(src);
+  assert.equal(Object.getPrototypeOf(cloned), null);
+  cloned.s1.toolIds.add('t2');
+  assert.equal(src.s1.toolIds.has('t2'), false, '修改克隆副本不得污染原 Set');
+  const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /Object\.hasOwn\(steerLegacyOffsetRef\.current, lastCutId\)/);
+  assert.match(appSrc, /steerLegacyOffsets:\s*cloneSteerLegacyOffsets\(steerLegacyOffsetRef\.current\)/);
+  assert.match(appSrc, /steerFrozenIds:\s*\[\.\.\.steerAnchorFrozenRef\.current\]/);
+});
+
+await check('compact-segment 拒绝 droppedPromptUuids 宿主行、内部被丢弃编号与非提问记录（400）', () => {
+  const sid = rid();
+  const b = mkBuilders(sid);
+  const [u1, a1, dHost, pDrop, u2, a2] = Array.from({ length: 6 }, rid);
+  const recs = [
+    b.user(u1, null, '有效提问1'),
+    b.asst(a1, u1, '回复1'),
+    b.dropped(dHost, a1, [pDrop]),
+    b.user(u2, dHost, '有效提问2'),
+    b.asst(a2, u2, '回复2'),
+  ];
+  const raw = recs.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  const summary = '一段足够长的测试摘要内容用于验证边界拦截逻辑';
+  for (const badId of [dHost, dHost.toUpperCase(), pDrop, pDrop.toUpperCase(), a1, a1.toUpperCase()]) {
+    const out = hist.applyHistoryOp('compact-segment', raw, { uuid: badId, direction: 'before', model: '' }, { summary });
+    assert.equal(out.ok, false, `badId=${badId}`);
+    assert.equal(out.status, 400, `badId=${badId}`);
+    assert.equal(out.code, 'SESSION_INVALID_INPUT', `badId=${badId}`);
+  }
+  const good = hist.applyHistoryOp('compact-segment', raw, { uuid: u2.toUpperCase(), direction: 'before', model: '' }, { summary });
+  assert.equal(good.ok, true, '有效提问大写锚点仍须放行');
+});
+
+await check('cleanupRolledBackTailQueue 1s 内连发 M1/M2/M3 回滚 M2 绝不误伤前序 M1 + session-branch 多重压缩边界收紧', async () => {
+  const sk = `sess-tail-${rid().slice(0, 8)}`;
+  const t0 = 1_750_000_000_000;
+  const u1 = rid(); const u2 = rid(); const u3 = rid();
+  useStore.setState((s) => ({
+    messageQueue: {
+      ...s.messageQueue,
+      [sk]: [
+        { queueId: 'q1', text: 'M1', queuedAt: t0, formerDeliveryUuids: [u1] },
+        { queueId: 'q2', text: 'M2', queuedAt: t0 + 100, formerDeliveryUuids: [u2] },
+        { queueId: 'q3', text: 'M3', queuedAt: t0 + 200, formerDeliveryUuids: [u3] },
+      ],
+    },
+  }));
+  await useStore.getState().cleanupRolledBackTailQueue(sk, {
+    anchorUuid: u2,
+    tailUuids: [],
+    absentTarget: true,
+    sessionId: sk,
+    steerTarget: false,
+    anchorTs: t0 + 100,
+  });
+  const remainIds = (useStore.getState().messageQueue[sk] || []).map((x) => x.queueId);
+  assert.deepEqual(remainIds, ['q1', 'q2'], '回滚 M2 只能清理后序 M3，绝不因 1s 容差误伤 100ms 前的 M1');
+
+  // session-branch: 两次 compact_boundary(cb1, cb2)，末段 queued_command 的父链越过 cb2 直连更早的 cb1 时必须拒绝
+  const sid = rid();
+  const b = mkBuilders(sid);
+  const [cb1, uA, cb2, s2, att, src] = Array.from({ length: 6 }, rid);
+  const recs = [
+    b.boundary(cb1),
+    b.user(uA, cb1, '早段提问'),
+    b.boundary(cb2),
+    b.summary(s2, cb2),
+    b.queued(att, cb1, src, '异常父链越过末段压缩边界的并入'),
+  ];
+  const sdk = crafted([['user', s2], ['user', src, { isQueuedCommand: true }]]);
+  const res = br.planNativeRewind({ records: recs, sdkMessages: sdk, params: { uuid: src } });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'SESSION_REWIND_BEFORE_COMPACT');
+});
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\ncheck-r361a-rollback-queue-steer-think: ${passed} passed, ${failed.length} failed`);
 if (failed.length) process.exit(1);

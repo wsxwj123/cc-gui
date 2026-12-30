@@ -134,6 +134,7 @@ import {
   collectInspectableLiveItems,
   recordProvisionalSteerAnchor,
   freezeSteerAnchorAtStreamPoint,
+  cloneSteerLegacyOffsets,
   clearUnfrozenSteerAnchor,
 } from './utils/liveInspect.js';
 import {
@@ -6843,8 +6844,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 清它的地方:resendReplacing 真正发出或放弃时;发起方没交给 resendReplacing 的所有出口(finally)。
   const [rollbackBusyRef] = useState(createRollbackBusyRef); // r196:写 .current 时同步后台排空读的回退令牌
   // 引导消息的流式切口必须在所有发送入口之前声明：队列按钮与 Cmd/Ctrl+Enter 共用。
-  const steerAnchorRef = useRef({});
-  const steerLegacyOffsetRef = useRef({});
+  const steerAnchorRef = useRef(Object.create(null));
+  const steerLegacyOffsetRef = useRef(Object.create(null));
   const steerAnchorFrozenRef = useRef(new Set());
   const liveStreamCursorRef = useRef(null);
   const [steerAnchorRev, setSteerAnchorRev] = useState(0);
@@ -8393,12 +8394,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (typeof nextUuid === 'string' && nextUuid) captureClaimed(nextUuid);
     });
     let r;
+    let steerAccepted = false;
     try {
       r = promote ? await st.promoteDelivered(queueKey, queueId) : await st.steerNowQueued(queueKey, queueId, { cwd });
+      steerAccepted = r?.outcome === 'steering';
     } finally {
       unsubClaim();
+      if (!steerAccepted && claimedUuid && clearUnfrozenSteerAnchor(anchorState, claimedUuid)) {
+        setSteerAnchorRev((v) => v + 1);
+      }
     }
-    if (r.outcome === 'steering') {
+    if (steerAccepted) {
       const uuid = promote ? r.body?.uuid : r.item?.delivery?.uuid;
       onQueueDelivered(queueKey, item, { uuid, body: r.body });
       if (uuid && paneStillOn(queueKey)) {
@@ -8415,9 +8421,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       }
       void autoMoveToBackground(queueKey);
       return;
-    }
-    if (claimedUuid && clearUnfrozenSteerAnchor(anchorState, claimedUuid)) {
-      setSteerAnchorRev((v) => v + 1);
     }
     if (r.outcome === 'recheck-wait') showQueueNotice(queueKey, QUEUE_NOTICE.reconcilePending);
     else if (r.outcome === 'local' && !promote) showQueueNotice(queueKey, QUEUE_NOTICE.steerNoTurn);
@@ -8682,7 +8685,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!reattachPid) {
       roundUuidsRef.current = new Set();
       streamRunIdRef.current += 1;
-      steerLegacyOffsetRef.current = {};
+      steerAnchorRef.current = Object.create(null);
+      steerLegacyOffsetRef.current = Object.create(null);
       steerAnchorFrozenRef.current.clear();
     }
     // r251:速率缓存只记本流新收到的 uuid(重接不清 roundUuidsRef,不能拿它整批写缓存,否则历史回合被覆写成同一速率)
@@ -8765,9 +8769,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r68:有快照 = 已有产出,直接置位(防"种回后又被接管/三振退回无快照 reattach"时状态位不一致)。
     setSawModelOutput(!!seed);
     setLiveTokenRate(null);
-    // ⚡引导的流式切口(锚点表)也随快照回来:关窗格会卸载组件、锚点丢,不带就只能回落
-    // "切在末尾",引导气泡位置偏(内容不丢)。合并而不是覆盖:别动本会话其他回合的锚点。
-    if (seed?.steerAnchors) steerAnchorRef.current = { ...steerAnchorRef.current, ...seed.steerAnchors };
+    // ⚡引导的流式切口(锚点表、legacy 偏移与冻结集)随快照完整恢复:关窗格/跨断点重挂后不丢非 partial 切片。
+    if (seed?.steerAnchors) steerAnchorRef.current = Object.assign(Object.create(null), steerAnchorRef.current, seed.steerAnchors);
+    if (seed?.steerLegacyOffsets) {
+      steerLegacyOffsetRef.current = Object.assign(
+        Object.create(null),
+        steerLegacyOffsetRef.current,
+        cloneSteerLegacyOffsets(seed.steerLegacyOffsets),
+      );
+    }
+    if (Array.isArray(seed?.steerFrozenIds)) {
+      for (const id of seed.steerFrozenIds) {
+        if (typeof id === 'string' && id) steerAnchorFrozenRef.current.add(id);
+      }
+    }
     // r308:本流专属已吸收并入列表(与 orderedBlocks 同级存在流闭包里,绝不从窗格级 ref 回读,防切走丢失与跨会话串扰)。
     const streamAbsorbedSteers = Array.isArray(seed?.absorbedSteers) ? [...seed.absorbedSteers] : [];
     setAbsorbedSteers(streamAbsorbedSteers.length ? [...streamAbsorbedSteers] : EMPTY_ARRAY);
@@ -9018,7 +9033,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           toolCalls: currentToolCalls,
           orderedBlocks,
           blockIndexMap: blocksMirror ? { ...blocksMirror } : null,
-          steerAnchors: { ...steerAnchorRef.current },
+          steerAnchors: Object.assign(Object.create(null), steerAnchorRef.current),
+          steerLegacyOffsets: cloneSteerLegacyOffsets(steerLegacyOffsetRef.current),
+          steerFrozenIds: [...steerAnchorFrozenRef.current],
           absorbedSteers: streamAbsorbedSteers.length ? [...streamAbsorbedSteers] : [],
           cutoff: seed?.cutoff || { sinceTs: turnStreamStart, keepUser: true },
           streamStart: turnStreamStart,
@@ -9625,7 +9642,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               noteHistApplied();
               if (pendingForceHistRefresh) {
                 pendingForceHistRefresh = false;
-                refreshHistIfDue(true);
+                if (!unmountedRef.current && isCurrentTurn()) refreshHistIfDue(true);
               }
             });
         } catch { histRefreshInFlight = false; }
@@ -12740,7 +12757,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
-        steerLegacyOffsetRef.current = {};
+        steerAnchorRef.current = Object.create(null);
+        steerLegacyOffsetRef.current = Object.create(null);
         steerAnchorFrozenRef.current.clear();
         liveStreamCursorRef.current = null;
         // R13:上一条流的连接状态/运行身份都属于刚切走的那个 owner,不能挂在新会话上。
@@ -13302,10 +13320,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 刚停下的回合还在收尾窗里、或进程退出时又追加了一笔收尾记录。不以「本窗格发过停止」为前提。
         markSelfWrite(sel.sessionId);
         tr = await runHistoryOpSettled(sel.sessionId, 'trim', body, {
+          getParams: () => body,
           onRetry: async (retryRes) => {
-            if (retryRes?.code === 'SESSION_RUNNING' && !turnStoppedForRb && stillHere()) {
+            if (!stillHere()) return;
+            refreshTargetSnapshot();
+            if (retryRes?.code === 'SESSION_RUNNING' && !turnStoppedForRb) {
               turnStoppedForRb = true;
-              refreshTargetSnapshot();
               const pidNow = activeProcRef.current || backgroundPidRef.current || startPid;
               await stopTurnForRollback({
                 pid: pidNow,
@@ -13456,6 +13476,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setStreamToolResultIds(EMPTY_ARRAY);
     setStreamingBlocks([]);
     setAbsorbedSteers(EMPTY_ARRAY);
+    steerAnchorRef.current = Object.create(null);
+    steerLegacyOffsetRef.current = Object.create(null);
+    steerAnchorFrozenRef.current.clear();
+    liveStreamCursorRef.current = null;
     setStreamHistCutoff(null); // BF-1:流已中止,截断随之作废(重发会设新的)
 
     // 4) trim UI
@@ -13878,7 +13902,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
-        steerLegacyOffsetRef.current = {};
+        steerAnchorRef.current = Object.create(null);
+        steerLegacyOffsetRef.current = Object.create(null);
         steerAnchorFrozenRef.current.clear();
         liveStreamCursorRef.current = null;
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
@@ -14434,7 +14459,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const sid = liveSteerSegments[i]?.steer?.steerId;
       if (typeof sid === 'string' && sid.trim()) { lastCutId = sid.trim().toLowerCase(); break; }
     }
-    const off = lastCutId ? steerLegacyOffsetRef.current[lastCutId] : null;
+    const off = (lastCutId && Object.hasOwn(steerLegacyOffsetRef.current, lastCutId))
+      ? steerLegacyOffsetRef.current[lastCutId]
+      : null;
     if (!off) return null;
     const nextThinking = streamingThinking.startsWith(off.thinkingSnapshot)
       ? streamingThinking.slice(off.thinkingLen)
