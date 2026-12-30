@@ -2462,10 +2462,10 @@ async function closePaneGuarded(i) {
   if (!(await confirmDialog(
     '该窗格的会话正在运行或等待授权。关闭窗格后，它的授权请求将无处显示、会话可能卡在等待（进程不会被杀）。关闭后可在左侧会话列表重新打开它继续。确定关闭？',
     { danger: true }))) return;
-  // 确认期间别处可能关了窗格使 index 左移 → 按稳定 paneId 重新定位再关,避免关错窗格(判官指双击竞态)。
+  // 确认期间别处可能关了窗格使 index 左移或缩屏 → 按稳定 paneId 重新定位并校验在可见范围内再关,避免关错或越界。
   const st2 = useStore.getState();
   const idx = paneId != null ? (st2.paneIds || []).indexOf(paneId) : i;
-  if (idx >= 0 && (solo || (st2.paneCount || 1) > 1)) st2.closePane(idx);
+  if (idx >= 0 && idx < (st2.paneCount || 1) && (solo || (st2.paneCount || 1) > 1)) st2.closePane(idx);
 }
 
 function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = null, foldedTabs = false, allHidden = false }) {
@@ -3878,15 +3878,29 @@ function HomeState({ tabIndex = 0 }) {
   useEffect(() => {
     const onFill = (e) => {
       const detail = e?.detail || {};
-      if (detail.targetKey !== HOME_DRAFT_KEY) return;
       const fillText = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
       const fillChips = Array.isArray(detail.chips) ? detail.chips : null;
       const fillUploadFiles = Array.isArray(detail.uploadFiles) && detail.uploadFiles.length > 0 ? detail.uploadFiles : null;
       if (!fillText && !fillAttach && !fillChips && !fillUploadFiles) return;
+      if (fillUploadFiles && !detail.targetKey) {
+        detail.onHandled?.({ ok: false, reason: 'missing-target-key' });
+        return;
+      }
+      if (detail.targetKey !== HOME_DRAFT_KEY) return;
       const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
       if (hasExpectedSession && detail.expectedSessionId !== null) {
         detail.onHandled?.({ ok: false, reason: 'session-mismatch' });
+        return;
+      }
+      const stNow = useStore.getState();
+      const isReadonlyTunnel = stNow.remoteAccessProfile === 'readonly-approve';
+      const isRestrictedNow = !stNow.remoteAuth?.resolved || stNow.remoteAuth?.isLocal !== true;
+      if ((detail.requireEditable || fillUploadFiles) && (isReadonlyTunnel || isRestrictedNow)) {
+        detail.onHandled?.({
+          ok: false,
+          reason: isReadonlyTunnel ? 'readonly-tunnel' : 'restricted',
+        });
         return;
       }
       if (detail.append) setText((prev) => (prev && !/\s$/.test(prev) ? prev + ' ' : prev) + fillText);

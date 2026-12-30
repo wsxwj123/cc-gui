@@ -712,6 +712,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       const fillUploadFiles = Array.isArray(detail.uploadFiles) && detail.uploadFiles.length > 0 ? detail.uploadFiles : null;
       if (!t && !fillAttach && !fillChips && !fillUploadFiles) return;
       const targetKey = detail.targetKey;
+      if (fillUploadFiles && !targetKey) {
+        detail.onHandled?.({ ok: false, reason: 'missing-target-key' });
+        return;
+      }
       if (targetKey && targetKey !== permKey) return;
       const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
       const currentSid = sessionId ?? null;
@@ -723,10 +727,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         detail.onHandled?.({ ok: false, reason: 'draft-hydrating' });
         return;
       }
-      if (detail.requireEditable && (coveredBySubagent || disabled || rcLocked)) {
+      const isReadonlyTunnel = useStore.getState().remoteAccessProfile === 'readonly-approve';
+      if ((detail.requireEditable || fillUploadFiles) && (coveredBySubagent || disabled || rcLocked || isReadonlyTunnel)) {
         detail.onHandled?.({
           ok: false,
-          reason: coveredBySubagent ? 'covered-by-subagent' : 'not-editable',
+          reason: coveredBySubagent ? 'covered-by-subagent' : (isReadonlyTunnel ? 'readonly-tunnel' : 'not-editable'),
         });
         return;
       }
@@ -753,8 +758,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           useStore.getState().setDraftContextChips(attKey, fillChips);
         }
       }
-      if (Array.isArray(detail.uploadFiles) && detail.uploadFiles.length > 0) {
-        for (const f of detail.uploadFiles) {
+      if (fillUploadFiles) {
+        for (const f of fillUploadFiles) {
           if (f) void uploadAttachment(f);
         }
       }
@@ -1341,13 +1346,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       )}
     <div className="chat-input-shell px-4 pt-2 pb-3">
       <div ref={composerColRef} data-cgui="composer" data-tour={paneIsActive ? 'section-composer' : undefined} className="max-w-[var(--content-max)] mx-auto relative">
-        {/* r349 M3: 绝对定位硬天花板向上抽屉栈（锚定胶囊栏正上方，展开/收起零推挤 Δy === 0.0px，
-            React 条件渲染严格分离「必答阻断态」与「非阻断研发抽屉」保纯聊天零死锁） */}
+        {/* r349 M3 / r355: 外层绝定栈（pointer-events: none 透明阴影外扩区）+ 内层可滚视口（溢出滚条可拖拽、空态 :empty 零占位、卡片阴影在缓冲区内完整不裁角） */}
         <div
           ref={drawerStackRef}
           data-testid="upward-drawer-stack"
-          className={`cgui-upward-drawer-stack ${hasAnyDrawerContent ? '' : 'pointer-events-none'}`}
+          className="cgui-upward-drawer-stack"
         >
+          <aside className="cgui-upward-drawer-scroll">
           {/* 1) 必答阻断态与可控状态（纯聊天模式强制保留显露防死锁） */}
           {!permFolded && (
             <PermissionPrompt
@@ -1495,6 +1500,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               />
             </>
           )}
+          </aside>
         </div>
 
         {/* Slash command dropdown(外观在 SlashCommandMenu.jsx,与首页共用) */}

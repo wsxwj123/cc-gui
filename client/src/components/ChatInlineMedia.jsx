@@ -98,15 +98,33 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
   const st = useStore.getState();
   const targetKey = focusedComposerKey(st);
   if (!targetKey) return;
+  const dispatchQuoteFill = (payload) => {
+    let handledRes = null;
+    window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+      detail: {
+        ...payload,
+        targetKey,
+        requireEditable: true,
+        onHandled: (res) => { handledRes = res || { ok: false }; },
+      },
+    }));
+    if (handledRes?.ok) {
+      showChatLinkNotice('已引用到输入框', 'info');
+    } else {
+      showChatLinkNotice('当前输入框已锁定或不可编辑，无法引用', 'warn');
+    }
+  };
   if (path) {
     const label = safeMediaBasename(path) || name || '图片';
-    st.addDraftContextChip(targetKey, {
-      kind: 'file-ref',
-      filePath: path,
-      title: label,
-      label,
+    dispatchQuoteFill({
+      chips: [{
+        kind: 'file-ref',
+        filePath: path,
+        title: label,
+        label,
+      }],
+      appendChips: true,
     });
-    showChatLinkNotice('已引用到输入框', 'info');
     return;
   }
   if (!src) return;
@@ -129,10 +147,7 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
     } catch {}
   }
   if (file) {
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
-      detail: { targetKey, uploadFiles: [file] },
-    }));
-    showChatLinkNotice('已引用到输入框', 'info');
+    dispatchQuoteFill({ uploadFiles: [file] });
   }
 }
 

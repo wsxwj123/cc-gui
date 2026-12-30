@@ -560,13 +560,24 @@ function TimelineThinkingBlock({ content, live = false }) {
   }, [text, fullOpen]);
 
   const canToggle = needsExpand || fullOpen;
-  const handleToggle = () => {
+  const handleClick = () => {
     if (!canToggle) return;
     try {
       const sel = window.getSelection?.();
-      if (sel && sel.toString().length > 0) return;
+      const box = textRef.current;
+      if (sel && sel.toString().length > 0 && box) {
+        const inBox = (sel.anchorNode && box.contains(sel.anchorNode))
+          || (sel.focusNode && box.contains(sel.focusNode));
+        if (inBox) return;
+      }
     } catch {}
     setFullOpen((v) => !v);
+  };
+  const handleKeyDown = (e) => {
+    if (canToggle && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      setFullOpen((v) => !v);
+    }
   };
 
   return (
@@ -576,13 +587,8 @@ function TimelineThinkingBlock({ content, live = false }) {
         role={canToggle ? 'button' : undefined}
         tabIndex={canToggle ? 0 : undefined}
         aria-expanded={canToggle ? fullOpen : undefined}
-        onClick={handleToggle}
-        onKeyDown={(e) => {
-          if (canToggle && (e.key === 'Enter' || e.key === ' ')) {
-            e.preventDefault();
-            handleToggle();
-          }
-        }}
+        onClick={handleClick}
+        onKeyDown={handleKeyDown}
         className={`thinking-block text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal text-ink-muted whitespace-pre-wrap break-words font-body ${
           !fullOpen ? 'cgui-thinking-clamp' : ''
         } ${canToggle ? 'cursor-pointer hover:text-ink-soft transition-colors' : ''}`}

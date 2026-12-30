@@ -3087,6 +3087,15 @@ export const useStore = create((set, get) => ({
     if (prevSid !== (session?.sessionId || null)) {
       patch.historyReqSeqByTab = invalidateHistoryRequests(cur.historyReqSeqByTab, 0);
       patch.historyLoadByTab = withHistoryLoad(cur, 0, null);   // r207:换了会话,上一个的加载结果作废
+      if (cur.viewingAgentByTab?.[0]) {
+        patch.viewingAgentByTab = { ...cur.viewingAgentByTab, 0: null };
+      }
+      const p0 = cur.paneIds?.[0];
+      if (p0 && cur.subagentSplitPaneIds?.[p0]) {
+        const nextSubSplit = { ...cur.subagentSplitPaneIds };
+        delete nextSubSplit[p0];
+        patch.subagentSplitPaneIds = nextSubSplit;
+      }
     }
     set(patch);
     writeLs('cgui-selected-session', session);
@@ -3542,11 +3551,17 @@ export const useStore = create((set, get) => ({
     sessions[idx] = session;
     writeLs('cgui-pane-sessions', sessions);
     const patch = { paneSessions: sessions };
-    const curPaneId = cur.paneIds?.[idx];
-    if (curPaneId && cur.subagentSplitPaneIds?.[curPaneId]) {
-      const nextSubSplit = { ...cur.subagentSplitPaneIds };
-      delete nextSubSplit[curPaneId];
-      patch.subagentSplitPaneIds = nextSubSplit;
+    const sessionChanged = !session || (prev?.sessionId || null) !== (session?.sessionId || null);
+    if (sessionChanged) {
+      const curPaneId = cur.paneIds?.[idx];
+      if (curPaneId && cur.subagentSplitPaneIds?.[curPaneId]) {
+        const nextSubSplit = { ...cur.subagentSplitPaneIds };
+        delete nextSubSplit[curPaneId];
+        patch.subagentSplitPaneIds = nextSubSplit;
+      }
+      if (cur.viewingAgentByTab?.[idx]) {
+        patch.viewingAgentByTab = { ...cur.viewingAgentByTab, [idx]: null };
+      }
     }
     // R13:只有换 owner 才算新一轮(draft→真 sid 升级保持同一代际)。
     const gens = rotatedGenerations(cur, idx, session, prev);
@@ -6457,8 +6472,14 @@ export const useStore = create((set, get) => ({
     const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
     const visible = st.paneSessions.slice(0, curCount);
 
-    // 1) 已在可见窗格打开 -> 直接聚焦且清除子代理遮罩，不重复开格
-    const existingIdx = visible.findIndex((p) => p?.sessionId?.toLowerCase() === sidLow);
+    // 1) 已在可见非子代理窗格打开 -> 直接聚焦且清除子代理遮罩，不重复开格（跳过专开子代理分屏）
+    const existingIdx = visible.findIndex((p, idx) => {
+      if (p?.sessionId?.toLowerCase() !== sidLow) return false;
+      if (st.viewingAgentByTab?.[idx]) return false;
+      const pid = st.paneIds?.[idx];
+      if (pid && st.subagentSplitPaneIds?.[pid]) return false;
+      return true;
+    });
     if (existingIdx >= 0) {
       st.setViewingAgent(existingIdx, null);
       st.setActiveTabIndex(existingIdx);

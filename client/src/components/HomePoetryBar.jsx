@@ -30,15 +30,27 @@ export const HomePoetryBar = React.memo(function HomePoetryBar({
     return daily;
   });
 
-  // 低频跨零点检测：跨入新自然日时自动切换当日固定诗句
+  // 低频跨零点检测 + 恢复显示/回到前台立即校准当日诗句
   useEffect(() => {
     if (hidden) return undefined;
     const syncDay = () => {
       const nextKey = formatLocalDateKey();
       setDateKey((prev) => (prev === nextKey ? prev : nextKey));
     };
+    syncDay();
+    const onVisibility = () => {
+      if (typeof document === 'undefined' || !document.hidden) syncDay();
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
     const id = setInterval(syncDay, DAY_CHECK_MS);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [hidden]);
 
   // 季节 / 时段 / 天气 / 自然日变化时重置队列并确定性展示当日固定一句
