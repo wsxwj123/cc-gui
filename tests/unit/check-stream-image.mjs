@@ -99,6 +99,9 @@ assert.equal(embedBareImagePaths('C:\\Users\\x\\shot.png'), '![](C:\\Users\\x\\s
 assert.equal(embedBareImagePaths('- /Users/x/a.md'), '- /Users/x/a.md', '非图片扩展名不碰');
 assert.equal(embedBareImagePaths('![](/Users/x/a.png)'), '![](/Users/x/a.png)', '已是图片不碰');
 assert.equal(embedBareImagePaths('> /Users/x/a.png'), '> /Users/x/a.png', '引用行不碰');
+assert.equal(embedBareImagePaths('/Users/x/my shot.png'), '/Users/x/my shot.png', 'r354: 含空格裸图片路径不拆成非法 ![](...)');
+assert.equal(embedBareImagePaths('/Users/x/docs/Screenshot (1).png'), '/Users/x/docs/Screenshot (1).png', 'r354: 含空格括号裸图片路径保持原样交由文件链接处理');
+assert.equal(embedBareImagePaths('C:\\Users\\x\\my shot.png'), 'C:\\Users\\x\\my shot.png', 'r354: Windows 含空格裸图片路径不碰');
 
 // ── 围栏免疫 ────────────────────────────────────────────────────────
 assert.equal(

@@ -210,7 +210,7 @@ export function embedBareImagePaths(md) {
   if (!md || (!md.includes('/') && !md.includes('\\'))) return md;
   return mapLinesOutsideFences(md, (line) => {
     const t = line.trim();
-    if (!t || t.length > 512 || /[<>"')\]]/.test(t)) return line; // 引号/括号收尾=多半是正文
+    if (!t || t.length > 512 || /\s/.test(t) || /[<>"')\]]/.test(t)) return line; // 含空格/引号/括号收尾不按无空格独立行图处理
     if (/^(!\[|\[|#{1,6}\s|>)/.test(t)) return line;              // 已是图片/链接/标题/引用
     if (/\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(t)
       && (t.startsWith('/') || /^[A-Za-z]:[\\/]/.test(t))) {
