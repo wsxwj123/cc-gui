@@ -1298,7 +1298,7 @@ await test('7.3 R2 重要 #3 & 建议源码守卫: ChatInput 普通发送互斥�
   // ChatInput currentChips.length === 0 分支必须由 sendingContextRef + try/finally 保护
   assert.match(
     chatInputSrc,
-    /if \(currentChips\.length === 0\)[\s\S]{0,400}sendingContextRef\.current = true;\s*try \{\s*await dispatchBuiltMessage\(built, submitOpts, false\);\s*\} finally \{\s*sendingContextRef\.current = false;\s*\}/,
+    /if \(currentChips\.length === 0\)[\s\S]{0,400}sendingContextRef\.current = true;\s*try \{\s*await dispatchBuiltMessage\(built, (?:normalizedSubmitOpts|submitOpts), false\);\s*\} finally \{\s*sendingContextRef\.current = false;\s*\}/,
     'ChatInput 普通发送路径必须持 sendingContextRef 互斥锁并在 finally 释放',
   );
 

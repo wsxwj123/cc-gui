@@ -92,6 +92,7 @@ export const SKIN_ANCHORS = [
   { id: 'turn-scrubber', desc: '右缘回合刻度条' },
   // r151l(r174 补记,来历见上面 badge-stats-scope 处的说明):消息没加载全时出现的两处范围提示。
   { id: 'scrubber-scope', desc: '回合刻度条旁的「进度范围 已加载数/总数」按钮(消息没加载全时出现,点它加载更早的消息)' },
+  { id: 'anchor-history-banner', desc: '长会话按需定位历史片段时底部的「正在查看历史片段 / 返回最新对话」提示横条' },
   { id: 'chat-search', desc: '会话内搜索条' },
   { id: 'chat-search-scope', desc: '会话内搜索条下方的「搜索范围:已加载 N/总数」说明行(消息没加载全时出现)' },
   { id: 'todo-panel', desc: '待办清单面板' },
