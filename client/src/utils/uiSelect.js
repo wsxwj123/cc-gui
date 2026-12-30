@@ -11,6 +11,24 @@ export function isSameSelectValue(a, b) {
 }
 
 /**
+ * 为环境变量枚举下拉构建归一化 value 与 options：
+ * - 将 null / undefined 统一归一为空串，绝不产生字面量 "null" / "undefined"；
+ * - 若当前值不在预设列表中，将其并入首位保留展示，空串展示清晰占位文案。
+ */
+export function buildEnvSelectOptions(presetOptions, rawValue, emptyLabel = '（未设置）') {
+  const presets = Array.isArray(presetOptions) ? presetOptions.map((o) => String(o)) : [];
+  const curVal = rawValue == null ? '' : String(rawValue);
+  const merged = presets.includes(curVal) ? presets : [curVal, ...presets];
+  return {
+    value: curVal,
+    options: merged.map((opt) => ({
+      value: opt,
+      label: opt === '' ? emptyLabel : opt,
+    })),
+  };
+}
+
+/**
  * 拍平扁平或分组选项列表，输出结构化分组列表与扁平索引数组。
  * 支持：{ value, label, disabled? } 与 { label, options: [...] }（允许混排）。
  */

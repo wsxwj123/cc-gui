@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useState, useRef, useSyncExternalStore } from 'react';
 import {
   Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X,
   ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search,
@@ -9,6 +9,7 @@ import {
 import { ChatWebLinkModePicker } from './ChatWebLinkModePicker.jsx';
 import { BrowserSettingsTab } from './BrowserSettingsTab.jsx';
 import { UiSelect } from './UiSelect.jsx';
+import { buildEnvSelectOptions } from '../utils/uiSelect.js';
 import { isTauri } from '../utils/pickDirectory.js';
 import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -2348,20 +2349,20 @@ function EnvEditor({ env, onEnvPatch, saving }) {
         {Object.keys(draft).map((k) => (
           <div key={k} className="px-3 py-2 flex items-center gap-2">
             <span className="text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink-soft shrink-0 max-w-[42%] break-all">{k}</span>
-            {ENV_VALUE_OPTIONS[k] ? (
-              <UiSelect
-                size="sm"
-                aria-label={`环境变量 ${k}`}
-                value={draft[k] ?? ''}
-                onChange={(v) => { setDraft((d) => ({ ...d, [k]: v })); setErr(''); onEnvPatch?.({ set: { [k]: v } }); }}
-                disabled={saving}
-                options={(ENV_VALUE_OPTIONS[k].includes(draft[k]) ? ENV_VALUE_OPTIONS[k] : [draft[k], ...ENV_VALUE_OPTIONS[k]]).map((opt) => ({
-                  value: opt,
-                  label: String(opt),
-                }))}
-                className="flex-1 min-w-0 font-mono"
-              />
-            ) : (
+            {ENV_VALUE_OPTIONS[k] ? (() => {
+              const envSelect = buildEnvSelectOptions(ENV_VALUE_OPTIONS[k], draft[k]);
+              return (
+                <UiSelect
+                  size="sm"
+                  aria-label={`环境变量 ${k}`}
+                  value={envSelect.value}
+                  onChange={(v) => { setDraft((d) => ({ ...d, [k]: v })); setErr(''); onEnvPatch?.({ set: { [k]: v } }); }}
+                  disabled={saving}
+                  options={envSelect.options}
+                  className="flex-1 min-w-0 font-mono"
+                />
+              );
+            })() : (
             <input
               type={isSecret(k) && !revealed[k] ? 'password' : 'text'}
               value={draft[k] ?? ''}
@@ -2412,6 +2413,7 @@ const KEEP_ALIVE_IDLE_OPTIONS = [
 ];
 const keepAliveIdleLabel = (v) => KEEP_ALIVE_IDLE_OPTIONS.find(([k]) => k === v)?.[1] || '1 小时';
 function PersistentChatToggle() {
+  const idleSelectId = useId();
   const on = useStore((s) => s.persistentChat);
   const setOn = useStore((s) => s.setPersistentChat);
   const [idle, setIdle] = useState(null); // null = 还没取到;取到前下拉显示默认
@@ -2454,9 +2456,9 @@ function PersistentChatToggle() {
         </button>
       </div>
       <div className="flex items-center gap-2">
-        <label htmlFor="cgui-keep-alive-idle-select" className="text-[length:var(--fs-meta)] leading-[1.2] text-ink font-body shrink-0 cursor-pointer">空闲回收</label>
+        <label htmlFor={idleSelectId} className="text-[length:var(--fs-meta)] leading-[1.2] text-ink font-body shrink-0 cursor-pointer">空闲回收</label>
         <UiSelect
-          id="cgui-keep-alive-idle-select"
+          id={idleSelectId}
           data-testid="keep-alive-idle-select"
           aria-label="空闲回收"
           size="sm"
@@ -2480,6 +2482,7 @@ function PersistentChatToggle() {
 // 失败显示错误、下拉保持原值(受控 select 的 value 没被改)。
 const STALL_TIMEOUT_OPTIONS = [['5m', '5 分钟'], ['10m', '10 分钟'], ['20m', '20 分钟'], ['never', '只提示，不结束']];
 function StallTimeoutSelect() {
+  const stallSelectId = useId();
   const [value, setValue] = useState(null); // null = 还没取到;取到前下拉显示默认
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState('');
@@ -2510,11 +2513,11 @@ function StallTimeoutSelect() {
     <div className="settings-group-card space-y-1.5">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5"><label htmlFor="cgui-stall-timeout-select" className="cursor-pointer">静默超时</label><EffectBadge level="immediate" /></div>
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5"><label htmlFor={stallSelectId} className="cursor-pointer">静默超时</label><EffectBadge level="immediate" /></div>
           <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">上游长时间无输出时结束回合或仅提示。</div>
         </div>
         <UiSelect
-          id="cgui-stall-timeout-select"
+          id={stallSelectId}
           data-testid="stall-timeout-select"
           aria-label="静默超时"
           size="sm"
@@ -3113,6 +3116,7 @@ const AUTO_COMPACT_OPTIONS = [
   { value: '1000000', label: '1M token' },
 ];
 function AutoCompactWindowSelect({ settings, onSave, saving }) {
+  const compactSelectId = useId();
   const raw = settings?.autoCompactWindow;
   const current = (typeof raw === 'number' && Number.isFinite(raw)) ? String(raw) : '';
   // 当前值不在预设内(用户手改过 JSON)时并入,避免下拉把它吞掉。
@@ -3122,11 +3126,11 @@ function AutoCompactWindowSelect({ settings, onSave, saving }) {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5"><label htmlFor="cgui-auto-compact-window-select" className="cursor-pointer">自动压缩窗口</label><EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium flex items-center gap-1.5"><label htmlFor={compactSelectId} className="cursor-pointer">自动压缩窗口</label><EffectBadge level="immediate" /></div>
         <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">上下文压缩上限，选「默认」按模型自动联动。</div>
       </div>
       <UiSelect
-        id="cgui-auto-compact-window-select"
+        id={compactSelectId}
         data-testid="auto-compact-window-select"
         aria-label="自动压缩窗口"
         size="sm"
@@ -3891,6 +3895,7 @@ const hasAutoUnavailableMarks = () => {
   catch { return false; }
 };
 function ThirdPartyAutoSection() {
+  const auditModelSelectId = useId();
   const status = useStore((s) => s.autoAuditStatus);
   const [pendingOn, setPendingOn] = useState(null);       // 开关保存中显示的值
   const [pendingModel, setPendingModel] = useState(null); // 下拉保存中显示的值
@@ -3965,9 +3970,9 @@ function ThirdPartyAutoSection() {
           审核模型判错可能放行危险操作，且每次审核会增加额外请求消耗。
         </div>
         <div className="flex items-center gap-2">
-          <label htmlFor="cgui-auto-audit-model-select" className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body shrink-0 cursor-pointer">审核模型</label>
+          <label htmlFor={auditModelSelectId} className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body shrink-0 cursor-pointer">审核模型</label>
           <UiSelect
-            id="cgui-auto-audit-model-select"
+            id={auditModelSelectId}
             data-testid="auto-audit-model-select"
             aria-label="审核模型"
             value={shownModel}
@@ -4145,6 +4150,7 @@ const MCP_BADGE_META = {
 };
 
 function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
+  const mcpParamTargetId = useId();
   const readLists = (s) => {
     const p = (s && typeof s.permissions === 'object' && s.permissions) || {};
     return {
@@ -4310,9 +4316,9 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
       {/* MCP 参数级规则快捷构造器（仅 deny / ask） */}
       <div className="border border-canvas-deep rounded-lg p-3 bg-canvas-warm/40 space-y-2.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <label htmlFor="cgui-mcp-param-target-select" className="text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body cursor-pointer">MCP 参数级规则快捷构造器（拒绝 / 询问）</label>
+          <label htmlFor={mcpParamTargetId} className="text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink font-body cursor-pointer">MCP 参数级规则快捷构造器（拒绝 / 询问）</label>
           <UiSelect
-            id="cgui-mcp-param-target-select"
+            id={mcpParamTargetId}
             data-testid="mcp-param-target-select"
             aria-label="MCP 参数规则目标列表"
             size="sm"

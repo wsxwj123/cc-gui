@@ -8,8 +8,10 @@
 // 5. 外部点击监听 pointerdown（兼容鼠标/触摸、关联 <label> 与嵌套 listbox/confirm 避让），window 捕获 Escape 精确单层退场。
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { clampPopoverX, popoverMaxWidth } from '../utils/popover.js';
+import { clampPopoverX, popoverMaxWidth, readEffectiveUiZoom } from '../utils/popover.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
+
+export { readEffectiveUiZoom };
 
 let fixedCalib = null;
 let fixedCalibKey = '';
@@ -17,7 +19,7 @@ export function fixedCalibration() {
   if (typeof document === 'undefined' || !document.body) {
     return { ox: 0, oy: 0, sx: 1, sy: 1 };
   }
-  const key = `${document.documentElement.style.zoom || '1'}`;
+  const key = String(readEffectiveUiZoom());
   if (fixedCalib && fixedCalibKey === key) return fixedCalib;
   const probe = document.createElement('div');
   probe.style.cssText = 'position:fixed;left:0;top:0;width:10px;height:10px;visibility:hidden;pointer-events:none';
@@ -86,7 +88,7 @@ export function AnchoredPopover({
     const el = elRef.current;
     if (!a || !el) return;
 
-    const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
+    const z = readEffectiveUiZoom();
     // rect 空间 → style 空间：使用两点探针实测标定，双轴对称单次除 scale 换算。
     const cal = fixedCalibration();
     const scaleX = cal.sx || z;
@@ -201,7 +203,10 @@ export function AnchoredPopover({
       && Math.abs(prev.left - nextPos.left) < 0.5
       && Math.abs(prev.top - nextPos.top) < 0.5
       && prev.maxWidth === nextPos.maxWidth
-      && prev.minWidth === nextPos.minWidth
+      && (
+        prev.minWidth === nextPos.minWidth
+        || (prev.minWidth != null && nextPos.minWidth != null && Math.abs(prev.minWidth - nextPos.minWidth) < 0.5)
+      )
       && prev.maxHeight === nextPos.maxHeight
         ? prev
         : nextPos
@@ -284,9 +289,7 @@ export function AnchoredPopover({
     const isIgnoredOpen = () => !!(ignoreOutsideSelector && document.querySelector(ignoreOutsideSelector));
     const onDown = (e) => {
       if (ignoreOutsideSelector && e.target instanceof Element && e.target.closest(ignoreOutsideSelector)) return;
-      if (e.target instanceof Element && e.target.closest('[data-cgui-select-listbox="1"], [data-cgui-confirm]')) {
-        if (!elRef.current?.contains(e.target)) return;
-      }
+      if (e.target instanceof Element && e.target.closest('[data-cgui-select-listbox="1"], [data-cgui-confirm]')) return;
       if (elRef.current?.contains(e.target)) return;
       if (anchorRef?.current?.contains(e.target)) return;
       if (Array.from(anchorRef?.current?.labels ?? []).some((l) => l.contains(e.target))) return;
@@ -314,10 +317,10 @@ export function AnchoredPopover({
 
   if (!open || typeof document === 'undefined' || !document.body) return null;
   const maxWidthStyle = pos?.maxWidth != null
-    ? `min(${pos.maxWidth}px, calc(var(--app-w, 100%) - 16px))`
+    ? `${pos.maxWidth}px`
     : 'calc(var(--app-w, 100%) - 16px)';
   const maxHeightStyle = pos?.maxHeight != null
-    ? `min(${pos.maxHeight}px, calc(var(--app-h, 100%) - 16px))`
+    ? `${pos.maxHeight}px`
     : 'calc(var(--app-h, 100%) - 16px)';
   const hasInternalScrollShell = /\boverflow-hidden\b/.test(className);
   return createPortal(

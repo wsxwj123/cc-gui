@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   X, Plus, Trash2, RefreshCw, ExternalLink, ArrowLeft, Search, ChevronRight,
@@ -125,6 +125,10 @@ const SCOPES = [
 const HEADER_KEY_RE = /^[!#$%&'*+.^_`|~A-Za-z0-9-]+$/;
 
 export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false }) {
+  const selectIdPrefix = useId();
+  const templateSelectId = `${selectIdPrefix}-template`;
+  const transportSelectId = `${selectIdPrefix}-transport`;
+  const scopeSelectId = `${selectIdPrefix}-scope`;
   const remoteAuth = useStore((s) => s.remoteAuth);
   const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
   const isEdit = !!editing;
@@ -688,9 +692,9 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
             {/* 快速模板(仅新增态) */}
             {!isEdit && (
               <div className="space-y-1.5">
-                <label htmlFor="cgui-mcp-template-select" className={`${labelCls} block cursor-pointer`}>快速模板 · 可选</label>
+                <label htmlFor={templateSelectId} className={`${labelCls} block cursor-pointer`}>快速模板 · 可选</label>
                 <UiSelect
-                  id="cgui-mcp-template-select"
+                  id={templateSelectId}
                   data-testid="mcp-template-select"
                   aria-label="快速模板"
                   value={selectedTemplateId || ''}
@@ -924,9 +928,9 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
 
             {/* 类型 */}
             <div className="space-y-1.5">
-              <label htmlFor="cgui-mcp-transport-select" className={`${labelCls} block cursor-pointer`}>类型</label>
+              <label htmlFor={transportSelectId} className={`${labelCls} block cursor-pointer`}>类型</label>
               <UiSelect
-                id="cgui-mcp-transport-select"
+                id={transportSelectId}
                 data-testid="mcp-transport-select"
                 aria-label="MCP 传输类型"
                 value={transport}
@@ -983,9 +987,9 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
             {/* scope + 自动执行 */}
             <div className="grid grid-cols-2 gap-3 items-start">
               <div className="space-y-1.5">
-                <label htmlFor="cgui-mcp-scope-select" className={`${labelCls} block cursor-pointer`}>作用域 (scope)</label>
+                <label htmlFor={scopeSelectId} className={`${labelCls} block cursor-pointer`}>作用域 (scope)</label>
                 <UiSelect
-                  id="cgui-mcp-scope-select"
+                  id={scopeSelectId}
                   data-testid="mcp-scope-select"
                   aria-label="MCP 作用域"
                   value={scope}

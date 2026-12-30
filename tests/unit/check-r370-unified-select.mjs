@@ -11,6 +11,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
+  buildEnvSelectOptions,
   computeOptionsFingerprint,
   findFirstEnabledIndex,
   findLastEnabledIndex,
@@ -24,6 +25,7 @@ import {
   resolveTypeaheadMatch,
   stepActiveIndex,
 } from '../../client/src/utils/uiSelect.js';
+import { readEffectiveUiZoom, parsePositiveZoom } from '../../client/src/utils/popover.js';
 import { isEditableTarget } from '../../client/src/utils/escAction.js';
 import * as uiSelectHelper from '../acceptance/ui-select-helper.mjs';
 
@@ -622,6 +624,67 @@ await check('3.4 escAction.js isEditableTarget 兼容 role="combobox" 与 ui-sel
     ':r12:-listbox',
     'React useId 带冒号 id 放入 [id="..."] 安全保真',
   );
+});
+
+await check('3.5 R1 审查回归：EnvEditor 空值不输出字面量 null/undefined、readEffectiveUiZoom 同源与 useId 无静态硬编码', () => {
+  // EnvEditor 空值（null / undefined / ''）绝不产生字面量 "null" 或 "undefined"
+  for (const raw of [null, undefined, '']) {
+    const res = buildEnvSelectOptions(['1', '0'], raw);
+    assert.equal(res.value, '', `raw=${String(raw)} 应归一为空串`);
+    assert.equal(res.options[0].value, '');
+    assert.equal(res.options[0].label, '（未设置）');
+    for (const o of res.options) {
+      assert.notEqual(o.label, 'null');
+      assert.notEqual(o.label, 'undefined');
+      assert.notEqual(o.value, 'null');
+      assert.notEqual(o.value, 'undefined');
+    }
+  }
+  const hitPreset = buildEnvSelectOptions(['1', '0'], '1');
+  assert.equal(hitPreset.value, '1');
+  assert.equal(hitPreset.options.length, 2);
+  const customVal = buildEnvSelectOptions(['1', '0'], 'custom');
+  assert.equal(customVal.value, 'custom');
+  assert.equal(customVal.options[0].label, 'custom');
+
+  // readEffectiveUiZoom 覆盖 80%/100%/125%/150%（含百分比、小数与 --ui-zoom 回退）
+  for (const [inlineZ, cssZ, want] of [
+    ['0.8', '1', 0.8],
+    ['80%', '1', 0.8],
+    ['1', '1.25', 1],
+    ['125%', '1', 1.25],
+    ['1.5', '1', 1.5],
+    ['', '0.8', 0.8],
+    ['normal', '1.25', 1.25],
+    ['', '', 1],
+  ]) {
+    const z = readEffectiveUiZoom(
+      { documentElement: { style: { zoom: inlineZ } } },
+      () => ({ getPropertyValue: (k) => (k === '--ui-zoom' ? cssZ : '') }),
+    );
+    assert.equal(z, want, `inline=${inlineZ} css=${cssZ} 期望 ${want}`);
+  }
+  assert.equal(parsePositiveZoom('0%'), null);
+
+  // AnchoredPopover.jsx 80% 缩放不二次截断 + 8 处 label/UiSelect 改用 useId() 无静态硬编码 id
+  const popSrc = fs.readFileSync(path.join(clientSrc, 'components', 'AnchoredPopover.jsx'), 'utf8');
+  assert.doesNotMatch(popSrc, /min\(\$\{pos\.maxWidth\}px,\s*calc\(var\(--app-w/, '不得对已标定 maxWidth 做二次 min(--app-w) 截断');
+  assert.doesNotMatch(popSrc, /min\(\$\{pos\.maxHeight\}px,\s*calc\(var\(--app-h/, '不得对已标定 maxHeight 做二次 min(--app-h) 截断');
+  const mcpSrc = fs.readFileSync(path.join(clientSrc, 'components', 'McpForm.jsx'), 'utf8');
+  const setSrc = fs.readFileSync(path.join(clientSrc, 'components', 'SettingsPanel.jsx'), 'utf8');
+  for (const oldStaticId of [
+    'cgui-mcp-template-select',
+    'cgui-mcp-transport-select',
+    'cgui-mcp-scope-select',
+    'cgui-keep-alive-idle-select',
+    'cgui-stall-timeout-select',
+    'cgui-auto-compact-window-select',
+    'cgui-auto-audit-model-select',
+    'cgui-mcp-param-target-select',
+  ]) {
+    assert.equal(mcpSrc.includes(oldStaticId), false, `McpForm 不应残留硬编码 id ${oldStaticId}`);
+    assert.equal(setSrc.includes(oldStaticId), false, `SettingsPanel 不应残留硬编码 id ${oldStaticId}`);
+  }
 });
 
 console.log(`\ncheck-r370-unified-select: ${passed} passed, ${failed} failed`);
