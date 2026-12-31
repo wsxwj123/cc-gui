@@ -32,7 +32,7 @@ export function MemoryPanel() {
   const [mode, setMode] = useState('claude-md');
 
   return (
-    <div className="h-full flex flex-col">
+    <div className="flex-1 min-h-0 h-full flex flex-col">
       <div className="flex items-center gap-1 px-3 pt-2 shrink-0">
         {[['claude-md', '指令 (CLAUDE.md)', BookText], ['auto', '自动记忆', Brain], ['prompts', '提示词库', Sparkles]].map(([id, label, Icon]) => (
           <button key={id} onClick={() => setMode(id)}

@@ -2,6 +2,7 @@
 // 历史回归至少 5 轮:per-pane 泄漏(v0.2.9)、I4 标题串扰、U1/U4 模型残留、
 // v0.2.129 draft 串扰、v0.2.131 draftId 漏点回归。改这里必须跑 npm run test:routing。
 import { sanitizeCustomModels } from './effortCaps.js';
+import { resolveEffectiveModelContextForSession } from './sessionProviderModel.js';
 
 /**
  * init 事件是否应该把 session_id 绑定到当前选中的 draft。
@@ -151,18 +152,14 @@ export function makeProviderModelGuard({ availableModels, customModels, official
  */
 export function resolveSelectorModel(s, permKey) {
   if (!s) return '';
-  // r16-1:pin 与历史都要过"属于当前 provider"这关(与发送路径同一判据);
-  // s.currentModel 是服务端按 settings.json 解析的结果,天然属于当前 provider,无条件信任
-  // —— 它兜底,所以校验失败时不会落空。
-  // 门槛比发送侧更宽一档:只要 availableModels 还没加载就整段跳过校验。
-  // (guard 自己的"未加载"判据是【两个列表都空】,而 customModels 从 localStorage 同步
-  //  读出、开机即非空 —— 只要用户加过一个自定义模型,开机那一小段白名单里就只有那一个
-  //  id,第三方用户的徽章会闪一下全局默认再跳回 pin。发送侧不能这么放宽:它宁可回落也
-  //  不能把不存在的模型发上去。)
-  const officialAnthropic = (s.currentProvider?.providerHint || 'anthropic') === 'anthropic';
-  const inProvider = (Array.isArray(s.availableModels) && s.availableModels.length)
+  // r16-1 + r380: 若该 permKey 绑定了独立 Provider，使用本会话 Provider 的白名单与兜底默认模型，
+  // 绝不用全局 availableModels 误杀独立绑定会话的模型；未绑定时与既有全局路径 100% 等价。
+  const ctx = resolveEffectiveModelContextForSession(s, permKey);
+  const officialAnthropic = ctx.officialAnthropic;
+  const guardAvail = ctx.guardAvailableModels;
+  const inProvider = (Array.isArray(guardAvail) && guardAvail.length)
     ? makeProviderModelGuard({
-      availableModels: s.availableModels,
+      availableModels: guardAvail,
       customModels: s.customModels,
       officialAnthropic,
     })
@@ -170,11 +167,13 @@ export function resolveSelectorModel(s, permKey) {
   const rawPin = permKey ? s.modelBySession?.[permKey] : null;
   const pin = inProvider(rawPin) ? rawPin : null;
   // r80(B1):epoch 门控加官方豁免,与 resolveHistModel 同口径(理由见那里)。
-  const rawMeta = (permKey && (officialAnthropic || !s.providerEpoch))
+  // 独立绑定会话在目录未加载完前跳过未校验的元数据，避免旧全局模型压过 binding/effective 默认模型。
+  const rawMeta = (permKey && (!ctx.isSessionBound || guardAvail.length > 0) && (officialAnthropic || !s.providerEpoch))
     ? [...(s.paneSessions || []), s.selectedSession].find((x) => x?.sessionId === permKey)?.model
     : null;
   const meta = inProvider(rawMeta) ? rawMeta : null;
-  const base = pin || meta || s.currentModel;
+  const fallback = ctx.isSessionBound ? (ctx.fallbackModel || s.currentModel) : s.currentModel;
+  const base = pin || meta || fallback;
   const ctx1m = permKey ? !!s.context1mBySession?.[permKey] : false;
   return (base && ctx1m && !/\[1m\]/i.test(base)) ? `${base}[1m]` : base;
 }

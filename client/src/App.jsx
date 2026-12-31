@@ -347,6 +347,7 @@ import { imageAttachNoticeText } from './utils/imageAttachNotice.js';
 import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/sessionFlowIdentity.js';
 import { localTurnTakenOver, makeTurnIdentityIndex, turnFingerprint, TAKEOVER_TS_EPS_MS } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
+import { resolveEffectiveModelContextForSession, resolveEffectiveModelContextFromBinding, resolveSessionProviderBindingForPermKey } from './utils/sessionProviderModel.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
 import { findRetryUserMessage, hasLocalWithdrawal, isLocallyWithdrawn, isSameMessage, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
@@ -6776,11 +6777,32 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 后,老会话徽章/发送都沿用旧 provider 的模型 id,上游报"无可用渠道/para error"。
   // 显示与发送解析保持一致(同样的 epoch 门控)。
   const providerEpoch = useStore((s) => s.providerEpoch);
-  // r80(B1):官方 Anthropic 下取消 epoch 门控 —— epoch 写进 localStorage 后永不清零,
-  // 切过一次 provider 就把官方下完全合法的 claude 模型也永久判死(档 H:sonnet→fable)。
-  // 判定口径与 makeProviderModelGuard 的 officialAnthropic 同一来源(下面 modelGuard 复用
-  // 同一个常量);声明必须在这条 useMemo 之前,写在后面就是 TDZ(渲染期即崩)。
-  const guardOfficial = useStore((s) => (s.currentProvider?.providerHint || 'anthropic') === 'anthropic');
+  const guardAvailable = useStore((s) => s.availableModels);
+  const guardCustom = useStore((s) => s.customModels);
+  const providerCatalogRaw = useStore((s) => s.providerCatalogRaw);
+  const providerModelSelections = useStore((s) => s.providerModelSelections);
+  // r80(B1) + r380: 单会话若绑定了独立 Provider，使用该绑定 Provider 的白名单、官方判定与兜底默认模型；
+  // 声明在 historyModel 之前避免 TDZ。
+  const effectiveModelCtx = useMemo(() => resolveEffectiveModelContextFromBinding({
+    bindingState: sessionProviderBinding,
+    providerCatalogRaw,
+    providerModelSelections,
+    globalAvailableModels: guardAvailable,
+    globalCurrentProvider: currentProvider,
+    globalProviderName: currentProviderName,
+    globalCurrentModel: globalModel,
+  }), [
+    sessionProviderBinding,
+    providerCatalogRaw,
+    providerModelSelections,
+    guardAvailable,
+    currentProvider,
+    currentProviderName,
+    globalModel,
+  ]);
+  const guardOfficial = effectiveModelCtx.officialAnthropic;
+  const effectiveGuardAvailable = effectiveModelCtx.guardAvailableModels;
+  const effectiveFallbackModel = effectiveModelCtx.fallbackModel;
   const measuredCtx = useStore((s) => (selectedSession?.sessionId && s.ctxMeasuredBySession[selectedSession.sessionId]) || null);
   const historyModel = useMemo(() => {
     const fresh = (m) => !providerEpoch || guardOfficial || (m?.timestamp && Date.parse(m.timestamp) > providerEpoch);
@@ -6797,26 +6819,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 不带 [1m] 的 API 模型 id → 若该会话标记过 1M 且解析结果没带后缀,补回。pin 存在且
   // 不带 [1m](用户显式关掉)时 setModelFor 的 syncContext1m 已把标记清掉,不会误补。
   const context1mFlag = useStore((s) => !!(selectedSession?.sessionId && s.context1mBySession[selectedSession.sessionId]));
-  // r16-1:本组件这份解析链(pin→历史→全局)是 resolveSelectorModel 的手写强化版
-  // (历史那环会扫 messages),之前完全没有"属于当前 provider"的校验 —— 于是同一个残留
-  // 的旧 provider 模型,顶栏 chip 修好了、手机顶部条与上下文明细弹层仍会显示它。
-  // 这里只补校验、不改解析链结构(换成 routing.js 那份会削弱历史解析)。
-  // 三个 selector 取基元/数组引用,guard 用 useMemo 构造 —— 直接在 selector 里 new
-  // 函数会每次返回新引用,触发 Zustand 无限重渲(项目踩过:选择器新引用→React #185)。
-  const guardAvailable = useStore((s) => s.availableModels);
-  const guardCustom = useStore((s) => s.customModels);
-  // guardOfficial 在上面(historyModel 的 epoch 豁免要用)已声明,此处直接复用。
+  // r16-1 + r380: 三个 selector 取基元/数组引用,guard 用 useMemo 构造 —— 避免 React #185。
   const modelGuard = useMemo(
-    () => ((Array.isArray(guardAvailable) && guardAvailable.length)
-      ? makeProviderModelGuard({ availableModels: guardAvailable, customModels: guardCustom, officialAnthropic: guardOfficial })
+    () => ((Array.isArray(effectiveGuardAvailable) && effectiveGuardAvailable.length)
+      ? makeProviderModelGuard({ availableModels: effectiveGuardAvailable, customModels: guardCustom, officialAnthropic: guardOfficial })
       : () => true), // available 未加载(开机窗口)一律放行,避免徽章闪一下全局默认
-    [guardAvailable, guardCustom, guardOfficial],
+    [effectiveGuardAvailable, guardCustom, guardOfficial],
   );
-  // r26-F1:兜底链每一环都过同一 modelGuard —— globalModel 原来是裸兜底,guard 拒了
-  // 也照显示(当前 provider 不支持的残留模型)。guard 拒 → null,显示层落固定文案。
+  // r26-F1 + r380: 兜底链每一环都过同一 modelGuard；独立绑定会话在目录未就绪前跳过未校验的 historyModel。
   const resolvedModelBase = (modelGuard(pinnedModel) ? pinnedModel : null)
-    || (modelGuard(historyModel) ? historyModel : null)
-    || (modelGuard(globalModel) ? globalModel : null);
+    || ((!effectiveModelCtx.isSessionBound || effectiveGuardAvailable.length > 0) && modelGuard(historyModel) ? historyModel : null)
+    || (modelGuard(effectiveFallbackModel) ? effectiveFallbackModel : null);
   const currentModel = (context1mFlag && resolvedModelBase && !/\[1m\]/i.test(resolvedModelBase))
     ? resolvedModelBase + '[1m]' : resolvedModelBase;
   // 徽章分母:后端解析的真实窗口(与压缩联动同源;官方/无解析=null 走本地兜底表; r376 透传单会话 sessionId/draftId)。
@@ -6836,7 +6849,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   useEffect(() => {
     const sid = selectedSession?.sessionId;
     if (!sid || pinnedModel || context1mFlag || !messages.length) return;
-    const hint = currentProvider?.providerHint;
+    const hint = effectiveModelCtx.providerHint;
     if (hint && hint !== 'anthropic') return;
     const base = resolvedModelBase || '';
     if (/\[1m\]/i.test(base) || !/claude|opus|sonnet|haiku/i.test(base)) return;
@@ -6848,7 +6861,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       return s > nominal * 1.05 && s <= 1_050_000;
     });
     if (over) useStore.getState().syncContext1m(sid, base + '[1m]');
-  }, [selectedSession?.sessionId, messages, pinnedModel, context1mFlag, resolvedModelBase, currentProvider]);
+  }, [selectedSession?.sessionId, messages, pinnedModel, context1mFlag, resolvedModelBase, effectiveModelCtx.providerHint]);
   const modelBySession = useStore((s) => s.modelBySession);
   const containerRef = useRef(null);
   // r349 M3: 仅观测无动态 padding 的外层滚区稳定包装壳 scrollShellEl，将 clientHeight 写入窗格根壳
@@ -8971,7 +8984,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // r26-F1:全链被 guard 拒(曾有值但都不属于当前 provider)→ 显示固定文案「默认模型」,
   // 绝不显示残留旧模型 id;开机窗口(任何值都没加载过)仍按原样隐藏徽章,不多一条闪显。
   const headerModel = (modelGuard(headerPinRaw) ? headerPinRaw : null) || currentModel
-    || ((pinnedModel || historyModel || globalModel) ? '默认模型' : null);
+    || ((pinnedModel || historyModel || effectiveFallbackModel) ? '默认模型' : null);
   const messageQueueRaw = useStore((s) => s.messageQueue[sessionQueueKey]);
   const messageQueue = messageQueueRaw || EMPTY_ARRAY;
   const claimDraft = messageQueue.find((item) => item?.claimDraft?.targetPaneId === paneId
@@ -10049,13 +10062,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 模型解析(#8/U1/U4/BK-0 四轮 bug 聚集地)→ 纯逻辑抽到 utils/routing.js,
       // 语义不变,详细注释与测试见那里(npm run test:routing)。
       const _stM = useStore.getState();
-      // r80(B1):官方标志同时喂给历史解析与发送校验 —— 只给后者会让显示放行、发送
-      // 仍被 epoch 判死(徽章显示 sonnet 实际发全局默认)。
-      const _officialM = (_stM.currentProvider?.providerHint || 'anthropic') === 'anthropic';
+      // r80(B1) + r380: 单会话独立绑定 Provider 时，按该绑定 Provider 解析官方标志、白名单与兜底模型，
+      // 绝不用全局 availableModels 误杀独立绑定会话选中的模型。
+      const _effSend = resolveEffectiveModelContextForSession(_stM, sessionQueueKey, { session: selectedSession });
+      const _officialM = _effSend.officialAnthropic;
       const _pin = _stM.modelBySession[sessionQueueKey];
       // r208:按发送开头那份消息快照算(originMessagesAtStart,见 handleSend 开头)——上面拍文件快照的等待(含大目录询问)期间
       // 用户可能已把窗格切到别的会话,现读窗格会按那个会话的历史模型发出。下面的 _queueOwner 同理。
-      const _hist = resolveHistModel(originMessagesAtStart, _stM.providerEpoch || 0, _officialM);
+      const _hist = (!_effSend.isSessionBound || _effSend.guardAvailableModels.length > 0)
+        ? resolveHistModel(originMessagesAtStart, _stM.providerEpoch || 0, _officialM)
+        : null;
       // r196 F1:入队快照在这里就取好(与 _hist 同一时刻、下面几段等待之前);409 退回排队时用它。等待期间用户可能已切到
       // 别的会话,那时窗格显示的消息不属于发起的会话,不能拿来当它的快照(后台发出会用错模型)。
       const _queueOwner = queueOwnerSnapshot(chatCwdFor(selectedSession, selectedProject), selectedSession?.projectHash, originMessagesAtStart);
@@ -10122,8 +10138,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         providerHint: _stAuto.currentProvider?.providerHint,
         modelPin: _pin,
         histModel: _hist,
-        globalModel: _stM.currentModel,
-        availableModels: _stM.availableModels,
+        globalModel: _effSend.fallbackModel,
+        availableModels: _effSend.guardAvailableModels,
         customModels: _stM.customModels,
         officialAnthropic: _officialM,
         context1m: _c1m,
@@ -19280,17 +19296,42 @@ function MobileSegmented({ options, onChange }) {
 function MobileModelPage({ permKey }) {
   const remoteAuth = useStore((s) => s.remoteAuth);
   const isMobileRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
-  const availableModels = useStore((s) => s.availableModels);
+  const globalAvailableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
   const storeProvider = useStore((s) => s.providerName || '');
+  const globalCurrentProvider = useStore((s) => s.currentProvider);
+  const globalCurrentModel = useStore((s) => s.currentModel);
+  const sessionProviderBinding = useStore((s) => resolveSessionProviderBindingForPermKey(s, permKey));
+  const providerCatalogRaw = useStore((s) => s.providerCatalogRaw);
+  const providerModelSelections = useStore((s) => s.providerModelSelections);
   // 与桌面 ModelSelector / 徽章 / 发送同一条解析链(pin → 历史 → 全局 + context1m),
   // 见 utils/routing.js:旧的 `pin || global` 会让无 pin 的会话点 1M 开关时静默换模型,
   // 且手机页原先没叠 context1m,开关状态与徽章反向。
   const currentModel = useStore((s) => resolveSelectorModel(s, permKey));
   const catalog = useModelCatalog();
-  const provider = catalog.provider || storeProvider;
-  const curProv = catalog.curProv;
-  const hasSelection = catalog.hasSelection;
+  const effectiveCtx = useMemo(() => resolveEffectiveModelContextFromBinding({
+    bindingState: sessionProviderBinding,
+    providerCatalogRaw,
+    providerModelSelections,
+    globalAvailableModels,
+    globalCurrentProvider,
+    globalProviderName: catalog.provider || storeProvider,
+    globalCurrentModel,
+  }), [
+    sessionProviderBinding,
+    providerCatalogRaw,
+    providerModelSelections,
+    globalAvailableModels,
+    globalCurrentProvider,
+    catalog.provider,
+    storeProvider,
+    globalCurrentModel,
+  ]);
+  const isSessionBound = effectiveCtx.isSessionBound;
+  const availableModels = isSessionBound ? effectiveCtx.availableModels : globalAvailableModels;
+  const provider = isSessionBound ? effectiveCtx.providerName : (catalog.provider || storeProvider);
+  const curProv = isSessionBound ? effectiveCtx.curProv : catalog.curProv;
+  const hasSelection = isSessionBound ? effectiveCtx.hasSelection : catalog.hasSelection;
   const fetched = useStore((s) => s.fetchedByProvider[provider]) || EMPTY_ARRAY;
   const [customInput, setCustomInput] = useState('');
   const [fetchNote, setFetchNote] = useState('');

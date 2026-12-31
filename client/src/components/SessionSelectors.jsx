@@ -1,7 +1,7 @@
 // P2.0 组件抽离:ModelSelector / ProviderSwitcher / RemoteControlButton 从 App.jsx
 // 迁出为独立文件 —— ChatInput(composer 工具行)与 App 都要用它们,而 App import
 // ChatInput,留在 App.jsx 会形成循环 import。逻辑原样搬运,不改行为。
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { ChevronDown, ChevronRight, Check, X, Settings, Server, Loader2, Smartphone, Pencil, Cpu } from './Icon.jsx';
 import { AnchoredPopover, fixedCalibration } from './AnchoredPopover.jsx';
 import { useStore } from '../stores/sessionStore.js';
@@ -9,6 +9,7 @@ import { ModelBadge, ProviderMark } from './ModelBadge.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { mergeProviderLists, rowIsCurrent, SOURCE_BADGE } from '../utils/providerList.js';
 import { resolveSelectorModel } from '../utils/routing.js';
+import { resolveEffectiveModelContextFromBinding, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
 import { nativeContextWindow } from '../utils/contextWindow.js';
 import { notifyOauthMissing } from '../utils/officialAuth.js';
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickModal.jsx';
@@ -329,7 +330,7 @@ export function ProviderSwitchList({ onSwitched }) {
 // ModelSelector 迁入每个会话/首页输入框后，多屏会同时挂载多个实例，而空项目态也可能暂未挂载。
 // 由本共享加载器负责单飞去重 + 订阅广播，ProviderSwitcher 与所有 ModelSelector 共用同一份请求与缓存，
 // 既避免多屏重复刷 /api/model，又确保任何状态下顶栏 Provider 显示名与全局模型目录都第一时间就绪。
-const _modelCatalogState = { provider: '', curProv: null, hasSelection: false, loaded: false };
+const _modelCatalogState = { provider: '', curProv: null, hasSelection: false, rawProviders: null, selections: {}, loaded: false };
 const _modelCatalogListeners = new Set();
 let _modelCatalogInflight = null;
 let _modelCatalogListening = false;
@@ -387,10 +388,14 @@ export function loadModelCatalog(force = false) {
     ]).then(([d, pm]) => {
       if (seq !== _modelCatalogSeq) return;
       provOk = true;
-      const cur = resolveCurrentProvider(d || {});
+      const raw = d || {};
+      const cur = resolveCurrentProvider(raw);
       const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
       _modelCatalogState.curProv = cur;
       _modelCatalogState.hasSelection = !!(cur?.selectionKey && Array.isArray(selections[cur.selectionKey]) && selections[cur.selectionKey].length);
+      _modelCatalogState.rawProviders = raw;
+      _modelCatalogState.selections = selections;
+      useStore.setState({ providerCatalogRaw: raw, providerModelSelections: selections });
       _emitModelCatalog();
     }).catch(() => {});
 
@@ -535,7 +540,20 @@ export async function savePickedProviderModels({ curProv, candidates = EMPTY_ARR
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(d.error || '保存失败');
-    _patchModelCatalog({ curProv: { ...prov, models: nextModels } });
+    if (_modelCatalogState.curProv?.id === prov.id) {
+      _patchModelCatalog({ curProv: { ...prov, models: nextModels } });
+    }
+    const prevRaw = useStore.getState().providerCatalogRaw;
+    if (prevRaw && Array.isArray(prevRaw.customProviders)) {
+      const nextRaw = {
+        ...prevRaw,
+        customProviders: prevRaw.customProviders.map((item) => (
+          item?.id === prov.id ? { ...item, models: nextModels } : item
+        )),
+      };
+      _modelCatalogState.rawProviders = nextRaw;
+      useStore.setState({ providerCatalogRaw: nextRaw });
+    }
     await useStore.getState().fetchModel?.();
     window.dispatchEvent(new CustomEvent('cgui:provider-change'));
     return { ok: true, count: nextModels.length, note: `已更新模型列表：${nextModels.length} 个` };
@@ -550,7 +568,13 @@ export async function savePickedProviderModels({ curProv, candidates = EMPTY_ARR
   });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || '保存失败');
-  _patchModelCatalog({ hasSelection: true });
+  if (_modelCatalogState.curProv?.selectionKey === prov.selectionKey) {
+    _patchModelCatalog({ hasSelection: true });
+  }
+  const prevSel = useStore.getState().providerModelSelections || {};
+  const nextSel = { ...prevSel, [prov.selectionKey]: selection };
+  _modelCatalogState.selections = nextSel;
+  useStore.setState({ providerModelSelections: nextSel });
   await useStore.getState().fetchModel?.();
   window.dispatchEvent(new CustomEvent('cgui:provider-change'));
   return { ok: true, count: selection.length, note: `已更新模型列表：${selection.length} 个` };
@@ -617,15 +641,47 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
 export function ModelSelector({ compact = false, permKey = null, effortPermKey = undefined, tourAnchor = false, drop = 'down', variant = 'default' }) {
   // 严格区分显式 null 与未传 undefined：首页传 permKey={HOME_DRAFT_KEY} effortPermKey={null} 维持写全局默认语义。
   const effectiveEffortKey = effortPermKey === undefined ? permKey : effortPermKey;
-  const availableModels = useStore((s) => s.availableModels);
+  const globalAvailableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
-  const providerHint = useStore((s) => s.currentProvider?.providerHint || 'anthropic');
-  const openAIProtocol = useStore((s) => (s.currentProvider?.protocol || 'anthropic') === 'openai');
+  const globalCurrentProvider = useStore((s) => s.currentProvider);
+  const globalProviderName = useStore((s) => s.providerName || '');
+  const globalCurrentModel = useStore((s) => s.currentModel);
+  const sessionProviderBinding = useStore((s) => resolveSessionProviderBindingForPermKey(s, permKey));
+  const providerCatalogRaw = useStore((s) => s.providerCatalogRaw);
+  const providerModelSelections = useStore((s) => s.providerModelSelections);
   const defaultEffort = useStore((s) => s.defaultEffort || '');
   const modelEffortMeta = useStore((s) => s.modelEffortMeta);
   const currentModel = useStore((s) => resolveSelectorModel(s, permKey));
   const effort = useStore((s) => readOwnEffort(s.effortBySession, effectiveEffortKey, s.effort));
   const setModel = (id) => useStore.getState().setModelFor(permKey, id);
+  const catalog = useModelCatalog();
+  const effectiveCtx = useMemo(() => resolveEffectiveModelContextFromBinding({
+    bindingState: sessionProviderBinding,
+    providerCatalogRaw,
+    providerModelSelections,
+    globalAvailableModels,
+    globalCurrentProvider,
+    globalProviderName: catalog.provider || globalProviderName,
+    globalCurrentModel,
+  }), [
+    sessionProviderBinding,
+    providerCatalogRaw,
+    providerModelSelections,
+    globalAvailableModels,
+    globalCurrentProvider,
+    catalog.provider,
+    globalProviderName,
+    globalCurrentModel,
+  ]);
+  const isSessionBound = effectiveCtx.isSessionBound;
+  const availableModels = isSessionBound ? effectiveCtx.availableModels : globalAvailableModels;
+  const provider = isSessionBound ? effectiveCtx.providerName : catalog.provider;
+  const curProv = isSessionBound ? effectiveCtx.curProv : catalog.curProv;
+  const hasSelection = isSessionBound ? effectiveCtx.hasSelection : catalog.hasSelection;
+  const providerHint = isSessionBound ? effectiveCtx.providerHint : (globalCurrentProvider?.providerHint || 'anthropic');
+  const openAIProtocol = isSessionBound
+    ? (effectiveCtx.protocol === 'openai')
+    : ((globalCurrentProvider?.protocol || 'anthropic') === 'openai');
 
   const bareModelId = String(currentModel || '').replace(/\[1m\]/i, '');
   const caps = effortCapsFor(modelEffortMeta, currentModel);
@@ -689,10 +745,6 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const [open, setOpen] = useState(false);
   const [view, setView] = useState('root'); // 'root' | 'model' | 'effort'
   const [customInput, setCustomInput] = useState('');
-  const catalog = useModelCatalog();
-  const provider = catalog.provider;
-  const curProv = catalog.curProv;
-  const hasSelection = catalog.hasSelection;
   const [fetchNote, setFetchNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [query, setQuery] = useState('');

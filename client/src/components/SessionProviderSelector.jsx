@@ -6,7 +6,10 @@ import { useStore } from '../stores/sessionStore.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { mergeProviderLists } from '../utils/providerList.js';
 import { fetchProviderList, getCachedProviderList } from '../utils/providerListFetch.js';
-import { ProviderSourceBadge } from './SessionSelectors.jsx';
+import { queueKeyFor } from '../utils/steerQueue.js';
+import { makeProviderModelGuard } from '../utils/routing.js';
+import { resolveProviderDescriptorById } from '../utils/sessionProviderModel.js';
+import { loadModelCatalog, ProviderSourceBadge } from './SessionSelectors.jsx';
 
 const EMPTY_LIST = Object.freeze([]);
 
@@ -53,6 +56,9 @@ export function SessionProviderSelector({
       const d = await r.json().catch(() => null);
       if (r.ok && d?.ok) {
         useStore.getState().setSessionProviderState(cacheKey, d);
+        if (d.mode === 'session' && !useStore.getState().providerCatalogRaw) {
+          void loadModelCatalog(false);
+        }
         return;
       }
       if (r.status === 409 && d?.code === 'SESSION_PROVIDER_STORE_CORRUPT') {
@@ -81,6 +87,9 @@ export function SessionProviderSelector({
 
   const loadCatalog = useCallback(() => {
     fetchProviderList().then((d) => {
+      if (d && useStore.getState().providerCatalogRaw !== d) {
+        useStore.setState({ providerCatalogRaw: d });
+      }
       setProviderCatalog(mergeProviderLists(d));
       setCatalogErr('');
     }).catch((err) => {
@@ -120,7 +129,64 @@ export function SessionProviderSelector({
       });
       const d = await r.json().catch(() => null);
       if (r.ok && d?.ok) {
-        useStore.getState().setSessionProviderState(cacheKey, d);
+        const st = useStore.getState();
+        st.setSessionProviderState(cacheKey, d);
+        const permKey = queueKeyFor(session);
+        if (permKey) {
+          if (nextProviderId !== null) {
+            let raw = st.providerCatalogRaw || getCachedProviderList();
+            if (!raw) {
+              try {
+                raw = await fetchProviderList();
+                if (raw) useStore.setState({ providerCatalogRaw: raw });
+              } catch {}
+            }
+            const curSt = useStore.getState();
+            const desc = resolveProviderDescriptorById(
+              raw,
+              nextProviderId,
+              curSt.providerModelSelections,
+              {
+                bindingState: d,
+                globalAvailableModels: curSt.availableModels,
+                globalProviderHint: curSt.currentProvider?.providerHint,
+                globalModel: curSt.currentModel,
+              },
+            );
+            const curPin = curSt.modelBySession?.[permKey] || '';
+            const inNewProvider = desc.availableModels.length > 0
+              ? makeProviderModelGuard({
+                availableModels: desc.availableModels,
+                customModels: EMPTY_LIST,
+                officialAnthropic: desc.officialAnthropic,
+              })
+              : () => false;
+            const nextModel = (typeof d?.effective?.model === 'string' && d.effective.model.trim())
+              || desc.defaultModel
+              || desc.availableModels[0]?.id
+              || '';
+            // 仅更新本会话的模型钉选，绝不改写全局 currentModel 或其他窗格
+            if (nextModel && (!curPin || !inNewProvider(curPin))) {
+              curSt.setModelFor(permKey, nextModel);
+            }
+          } else {
+            const curPin = st.modelBySession?.[permKey] || '';
+            if (curPin) {
+              const globalAvail = Array.isArray(st.availableModels) ? st.availableModels : EMPTY_LIST;
+              const globalOfficial = (st.currentProvider?.providerHint || 'anthropic') === 'anthropic';
+              const inGlobal = globalAvail.length > 0
+                ? makeProviderModelGuard({
+                  availableModels: globalAvail,
+                  customModels: EMPTY_LIST,
+                  officialAnthropic: globalOfficial,
+                })
+                : () => true;
+              if (!inGlobal(curPin)) {
+                st.clearModelFor?.(permKey);
+              }
+            }
+          }
+        }
         window.dispatchEvent(new CustomEvent('cgui:session-provider-changed', {
           detail: { sessionId: isDraft ? null : targetId, draftId: isDraft ? targetId : null },
         }));

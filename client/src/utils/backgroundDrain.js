@@ -12,6 +12,7 @@ import { resolvePermissionModeFor } from './sessionSync.js';
 import { QUEUE_NOTICE } from './nativeQueue.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody } from './chatRequest.js';
 import { gateHistModel } from './routing.js';
+import { resolveEffectiveModelContextForSession } from './sessionProviderModel.js';
 import { newMessageUuid } from './messageAnchor.js';
 import { REWIND_CLEARED_NOTICE } from './historyOps.js';
 
@@ -213,16 +214,20 @@ export function resolveBgHistModel({ histMsg, items, key, providerEpoch = 0, off
  */
 export function buildBgChatRequest({ key, item, state, items, serverEpoch, clientTurnId, messageUuid } = {}) {
   const st = state || {};
-  const official = (st.currentProvider?.providerHint || 'anthropic') === 'anthropic';
+  const eff = resolveEffectiveModelContextForSession(st, key);
+  const official = eff.officialAnthropic;
   const text = String(item?.text ?? '');
+  const histModel = (!eff.isSessionBound || eff.guardAvailableModels.length > 0)
+    ? resolveBgHistModel({ histMsg: item?.owner?.histMsg, items, key, providerEpoch: st.providerEpoch || 0, officialAnthropic: official })
+    : null;
   const built = buildChatRequestBody({
     prompt: text, clientTurnId, serverEpoch, sessionId: key, cwd: item?.owner?.cwd,
     isCompact: /^\/compact\b/.test(text.trim()), appendSystemPrompt: item?.opts?.appendSystemPrompt, agent: '',
     permissionMode: resolveBgPermissionMode(st.permissionModeBySession, key),
     autoAuditStatus: st.autoAuditStatus, providerHint: st.currentProvider?.providerHint,
     modelPin: st.modelBySession?.[key],
-    histModel: resolveBgHistModel({ histMsg: item?.owner?.histMsg, items, key, providerEpoch: st.providerEpoch || 0, officialAnthropic: official }),
-    globalModel: st.currentModel, availableModels: st.availableModels, customModels: st.customModels, officialAnthropic: official,
+    histModel,
+    globalModel: eff.fallbackModel, availableModels: eff.guardAvailableModels, customModels: st.customModels, officialAnthropic: official,
     context1m: st.context1mBySession?.[key],
     effort: typeof st.getEffortFor === 'function' ? st.getEffortFor(key) : undefined,
     modelEffortMeta: st.modelEffortMeta,
