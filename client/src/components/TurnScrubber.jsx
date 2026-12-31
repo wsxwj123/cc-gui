@@ -56,8 +56,12 @@ export default function TurnScrubber({
   scope = null,
   jumpingUuid = null,
   totalTurnCount = null,
+  liveStreaming = false,
 }) {
   const rootRef = useRef(null);
+  // r388: 流式跟底期间由宿主统一驱动，暂停滚动触发的刻度测量（避免每帧读 scrollHeight/clientHeight 触发布局）。
+  const liveStreamingRef = useRef(liveStreaming);
+  liveStreamingRef.current = liveStreaming;
   const cardRef = useRef(null);
   const chatMode = useStore((s) => s.chatMode);
   const uiDensity = useStore((s) => s.uiDensity);
@@ -182,7 +186,7 @@ export default function TurnScrubber({
 
   const measure = useCallback(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || liveStreamingRef.current) return;
     const base = rootRef.current?.offsetParent || el.offsetParent;
     let top = 0;
     let node = el;
@@ -229,7 +233,7 @@ export default function TurnScrubber({
   const syncFocusFromScroll = useCallback(() => {
     const el = containerRef.current;
     const list = turnsRef.current;
-    if (!el || list.length === 0) return;
+    if (!el || list.length === 0 || liveStreamingRef.current) return;
     if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
     if (isProgrammaticScrollActive()) return;
 

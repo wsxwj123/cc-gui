@@ -4374,6 +4374,7 @@ export const useStore = create((set, get) => ({
   setActiveTabIndex: (i) => {
     const cur = get();
     const idx = Math.max(0, Math.min(cur.paneCount - 1, i | 0));
+    if ((cur.activeTabIndex || 0) === idx) return;
     set({ activeTabIndex: idx });
     persistPaneLayoutProjected(get());
   },

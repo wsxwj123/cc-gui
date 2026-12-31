@@ -701,6 +701,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                 return (
                   <div
                     key={agent.id}
+                    data-testid="monitor-subagent-row"
                     className="rounded-md border border-canvas-deep bg-canvas-warm px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0"
                   >
                     <div className="min-w-0 flex-1">
