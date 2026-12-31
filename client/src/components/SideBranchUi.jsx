@@ -489,18 +489,38 @@ export function SideBranchControlBar({
 
   const toggleNotify = async () => {
     if (!canMutateBranch || updatingNotify || isCreating) return;
+    const nextNotify = !effectiveNotify;
+    const openXsSettings = [{
+      label: '前往设置',
+      onClick: () => {
+        useStore.getState().dismissSideBranchNotice();
+        window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { section: 'set-xsession', tab: 'session' } }));
+      },
+    }];
     if (isDraft) {
-      useStore.getState().updateSideBranchDraftPrefs(draftBranch.draftId, { notifyParent: !effectiveNotify });
+      useStore.getState().updateSideBranchDraftPrefs(draftBranch.draftId, { notifyParent: nextNotify });
+      if (nextNotify && !xsEnabled) {
+        useStore.getState().showSideBranchNotice({
+          tone: 'warn',
+          text: '跨会话总开关未开启，回合完成后暂不自动通知主会话',
+          actions: openXsSettings,
+        });
+      }
       return;
     }
     setUpdatingNotify(true);
     setLocalWarning('');
     try {
-      const res = await useStore.getState().updateSideBranchPrefs(branch.sessionId, { notifyParent: !branch.notifyParent });
+      const res = await useStore.getState().updateSideBranchPrefs(branch.sessionId, { notifyParent: nextNotify });
       if (!res?.ok) {
         useStore.getState().showSideBranchNotice({ tone: 'error', text: res?.error || '切换自动通知失败' });
-      } else if (res.warning) {
-        setLocalWarning(res.warning);
+      } else if (nextNotify && (res.warning || !xsEnabled)) {
+        if (res.warning) setLocalWarning(res.warning);
+        useStore.getState().showSideBranchNotice({
+          tone: 'warn',
+          text: res.warning || '跨会话总开关未开启，回合完成后暂不自动通知主会话',
+          actions: !xsEnabled ? openXsSettings : undefined,
+        });
       }
     } finally {
       setUpdatingNotify(false);
