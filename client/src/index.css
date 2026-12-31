@@ -3112,7 +3112,8 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .stagger > *:nth-child(5) { animation-delay: 160ms; }
 
 /* ── Markdown content ────────────────────────────────────────── */
-.markdown-content { line-height: var(--lh-prose, 1.64); color: var(--color-ink); }
+/* r384: 长串无空格文本（长 URL / 英文标识符 / 行内代码）在正文里折行，桌面分屏窄窗格与移动端同一口径；围栏代码块 .tc-code 自带 overflow-x: auto 与 white-space: pre，不受影响 */
+.markdown-content { line-height: var(--lh-prose, 1.64); color: var(--color-ink); overflow-wrap: anywhere; word-break: break-word; }
 /* r352 M3: 布局紧凑度对话轮次间距与上下留白真实联动 */
 [data-cgui="message-list"] [data-cgui="turn-item"]:first-of-type {
   margin-top: calc(var(--pad-y, 20px) * 0.45);
@@ -3356,7 +3357,6 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
      overflowing the narrow viewport (and from visually "breaking" the layout
      when the font-scale zoom is applied). Code blocks already scroll via their
      own overflow-x-auto; this is the inline/prose safety net. */
-  .markdown-content { overflow-wrap: anywhere; word-break: break-word; }
   .markdown-content pre { max-width: 100%; }
   .markdown-content table { font-size: 0.75rem; }
 
