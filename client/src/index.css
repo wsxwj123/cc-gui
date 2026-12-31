@@ -1,18 +1,4 @@
 @import "tailwindcss";
-/* 分屏多个窗格时,消息操作按钮只留图标:窗格窄,中文标签会被压成竖排(用户实报)。
-   单屏/手机保持原样(手机由标签自身的 hidden md:inline 已隐藏)。
-   选择器挂 SplitMain 根节点专用的 data-cgui-pane-split,不挂 data-testid(那是给测试的,改名不能影响样式)。 */
-[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) .cgui-action-label {
-  display: none;
-}
-[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-cgui="send-btn"],
-[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-testid="home-send"] {
-  width: 32px;
-  padding-left: 0;
-  padding-right: 0;
-  gap: 0;
-}
-
 /* genui 的 --dsw-* 别名层(PLAN r64 §1.6)。必须在 :root 上、必须先于业务样式导入。 */
 @import "./genui/host/genui-tokens.css";
 
@@ -4331,6 +4317,26 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     width: 28px;
     height: 28px;
   }
+}
+
+/* r383: 多窗格分屏纯图标规则必须位于所有 @container cgui-composer-shell 规则之后，
+   防止首页 >= 560px 的 .cgui-action-label (0,4,0) 覆写 display:none 而按钮宽度仍被锁 32px，造成「发送」与图标裁切。
+   选择器挂 SplitMain 根节点专用的 data-cgui-pane-split,不挂 data-testid。 */
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) .cgui-action-label,
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label,
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-cgui="composer"] .cgui-composer-tools .cgui-action-label {
+  display: none;
+}
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-cgui="send-btn"],
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-cgui="stop-btn"],
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-testid="home-send"],
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+  width: 32px;
+  min-width: 32px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  overflow: hidden;
 }
 
 /* ═══ r158:工具卡统一骨架(ToolCardShell)═══
