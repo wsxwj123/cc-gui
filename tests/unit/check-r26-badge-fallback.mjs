@@ -44,7 +44,8 @@ assert.equal(headerOf(guard, { pin: 'claude-sonnet-4-6', hist: null, globalModel
 
 // ① 源码哨兵
 const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
-assert.match(app, /\|\| \(modelGuard\(globalModel\) \? globalModel : null\)/,
+// r380 起兜底末位改为按会话生效上下文解析的 effectiveFallbackModel（未绑定会话即全局默认），仍必须过 modelGuard。
+assert.match(app, /\|\| \(modelGuard\((?:globalModel|effectiveFallbackModel)\) \? (?:globalModel|effectiveFallbackModel) : null\)/,
   'F1: 兜底链末位 globalModel 必须过 modelGuard');
 assert.match(app, /\?\? |\|\| \(\(pinnedModel \|\| historyModel \|\| globalModel\) \? '默认模型' : null\)/,
   'F1: 徽章末位兜底必须是「默认模型」固定串');

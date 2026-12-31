@@ -96,7 +96,8 @@ check('T1k 徽章会话元数据分支:epoch 门控带官方豁免', () => {
     'messages 未加载时走的是这一支,丢了豁免 → 切入会话瞬间徽章闪回全局默认');
 });
 check('T1l guardOfficial 必须声明在 historyModel 之前(TDZ 红线)', () => {
-  const decl = app.indexOf('const guardOfficial = useStore(');
+  // r380 起 guardOfficial 改由会话生效上下文派生（不再是 useStore 选择器），TDZ 红线照旧：声明必须在 historyModel 之前。
+  const decl = app.indexOf('const guardOfficial = ');
   const use = app.indexOf('const historyModel = useMemo(');
   assert.ok(decl > 0 && use > 0 && decl < use,
     'guardOfficial 声明被移回 useMemo 之后 = 渲染期 TDZ 整页白屏(本仓烧过四个版本)');
