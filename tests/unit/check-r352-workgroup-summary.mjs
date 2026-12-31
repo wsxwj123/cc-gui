@@ -13,7 +13,8 @@ import {
   getLiveWorkGroupExpanded,
   promoteLiveWorkGroupBucket,
   clearLiveWorkGroupBucket,
-  commitLiveWorkGroupBucketToTurns,
+  settleLiveWorkGroupBucket,
+  linkWorkGroupTurnAliases,
   getWorkGroupExpanded,
   setWorkGroupExpanded,
 } from '../../client/src/utils/streamStatus.js';
@@ -139,7 +140,7 @@ check('5. estimateThinkingCjkWeightedLen：CJK 汉字按 2 宽、ASCII 按 1 宽
 });
 
 // ── 3. liveWorkExpanded 分桶 + 草稿晋升 + 200 项 LRU 持久化迁移 ─────────────
-check('6. liveWorkExpanded：分会话隔离、草稿晋升迁桶、收尾写入 200 LRU 与防串台', () => {
+check('6. liveWorkExpanded：分会话隔离、草稿晋升迁桶、完成结算折叠清桶清回合键、同回合别名共用状态与 200 LRU', () => {
   clearLiveWorkGroupBucket('draft-1');
   clearLiveWorkGroupBucket('sess-A');
   clearLiveWorkGroupBucket('sess-B');
@@ -156,13 +157,24 @@ check('6. liveWorkExpanded：分会话隔离、草稿晋升迁桶、收尾写入
   assert.equal(getLiveWorkGroupExpanded('draft-1', 'seg-0'), undefined);
   assert.equal(getLiveWorkGroupExpanded('sess-A', 'seg-0'), true);
 
-  // 回合收尾写入历史 turnUuid 并清理桶
-  commitLiveWorkGroupBucketToTurns('sess-A', ['turn-100']);
+  // r386:回合收尾结算为折叠——流式桶丢弃、不再把 true 拷贝进回合表；本轮 uuid 已有的回合键也清掉
+  setWorkGroupExpanded('turn-100', 'seg-1', true);
+  settleLiveWorkGroupBucket('sess-A', ['turn-100']);
   assert.equal(getLiveWorkGroupExpanded('sess-A', 'seg-0'), undefined);
-  assert.equal(getWorkGroupExpanded('turn-100', 'seg-0'), true);
-  assert.equal(getWorkGroupExpanded('turn-100', 'seg-1'), undefined);
+  assert.equal(getWorkGroupExpanded('turn-100', 'seg-0'), undefined, '完成结算后不得继承流式期的展开态');
+  assert.equal(getWorkGroupExpanded('turn-100', 'seg-1'), undefined, '完成结算应清掉本轮 uuid 已有的回合键');
+
+  // r386:同回合定稿本地副本与历史真实 uuid 互为别名、共用展开态；结算时一并清掉
+  linkWorkGroupTurnAliases(['local-1', 'real-1']);
+  setWorkGroupExpanded('local-1', 'seg-2', true);
+  assert.equal(getWorkGroupExpanded('real-1', 'seg-2'), true, '别名之间应共享手动展开态');
+  setWorkGroupExpanded('real-1', 'seg-2', false);
+  assert.equal(getWorkGroupExpanded('local-1', 'seg-2'), false, '经任一别名写入的新值应对同组可见');
+  settleLiveWorkGroupBucket(null, ['local-1']);
+  assert.equal(getWorkGroupExpanded('real-1', 'seg-2'), undefined, '结算清掉别名的回合键');
 
   // 200 项 LRU 上限驱逐最旧键
+  setWorkGroupExpanded('turn-100', 'seg-0', true);
   for (let i = 0; i < 210; i += 1) {
     setWorkGroupExpanded(`turn-lru-${i}`, 'seg-0', true);
   }
