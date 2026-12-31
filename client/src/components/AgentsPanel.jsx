@@ -347,11 +347,11 @@ export function AgentsPanel() {
   const editModelOpts = editModel && editModel !== '' && !baseModelOpts.includes(editModel)
     ? [editModel, ...baseModelOpts] : baseModelOpts;
 
-  if (!everLoaded) return <div className="flex items-center justify-center py-12"><RefreshCw size={16} className="animate-spin text-ink-faint" /></div>;
+  if (!everLoaded) return <div className="flex-1 min-h-0 flex items-center justify-center py-12"><RefreshCw size={16} className="animate-spin text-ink-faint" /></div>;
   const agentsNotice = agentsNoticeOf(nativeInfo);
 
   return (
-    <div className="h-full flex flex-col">
+    <div className="flex-1 min-h-0 h-full flex flex-col">
       <div className="px-4 py-3 border-b border-canvas-deep shrink-0">
         <div className="flex items-center justify-between">
           <span className="text-[length:var(--fs-meta)] leading-[1.2] uppercase tracking-widest text-ink-faint font-body flex items-center gap-1.5">
@@ -378,7 +378,7 @@ export function AgentsPanel() {
       </div>
 
       {creating && (
-        <div className="px-4 py-2 border-b border-canvas-deep bg-canvas-warm/40 space-y-1.5">
+        <div className="px-4 py-2 border-b border-canvas-deep bg-canvas-warm/40 space-y-1.5 shrink-0">
           <div className="flex gap-1.5 items-center">
             <input value={newName} onChange={(e) => setNewName(e.target.value)}
               placeholder="agent-name"
@@ -402,7 +402,7 @@ export function AgentsPanel() {
       )}
 
       {showBuiltin && (
-        <div className="px-4 py-2 border-b border-canvas-deep bg-canvas-warm/40">
+        <div className="px-4 py-2 border-b border-canvas-deep bg-canvas-warm/40 shrink-0">
           <div className="flex items-center justify-between mb-1.5">
             <span className="text-[length:var(--fs-meta)] leading-[1.2] uppercase tracking-wider text-ink-faint font-body">内置 agent 预设 · 来自 oh-my-opencode-slim</span>
             <button onClick={() => installBuiltin(null, false)} disabled={!!installing}
@@ -483,7 +483,7 @@ export function AgentsPanel() {
           })}
         </div>
 
-        <div className="flex-1 min-w-0 flex flex-col">
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
           {selected ? (
             <>
               <div className="px-3 py-2 border-b border-canvas-deep flex items-center justify-between gap-2">
@@ -541,7 +541,7 @@ export function AgentsPanel() {
                 </div>
               )}
               <textarea value={content} onChange={(e) => setContent(e.target.value)} spellCheck={false}
-                className="flex-1 bg-canvas-warm border-0 p-3 text-[length:var(--fs-ui)] font-mono text-ink-soft resize-none focus:outline-none leading-relaxed" />
+                className="flex-1 min-h-0 bg-canvas-warm border-0 p-3 text-[length:var(--fs-ui)] font-mono text-ink-soft resize-none focus:outline-none leading-relaxed" />
               <div className="px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40 text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug shrink-0">
 在 MCP 面板添加/删除 MCP 时,会自动把 <code className="text-ink-muted">mcp__服务器名__*</code> 同步进所有 agent 的 <code className="text-ink-muted">tools</code>,无需手动维护。如需精确控制(只放行单个工具或从某 agent 移除),可在上方手改:<code className="text-ink-muted">mcp__服务器名__*</code> 放行该服务器全部工具,<code className="text-ink-muted">mcp__服务器名__工具名</code> 仅放行单个;删掉对应条目即禁用。<code className="text-ink-muted">tools</code> 字段整行删除则继承全部工具(含所有 MCP)。
               </div>

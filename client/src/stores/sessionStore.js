@@ -2212,6 +2212,10 @@ export const useStore = create((set, get) => ({
   currentProvider: { providerHint: 'anthropic', baseUrl: '', model: null },
   // r376: 单会话服务商绑定内存缓存（按 session:<sid> / draft:<draftId> 分域）与存储/摘要密钥损坏告警状态
   sessionProviderByKey: {},
+  // r380: 全部 Provider 原始目录（GET /api/providers）与每 Provider 勾选集（GET /api/provider-models）共享内存缓存，
+  // 供独立绑定会话的模型下拉、resolveSelectorModel 与发送路径纯同步、响应式解析本会话 Provider 的模型列表。
+  providerCatalogRaw: null,
+  providerModelSelections: {},
   sessionProviderAlert: null, // null | 'store_corrupt' | 'fp_key_corrupt'
   setSessionProviderState: (key, data) => {
     if (typeof key !== 'string' || !key) return;
@@ -3493,6 +3497,18 @@ export const useStore = create((set, get) => ({
       set({ currentModel: model });
     }
   },
+  // r380: 仅清理指定会话的过时模型钉选（如单会话切回「跟随全局」且原绑定模型不在全局白名单内），绝不动全局与其他窗格。
+  clearModelFor: (key) => {
+    if (!key || isDangerousObjectKey(key)) return;
+    const cur = get().modelBySession || {};
+    if (!Object.prototype.hasOwnProperty.call(cur, key)) return;
+    const next = { ...cur };
+    delete next[key];
+    writeLs('cgui-model-by-session', next);
+    set({ modelBySession: next });
+    get().syncContext1m(key, '');
+    if (syncableKey(key)) putSessionSync('modelPin', key, null);
+  },
   // key 为真 sessionId 时,把该会话的 1M 开关状态(model 是否带 [1m])同步到
   // 本地镜像 + 服务端 /api/prefs/context-1m。状态没变不发请求。
   syncContext1m: (key, model) => {
@@ -3781,7 +3797,7 @@ export const useStore = create((set, get) => ({
   // closing/reopening the picker instead of vanishing with the component's state.
   fetchedByProvider: {},
   setFetchedModels: (provider, models) => {
-    if (!provider) return;
+    if (!provider || isDangerousObjectKey(provider)) return;
     set({ fetchedByProvider: { ...get().fetchedByProvider, [provider]: Array.isArray(models) ? models : [] } });
   },
   // User-defined model ids, persisted GUI-side and merged into the model list so

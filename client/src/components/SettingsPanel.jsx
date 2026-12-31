@@ -908,7 +908,7 @@ export function SettingsPanel({
           >
             <div className="space-y-4">
               <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />
-              <div id="set-memory" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[340px]">
+              <div id="set-memory" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas h-[clamp(440px,calc(var(--app-h,800px)*0.6),680px)] flex flex-col">
                 <MemoryPanel />
               </div>
             </div>
@@ -921,7 +921,7 @@ export function SettingsPanel({
             showNotice={showRestrictedNotice}
             notice="公网受限模式下仅支持只读查看自定义 Agent，新建、编辑与删除已禁用。"
           >
-            <div id="set-agents" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
+            <div id="set-agents" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas h-[clamp(460px,calc(var(--app-h,800px)*0.68),740px)] flex flex-col">
               <AgentsPanel />
             </div>
           </RestrictedWriteFieldset>
