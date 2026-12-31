@@ -17377,7 +17377,7 @@ ${statsScopeLabel}`;
       data-cgui-pane-shell=""
       data-cgui-single-chat={paneCount === 1 && !mobileChrome && !showAgentView ? '1' : undefined}
       data-cgui-chat-pane-scope={paneCount > 1 && !mobileChrome && !showAgentView ? '1' : undefined}
-      data-has-scrubber={paneCount === 1 && !mobileChrome && !showAgentView && userTurns.length >= 2 ? '1' : undefined}
+      data-has-scrubber={!mobileChrome && !showAgentView && userTurns.length >= 2 ? '1' : undefined}
       className="flex-1 flex flex-col min-h-0 glass-base relative"
     >
       {/* ③ 背景层已升级为全局(见 App 根节点的 GlobalBackgroundLayer),此处不再各 pane
@@ -17423,6 +17423,7 @@ ${statsScopeLabel}`;
           jumpingUuid={jumpingTurnUuid}
           totalTurnCount={scrubberTotalTurns}
           liveStreaming={isStreaming}
+          liveReading={!autoScroll}
         />
       )}
       {/* 旁问浮窗:右下角浮动小窗,把本会话 /btw 线程聚合成连续对话。z-46 高于子代理面板
