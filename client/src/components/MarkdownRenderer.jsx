@@ -575,11 +575,11 @@ export function splitStableStreamBlocks(text) {
     const line = text.slice(pos, nl);
     const lineEnd = nl < len ? nl + 1 : len;
     if (fenceLen > 0) {
-      const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/);
+      const m = line.match(/^ {0,3}(\x60{3,}|~{3,})[ \t]*\r?$/);
       if (m && m[1][0] === fenceChar && m[1].length >= fenceLen) { fenceLen = 0; fenceChar = ''; }
     } else {
-      // CommonMark §4.5: 反引号开围栏的 info string 不得再包含反引号（行首 ` ```cmd``` ` 为行内代码而非围栏）。
-      const m = line.match(/^ {0,3}(?:(`{3,})[^`\r]*|(~{3,})[^\r]*)\r?$/);
+      // CommonMark §4.5: 反引号开围栏的 info string 不得再包含反引号（行首三反引号行内代码并非围栏）。
+      const m = line.match(/^ {0,3}(?:(\x60{3,})[^\x60\r]*|(~{3,})[^\r]*)\r?$/);
       if (m) { const mk = m[1] || m[2]; fenceChar = mk[0]; fenceLen = mk.length; }
     }
     if (line.trim() === '' && fenceLen === 0) {
