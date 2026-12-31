@@ -417,6 +417,32 @@ function SidebarViewMenu() {
   );
 }
 
+// r388: 侧栏行自订阅聚焦会话 id —— 切换聚焦只重渲受影响的两行，不整栏重渲。
+const FocusedSessionItem = React.memo(function FocusedSessionItem(props) {
+  const { session, childSideBranches } = props;
+  const mineSid = session?.sessionId || null;
+  // 布尔选择器：只有选中态翻转的两行重渲，其余行 selector 结果不变直接跳过。
+  const isSelected = useStore((s) => {
+    if (!mineSid) return false;
+    return ((s.paneSessions?.[s.activeTabIndex || 0]?.sessionId) || null) === mineSid;
+  });
+  const hasChildren = (Array.isArray(childSideBranches) && childSideBranches.length > 0)
+    || (Array.isArray(session?.subagents) && session.subagents.length > 0);
+  // 仅带子项的行需要当前聚焦 id（给展开的子行判选中）；其余行返回 null 保持稳定。
+  const focusSessionId = useStore((s) => (hasChildren ? ((s.paneSessions?.[s.activeTabIndex || 0]?.sessionId) || null) : null));
+  const prevSelectedRef = useRef(isSelected);
+  const instantFocus = prevSelectedRef.current !== isSelected;
+  useEffect(() => { prevSelectedRef.current = isSelected; }, [isSelected]);
+  return (
+    <SessionItem
+      {...props}
+      isSelected={isSelected}
+      focusSessionId={focusSessionId}
+      instantFocus={instantFocus}
+    />
+  );
+});
+
 export function UnifiedSidebar() {
   // r151b:各项目的跨会话待处理条数(含侧栏没列出的会话;总开关关时为空表)。项目折叠时显示在项目行上。
   const xsProjectMap = useXsProjectPendingMap();
@@ -454,7 +480,6 @@ export function UnifiedSidebar() {
   const sdkIdleExplicitBySid = useStore((s) => s.sdkIdleExplicitBySid) || EMPTY_SDK_SESSION_STATE;
   const selectedProject = useStore((s) => s.selectedProject);
   const splitMode = useStore((s) => s.splitMode);
-  const activeTabIndex = useStore((s) => s.activeTabIndex);
   const paneSessions = useStore((s) => s.paneSessions);
   const selectedSession = useStore((s) => s.selectedSession);
   const sessionsByProject = useStore((s) => s.sessionsByProject);
@@ -473,7 +498,6 @@ export function UnifiedSidebar() {
   const autoTitles = useStore((s) => s.autoTitles);
   const sideBranchesById = useStore((s) => s.sideBranchesById);
   const creatingBranchByParent = useStore((s) => s.creatingBranchByParent);
-  const focusSession = (paneSessions && paneSessions[activeTabIndex]) || null;
 
   const pinnedProjSet = useMemo(() => new Set(pinnedProjects || EMPTY_ARRAY), [pinnedProjects]);
   const pinnedSessSet = useMemo(() => new Set(pinnedSessions || EMPTY_ARRAY), [pinnedSessions]);
@@ -1028,7 +1052,7 @@ export function UnifiedSidebar() {
   };
   const handleSelect = async (session, project) => {
     const stBefore = useStore.getState();
-    const targetIdx = splitMode ? activeTabIndex : 0;
+    const targetIdx = splitMode ? (stBefore.activeTabIndex || 0) : 0;
     const curPane = stBefore.paneSessions?.[targetIdx];
     if (isSideBranchDraftSession(curPane)) {
       if (curPane.creating) {
@@ -1046,6 +1070,7 @@ export function UnifiedSidebar() {
     selectProjectIfNeeded(project);
     const st = useStore.getState();
     if (splitMode) {
+      const activeTabIndex = st.activeTabIndex || 0;
       st.setActiveTabSession(session);
       st.setViewingAgent(activeTabIndex, null);
       st.fetchMessages(session.sessionId, session.projectHash, { tab: activeTabIndex });
@@ -1072,7 +1097,7 @@ export function UnifiedSidebar() {
       st.clearPermissionModeOverride(HOME_DRAFT_KEY);
       if (splitMode) {
         st.setActiveTabSession(null);
-        st.setPaneMessages(activeTabIndex, []);
+        st.setPaneMessages(st.activeTabIndex || 0, []);
       } else {
         st.setSelectedSession(null);
         useStore.setState({ messages: [] });
@@ -2745,7 +2770,7 @@ export function UnifiedSidebar() {
     };
     if (splitMode) {
       st.setActiveTabSession(draft);
-      st.setPaneMessages(activeTabIndex, []);
+      st.setPaneMessages(st.activeTabIndex || 0, []);
     } else {
       st.setSelectedSession(draft);
       useStore.setState({ messages: [] });
@@ -2793,7 +2818,7 @@ export function UnifiedSidebar() {
       };
       if (splitMode) {
         st.setActiveTabSession(draft);
-        st.setPaneMessages(activeTabIndex, []);
+        st.setPaneMessages(st.activeTabIndex || 0, []);
       } else {
         st.setSelectedSession(draft);
         useStore.setState({ messages: [] });
@@ -3249,11 +3274,9 @@ export function UnifiedSidebar() {
                             const isArchivedParentBranch = Boolean(pinnedArchivedParentBranchByHash.get(hash)?.has(sidLow));
                             const forceExpand = Boolean(pinnedForceExpandByHash.get(hash)?.has(sidLow));
                             return (
-                              <SessionItem
+                              <FocusedSessionItem
                                 key={`pin-proj-${hash}:${session.sessionId}`}
                                 session={session}
-                                isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
-                                focusSessionId={focusSession?.sessionId || null}
                                 pinnedSessSet={pinnedSessSet}
                                 {...bindRow(project)}
                                 forking={forking === session.sessionId}
@@ -3356,11 +3379,9 @@ export function UnifiedSidebar() {
                       className="flex items-center gap-0.5 min-w-0 group/pin"
                     >
                       <div className="flex-1 min-w-0">
-                        <SessionItem
+                        <FocusedSessionItem
                           session={session}
                           projectLabel={projLabel}
-                          isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
-                          focusSessionId={focusSession?.sessionId || null}
                           pinnedSessSet={pinnedSessSet}
                           {...bindRow(proj)}
                           forking={forking === session.sessionId}
@@ -3402,11 +3423,9 @@ export function UnifiedSidebar() {
           const isArchivedParentBranch = flatNested.archivedParentBranchIds.has(sidLow);
           const forceExpand = flatNested.forceExpandIds.has(sidLow);
           return (
-            <SessionItem
+            <FocusedSessionItem
               key={session.sessionId}
               session={session}
-              isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
-              focusSessionId={focusSession?.sessionId || null}
               pinnedSessSet={pinnedSessSet}
               {...bindRow(proj)}
               forking={forking === session.sessionId}
@@ -3547,11 +3566,9 @@ export function UnifiedSidebar() {
                     const isArchivedParentBranch = Boolean(groupArchivedParentBranchByHash.get(hash)?.has(sidLow));
                     const forceExpand = Boolean(groupForceExpandByHash.get(hash)?.has(sidLow));
                     return (
-                      <SessionItem
+                      <FocusedSessionItem
                         key={session.sessionId}
                         session={session}
-                        isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
-                        focusSessionId={focusSession?.sessionId || null}
                         pinnedSessSet={pinnedSessSet}
                         {...bindRow(project)}
                         forking={forking === session.sessionId}

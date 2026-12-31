@@ -4,6 +4,7 @@ import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
+import { useStore } from '../stores/sessionStore.js';
 
 // 旁问浮窗:右下角可拖动/可最小化的浮动小窗,把 /btw 的"我问→AI答→我再问"渲染成
 // 一条连续线程(而非散落主对话流的独立气泡)。数据仍活在 SessionDetail 的 per-pane
@@ -23,9 +24,12 @@ const BTW_DOCK_W = 400;
 
 export default function BtwWindow({
   thread, onSend, onClearThread, onPromoteToSideBranch,
-  sessionKey, paneIsActive = true, suppressed = false, mobile = false, openSignal = 0, toggleSignal = 0, onUnreadChange,
+  sessionKey, paneIsActive = true, suppressed = false, mobile = false, openSignal = 0, toggleSignal = 0, onUnreadChange, tabIndex = 0,
 }) {
   const [collapsed, setCollapsed] = useState(true);
+  // r388: 聚焦自订阅；收起态 selector 恒 true（不依赖 activeTabIndex），切换聚焦不重渲浮窗。
+  const paneFocused = useStore((s) => collapsed || (s.activeTabIndex || 0) === tabIndex);
+  const effectivePaneActive = paneIsActive && paneFocused;
   const [pos, setPos] = useState(null);       // {left,top} pane-local px;null=默认右下角
   const [input, setInput] = useState('');
   const [lastSeen, setLastSeen] = useState(0);
@@ -40,7 +44,7 @@ export default function BtwWindow({
   const pending = thread.some((m) => m.pending);
 
   // 让路:非聚焦 pane、有挂起授权/问题交互(suppressed)、或手动收起 → 只留浮标,不盖住授权卡。
-  const expanded = !collapsed && paneIsActive && !suppressed;
+  const expanded = !collapsed && effectivePaneActive && !suppressed;
   const unread = expanded ? 0 : Math.max(0, answered - lastSeen);
 
   // 展开(或保持展开)时把已读基线追平当前已答数 → 角标清零。

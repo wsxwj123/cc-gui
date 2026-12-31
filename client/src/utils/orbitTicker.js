@@ -72,8 +72,9 @@ function easeInOut(u) {
 }
 
 function place(entry, t) {
-  const { el, kids } = entry;
-  const w = el.clientWidth;
+  const { kids } = entry;
+  // r388: 宽度缓存在 entry 上（登记时量一次，ResizeObserver 更新），每帧摆位不再读 clientWidth。
+  const w = entry.width;
   if (w > 0) entry.mag = w / ORBIT_REF_PX; // 整体放大倍数 k:指示器越宽,轨道与圆点等比越大(下面循环里的 k 是点序号,别混)
   const mag = entry.mag || 1;
   const R = ORBIT_REF_R * mag;
@@ -268,7 +269,7 @@ export function createOrbitTicker({ raf, caf, hidden = () => false, reduced = ()
     const n = entry.n || kids.length || variant.n; // 没给点数、也还没有 <i>:按变体的点数补
     const handoffKey = entry.handoffKey ?? null;
     // 相位从静止帧时刻起算:首帧、减弱动画与正常播放的起点一致
-    const rec = { el: entry.el, kids, n, variant, t: stillTimeOf(variant), mag: 0, sw: null, swStart: 0, fromSpread: 1, pending: null, spread: 1 };
+    const rec = { el: entry.el, kids, n, variant, t: stillTimeOf(variant), mag: 0, width: 0, ro: null, sw: null, swStart: 0, fromSpread: 1, pending: null, spread: 1 };
     // r172:接力。同一个 handoffKey 的上一个指示器注销时留下了它的状态(样式、相位、过渡进度):
     // 新指示器先原样接过来(画的是上一个的样式、过渡做到哪就从哪继续),再按 retarget 的规则换到自己要显示的样式 ——
     // 上一个显示的是别的样式 → 在新位置上做完整过渡(先旧样式聚拢、再展开);上一个过渡没做完 → 接着做完。
@@ -276,6 +277,21 @@ export function createOrbitTicker({ raf, caf, hidden = () => false, reduced = ()
     if (snap) {
       handoffs.delete(handoffKey);
       Object.assign(rec, snap, { n: snap.variant.n });
+    }
+    // r388: 初始化量一次宽度并挂 ResizeObserver 更新缓存；place 每帧只读 rec.width。
+    const readWidth = () => {
+      try {
+        const w = rec.el.clientWidth;
+        return typeof w === 'number' && w > 0 ? w : 0;
+      } catch { return 0; }
+    };
+    const initWidth = readWidth();
+    if (initWidth > 0) rec.width = initWidth;
+    if (typeof ResizeObserver !== 'undefined' && typeof rec.el.clientWidth === 'number') {
+      try {
+        rec.ro = new ResizeObserver(() => { const w = readWidth(); if (w > 0) rec.width = w; });
+        rec.ro.observe(rec.el);
+      } catch { rec.ro = null; }
     }
     syncKids(rec);
     setSwitchAttr(rec.el, rec.sw);
@@ -290,6 +306,7 @@ export function createOrbitTicker({ raf, caf, hidden = () => false, reduced = ()
     if (!unsubscribeVisibility && onVisibility) unsubscribeVisibility = onVisibility(handleVisibility) || null;
     ensureRunning();
     return () => {
+      if (rec.ro) { try { rec.ro.disconnect(); } catch {} rec.ro = null; }
       if (!entries.delete(rec)) return;
       if (handoffKey != null) {
         // 留给同一 handoffKey 的下一个指示器(状态行换位置 / StrictMode 再登记);只保留最近 HANDOFF_CAP 个

@@ -728,7 +728,8 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   // r388: 流式期按块增量渲染；已完成块只解析一次并缓存元素身份，每帧仅解析新增块与尾块。
   const streamCacheRef = useRef(null);
   let streamNodes = null;
-  if (isStreaming && text) {
+  // r388: 带目录前缀时 slug 去重跨块有状态（同文重标题需 -2 编号），回退整段解析保证不漂移。
+  if (isStreaming && text && !normalizedHeadingPrefix) {
     const split = splitStableStreamBlocks(text);
     let cache = streamCacheRef.current;
     const sameSig = Boolean(cache)

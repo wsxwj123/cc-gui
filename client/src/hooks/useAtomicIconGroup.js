@@ -302,7 +302,7 @@ function measureHeaderLayoutMetrics(header, groupElSet) {
  * - 纯 resize 回调经 `requestAnimationFrame` 合帧并直接读缓存评估，消除 resize 期同步回流与 WKWebView `1.45` zoom 震荡。
  */
 export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options = {}) {
-  const { hysteresis = 12, minDragReservePx = MIN_TOPBAR_DRAG_RESERVE_PX } = options;
+  const { hysteresis = 12, minDragReservePx = MIN_TOPBAR_DRAG_RESERVE_PX, measureKey = '' } = options;
   const [state, setState] = useState({ left: false, model: false, sys: false });
   const stateRef = useRef(state);
   const widthsRef = useRef({
@@ -318,6 +318,8 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
     },
   });
   stateRef.current = state;
+  // r388: 上一次 measureAll 时的宽度相关文本签名（三组 textContent）；deps 变化但签名未变时复用自然宽缓存。
+  const lastMeasureSigRef = useRef('');
 
   useLayoutEffect(() => {
     const header = headerRef?.current;
@@ -430,8 +432,13 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
       }
     };
 
-    // 首次挂载与 deps（字号、会话/模型内容变化）变更时重测自然宽并立即评估
-    measureAll();
+    // r388: 只有宽度相关文本签名变化（或首次挂载）才重测自然宽；deps 变更但文本未变时复用缓存，
+    // 避免切换聚焦等无关重渲触发 measureAll 的多次 scrollWidth 布局读取。
+    const sig = `${measureKey}\u0001${activeKeys.map((k) => `${k}:${String(els[k].textContent ?? '').replace(/\s+/g, ' ').trim()}`).join('|')}`;
+    if (!widthsRef.current.measured || sig !== lastMeasureSigRef.current) {
+      lastMeasureSigRef.current = sig;
+      measureAll();
+    }
     evaluateFromCache();
 
     // 纯 resize 仅合帧读缓存评估，严禁在 resize 回调中切换 DOM 类重测导致回流震荡；拖拽期间跳过，松手后补量

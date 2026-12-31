@@ -2237,7 +2237,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       const nextSid = readSid(st);
       if (nextSid === prevSid) return;
       prevSid = nextSid;   // 先记下再看是否需要关（closeArtifactDock 会写 store 并同步回调本监听）
-      closeArtifactDock();
+      if (st.artifactDock) closeArtifactDock();
     });
   }, [closeArtifactDock]);
   // r303: 双保险防双预览并排 —— 处于 artifacts 面板时绝不允许 coexist ArtifactDock 并存。
@@ -2582,8 +2582,15 @@ async function closePaneGuarded(i) {
 }
 
 function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = false, allHidden = false }) {
-  // r388: 聚焦下标由 SplitMain 自身订阅，不用 MainLayout 整树重渲来传参。
-  const activeTabIndex = useStore((s) => s.activeTabIndex || 0);
+  // r388: 聚焦视觉态直接以 DOM 属性/类更新（下方订阅 effect），渲染不再订阅 activeTabIndex，
+  // 切换聚焦时若各窗格均有会话则 SplitMain 不重渲；仅「聚焦的空窗格」或 dock 单显模式返回会变化的标量。
+  const activeTabIndex = useStore.getState().activeTabIndex || 0;
+  const focusedEmptyPane = useStore((s) => {
+    const pc = s.paneCount || 1;
+    const idx = s.activeTabIndex || 0;
+    if (pc <= 1) return -1;
+    return (s.paneSessions && s.paneSessions[idx]) ? -1 : idx;
+  });
   const paneCount = useStore((s) => s.paneCount);
   const paneWeightsEpoch = useStore((s) => s.paneWeightsEpoch);
   const paneSessions = useStore((s) => s.paneSessions);
@@ -2711,39 +2718,45 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
 
   // r388: 判定结果由下方渲染体写入，供此 effect 跳过无溢出时的布局读取（isOverflowing 在下方才计算，不能进依赖数组）。
   const isOverflowingRef = useRef(false);
+  const scrollFocusedPaneRef = useRef(null);
   // r294: 横向滚动溢出时，切换焦点分屏（Ctrl+Tab、通知跳转、侧栏切换等）自动将该分屏滚入可视区；
   // 仅直接更新 rowRef.current.scrollLeft，避免连带滚动外层容器或顶栏。
   useEffect(() => {
     const row = rowRef.current;
-    // r388: 按已测 rowWidth 判定的无溢出场景直接返回，切换聚焦不再读取 scrollWidth/clientWidth 触发布局。
-    if (!row || !isOverflowingRef.current || row.scrollWidth <= row.clientWidth + 1) return;
-    const pane = Array.from(row.children).find(
-      (el) => el.getAttribute('data-testid') === 'pane' && Number(el.getAttribute('data-pane-index')) === activeTabIndex,
-    );
-    if (!pane) return;
-    const rowRect = row.getBoundingClientRect();
-    const paneRect = pane.getBoundingClientRect();
-    if (rowRect.width <= 0 || paneRect.width <= 0 || row.clientWidth <= 0) return;
-    // 用 rowRect.width / row.clientWidth 将视觉 px 折回 scrollLeft 所在的布局 px 空间，兼容 --ui-zoom。
-    const scale = rowRect.width / row.clientWidth;
-    if (!Number.isFinite(scale) || scale <= 0) return;
-    const relLeft = (paneRect.left - rowRect.left) / scale;
-    const paneW = paneRect.width / scale;
-    const viewLeft = row.scrollLeft;
-    const viewRight = viewLeft + row.clientWidth;
-    const paneLeft = viewLeft + relLeft;
-    const paneRight = paneLeft + paneW;
-    let target = null;
-    if (paneLeft < viewLeft) {
-      target = paneLeft;
-    } else if (paneRight > viewRight) {
-      target = paneW <= row.clientWidth ? paneRight - row.clientWidth : paneLeft;
-    }
-    if (target === null) return;
-    const clamped = Math.max(0, Math.min(row.scrollWidth - row.clientWidth, Math.round(target)));
-    if (clamped !== row.scrollLeft) {
-      row.scrollLeft = clamped;
-    }
+    const scrollToIdx = (wantIdx) => {
+      // r388: 按已测 rowWidth 判定的无溢出场景直接返回，切换聚焦不再读取 scrollWidth/clientWidth 触发布局。
+      if (!row || !isOverflowingRef.current || row.scrollWidth <= row.clientWidth + 1) return;
+      const pane = Array.from(row.children).find(
+        (el) => el.getAttribute('data-testid') === 'pane' && Number(el.getAttribute('data-pane-index')) === wantIdx,
+      );
+      if (!pane) return;
+      const rowRect = row.getBoundingClientRect();
+      const paneRect = pane.getBoundingClientRect();
+      if (rowRect.width <= 0 || paneRect.width <= 0 || row.clientWidth <= 0) return;
+      // 用 rowRect.width / row.clientWidth 将视觉 px 折回 scrollLeft 所在的布局 px 空间，兼容 --ui-zoom。
+      const scale = rowRect.width / row.clientWidth;
+      if (!Number.isFinite(scale) || scale <= 0) return;
+      const relLeft = (paneRect.left - rowRect.left) / scale;
+      const paneW = paneRect.width / scale;
+      const viewLeft = row.scrollLeft;
+      const viewRight = viewLeft + row.clientWidth;
+      const paneLeft = viewLeft + relLeft;
+      const paneRight = paneLeft + paneW;
+      let target = null;
+      if (paneLeft < viewLeft) {
+        target = paneLeft;
+      } else if (paneRight > viewRight) {
+        target = paneW <= row.clientWidth ? paneRight - row.clientWidth : paneLeft;
+      }
+      if (target === null) return;
+      const clamped = Math.max(0, Math.min(row.scrollWidth - row.clientWidth, Math.round(target)));
+      if (clamped !== row.scrollLeft) {
+        row.scrollLeft = clamped;
+      }
+    };
+    scrollFocusedPaneRef.current = scrollToIdx;
+    scrollToIdx(activeTabIndex);
+    return () => { if (scrollFocusedPaneRef.current === scrollToIdx) scrollFocusedPaneRef.current = null; };
   }, [activeTabIndex, paneCount]);
 
   // 拖动相邻两可见分屏的分隔线：Pointer Events + setPointerCapture + rAF + drag-size-badge，松手写入 cgui-layout-dims-v1.paneWeights。
@@ -3035,10 +3048,16 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
   };
 
   // BH-1b: dock 打开且分屏时,只渲染聚焦窗格(纯渲染层过滤,绝不改 paneCount/paneSessions)。
-  const dockPane = (artifactDock && Number.isInteger(artifactDock.tabIndex))
-    ? Math.min(paneCount - 1, Math.max(0, artifactDock.tabIndex))
-    : activeTabIndex;
-  const dockSingleMode = Boolean(artifactDock && !artifactDock.coexist && paneCount > 1);
+  // r388: 标量选择器——常规模式恒返回 null，切换聚焦不触发 SplitMain 重渲；dock 单显时随聚焦返回窗格号。
+  const dockPaneSel = useStore((s) => {
+    const dock = s.artifactDock;
+    const pc = s.paneCount || 1;
+    if (!(dock && !dock.coexist && pc > 1)) return null;
+    const raw = Number.isInteger(dock.tabIndex) ? dock.tabIndex : (s.activeTabIndex || 0);
+    return Math.min(pc - 1, Math.max(0, raw));
+  });
+  const dockSingleMode = dockPaneSel !== null;
+  const dockPane = dockSingleMode ? dockPaneSel : 0;
   const panes = dockSingleMode
     ? [dockPane]
     : Array.from({ length: paneCount }, (_, i) => i);
@@ -3057,6 +3076,34 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
   const overflowMinWidths = isOverflowing
     ? computeOverflowPaneMinWidths(weights, visibleList, PANE_MIN_WIDTH_PX)
     : null;
+
+  // r388: 聚焦态只改窗格 DOM 的 data-pane-focused 与顶部色条类；切换聚焦不经 React 重渲。
+  const applyPaneFocusDom = useCallback((idx) => {
+    const row = rowRef.current;
+    if (!row) return;
+    for (const el of Array.from(row.children)) {
+      if (el.getAttribute('data-testid') !== 'pane') continue;
+      const on = Number(el.getAttribute('data-pane-index')) === idx;
+      const wantAttr = on ? '1' : '0';
+      if (el.getAttribute('data-pane-focused') !== wantAttr) el.setAttribute('data-pane-focused', wantAttr);
+      if (el.classList.contains('border-t-[var(--cgui-brand)]') !== on) {
+        el.classList.toggle('border-t-[var(--cgui-brand)]', on);
+        el.classList.toggle('border-t-transparent', !on);
+      }
+    }
+  }, []);
+  useLayoutEffect(() => {
+    applyPaneFocusDom(useStore.getState().activeTabIndex || 0);
+  });
+  useEffect(() => {
+    applyPaneFocusDom(useStore.getState().activeTabIndex || 0);
+    return useStore.subscribe((s, prev) => {
+      const idx = s.activeTabIndex || 0;
+      if (idx === (prev && (prev.activeTabIndex || 0)) && (s.paneCount || 1) === ((prev && prev.paneCount) || 1)) return;
+      applyPaneFocusDom(idx);
+      scrollFocusedPaneRef.current?.(idx);
+    });
+  }, [applyPaneFocusDom]);
 
   // r299 / r365: 每次渲染态切换同步清理/对齐 DOM 行内 minWidth，支线窗格保底 320px。
   useLayoutEffect(() => {
@@ -3078,7 +3125,8 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
   return (
     <div ref={rowRef} data-testid="pane-split" data-cgui-pane-split="" data-pane-count={panes.length} className="flex-1 flex min-w-0 min-h-0 overflow-x-auto">
       {panes.map((i) => {
-        const focused = activeTabIndex === i;
+        // 仅空窗格头/Mount 判定需要 React 知晓聚焦态（filled 窗格的聚焦视觉由 applyPaneFocusDom 写 DOM）。
+        const focused = focusedEmptyPane === i;
         const paneSession = paneSessions && paneSessions[i];
         const hasSession = !!paneSession;
         const isHiddenPane = Boolean(allHidden || !visibleSet.has(i));
@@ -3107,7 +3155,7 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
               data-cgui="pane"
               data-pane-index={i}
               data-pane-id={paneKey}
-              data-pane-focused={focused ? '1' : '0'}
+              data-pane-focused="0"
               data-pane-hidden={isHiddenPane ? '1' : undefined}
               data-owner-key={paneOwnerKey || undefined}
               data-generation={paneGeneration || undefined}
@@ -3115,11 +3163,7 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
               style={finalPaneStyle}
               className={soloPane
                 ? 'flex-1 flex flex-col relative my-0 rounded-none overflow-hidden min-w-0 bg-canvas'
-                : `flex flex-col relative my-0 rounded-none overflow-hidden min-w-0 bg-canvas border-t-2 ${
-                    focused
-                      ? 'border-t-[var(--cgui-brand)]'
-                      : 'border-t-transparent'
-                  }`}
+                : 'flex flex-col relative my-0 rounded-none overflow-hidden min-w-0 bg-canvas border-t-2 border-t-transparent'}
             >
               {!soloPane && !hasSession && (
                 <div data-testid="pane-header" className="h-[35px] min-h-[35px] rounded-none flex items-center justify-between px-2.5 bg-canvas-warm/70 border-b border-canvas-deep shrink-0 z-20">
@@ -3446,6 +3490,7 @@ export const SessionItem = React.memo(function SessionItem({
   forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null, projectLabel = '',
   childSideBranches = EMPTY_ARRAY, archivedParentBranch = false, forceExpandSideBranches = false,
   focusSessionId = null, pinnedSessSet = null, creatingBranch = false, onCreateSideBranch = null, onOpenBranchSplit = null, onOpenSubagentSplit = null,
+  instantFocus = false,
 }) {
   const [expanded, setExpanded] = useState(false);
   const customTitle = useStore((s) => s.customTitles[session.sessionId]);
@@ -3566,7 +3611,7 @@ export const SessionItem = React.memo(function SessionItem({
             selMode
               ? (checked ? 'bg-accent/10' : '')
               : (isSelected ? 'active text-ink font-medium' : '')
-          }`}
+          }${instantFocus ? ' cgui-focus-instant' : ''}`}
           style={{ marginBottom: 'var(--row-gap)' }}
         >
           {/* r11-⑪:单行化——模型/消息数/子任务数/完整时间收进原生 title tooltip。
@@ -5871,8 +5916,9 @@ const AUTO_COMPACT_THRESHOLD = 80;
 // hook 位，放子组件可避免 hook 顺序问题。按 sessionId key，切会话自动重置内部状态。
 // r388: 聚焦门控由该包装组件订阅，SessionDetail 不因切换聚焦重渲（仅横幅自身）。
 function FocusedAutoCompactBanner({ tabIndex, enabled, ...rest }) {
-  const paneIsActive = useStore((s) => (s.activeTabIndex || 0) === tabIndex);
-  return <AutoCompactBanner {...rest} enabled={paneIsActive && enabled} />;
+  // 未启用时 selector 恒 false：切换聚焦不触发重渲。
+  const activeEnabled = useStore((s) => enabled && (s.activeTabIndex || 0) === tabIndex);
+  return <AutoCompactBanner {...rest} enabled={activeEnabled} />;
 }
 
 function AutoCompactBanner({ contextPct, idle, enabled, onCompact }) {
@@ -6363,18 +6409,6 @@ const reconcileLoops = new Set();
 const RECONCILE_LOOP_GAP_MS = 5000;
 
 // r388: 依赖聚焦态的渲染叶子各自订阅 store，SessionDetail 本体不再因切换聚焦重渲。
-const PaneHeaderIndex = React.memo(function PaneHeaderIndex({ tabIndex }) {
-  const focused = useStore((s) => (s.activeTabIndex || 0) === tabIndex);
-  return (
-    <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body shrink-0 ${focused ? 'text-accent font-medium' : 'text-ink-faint'}`}>
-      #{tabIndex + 1}
-    </span>
-  );
-});
-const PaneBtwWindow = React.memo(function PaneBtwWindow({ tabIndex, ...rest }) {
-  const paneIsActive = useStore((s) => (s.activeTabIndex || 0) === tabIndex);
-  return <BtwWindow {...rest} paneIsActive={paneIsActive} />;
-});
 const TurnScrubberMemo = React.memo(function TurnScrubberMemo(props) { return <TurnScrubber {...props} />; });
 
 const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileChrome = false, isHidden = false }) {
@@ -7009,6 +7043,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 内容增长 + setAutoScroll 异步,导致"刚上滚就被弹回 + 边界抖动闪烁"。改用 ref
   // 意图锁(不触发渲染),带迟滞;autoScroll state 仅留给「回到底部」按钮显隐。
   const userScrolledAwayRef = useRef(false);
+  // r388: 最近一次真实用户输入（指针/滚轮/触摸/按键）时间戳；程序化跟底/浏览器锚定造成的 scrollTop 回退不算用户上翻。
+  const lastUserScrollInputAtRef = useRef(0);
   // 区分"程序触发的吸底写入"与"用户手势":吸底自己写 scrollTop 会触发 scroll 事件,
   // 不打这个标记就会被 handleScroll 误判成用户滚动。
   const scrollTransactionRef = useRef(null);
@@ -7022,6 +7058,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     scrollTransactionRef.current = null;
     lastScrollTopRef.current = 0;
     scrollMaxRef.current = 0;
+    followTargetHistoryRef.current = [];
     userScrolledAwayRef.current = false;
     setAutoScroll(true);
   }, [scrollOwnerKey]);
@@ -7924,6 +7961,35 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     userScrolledAwayRef.current = true;
     setAutoScroll(false);
   }, []);
+  useEffect(() => {
+    const NAV_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', ' ', 'Spacebar', 'Home', 'End']);
+    const markUserInput = (e) => {
+      const el = containerRef.current;
+      if (!el) return;
+      const t = e.target;
+      if (t === el || (t && t.nodeType === 1 && el.contains(t))) lastUserScrollInputAtRef.current = performance.now();
+    };
+    const onMove = (e) => { if (e.buttons) markUserInput(e); };
+    const onKey = (e) => {
+      if (e.target && (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable)) return;
+      if (NAV_KEYS.has(e.key)) lastUserScrollInputAtRef.current = performance.now();
+    };
+    const opts = { capture: true, passive: true };
+    window.addEventListener('pointerdown', markUserInput, true);
+    window.addEventListener('pointermove', onMove, opts);
+    window.addEventListener('touchstart', markUserInput, opts);
+    window.addEventListener('touchmove', markUserInput, opts);
+    window.addEventListener('wheel', markUserInput, opts);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('pointerdown', markUserInput, true);
+      window.removeEventListener('pointermove', onMove, opts);
+      window.removeEventListener('touchstart', markUserInput, opts);
+      window.removeEventListener('touchmove', markUserInput, opts);
+      window.removeEventListener('wheel', markUserInput, opts);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, []);
   const writeProgrammaticScroll = useCallback((el, target, kind = 'follow') => {
     const transaction = beginScrollTransaction(kind, target);
     scrollTransactionRef.current = transaction;
@@ -8431,7 +8497,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return offsetTopFromDoc(el) - offsetTopFromDoc(ancestor);
   }, []);
   const captureReadingAnchor = useCallback((node) => {
-    if (!node || !node.isConnected || node.clientHeight <= 0 || !userScrolledAwayRef.current) {
+    // r388: 先判是否在看历史（不读布局），自动跟底期间每次滚动事件零读取直接返回。
+    if (!userScrolledAwayRef.current || !node || !node.isConnected) {
+      readingAnchorRef.current = null;
+      return;
+    }
+    if (node.clientHeight <= 0) {
       readingAnchorRef.current = null;
       return;
     }
@@ -8560,6 +8631,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     finalizedMessages,
   };
   const writeMemScrollSnapshot = useCallback((node, { refreshAnchor = false } = {}, geom = null) => {
+    // r388: 跟随态下的 refreshAnchor 复采无意义（只在看历史时记阅读锚点），提前返回避免为量 clientHeight 触发布局读。
+    if (refreshAnchor && !userScrolledAwayRef.current) return;
     const meta = scrollSnapMetaRef.current;
     // r388: 跟底调用点已量过几何（geom），不再重复读 clientHeight 触发同步布局。
     const clientHeight = geom ? geom.clientHeight : (node ? node.clientHeight : 0);
@@ -8647,10 +8720,35 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       scrollHeight = followGeom.scrollHeight;
       clientHeight = followGeom.clientHeight;
     } else {
-      ({ scrollTop, scrollHeight, clientHeight } = el);
+      // r388: 同帧几何缓存 —— 跟底 rAF 量过的几何本帧内复用，scroll 事件与跟底合计每帧只读一次。
+      const cached = geomCacheRef.current;
+      if (cached && cached.el === el && followFrameRef.current !== 0 && cached.frame === followFrameRef.current) {
+        scrollTop = el.scrollTop;
+        scrollHeight = cached.scrollHeight;
+        clientHeight = cached.clientHeight;
+      } else {
+        ({ scrollTop, scrollHeight, clientHeight } = el);
+      }
     }
     // 容器隐藏（display:none 致 clientHeight === 0）触发的归零滚动事件一律忽略，保护记忆位置。
     if (clientHeight <= 0) return;
+    // r388: 程序化跟底（含 WebKit 延迟多帧到达的旧目标 scroll 事件）一律不算用户上翻。
+    let followTargetHit = false;
+    if (followGeom && followGeom.el === el) {
+      if (Math.abs(scrollTop - followGeom.target) <= 1 || Math.abs(scrollTop - (followGeom.prevTarget ?? -1)) <= 1) followTargetHit = true;
+      else {
+        const hist = followTargetHistoryRef.current;
+        for (let hi = hist.length - 1; hi >= 0; hi -= 1) {
+          if (Math.abs(scrollTop - hist[hi]) <= 1) { followTargetHit = true; break; }
+        }
+      }
+    }
+    if (followTargetHit) {
+      lastScrollTopRef.current = scrollTop;
+      scrollMaxRef.current = Math.max(0, scrollHeight - clientHeight);
+      persistScrollState(el);
+      return;
+    }
     // 渐进挂载:滚到顶(留一屏余量)就补齐一批更早的行。判据不依赖滚动事件去抖 ——
     // 补齐是幂等的,重复触发只会把批次合并。放在最前面:后面的程序滚动早退分支会吞掉事件。
     // r365: 活跃支线折叠态且已触及继承分界线时冻结向上补挂，避免越界展露继承项。
@@ -8680,13 +8778,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 用户向上滚的实际位移优先于尚未回弹的程序滚动标记。旧逻辑先吞掉程序事件，
     // 触控板恰好在这个窗口起手时，第一段上滚也被吞掉，下一 token 又把视口拉回底部。
     if (transactionResult.handled) { persistScrollState(el); return; }
-    if (ownFollow) {
-      followGeomRef.current = null;
-      ({ scrollHeight, clientHeight } = el);
-    }
     const movedIntoReading = movedUp || transactionResult.userMovedAway;
+    // r388: 只有真实用户输入在近 450ms 内发生，才把 scrollTop 回退判为用户上翻（WebKit 锚定/跟底写入回弹会误触）。
+    const userScrollIntent = (performance.now() - lastUserScrollInputAtRef.current) < 450;
     if (transactionResult.expired) userScrolledAwayRef.current = distFromBottom > 40;
-    else if (movedIntoReading) userScrolledAwayRef.current = true;
+    else if (movedIntoReading && userScrollIntent) userScrolledAwayRef.current = true;
     // 向上位移立即上锁；贴底 <40 才解锁。保留迟滞只用于解锁，消除边界抖动。
     if (!transactionResult.expired && !movedIntoReading && distFromBottom < 40) userScrolledAwayRef.current = false;
     // 若仍处于切回后的 content-visibility / overflow-anchor 收敛窗且无真实用户输入（wheel/pointer/key），
@@ -8710,7 +8806,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     persistScrollState(containerRef.current);
     // r364: 同步记录纯内存滚位快照，并延迟 2 帧在 content-visibility: auto 解冻绘制后再复采精确锚点偏移
     // （全流程仅在事件/rAF 副作用中写盘，严禁在 React render 体内执行 setScroll 副作用）
-    writeMemScrollSnapshot(containerRef.current);
+    writeMemScrollSnapshot(containerRef.current, undefined, { clientHeight, scrollHeight, scrollTop });
     if (memScrollSettleRef.current.captureRaf1) {
       cancelAnimationFrame(memScrollSettleRef.current.captureRaf1);
       memScrollSettleRef.current.captureRaf1 = 0;
@@ -8948,12 +9044,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const clientHeight = node.clientHeight;
     if (!(clientHeight > 0)) return;
     const scrollHeight = node.scrollHeight;
+    geomCacheRef.current = { el: node, frame: followFrameRef.current, clientHeight, scrollHeight };
     scrollMaxRef.current = Math.max(0, scrollHeight - clientHeight);
     const scrollTop = node.scrollTop;
     let nextTop = scrollTop;
     if (!userScrolledAwayRef.current) {
       nextTop = Math.max(0, scrollHeight - clientHeight);
-      followGeomRef.current = { el: node, clientHeight, scrollHeight, target: nextTop };
+      const prevG = followGeomRef.current;
+      followGeomRef.current = { el: node, clientHeight, scrollHeight, target: nextTop, prevTarget: prevG && prevG.el === node ? prevG.target : -1 };
+      const hist = followTargetHistoryRef.current;
+      if (!hist.length || Math.abs(hist[hist.length - 1] - nextTop) > 1) {
+        hist.push(nextTop);
+        if (hist.length > 24) hist.splice(0, hist.length - 24);
+      }
       if (Math.abs(nextTop - scrollTop) >= 1) {
         writeProgrammaticScroll(node, nextTop, 'follow');
       }
@@ -8989,6 +9092,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const scrollContentObsRef = useRef(null);   // r169:内容盒观察的拆除函数(随容器重挂载重接)
   const followScheduleRef = useRef(null);      // r388: 流式跟底与 RO 回访共用同一单帧调度（每帧最多一次布局读取）
   const followGeomRef = useRef(null);          // r388: 最近一次跟底写入量得的几何，供 handleScroll 自家滚动事件复用
+  const followFrameRef = useRef(0);            // r388: 最近一次跟底 rAF 的时间戳（同帧几何缓存键）
+  const followTargetHistoryRef = useRef([]);   // r388: 最近写入的跟底 scrollTop 目标（识别延迟到达的程序滚动事件）
+  const geomCacheRef = useRef(null);           // r388: 同帧几何缓存 { el, frame, clientHeight, scrollHeight }
   const setContainerRef = useCallback((node) => {
     containerRef.current = node;
     if (scrollRoRef.current) { scrollRoRef.current.disconnect(); scrollRoRef.current = null; }
@@ -9004,8 +9110,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let followRaf = 0;
     const scheduleFollowLayout = () => {
       if (followRaf) return;
-      followRaf = requestAnimationFrame(() => {
+      followRaf = requestAnimationFrame((ts) => {
         followRaf = 0;
+        if (typeof ts === 'number') followFrameRef.current = ts;
         if (!document.documentElement?.hasAttribute('data-cgui-resizing')) {
           followLayoutChange(node);
         }
@@ -9014,9 +9121,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     followScheduleRef.current = scheduleFollowLayout;
     const ro = new ResizeObserver((entries) => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      // r388: 宽度取 RO 自带的 contentRect（零布局读取）；scrollMaxRef 交给跟底调度用已读几何刷新。
-      const entry = entries && entries[0];
-      const width = Math.round(entry?.contentRect?.width ?? node.clientWidth);
+      const width = Math.round(entries?.[0]?.contentRect?.width ?? node.clientWidth);
       if (width !== lastWidth) {
         lastWidth = width;
         if (!nativeAnchor) {
@@ -17175,7 +17280,9 @@ ${statsScopeLabel}`;
       className="h-[35px] min-h-[35px] rounded-none shrink-0 px-2.5 bg-canvas-warm/70 border-b border-canvas-deep relative z-30 flex items-center justify-between gap-1.5 min-w-0"
     >
       <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">
-        <PaneHeaderIndex tabIndex={tabIndex} />
+        <span className="cgui-pane-index text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body shrink-0 text-ink-faint">
+          #{tabIndex + 1}
+        </span>
         <div data-testid="session-breadcrumb" className="min-w-0 flex-1 flex items-center gap-1 overflow-hidden">
           {isSubagentSession ? (
             <>
@@ -17291,7 +17398,7 @@ ${statsScopeLabel}`;
       )}
       {/* 旁问浮窗:右下角浮动小窗,把本会话 /btw 线程聚合成连续对话。z-46 高于子代理面板
           (z-40)故与之共存;suppressed=hasPendingInteraction 时让路授权/问题卡(收成浮标)。 */}
-      <PaneBtwWindow
+      <BtwWindow
         thread={visibleBtwThread}
         onSend={sendBtw}
         onClearThread={clearBtwThread}
@@ -21484,6 +21591,12 @@ function resolveProviderNoticeLabel(provider, providerName = '') {
 }
 
 // ─── Main App ──────────────────────────────────────────────────
+// r388: 顶栏远程控制按钮自订阅聚焦窗格会话，避免 App 根因聚焦切换整树重渲。
+const TopbarRemoteControlSlot = React.memo(function TopbarRemoteControlSlot() {
+  const session = useStore((s) => (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || null);
+  return <RemoteControlButton session={session} />;
+});
+
 export default function App() {
   // r196:后台排空(全应用一份,见 utils/backgroundDrain.js)。只管当前没有任何窗格在排空的会话,不读任何窗格状态;
   // 请求经页面自己的 fetch 发出(与窗格同一个 /api/chat),卸载时停下(不改条目,在途的由兜底超时 / 刷新恢复收尾)。
@@ -21604,10 +21717,9 @@ export default function App() {
   const selectedSession = useStore((s) => s.selectedSession);
   // r202/r277:顶栏选择器(Provider/远程)只作用于聚焦窗格的会话,聚焦窗格为空时取 null,不退回 selectedSession。
   // 模型/权限/思考强度均已迁入每个会话窗格与首页输入框工具行内(首页模型绑 HOME_DRAFT_KEY)。
-  const headerPane = useStore((s) => (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || null);
-  // r194:顶栏会话名按编号取已加载列表里最新的那一项解析(与侧栏同口径;headerPane 可能只有编号或是旧快照)。
-  // 选择器返回字符串,改名、自动标题生成、列表刷新后都跟着变(U6:顶栏也要跟随 AI 自动标题)。
-  const headerPaneTitle = useStore((s) => (headerPane ? resolveLatestSessionTitle(s, headerPane) : ''));
+  // r388: 根组件不在渲染期订阅聚焦窗格会话对象/标题（切换聚焦会整棵 App 重渲）。
+  // 顶栏真正依赖「是否有会话」的布尔值走细选择器；远程按钮由叶子自订阅（见 TopbarRemoteControlSlot）。
+  const topbarHasHeaderPane = useStore((s) => Boolean(s.paneSessions && s.paneSessions[s.activeTabIndex || 0]));
   // r349/r352: 居中悬浮设置中心单一事实源（含脏态守卫单入口与活动 section 跟踪）
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState(null);
@@ -22883,7 +22995,6 @@ export default function App() {
   // Follows the ACTIVE pane (not always pane 0) so in split mode the top-bar
   // mode chip controls whichever pane the user last focused — matching the
   // sessionQueueKey that pane's composer sends with.
-  const activeTabIndex = useStore((s) => s.activeTabIndex);
   const paneSessions = useStore((s) => s.paneSessions);
   const paneCount = useStore((s) => s.paneCount);
   // r194:顶栏与手机顶栏的会话名改成各自订阅一个字符串(headerPaneTitle、mobileSelTitle,
@@ -22901,29 +23012,40 @@ export default function App() {
   // `|| selectedSession` 回退,activeProjectHash 会跳到别的窗格(tab0)会话所属的
   // 【另一个项目】→ 左侧列表莫名跳走(用户实报)。窗格空(null)时 activeProjectHash
   // 为 undefined,effect 早退,selectedProject 留在原项目不动。非分屏仍用 selectedSession。
-  const syncActiveSession = paneCount > 1 ? ((paneSessions && paneSessions[activeTabIndex]) || null) : ((paneSessions && paneSessions[activeTabIndex]) || selectedSession);
-  const focusedSessionId = syncActiveSession?.sessionId || null;
+  // r388: 根组件不订阅 activeTabIndex（切换聚焦不重渲 App 根）；聚焦会话/项目同步改由 store 订阅驱动。
   useEffect(() => {
-    completionTracker.syncFocusedSession(focusedSessionId);
-  }, [focusedSessionId]);
-  const activeProjectHash = syncActiveSession?.projectHash;
-  useEffect(() => {
-    if (!activeProjectHash) return;
-    const st = useStore.getState();
-    if (st.selectedProject?.hash === activeProjectHash) return;
-    let proj = (st.projects || []).find((p) => p.hash === activeProjectHash);
-    // 兜底:未落盘的 worktree draft(新建会话没发消息)不在 projects 列表 → find 落空 → 原来直接
-    // return,导致切走再切回该空会话时左侧列表回不到它的项目(停在上一个窗格的项目,用户实报)。
-    // enterWorktree 首次进入时有同款兜底构造,这里对齐:用 draft 自带的 projectPath 构造最小 project
-    // (hash+path 都在 draft 里,不需请求)。仅对带 projectPath 的会话兜底,不给真落盘项目临时读不到瞎造。
-    if (!proj && syncActiveSession?.projectPath) {
-      const path = syncActiveSession.projectPath;
-      proj = { hash: activeProjectHash, path, isWorktree: /-worktrees[\\/]|[\\/]\.claude[\\/]worktrees[\\/]/.test(path), sessionCount: 0, lastActivity: null };
-    }
-    if (!proj) return;
-    st.setSelectedProject(proj);
-    st.fetchSessions(proj.hash, { silent: true });
-  }, [activeProjectHash]);
+    const readFocused = (s) => {
+      const idx = s.activeTabIndex || 0;
+      const pane = s.paneSessions && s.paneSessions[idx];
+      return (s.paneCount || 1) > 1 ? (pane || null) : (pane || s.selectedSession || null);
+    };
+    let prevSid;
+    let prevProjectHash = null;
+    const apply = (s) => {
+      const sess = readFocused(s);
+      const sid = sess?.sessionId || null;
+      if (sid !== prevSid) {
+        prevSid = sid;
+        completionTracker.syncFocusedSession(sid);
+      }
+      const hash = sess?.projectHash;
+      if (!hash) { prevProjectHash = null; return; }
+      if (hash === prevProjectHash) return;
+      prevProjectHash = hash;
+      if (s.selectedProject?.hash === hash) return;
+      let proj = (s.projects || []).find((p) => p.hash === hash);
+      // 兜底:未落盘的 worktree draft(新建会话没发消息)不在 projects 列表 → 用 projectPath 构造最小 project
+      if (!proj && sess?.projectPath) {
+        const path = sess.projectPath;
+        proj = { hash, path, isWorktree: /-worktrees[\\/]|[\\/]\.claude[\\/]worktrees[\\/]/.test(path), sessionCount: 0, lastActivity: null };
+      }
+      if (!proj) return;
+      s.setSelectedProject(proj);
+      s.fetchSessions(proj.hash, { silent: true });
+    };
+    apply(useStore.getState());
+    return useStore.subscribe(apply);
+  }, []);
 
   // Apply persisted UI font scale on mount. Use document.documentElement.style
   // .zoom so even text-[0.8125rem]-style hardcoded sizes scale (not just rem).
@@ -23288,7 +23410,7 @@ export default function App() {
     const parentSid = (s.paneSessions?.[idx] || s.selectedSession)?.sessionId || null;
     return resolveOwnedAgent(s.activeAgents?.[id], parentSid);
   });
-  const showTopbarWorkspacePicker = paneCount > 1 || (!headerPane && !(activeViewingAgentId && activeViewingAgent));
+  const showTopbarWorkspacePicker = paneCount > 1 || (!topbarHasHeaderPane && !(activeViewingAgentId && activeViewingAgent));
 
   // r325b: 同步 html[data-cgui-sidebar-collapsed="1"]（桌面收起态将 macOS 78px 安全区切换至主区融合顶栏）
   useLayoutEffect(() => {
@@ -23448,7 +23570,7 @@ export default function App() {
   // Layout C 顶栏三组协同原子退化（必须在 authLocked / isMobile 早返回之前无条件调用，遵循 React hooks 规则）
   const topbarProviderName = useStore((s) => s.providerName || '');
   const appLoading = useStore((s) => s.loading);
-  const singlePaneLoading = Boolean(headerPane && appLoading);
+  const singlePaneLoading = topbarHasHeaderPane && Boolean(appLoading);
   const topbarRef = useRef(null);
   const topLeftRef = useRef(null);
   const topModelRef = useRef(null);
@@ -23459,8 +23581,6 @@ export default function App() {
     [
       selectedProject?.hash,
       selectedProject?.path,
-      headerPane?.sessionId,
-      headerPaneTitle,
       showTopbarWorkspacePicker,
       Boolean(singleHeaderSlotEl),
       singlePaneLoading,
@@ -23473,6 +23593,7 @@ export default function App() {
       isMobile,
       authLocked,
     ],
+    { measureKey: `${uiFontScale}|${isMobile}|${authLocked}` },
   );
 
   // All hooks above; safe to short-circuit to the login gate here.
@@ -23628,7 +23749,7 @@ export default function App() {
         <div className="h-4 w-px bg-canvas-deep shrink-0" aria-hidden="true" />
         <div ref={topSysRef} data-cgui-group="topbar-sys" className={`flex items-center gap-1 shrink-0${topbarAtomic.sys ? ' group-icon-only' : ''}`}>
           <span data-tour="remote-control" className="inline-flex">
-            <RemoteControlButton session={headerPane} />
+            <TopbarRemoteControlSlot />
           </span>
           <ThemeToggle />
           <button

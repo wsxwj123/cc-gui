@@ -2379,6 +2379,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 [data-cgui="panel-dock"] button[data-cgui-dock-ctrl="1"]:hover {
   background: var(--cg-hover);
 }
+/* r388: 分屏窗格头序号聚焦态用祖先 [data-pane-focused] 驱动，免去该叶子订阅 focus 整棵重渲 */
+.cgui-pane-index { color: var(--color-ink-faint); }
+[data-cgui="pane"][data-pane-focused="1"] .cgui-pane-index { color: var(--color-accent); font-weight: 500; }
 [data-testid="pane-header"] { container-type: inline-size; }
 @container (max-width: 540px) {
   [data-testid="pane-header"] .cgui-ctx-hit-prefix { display: none; }
@@ -2747,7 +2750,18 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .sidebar-item {
   position: relative;
   border-radius: var(--radius-md);
-  transition: background 0.18s ease;
+}
+/* r388: 侧栏行切换聚焦/悬停不再跑背景过渡（特异性压过 .cgui-cds-soft 的 transition），避免 320ms 内持续重绘拖慢主线程 */
+.sidebar-item.sidebar-item,
+.sidebar-item.sidebar-item *,
+.sidebar-item.sidebar-item::before,
+.sidebar-item.sidebar-item *::before { transition: none !important; }
+/* r388: 分屏切换聚焦时选中态瞬间切换，不跑背景/左侧条过渡（过渡会让 320ms 窗内持续重绘拖慢主线程） */
+.sidebar-item.cgui-focus-instant,
+.sidebar-item.cgui-focus-instant *,
+.sidebar-item.cgui-focus-instant::before,
+.sidebar-item.cgui-focus-instant *::before {
+  transition: none !important;
 }
 .sidebar-item::before {
   content: '';
@@ -2757,8 +2771,9 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   background: var(--color-accent);
   border-radius: 2px;
   opacity: 0; transform: scaleY(0.4);
-  transition: opacity 0.22s ease, transform 0.22s var(--cg-ease-out);
+  transition: none !important;
 }
+
 .sidebar-item:hover { background: var(--color-canvas-warm); }
 .sidebar-item.active { background: var(--color-accent-subtle); }
 .sidebar-item.active::before, .sidebar-item:hover::before {
