@@ -18,6 +18,7 @@ import {
   openSeededSession,
   openSessionProviderControl,
   registerTeardown,
+  sessionProviderOption,
   test,
 } from './helpers/ui-helpers.mjs';
 
@@ -84,14 +85,12 @@ test('T23 [§4] 单会话切换指定服务商并持久化，无全局切换副�
   const trigger = await openSessionProviderControl(page);
   await trigger.click();
 
-  const option = page.getByRole('option', { name: /R376UI_Alpha/ })
-    .or(page.getByRole('menuitem', { name: /R376UI_Alpha/ }))
-    .or(page.getByRole('button', { name: /R376UI_Alpha/ }))
-    .first();
+  const option = sessionProviderOption(page, /R376UI_Alpha/);
   await expect(option, '切换菜单须列出服务商 R376UI_Alpha').toBeVisible({ timeout: 10_000 });
   await option.click();
 
-  await expect(trigger, '独立绑定后会话入口须显示服务商标识').toContainText(/R376UI_Alpha/);
+  const triggerAfter = await openSessionProviderControl(page);
+  await expect(triggerAfter, '独立绑定后会话入口须显示服务商标识').toContainText(/R376UI_Alpha/);
   const settingsAfter = fs.readFileSync(srv.settingsPath);
   expect(Buffer.compare(settingsAfter, settingsBefore), '切换单会话服务商不得修改全局 settings.json').toBe(0);
 
@@ -141,8 +140,8 @@ test('T24 [§4] 分屏双窗格独立绑定互不影响', async ({ page }) => {
   const panes = page.locator('[data-cgui="pane"]');
   await expect(panes, '分屏后须渲染 2 个窗格').toHaveCount(2, { timeout: 10_000 });
   const trigA = await openSessionProviderControl(panes.nth(0));
-  const trigB = await openSessionProviderControl(panes.nth(1));
   await expect(trigA, '窗格 A 须保持独立绑定 R376Split_X').toContainText(/R376Split_X/);
+  const trigB = await openSessionProviderControl(panes.nth(1));
   await expect(trigB, '窗格 B 须保持跟随全局，不得串染').toContainText(/跟随全局|全局/i);
 });
 

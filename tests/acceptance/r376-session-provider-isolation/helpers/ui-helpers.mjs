@@ -188,12 +188,27 @@ export async function openSeededSession(page, baseURL, sess) {
   await page.waitForTimeout(300);
 }
 
+// r381 起单会话服务商入口并入输入框左下角模型卡片（服务商 → 模型 → 思考强度）。
+// 先收起已打开的卡片（Esc 逐级退回并关闭），再点开 scope 内的模型按钮，返回卡片顶层「服务商」行。
 export async function openSessionProviderControl(scope) {
-  const trigger = scope.locator('[data-testid="session-provider-trigger"], [data-testid="session-provider-select"], button, [role="combobox"]')
-    .filter({ hasText: /跟随全局|指定服务商|独立服务商|服务商|Provider/i })
-    .first();
-  await expect(trigger, '会话顶栏或模型区须提供「跟随全局 / 指定服务商」状态与切换入口').toBeVisible({ timeout: 10_000 });
+  const page = typeof scope.page === 'function' ? scope.page() : scope;
+  const hub = page.locator('[data-testid="model-hub-popover"]');
+  for (let i = 0; i < 3 && await hub.first().isVisible().catch(() => false); i += 1) {
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(80);
+  }
+  const modelBtn = scope.locator('[data-cgui="model-selector"] button').first();
+  await expect(modelBtn, '输入框模型区须提供模型卡片入口').toBeVisible({ timeout: 10_000 });
+  await modelBtn.click();
+  const trigger = page.getByTestId('model-provider-row');
+  await expect(trigger, '模型卡片须提供「服务商」行（跟随全局 / 指定服务商）').toBeVisible({ timeout: 10_000 });
   return trigger;
+}
+
+export function sessionProviderOption(page, name) {
+  return page.getByRole('menuitemradio', { name })
+    .or(page.getByRole('option', { name }))
+    .first();
 }
 
 export async function isControlDisabled(locator) {
