@@ -9,9 +9,9 @@ import { useStore } from '../stores/sessionStore.js';
 import { ModelBadge, ProviderMark } from './ModelBadge.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { mergeProviderLists, rowIsCurrent } from '../utils/providerList.js';
-import { resolveSelectorModel } from '../utils/routing.js';
+import { makeProviderModelGuard, resolveSelectorModel } from '../utils/routing.js';
 import { HOME_DRAFT_KEY, queueKeyFor } from '../utils/steerQueue.js';
-import { isSafePropertyKey, resolveEffectiveModelContextFromBinding, resolveProviderOperationTarget, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
+import { HOME_DRAFT_BINDING_KEY, isSafePropertyKey, resolveEffectiveModelContextFromBinding, resolveProviderDescriptorById, resolveProviderOperationTarget, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
 import { nativeContextWindow } from '../utils/contextWindow.js';
 import { notifyOauthMissing } from '../utils/officialAuth.js';
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickModal.jsx';
@@ -694,9 +694,10 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   // ChatInput 未透传 session / isRestricted 时，此处按 permKey 从 store 精确解析会话，并仍由全局 remoteAuth 双层 Fail-Closed 门禁收口。
   const isLocalAllowed = isLocalSessionProviderAllowed(remoteAuth, Boolean(composerCtx?.isRestricted));
   const isStreaming = Boolean(composerCtx?.isStreaming);
+  const isHomeDraft = permKey === HOME_DRAFT_KEY;
   const isDraftSession = Boolean(targetSession?.draft && !targetSession?.sessionId);
   const targetId = isDraftSession ? (targetSession?.draftId || null) : (targetSession?.sessionId || null);
-  const bindingCacheKey = bindingCacheKeyOf(targetSession);
+  const bindingCacheKey = isHomeDraft ? HOME_DRAFT_BINDING_KEY : bindingCacheKeyOf(targetSession);
   const bindingEntry = useStore((s) => (bindingCacheKey ? s.sessionProviderByKey?.[bindingCacheKey] || null : null));
 
   const globalAvailableModels = useStore((s) => s.availableModels);
@@ -825,6 +826,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const effortLockedRef = useRef(null);
   const prevOpenRef = useRef(false);
   const mountedRef = useRef(true);
+  const homeSelectSeqRef = useRef(0);
   const openRef = useRef(open);
   const cacheKeyRef = useRef(bindingCacheKey);
   const targetIdRef = useRef(targetId);
@@ -835,6 +837,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      homeSelectSeqRef.current += 1;
     };
   }, []);
 
@@ -850,13 +853,13 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const providerRowValue = isSessionBound
     ? (bindingUnavailable ? `${boundProviderLabel} · 失效` : boundProviderLabel)
     : (globalProvLabel ? `跟随全局（${globalProvLabel}）` : '跟随全局');
-  const providerRowDisabled = !isLocalAllowed || busyProvider || isStreaming || !targetId;
-  const providerRowTitle = !targetId
-    ? '发送开启会话后可单独指定'
-    : !isLocalAllowed
-      ? '仅限本机访问时切换单会话服务商'
-      : isStreaming
-        ? '当前会话正在生成中，结束后可切换服务商'
+  const providerRowDisabled = !isLocalAllowed || busyProvider || isStreaming || (!targetId && !isHomeDraft);
+  const providerRowTitle = !isLocalAllowed
+    ? '仅限本机访问时切换单会话服务商'
+    : isStreaming
+      ? '当前会话正在生成中，结束后可切换服务商'
+      : (!targetId && !isHomeDraft)
+        ? '发送开启会话后可单独指定'
         : bindingUnavailable
           ? (bindingEntry?.effective?.unavailableReason || '当前会话绑定的服务商已失效，点击重新确认或恢复跟随全局')
           : isSessionBound
@@ -949,7 +952,108 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     if (!isLocalAllowed && view === 'provider') setView('root');
   }, [isLocalAllowed, view]);
 
+  useEffect(() => {
+    if (!isHomeDraft) return;
+    if (remoteAuth?.resolved === true && (remoteAuth?.viaTunnel === true || remoteAuth?.isLocal !== true)) {
+      homeSelectSeqRef.current += 1;
+      useStore.getState().clearSessionProviderState(HOME_DRAFT_BINDING_KEY);
+    }
+  }, [isHomeDraft, remoteAuth?.resolved, remoteAuth?.viaTunnel, remoteAuth?.isLocal]);
+
   const selectProvider = async (nextProviderId) => {
+    if (isHomeDraft) {
+      if (!isLocalAllowed || busyProvider || isStreaming) return;
+      const seq = ++homeSelectSeqRef.current;
+      const st = useStore.getState();
+      if (nextProviderId === null) {
+        st.clearSessionProviderState(HOME_DRAFT_BINDING_KEY);
+        const curPin = st.modelBySession?.[HOME_DRAFT_KEY] || '';
+        if (curPin) {
+          const globalAvail = Array.isArray(st.availableModels) ? st.availableModels : EMPTY_ARRAY;
+          const globalOfficial = (st.currentProvider?.providerHint || 'anthropic') === 'anthropic';
+          const inGlobal = globalAvail.length > 0
+            ? makeProviderModelGuard({
+              availableModels: globalAvail,
+              customModels: sanitizeCustomModels(st.customModels),
+              officialAnthropic: globalOfficial,
+            })
+            : () => true;
+          if (!inGlobal(curPin)) st.clearModelFor?.(HOME_DRAFT_KEY);
+        }
+      } else {
+        if (!isSafePropertyKey(nextProviderId)) return;
+        let raw = st.providerCatalogRaw || fetchedCatalogRaw || getCachedProviderList();
+        if (!raw) {
+          setBusyProvider(true);
+          try {
+            raw = await fetchProviderList();
+            if (raw && mountedRef.current) {
+              setFetchedCatalogRaw(raw);
+              useStore.setState({ providerCatalogRaw: raw });
+            }
+          } catch (err) {
+            if (mountedRef.current && homeSelectSeqRef.current === seq) {
+              setProviderCatalogErr(err?.message || '服务商列表加载失败');
+            }
+          } finally {
+            if (mountedRef.current && homeSelectSeqRef.current === seq) {
+              setBusyProvider(false);
+            }
+          }
+        }
+        if (!mountedRef.current || homeSelectSeqRef.current !== seq || cacheKeyRef.current !== HOME_DRAFT_BINDING_KEY) return;
+        const curSt = useStore.getState();
+        if (!isLocalSessionProviderAllowed(curSt.remoteAuth, Boolean(composerCtx?.isRestricted))) return;
+        const desc = resolveProviderDescriptorById(
+          raw,
+          nextProviderId,
+          curSt.providerModelSelections,
+          {
+            globalAvailableModels: curSt.availableModels,
+            globalProviderHint: curSt.currentProvider?.providerHint,
+            globalModel: curSt.currentModel,
+          },
+        );
+        if (!desc.found) {
+          setProviderCatalogErr('服务商列表尚未就绪或目标已不存在，请刷新后重试');
+          return;
+        }
+        curSt.setSessionProviderState(HOME_DRAFT_BINDING_KEY, {
+          ok: true,
+          mode: 'session',
+          binding: { providerId: nextProviderId, model: desc.defaultModel || null },
+          effective: {
+            providerId: nextProviderId,
+            name: desc.providerName || nextProviderId,
+            model: desc.defaultModel || null,
+            available: true,
+          },
+        });
+        const curPin = curSt.modelBySession?.[HOME_DRAFT_KEY] || '';
+        const inNewProvider = desc.availableModels.length > 0
+          ? makeProviderModelGuard({
+            availableModels: desc.availableModels,
+            customModels: EMPTY_ARRAY,
+            officialAnthropic: desc.officialAnthropic,
+          })
+          : () => false;
+        if (curPin && !inNewProvider(curPin)) {
+          if (desc.defaultModel) curSt.setModelFor(HOME_DRAFT_KEY, desc.defaultModel);
+          else curSt.clearModelFor?.(HOME_DRAFT_KEY);
+        } else if (!curPin && desc.defaultModel) {
+          curSt.setModelFor(HOME_DRAFT_KEY, desc.defaultModel);
+        }
+      }
+      const sameContext = openRef.current === true
+        && homeSelectSeqRef.current === seq
+        && cacheKeyRef.current === HOME_DRAFT_BINDING_KEY;
+      if (sameContext) {
+        setQuery('');
+        setFetchNote('');
+        enterSubmenu('model');
+      }
+      return;
+    }
     if (providerRowDisabled || !bindingCacheKey || !targetId) return;
     const curCacheKey = bindingCacheKey;
     const curTargetId = targetId;

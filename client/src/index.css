@@ -4042,9 +4042,9 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 /* ── r354 M1: 首页与会话 composer 工具行 Mobile-first 单向容器查询 ─────────────
  * 1. .cgui-home-scroll-shell 在 < 420px 窄分屏固定左右 8px 内边距（与 280px 窄窗净宽 248px 对齐）；
  * 2. .cgui-home-composer 采用严格 Mobile-first 三段 @container cgui-composer-shell 规则：
- *    默认极窄 (< 380px)：次要控件纯图标 28px、发送 32px、W 自适应 flex-1、0 溢出；
- *    中宽 (>= 380px)：恢复文字标签与独立 1M 徽章，xl 档隐藏下拉箭头并紧凑间距；
- *    宽桌面 (>= 560px)：W 启用 min-w 68px / max-w 148px，模型/权限/工作树绝不提前截断。
+ *    default 极窄 (< 380px)：次要控件纯图标 28px、发送 32px、W 自适应 flex-1、0 溢出；
+ *    中宽 (380px–559px)：恢复模型/权限/工作树文字标签与 1M 徽章，发送保持纯图标 32px；
+ *    宽桌面 (>= 560px)：恢复发送按钮文字，W 启用 min-w 68px / max-w 148px，绝不提前截断。
  * 3. 会话页 [data-cgui="composer"] 同源 Mobile-first 适配，保证 240px 极窄到 1440px 桌面零溢出。 */
 .cgui-home-scroll-shell {
   container: cgui-home-pane / inline-size;
@@ -4123,10 +4123,12 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 }
 .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
   width: 32px;
+  min-width: 32px;
   height: 28px;
   padding-left: 0;
   padding-right: 0;
   gap: 0;
+  overflow: hidden;
   margin-left: auto;
   flex-shrink: 0;
 }
@@ -4142,8 +4144,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   .cgui-home-composer .cgui-composer-tools .cgui-model-1m-badge,
   .cgui-home-composer .cgui-composer-tools .cgui-effort-label,
   .cgui-home-composer .cgui-composer-tools .cgui-perm-label,
-  .cgui-home-composer .cgui-composer-tools .ctrl-caret,
-  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+  .cgui-home-composer .cgui-composer-tools .ctrl-caret {
     display: inline;
   }
   .cgui-home-composer .cgui-composer-tools .cgui-worktree-label {
@@ -4207,13 +4208,6 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     padding-right: 6px;
     gap: 4px;
   }
-  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
-    width: auto;
-    height: 32px;
-    padding-left: 10px;
-    padding-right: 10px;
-    gap: 4px;
-  }
   /* xl 特大字号档：隐藏下拉箭头、收紧间隙与水平内边距，保持全名不提前截断且 0 溢出 */
   :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools {
     gap: 2px;
@@ -4232,15 +4226,27 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools .cgui-worktree-label {
     max-width: 64px;
   }
+}
+
+/* === 首页输入框底栏：宽桌面态 (>= 560px) === */
+@container cgui-composer-shell (min-width: 560px) {
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+    display: inline;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+    width: auto;
+    min-width: 0;
+    height: 32px;
+    padding-left: 10px;
+    padding-right: 10px;
+    gap: 4px;
+    overflow: visible;
+  }
   :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
     padding-left: 8px;
     padding-right: 8px;
     gap: 4px;
   }
-}
-
-/* === 首页输入框底栏：宽桌面态 (>= 560px) === */
-@container cgui-composer-shell (min-width: 560px) {
   .cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
     min-width: 68px;
     max-width: 148px;
@@ -4270,10 +4276,18 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   display: none;
 }
 [data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-testid="composer-busy-primary-btn"],
-[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-testid="composer-busy-secondary-btn"],
-[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-cgui="stop-btn"] {
+[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-testid="composer-busy-secondary-btn"] {
   padding-inline: 0.5rem;
   gap: 0;
+}
+[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-cgui="send-btn"],
+[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-cgui="stop-btn"] {
+  width: 32px;
+  min-width: 32px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  overflow: hidden;
 }
 @container cgui-composer-shell (max-width: 460px) {
   [data-cgui="composer"] .cgui-model-label { max-width: 96px; }

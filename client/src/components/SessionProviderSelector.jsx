@@ -65,6 +65,8 @@ export async function putSessionProviderBinding({
   permKey,
   nextProviderId,
   isRestricted = false,
+  skipModelSync = false,
+  silentError = false,
 }) {
   if (!isLocalSessionProviderAllowed(useStore.getState().remoteAuth, isRestricted)) {
     return { ok: false, blocked: true, alert: null, error: '仅限本机访问时切换单会话服务商' };
@@ -86,7 +88,7 @@ export async function putSessionProviderBinding({
       const st = useStore.getState();
       st.setSessionProviderState(cacheKey, d);
       const resolvedPermKey = permKey || queueKeyFor(session);
-      if (resolvedPermKey) {
+      if (!skipModelSync && resolvedPermKey) {
         if (nextProviderId !== null) {
           let raw = st.providerCatalogRaw || getCachedProviderList();
           if (!raw) {
@@ -150,17 +152,19 @@ export async function putSessionProviderBinding({
     }
     if (r.status === 409 && d?.code === 'SESSION_PROVIDER_STORE_CORRUPT') {
       useStore.getState().setSessionProviderAlert('store_corrupt');
-      return { ok: false, alert: 'store_corrupt' };
+      return { ok: false, alert: 'store_corrupt', error: d?.error || '单会话服务商存储异常' };
     }
     if (r.status === 409 && d?.code === 'PROVIDER_FP_KEY_CORRUPT') {
       useStore.getState().setSessionProviderAlert('fp_key_corrupt');
-      return { ok: false, alert: 'fp_key_corrupt' };
+      return { ok: false, alert: 'fp_key_corrupt', error: d?.error || '服务商摘要密钥异常' };
     }
-    await confirmDialog(d?.error || `切换单会话服务商失败（HTTP ${r.status}）`, { confirmText: '知道了' });
-    return { ok: false, alert: null };
+    const errMsg = d?.error || `切换单会话服务商失败（HTTP ${r.status}）`;
+    if (!silentError) await confirmDialog(errMsg, { confirmText: '知道了' });
+    return { ok: false, alert: null, error: errMsg };
   } catch (err) {
-    await confirmDialog(`切换单会话服务商失败：${err?.message || '网络异常'}`, { confirmText: '知道了' });
-    return { ok: false, alert: null };
+    const errMsg = `切换单会话服务商失败：${err?.message || '网络异常'}`;
+    if (!silentError) await confirmDialog(errMsg, { confirmText: '知道了' });
+    return { ok: false, alert: null, error: errMsg };
   }
 }
 
