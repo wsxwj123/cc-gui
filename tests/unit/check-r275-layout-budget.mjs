@@ -6,11 +6,13 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  BUILTIN_BROWSER_UI_ENABLED,
   PANEL_MAP_ORDER,
   TOOL_PANEL_IDS,
   CANVAS_PANEL_IDS,
   SETTINGS_SHORTCUT_IDS,
   DEFAULT_PINNED_PANELS,
+  EXPANDABLE_PANEL_IDS,
   MAX_PINNED_PANELS,
   PANEL_META,
   PANE_MIN_WIDTH_PX,
@@ -72,17 +74,25 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、12 项(7画布+5设置)白名单及默认 3 项完全一致', () => {
+check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、工具白名单及默认常驻项完全一致', () => {
+  const expectedCanvasPanels = BUILTIN_BROWSER_UI_ENABLED
+    ? ['files', 'automations', 'browser', 'term', 'changes', 'artifacts', 'image']
+    : ['files', 'automations', 'term', 'changes', 'artifacts', 'image'];
+  const expectedDefaultPinned = BUILTIN_BROWSER_UI_ENABLED
+    ? ['files', 'automations', 'browser']
+    : ['files', 'automations'];
+
   assert.equal(PANEL_MAP_ORDER.length, 17);
-  assert.equal(TOOL_PANEL_IDS.length, 12);
+  assert.equal(TOOL_PANEL_IDS.length, expectedCanvasPanels.length + SETTINGS_SHORTCUT_IDS.length);
   assert.equal(MAX_PINNED_PANELS, 12);
-  assert.deepEqual([...CANVAS_PANEL_IDS], ['files', 'automations', 'browser', 'term', 'changes', 'artifacts', 'image']);
+  assert.deepEqual([...CANVAS_PANEL_IDS], expectedCanvasPanels);
   assert.deepEqual([...SETTINGS_SHORTCUT_IDS], ['extensions', 'usage', 'agents', 'memory', 'processes']);
   assert.deepEqual([...TOOL_PANEL_IDS], [...CANVAS_PANEL_IDS, ...SETTINGS_SHORTCUT_IDS]);
   assert.ok(!TOOL_PANEL_IDS.includes('settings'), 'TOOL_PANEL_IDS 不得包含 settings');
   assert.ok(!TOOL_PANEL_IDS.includes('mcp'), 'r352 M4: mcp/skills/market 已合并入 extensions');
   assert.ok(!TOOL_PANEL_IDS.includes('preview'), 'r338 已将独立 preview 合并入统一 browser');
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'automations', 'browser']);
+  assert.equal(TOOL_PANEL_IDS.includes('browser'), BUILTIN_BROWSER_UI_ENABLED);
+  assert.deepEqual([...DEFAULT_PINNED_PANELS], expectedDefaultPinned);
 
   const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
   const m = appSrc.match(/const PANEL_MAP = \{([\s\S]*?)\n\};/);
@@ -105,7 +115,7 @@ check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、12 项(7画�
   assert.equal(canExpandPanelToMain('term'), true);
   assert.equal(canExpandPanelToMain('changes'), true);
   assert.equal(canExpandPanelToMain('artifacts'), true);
-  assert.equal(canExpandPanelToMain('browser'), true);
+  assert.equal(canExpandPanelToMain('browser'), BUILTIN_BROWSER_UI_ENABLED);
   assert.equal(canExpandPanelToMain('files'), false);
   assert.equal(canExpandPanelToMain('automations'), false);
 
@@ -131,8 +141,8 @@ check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、12 项(7画�
   }
 });
 
-check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes/artifacts/browser 允许扩大', () => {
-  for (const id of ['term', 'changes', 'artifacts', 'browser']) {
+check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 EXPANDABLE_PANEL_IDS 允许扩大', () => {
+  for (const id of EXPANDABLE_PANEL_IDS) {
     const res = computeLayoutBudget({
       stageWidth: 720,
       rightOpen: true,
@@ -153,6 +163,18 @@ check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes/a
       visiblePaneIndices: [],
       rightRenderWidth: 720,
     });
+  }
+  if (!BUILTIN_BROWSER_UI_ENABLED) {
+    const browserBlocked = computeLayoutBudget({
+      stageWidth: 720,
+      rightOpen: true,
+      rightPanelId: 'browser',
+      rightWidth: 420,
+      panelExpandedToMain: true,
+      paneCount: 2,
+      activeTabIndex: 0,
+    });
+    assert.equal(browserBlocked.expanded, false, '隐藏内置浏览器 UI 时 browser 不得进入扩大态');
   }
 
   // 非支持面板（如 files）即使传 panelExpandedToMain=true 也不得进入扩大态
@@ -345,15 +367,18 @@ check('8. cgui-pinned-panels 12 项白名单、去重归一、r352-v1 schema 迁
   assert.equal(legacyExt.getItem(STORAGE_KEY_PINNED_PANELS_SCHEMA), PINNED_PANELS_SCHEMA_VERSION);
 
   const legacyR349Default = makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '["files","term","changes","browser"]' });
-  assert.deepEqual(readPinnedPanels(legacyR349Default), ['files', 'automations', 'browser']);
+  assert.deepEqual(readPinnedPanels(legacyR349Default), [...DEFAULT_PINNED_PANELS]);
   assert.equal(legacyR349Default.getItem(STORAGE_KEY_PINNED_PANELS_SCHEMA), PINNED_PANELS_SCHEMA_VERSION);
 
-  // 已写 schema 后，用户主动固定 4 项不再被覆盖
+  // 已写 schema 后，用户主动固定 4 项按开关清洗/保留
   const explicit4 = makeMemoryStorage({
     [STORAGE_KEY_PINNED_PANELS]: '["files","term","changes","browser"]',
     [STORAGE_KEY_PINNED_PANELS_SCHEMA]: PINNED_PANELS_SCHEMA_VERSION,
   });
-  assert.deepEqual(readPinnedPanels(explicit4), ['files', 'term', 'changes', 'browser']);
+  assert.deepEqual(
+    readPinnedPanels(explicit4),
+    BUILTIN_BROWSER_UI_ENABLED ? ['files', 'term', 'changes', 'browser'] : ['files', 'term', 'changes'],
+  );
 
   const mixed = makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '["files","mcp"]' });
   assert.deepEqual(readPinnedPanels(mixed), ['files', 'extensions']);
@@ -361,7 +386,9 @@ check('8. cgui-pinned-panels 12 项白名单、去重归一、r352-v1 schema 迁
 
   assert.deepEqual(
     sanitizePinnedPanels(['settings', 'files', 'unknown', 123, 'files', 'term', 'changes', 'usage', 'mcp', 'preview']),
-    ['files', 'term', 'changes', 'usage', 'extensions', 'browser'],
+    BUILTIN_BROWSER_UI_ENABLED
+      ? ['files', 'term', 'changes', 'usage', 'extensions', 'browser']
+      : ['files', 'term', 'changes', 'usage', 'extensions'],
   );
   assert.deepEqual(
     sanitizePinnedPanels([...TOOL_PANEL_IDS, 'settings', 'files']),

@@ -56,6 +56,7 @@ import {
   normalizeUnifiedBrowserInput,
   resolveOmniboxInput,
 } from '../../client/src/utils/browserUrlRouter.js';
+import { BUILTIN_BROWSER_UI_ENABLED } from '../../client/src/utils/layoutBudget.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 let passed = 0;
@@ -484,8 +485,8 @@ await check('7. clearProfileDataOnDisk：ENOENT 幂等、遇软链零半清理�
   });
 });
 
-// ── 7. 公网门禁与设置中心 6 组 18 项静态不变量 ──────────────────────────────
-await check('8. 公网 LOCAL_ONLY 门禁、index.js 跳过 25 MiB 解析器与设置中心精确 6 组 18 项不变量', () => {
+// ── 7. 公网门禁与设置中心 6 组（17/18 项按开关门控）静态不变量 ──────────────────────────────
+await check('8. 公网 LOCAL_ONLY 门禁、index.js 跳过 25 MiB 解析器与设置中心 6 组（按开关 17/18 项）不变量', () => {
   assert.equal(isAbsoluteLocalOnlyEndpoint('GET', '/api/prefs/browser'), true);
   assert.equal(isAbsoluteLocalOnlyEndpoint('PUT', '/api/prefs/browser'), true);
 
@@ -496,12 +497,17 @@ await check('8. 公网 LOCAL_ONLY 门禁、index.js 跳过 25 MiB 解析器与�
   const groupsMatch = settingsSrc.match(/export const SETTINGS_GROUPS = Object\.freeze\(\[([\s\S]*?)\]\);/);
   assert.ok(groupsMatch, '未找到 SETTINGS_GROUPS 定义');
   const groupIds = [...groupsMatch[1].matchAll(/^\s*id:\s*'([^']+)'/gm)].map((m) => m[1]);
-  const itemIds = [...groupsMatch[1].matchAll(/\{\s*id:\s*'([^']+)',\s*label:[^}\n]+icon:/g)].map((m) => m[1]);
+  const allDeclaredItemIds = [...groupsMatch[1].matchAll(/\{\s*id:\s*'([^']+)',\s*label:[^}\n]+icon:/g)].map((m) => m[1]);
+  const activeItemIds = BUILTIN_BROWSER_UI_ENABLED
+    ? allDeclaredItemIds
+    : allDeclaredItemIds.filter((id) => id !== 'browser');
   assert.equal(groupIds.length, 6, `应精确为 6 组，实得 ${groupIds.length}`);
-  assert.equal(itemIds.length, 18, `应精确为 18 项，实得 ${itemIds.length}`);
-  const extIdx = itemIds.indexOf('extensions');
-  const browserIdx = itemIds.indexOf('browser');
-  const compIdx = itemIds.indexOf('computer');
+  assert.equal(allDeclaredItemIds.length, 18, `源码声明应保留完整 18 项以便一键恢复，实得 ${allDeclaredItemIds.length}`);
+  assert.equal(activeItemIds.length, BUILTIN_BROWSER_UI_ENABLED ? 18 : 17, `当前开关下激活项应为 ${BUILTIN_BROWSER_UI_ENABLED ? 18 : 17} 项`);
+  assert.ok(groupsMatch[1].includes('BUILTIN_BROWSER_UI_ENABLED'), 'SETTINGS_GROUPS 须按 BUILTIN_BROWSER_UI_ENABLED 门控 browser 项');
+  const extIdx = allDeclaredItemIds.indexOf('extensions');
+  const browserIdx = allDeclaredItemIds.indexOf('browser');
+  const compIdx = allDeclaredItemIds.indexOf('computer');
   assert.ok(extIdx >= 0 && browserIdx === extIdx + 1 && compIdx === browserIdx + 1, 'browser 须位于 extensions 与 computer 之间');
 
   // 新建组件零原生 select 元素、含 rAF 合批 RO 与两段式 remoteAuth

@@ -6,6 +6,7 @@
 import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { X, ArrowRight, ArrowLeft } from './Icon.jsx';
 import { isImeKeydown } from '../utils/imeGuard.js';
+import { BUILTIN_BROWSER_UI_ENABLED } from '../utils/layoutBudget.js';
 
 export const GUIDE_TOUR_STEPS = Object.freeze([
   {
@@ -13,7 +14,9 @@ export const GUIDE_TOUR_STEPS = Object.freeze([
     sels: ['section-sidebar', 'section-sidebar-collapsed'],
     group: '板块 1 / 5',
     title: '左侧栏 · 工作区与快捷工具',
-    desc: '新建对话（⌘N / Ctrl+N）、默认常驻「文件 / 自动化 / 浏览器」与「更多」9 项快捷入口（支持「自定义」增减排序）、工作区搜索与独立分支会话管理，以及底栏居中设置中心与软件更新。',
+    desc: BUILTIN_BROWSER_UI_ENABLED
+      ? '新建对话（⌘N / Ctrl+N）、默认常驻「文件 / 自动化 / 浏览器」与「更多」9 项快捷入口（支持「自定义」增减排序）、工作区搜索与独立分支会话管理，以及底栏居中设置中心与软件更新。'
+      : '新建对话（⌘N / Ctrl+N）、默认常驻「文件 / 自动化」与「更多」9 项快捷入口（支持「自定义」增减排序）、工作区搜索与独立分支会话管理，以及底栏居中设置中心与软件更新。',
   },
   {
     id: 'topbar',
@@ -41,7 +44,9 @@ export const GUIDE_TOUR_STEPS = Object.freeze([
     sels: ['section-right-panel', 'panel-settings'],
     group: '板块 5 / 5',
     title: '协作画布与设置中心',
-    desc: '文件、自动化、浏览器、终端、审查、产物、生图在右侧并排实时协作；扩展（MCP / 技能 / 插件）、Provider、电脑操控、用量、Agent、权限等 17 项配置集中收在居中设置中心（⌘, / Ctrl+,），支持跨组实时搜索。',
+    desc: BUILTIN_BROWSER_UI_ENABLED
+      ? '文件、自动化、浏览器、终端、审查、产物、生图在右侧并排实时协作；扩展（MCP / 技能 / 插件）、Provider、电脑操控、用量、Agent、权限等 18 项配置集中收在居中设置中心（⌘, / Ctrl+,），支持跨组实时搜索。'
+      : '文件、自动化、终端、审查、产物、生图在右侧并排实时协作；扩展（MCP / 技能 / 插件）、Provider、电脑操控、用量、Agent、权限等 17 项配置集中收在居中设置中心（⌘, / Ctrl+,），支持跨组实时搜索。',
   },
 ]);
 

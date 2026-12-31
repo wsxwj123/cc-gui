@@ -262,6 +262,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 }
 import { NarrowPaneTabBar } from './components/NarrowPaneTabBar.jsx';
 import {
+  BUILTIN_BROWSER_UI_ENABLED,
   canExpandPanelToMain,
   equalizeAdjacentPaneWeights,
   normalizePanelId,
@@ -21047,7 +21048,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <div className="px-4 pt-3 pb-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">外观</div>
               <MobileMenuRow icon={Palette} label="主题与字体" onClick={() => push('appearance')} />
               <div className="px-4 pt-3 pb-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">工具</div>
-              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && hideMobileTerm)).map(([id, { icon: Icon, label }]) => (
+              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && hideMobileTerm) && (BUILTIN_BROWSER_UI_ENABLED || id !== 'browser')).map(([id, { icon: Icon, label }]) => (
                 <MobileMenuRow key={id} icon={Icon} label={label} chevron={false} onClick={() => openPanel(id)} />
               ))}
               <div className="px-4 pt-3 pb-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">系统</div>
@@ -21451,7 +21452,11 @@ export default function App() {
       const stored = localStorage.getItem('cgui-active-right-panel');
       if (!stored) return null;
       const norm = normalizePanelId(stored);
-      if (norm === 'monitor' || Object.hasOwn(SETTINGS_CENTER_PANEL_ROUTES, norm)) {
+      if (
+        norm === 'monitor'
+        || Object.hasOwn(SETTINGS_CENTER_PANEL_ROUTES, norm)
+        || (!BUILTIN_BROWSER_UI_ENABLED && norm === 'browser')
+      ) {
         try { localStorage.removeItem('cgui-active-right-panel'); } catch { /* ignore */ }
         return null;
       }
@@ -21498,6 +21503,9 @@ export default function App() {
   const setRightPanel = useCallback((next) => {
     const rawTarget = typeof next === 'function' ? next(rightPanelRef.current) : next;
     const target = typeof rawTarget === 'string' ? normalizePanelId(rawTarget) : rawTarget;
+    if (!BUILTIN_BROWSER_UI_ENABLED && target === 'browser') {
+      return;
+    }
     if (target === 'monitor') {
       window.dispatchEvent(new CustomEvent('cgui:toggle-session-monitor'));
       return;
@@ -21924,6 +21932,7 @@ export default function App() {
   // （恒早于一切组件 useEffect，彻底消除同批挂载事件注册序竞态），并统一经 browserOpenQueue 路由至唯一「浏览器」面板。
   const appOpenInBrowserHandlerRef = useRef(null);
   appOpenInBrowserHandlerRef.current = (ev) => {
+    if (!BUILTIN_BROWSER_UI_ENABLED) return;
     if (isBrowserOpenHandled(ev)) return;
     const detail = ev?.detail && typeof ev.detail === 'object' ? ev.detail : {};
     const st = useStore.getState();
@@ -21973,6 +21982,7 @@ export default function App() {
       }
       const id = normalizePanelId(rawId);
       if (!id) return;
+      if (!BUILTIN_BROWSER_UI_ENABLED && id === 'browser') return;
       if (id === 'monitor') {
         window.dispatchEvent(new CustomEvent('cgui:toggle-session-monitor'));
         return;

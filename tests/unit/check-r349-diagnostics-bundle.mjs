@@ -36,6 +36,7 @@ import {
   setPaneWeightsDim,
   resetAllLayoutDims,
 } from '../../client/src/utils/layoutDims.js';
+import { BUILTIN_BROWSER_UI_ENABLED } from '../../client/src/utils/layoutBudget.js';
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 let pass = 0;
@@ -399,18 +400,21 @@ await check('8. layoutDims.js 双类白名单（17 标量键 + paneWeights 水�
   }
 });
 
-// 9. 表 2 旧 7 键 1:1 映射 & 6 组 18 项静态校验
-await check('9. SettingsPanel 6 大分组 18 项分类与表 2 旧 7 键映射完整性', () => {
+// 9. 表 2 旧 7 键 1:1 映射 & 6 组设置项静态校验（按 BUILTIN_BROWSER_UI_ENABLED 门控 browser 项）
+await check('9. SettingsPanel 6 大分组分类（含 BUILTIN_BROWSER_UI_ENABLED 门控）与表 2 旧 7 键映射完整性', () => {
   const src = readFileSync(join(ROOT, 'client/src/components/SettingsPanel.jsx'), 'utf8');
-  for (const id of [
+  const activeIds = [
     'general', 'appearance', 'notifications', 'shortcuts',
     'provider', 'usage', 'memory', 'agents',
-    'extensions', 'browser', 'computer', 'automations',
+    'extensions', ...(BUILTIN_BROWSER_UI_ENABLED ? ['browser'] : []), 'computer', 'automations',
     'permissions', 'hooks_git', 'runtime',
     'data', 'projects', 'about',
-  ]) {
-    assert.ok(src.includes(`id: '${id}'`), `缺少 18 项设置分类 ID: ${id}`);
+  ];
+  for (const id of activeIds) {
+    assert.ok(src.includes(`id: '${id}'`), `缺少设置分类 ID: ${id}`);
   }
+  assert.ok(src.includes("id: 'browser'"), '源码中应保留 browser 分类定义以便一键恢复');
+  assert.ok(src.includes('BUILTIN_BROWSER_UI_ENABLED'), 'SettingsPanel 应消费 BUILTIN_BROWSER_UI_ENABLED');
   for (const [oldKey, newKey] of [
     ['general', 'general'],
     ['session', 'memory'],
@@ -541,7 +545,7 @@ await check('12. R2 安全回归：T2 皮肤 Fail-Closed 门控与 App.jsx 启�
   }
 
   const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
-  assert.match(appSrc, /fetch\('\/api\/auth-status'[\s\S]{0,900}disposeT2\(\)[\s\S]{0,300}reconcileSkinOnBoot\(\);/);
+  assert.match(appSrc, /fetch\('\/api\/auth-status'[\s\S]{0,1500}disposeT2\(\)[\s\S]{0,300}reconcileSkinOnBoot\(\);/);
   const settingsSrc = readFileSync(join(ROOT, 'client/src/components/SettingsPanel.jsx'), 'utf8');
   assert.match(settingsSrc, /function RestrictedWriteFieldset\(/);
   assert.match(settingsSrc, /export function ChatBackgroundCard\(\{ isLocal \} = \{\}\)/);
