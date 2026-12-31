@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# r389-sidebranch-antigravity-ux 纯黑盒验收测试一键入口（共 22 条：R389-T01 – R389-T22）
+# r389-sidebranch-header-more 纯黑盒验收测试一键入口（UI 共 5 条：T01–T05）
 #
 # 用法：
-#   bash tests/acceptance/r389-sidebranch-antigravity-ux/run.sh --list
-#   PLAYWRIGHT_PROJECT=webkit bash tests/acceptance/r389-sidebranch-antigravity-ux/run.sh --list
-#   bash tests/acceptance/r389-sidebranch-antigravity-ux/run.sh
-#   bash tests/acceptance/r389-sidebranch-antigravity-ux/run.sh --api-only
-#   bash tests/acceptance/r389-sidebranch-antigravity-ux/run.sh --ui-only
-#   bash tests/acceptance/r389-sidebranch-antigravity-ux/run.sh --filter R389-T01
+#   bash tests/acceptance/r389-sidebranch-header-more/run.sh --list
+#   PLAYWRIGHT_PROJECT=webkit bash tests/acceptance/r389-sidebranch-header-more/run.sh --list
+#   bash tests/acceptance/r389-sidebranch-header-more/run.sh
+#   bash tests/acceptance/r389-sidebranch-header-more/run.sh --api-only
+#   bash tests/acceptance/r389-sidebranch-header-more/run.sh --ui-only
+#   bash tests/acceptance/r389-sidebranch-header-more/run.sh --filter T01
 #
 # 隔离：
 #   - 独占端口段 6970–6979，硬拒 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799
@@ -19,13 +19,9 @@ umask 077
 SUITE="$(cd "$(dirname "$0")" && pwd)"
 WORKTREE="$(cd "$SUITE/../../.." && pwd)"
 
-API_FILES=(
-  "$SUITE/01-api-promote-and-ws.test.mjs"
-  "$SUITE/02-api-create-messages-and-tunnel.test.mjs"
-)
+API_FILES=()
 UI_FILES=(
-  "$SUITE/03-ui-draft-sidebranch.spec.mjs"
-  "$SUITE/04-ui-fold-locate-split-promote.spec.mjs"
+  "$SUITE/01-sidebranch-header-more.spec.mjs"
 )
 
 LIST_ONLY=0
