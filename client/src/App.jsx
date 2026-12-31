@@ -169,7 +169,7 @@ import {
 } from './utils/liveInspect.js';
 import {
   stripSummary, tailBlockInfo, latestToolTitles,
-  promoteLiveWorkGroupBucket, clearLiveWorkGroupBucket, commitLiveWorkGroupBucketToTurns,
+  promoteLiveWorkGroupBucket, clearLiveWorkGroupBucket, settleLiveWorkGroupBucket, linkWorkGroupTurnAliases,
 } from './utils/streamStatus.js';
 import { initialSpan, extendUp, needsExtend, sliceRows, resolveAutoFrom } from './utils/mountWindow.js';
 import { historyMessageKey, HISTORY_PAGE_SIZE, pagingHasOlder, persistedTurnCount } from './utils/historyPaging.js';
@@ -12424,8 +12424,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ...streamOwnUuids,
           ...resultAssistantUuids,
         ];
-        // r352 M1: 在触发历史/chatMessages 状态更新之前同步迁入 200 LRU 展开态表，确保首帧无损继承
-        commitLiveWorkGroupBucketToTurns(streamSid || initialWorkBucketKey, lbTargetUuids);
+        // r386:回复完成统一结算为折叠——流式期的展开态不继承进回合表,定稿本地副本与历史回合开局都收起。
+        // 同一回合的多个 uuid 互登记为别名,完成后用户手点的状态在本地副本换成历史回合后仍沿用同一份记录。
+        const settleTurnUuids = [...new Set([
+          finalTurnUuid,
+          ...streamOwnUuids,
+          ...resultAssistantUuids,
+          ...roundUuidsRef.current,
+        ])];
+        settleLiveWorkGroupBucket(streamSid || initialWorkBucketKey, settleTurnUuids);
+        linkWorkGroupTurnAliases(settleTurnUuids);
         // r361b 第 1 段灯箱交接：流式气泡 → 本地定稿副本 / 已知真实 assistant uuid
         const lbSourceKeys = new Set([
           streamSid || initialWorkBucketKey,
@@ -12606,6 +12614,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             usage: null,
             interrupted: true,
           };
+          // r386:停止副本与历史真实 uuid 互登记别名,之后手动点开的展开态在切换/历史接管后沿用。
+          linkWorkGroupTurnAliases([stoppedCopy.uuid, ...roundUuidsRef.current, ...streamOwnUuids, ...resultAssistantUuids]);
           // r182:用户停止(含编辑重发 / 加速)= 命令行可能被强行结束、一条都没写盘 → 写留存表,不进
           // chatMessages。表的通知在订阅方那里走 startTransition(挂载定稿 markdown 不挡「停止中」的
           // 反馈),与 finally 里撤掉直播气泡的那组低优先级更新同批提交 —— 不会一帧两份、也不会一帧空白。
@@ -13648,10 +13658,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let from = 0;
     for (const c of cuts) {
       const at = Math.max(from, c.at);
-      segs.push({ blocks: streamingBlocks.slice(from, at), steer: c.item });
+      segs.push({ blocks: streamingBlocks.slice(from, at), from, steer: c.item });
       from = at;
     }
-    segs.push({ blocks: streamingBlocks.slice(from), steer: null });
+    segs.push({ blocks: streamingBlocks.slice(from), from, steer: null });
     return segs;
   }, [renderLiveSteerItems, streamingBlocks, steerAnchorRev]);
   // 条带:⚡并入切段时整轮被渲成 N 个 TurnBubble,头行只画在首段 —— 而摘要的 M/尾句
@@ -15984,7 +15994,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     [peerPlacement.list, renderChat, sessionWorkspaceRoot],
   );
   const liveStreamBubble = useMemo(
-    () => (liveSteerSegments || [{ blocks: streamingBlocks, steer: null }]).map((seg, si, segs) => {
+    () => (liveSteerSegments || [{ blocks: streamingBlocks, from: 0, steer: null }]).map((seg, si, segs) => {
       const first = si === 0;
       // 空段不画空壳气泡(点 ⚡ 时若一个块都还没产出,切口就在 0)
       const hasContent = seg.blocks.length > 0
@@ -16010,6 +16020,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                   : (isUuidString(streamOwnerKeyRef.current) ? streamOwnerKeyRef.current : null),
                 _streamRunId: streamRunIdRef.current,
                 ownerKey: streamOwnerKeyRef.current || sessionQueueKey,
+                // r386:本段在整轮 streamingBlocks 中的绝对起点,组折叠键据此加偏移保持跨切段稳定。
+                _streamBlockBase: seg.from,
                 // legacy 三件套只属于第一段:不发 partial stream_event 的 provider
                 // 没有 blocks 可切,内容全在这里,复制到每段就是重复渲染。
                 text: first && streamingText ? [streamingText] : [],
