@@ -858,7 +858,7 @@ export function SidebarCollapsedTopbarControls({
           aria-haspopup="menu"
           aria-expanded={toolsOpen}
           aria-label="快捷工具"
-          title={allAttentionStatus ? `快捷工具（${allAttentionStatus.title}）` : '快捷工具（12 项）'}
+          title={allAttentionStatus ? `快捷工具（${allAttentionStatus.title}）` : `快捷工具（${TOOL_PANEL_IDS.length} 项）`}
           className={`relative w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 ${
             anyToolActive || toolsOpen
               ? 'bg-[var(--cgui-sidebar-active)] text-ink'
