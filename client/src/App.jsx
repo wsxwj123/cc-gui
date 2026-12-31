@@ -2053,6 +2053,10 @@ function useIsMobile() {
 
 function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, activeSettingsTab = null, activeSettingsSection = null, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
   const sidebarRef = useRef(null);
+  // r390: 收起左侧栏后保留 DOM（display:none），让 [data-cgui="sidebar"] 仍在文档中可测宽；
+  // 初始就处于收起态时不提前挂载，保持原有启动行为。
+  const sidebarHasMountedRef = useRef(false);
+  if (!sidebarCollapsed) sidebarHasMountedRef.current = true;
   const rightShellRef = useRef(null);
   const isMacPlatform = useMemo(() => (
     typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
@@ -2318,13 +2322,13 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
   return (
     <PanelScopeProvider rightPanel={rightPanel}>
       <div className="flex-1 flex flex-row min-w-0 min-h-0 gap-0 p-0 overflow-hidden">
-        {!sidebarCollapsed && (
-          <>
+        {sidebarHasMountedRef.current && (
             <aside
               ref={sidebarRef}
               data-cgui="sidebar"
               data-tour="section-sidebar"
-              style={{ width: sidebarWidth }}
+              aria-hidden={sidebarCollapsed ? true : undefined}
+              style={sidebarCollapsed ? { width: sidebarWidth, display: 'none' } : { width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
               {/* r325b: 左栏通顶 44px 顶区（与右侧融合顶栏等高零台阶，macOS 非全屏承载 78px 红黄绿灯安全区） */}
@@ -2385,6 +2389,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                 renderFooterUpdateSlot={renderFooterUpdateSlot}
               />
             </aside>
+        )}
+        {!sidebarCollapsed && (
             <Splitter
               testId="sidebar-resizer"
               ariaLabel="调节左侧栏宽度"
@@ -2393,7 +2399,6 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
               title="拖动调节左侧栏宽度（双击恢复默认）"
               axis="x"
             />
-          </>
         )}
 
         {/* 右纵列：主区独立通顶（融合顶栏 + 跨会话暂停条 + 总控推送公告/安全更新条 + 主舞台/右面板 + ArtifactDock） */}
@@ -21771,10 +21776,41 @@ export default function App() {
   //  · Cmd/Ctrl+Shift+C 一键切换纯聊天模式（焦点在 .xterm 内置终端内一律放行给终端复制）
   //  · Ctrl+Tab         分屏窗格轮换(仅 paneCount>1)
   //  · Cmd/Ctrl+↑/↓     当前项目会话列表内切上/下一条
+  //  · Cmd/Ctrl+Shift+H 聚焦当前窗格输入框；Cmd/Ctrl+B 开关左侧栏；Cmd/Ctrl+K 聚焦侧栏搜索
+  //    （r390：设置面板打开期间按既有门控不触发；.xterm 终端内放行）
   useEffect(() => {
     const isEditable = isEditableTarget; // 口径统一在 utils/escAction.js
     const onKey = (e) => {
       const meta = e.metaKey || e.ctrlKey;
+      const keyLower = String(e.key || '').toLowerCase();
+      if (meta && !e.altKey && (
+        (e.shiftKey && keyLower === 'h')
+        || (!e.shiftKey && (keyLower === 'b' || keyLower === 'k'))
+      )) {
+        if (e.target?.closest?.('.xterm') || document.activeElement?.closest?.('.xterm')) return;
+        e.preventDefault();
+        if (e.repeat || settingsModalOpenRef.current) return;
+        if (e.shiftKey) {
+          window.dispatchEvent(new CustomEvent('cgui:focus-composer'));
+          return;
+        }
+        const st = useStore.getState();
+        if (keyLower === 'b') {
+          st.toggleSidebar();
+          return;
+        }
+        // ⌘K：侧栏收起时先展开；React 提交后侧栏才挂载，逐次等搜索框实例就绪再派发聚焦事件。
+        if (st.sidebarCollapsed) st.toggleSidebar();
+        let attempts = 0;
+        const focusSidebarSearch = () => {
+          window.dispatchEvent(new CustomEvent('cgui:focus-sidebar-search'));
+          const active = document.activeElement;
+          if (active?.getAttribute?.('data-cgui') === 'sidebar-search') return;
+          if (attempts++ < 40) window.setTimeout(focusSidebarSearch, 16);
+        };
+        focusSidebarSearch();
+        return;
+      }
       if (meta && !e.shiftKey && !e.altKey && e.key === ',') {
         e.preventDefault();
         openSettingsCenter(null, { toggle: true });
