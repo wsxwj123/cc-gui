@@ -670,10 +670,11 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
   const handlePickCwd = async () => {
     const picked = await pickDirectory();
-    if (!picked || !mountedRef.current) return;
-    setFormValues((prev) => (prev ? { ...prev, cwd: picked } : prev));
+    const dir = picked?.path;
+    if (!dir || !mountedRef.current) return;
+    setFormValues((prev) => (prev ? { ...prev, cwd: dir } : prev));
     const matchesSelect = workspaceProjects.some(
-      (p) => normalizePathCompare(p.path) === normalizePathCompare(picked),
+      (p) => normalizePathCompare(p.path) === normalizePathCompare(dir),
     );
     if (!matchesSelect) setCustomCwdInput(true);
   };
