@@ -12518,7 +12518,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             usage: null,
           }]);
         }
-      } else if (!sawError && !sawGap && !reattachPid) {
+      } else if (!sawError && !sawGap && !reattachPid && sawDoneEvent) {
+        // r384: 只有本流正常收到 done（服务端所有正常收尾都会发 done）才判为空回复。
+        // 流在首个内容前被掐断（无 done，随后 1.5 秒自动重连）或被另一连接接管
+        // （sawTakeover break）时不会走到这里，不再误报「没有返回任何内容」。
         // Stream ended with NOTHING — no text, no tools, no error envelope.
         // Long first-token latency on big sessions is handled by the server's SSE
         // heartbeat (keeps the connection alive), so reaching here means the turn
