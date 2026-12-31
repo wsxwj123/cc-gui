@@ -19422,7 +19422,7 @@ function MobileModelPage({ permKey }) {
       <div className="px-4 py-2.5 border-b border-canvas-deep/40 space-y-2">
         {bindingUnavailable && (
           <div className="text-[length:var(--fs-ui)] text-error font-body leading-snug">
-            当前会话绑定的服务商不可用，请在单会话服务商选择器重新确认或切回「跟随全局」。
+            当前会话绑定的服务商不可用，请先在桌面端输入框的模型菜单 → 服务商中重新确认或恢复跟随全局。
           </div>
         )}
         <div className="flex gap-2">

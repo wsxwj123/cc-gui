@@ -14,8 +14,18 @@ import { resolveProviderDescriptorById } from '../utils/sessionProviderModel.js'
 
 const EMPTY_LIST = Object.freeze([]);
 
-// r381: 向 ModelSelector 透传所在窗格的生成态/受限态/会话对象（避免改写 ChatInput 内既有 <ModelSelector /> 属性契约）。
+// r381: 可选向 ModelSelector 透传所在窗格的生成态/受限态/会话对象（避免改写 ChatInput 内既有 <ModelSelector /> 属性契约）；
+// ChatInput 未透传 session / isRestricted 时，ModelSelector 从 store 按 permKey 精确解析会话，并仍由全局 remoteAuth 双层 Fail-Closed 门禁收口。
 export const ComposerProviderContext = createContext(null);
+
+const _bindingPutEpochByKey = new Map();
+function readBindingEpoch(cacheKey) {
+  return cacheKey ? (_bindingPutEpochByKey.get(cacheKey) || 0) : 0;
+}
+function bumpBindingEpoch(cacheKey) {
+  if (!cacheKey) return;
+  _bindingPutEpochByKey.set(cacheKey, readBindingEpoch(cacheKey) + 1);
+}
 
 // 修正批#6: 来源徽章（模型卡片服务商子页 / 独立选择器 / 管理页 / 手机页共用）。
 // 官方不打徽章（基准项恒置顶）；合并了同名 cc-switch 导入项的自定义条目加提示。
@@ -54,8 +64,13 @@ export async function putSessionProviderBinding({
   cacheKey,
   permKey,
   nextProviderId,
+  isRestricted = false,
 }) {
+  if (!isLocalSessionProviderAllowed(useStore.getState().remoteAuth, isRestricted)) {
+    return { ok: false, blocked: true, alert: null, error: '仅限本机访问时切换单会话服务商' };
+  }
   if (!targetId || !cacheKey) return { ok: false, alert: null };
+  bumpBindingEpoch(cacheKey);
   try {
     const r = await fetch(`/api/sessions/${encodeURIComponent(targetId)}/provider`, {
       method: 'PUT',
@@ -67,6 +82,7 @@ export async function putSessionProviderBinding({
     });
     const d = await r.json().catch(() => null);
     if (r.ok && d?.ok) {
+      bumpBindingEpoch(cacheKey);
       const st = useStore.getState();
       st.setSessionProviderState(cacheKey, d);
       const resolvedPermKey = permKey || queueKeyFor(session);
@@ -156,12 +172,23 @@ export function useSessionProviderBinding(session, { isRestricted = false, onNee
   const isDraft = Boolean(session?.draft && !session?.sessionId);
   const targetId = isDraft ? (session?.draftId || null) : (session?.sessionId || null);
 
+  const fetchSeqRef = useRef(0);
+  const abortRef = useRef(null);
+
   const fetchBinding = useCallback(async () => {
     if (!isLocalAllowed || !targetId || !cacheKey) return;
+    const seq = ++fetchSeqRef.current;
+    const epochAtStart = readBindingEpoch(cacheKey);
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     try {
       const url = `/api/sessions/${encodeURIComponent(targetId)}/provider${isDraft ? '?draft=true' : ''}`;
-      const r = await fetch(url, { cache: 'no-store' });
+      const r = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
       const d = await r.json().catch(() => null);
+      if (ctrl.signal.aborted || seq !== fetchSeqRef.current || readBindingEpoch(cacheKey) !== epochAtStart) {
+        return;
+      }
       if (r.ok && d?.ok) {
         useStore.getState().setSessionProviderState(cacheKey, d);
         if (d.mode === 'session' && !useStore.getState().providerCatalogRaw) {
@@ -187,7 +214,9 @@ export function useSessionProviderBinding(session, { isRestricted = false, onNee
         useStore.getState().setSessionProviderAlert('fp_key_corrupt');
       }
     } catch {
-      // 网络暂不可用不抛未捕获异常
+      // 主动 abort 或网络暂不可用不抛未捕获异常
+    } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
     }
   }, [isLocalAllowed, targetId, cacheKey, isDraft, onNeedCatalog]);
 
@@ -195,11 +224,25 @@ export function useSessionProviderBinding(session, { isRestricted = false, onNee
     if (!isLocalAllowed || !targetId || !cacheKey) return undefined;
     void fetchBinding();
     const onRefresh = () => { void fetchBinding(); };
+    const onChanged = (e) => {
+      const det = e?.detail;
+      const hitKey = det?.sessionId ? `session:${det.sessionId}` : (det?.draftId ? `draft:${det.draftId}` : null);
+      if (!hitKey || hitKey === cacheKey) {
+        fetchSeqRef.current += 1;
+        abortRef.current?.abort();
+        abortRef.current = null;
+      }
+    };
     window.addEventListener('cgui:provider-change', onRefresh);
     window.addEventListener('cgui:session-provider-refresh', onRefresh);
+    window.addEventListener('cgui:session-provider-changed', onChanged);
     return () => {
+      fetchSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
       window.removeEventListener('cgui:provider-change', onRefresh);
       window.removeEventListener('cgui:session-provider-refresh', onRefresh);
+      window.removeEventListener('cgui:session-provider-changed', onChanged);
     };
   }, [isLocalAllowed, targetId, cacheKey, fetchBinding]);
 
@@ -274,6 +317,7 @@ export function SessionProviderSelector({
         cacheKey,
         permKey: queueKeyFor(session),
         nextProviderId,
+        isRestricted,
       });
       if (res?.ok || res?.alert) setOpen(false);
     } finally {

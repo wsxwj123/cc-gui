@@ -83,8 +83,12 @@ check('4. provider 子页支持跟随全局 + 合并列表，选中成功后自�
   const fnEnd = selSrc.indexOf('const doFetch = async () => {', fnStart);
   const fnBlock = selSrc.slice(fnStart, fnEnd);
   assert.ok(fnBlock.includes('await putSessionProviderBinding('));
-  assert.ok(fnBlock.includes("if (res?.ok) {\n        setQuery('');\n        setFetchNote('');\n        enterSubmenu('model');"));
-  assert.ok(fnBlock.includes('else if (res?.alert) {'));
+  assert.ok(fnBlock.includes('isRestricted: Boolean(composerCtx?.isRestricted)'));
+  assert.ok(fnBlock.includes('const sameContext = openRef.current === true'));
+  assert.ok(fnBlock.includes('&& cacheKeyRef.current === curCacheKey'));
+  assert.ok(fnBlock.includes('&& targetIdRef.current === curTargetId'));
+  assert.ok(fnBlock.includes("if (sameContext) {\n          setQuery('');\n          setFetchNote('');\n          enterSubmenu('model');"));
+  assert.ok(fnBlock.includes('else if (res?.alert && sameContext) {'));
 });
 
 check('5. 左下角触发按钮独立服务商徽标仅在 isSessionBound 时渲染，失效态带 text-error 与 ·失效', () => {
@@ -135,6 +139,28 @@ check('9. 样式/图标/键盘卫生守卫：零原生 <select>、零 text-[var(
   // 确保新增代码块不含裸 vw/vh/dvh
   const provSub = selSrc.slice(selSrc.indexOf("{view === 'provider' && ("), selSrc.indexOf("{view === 'model' && ("));
   assert.equal(/\b\d+(?:\.\d+)?(?:dvh|vh|vw)\b/.test(provSub), false, 'provider 子页禁裸 vw/vh/dvh');
+});
+
+check('10. [R1] fetchBinding 与 putSessionProviderBinding 具备序列/Abort/epoch 竞态守卫与入口 Fail-Closed 拦截', () => {
+  assert.ok(provSrc.includes('const _bindingPutEpochByKey = new Map();'));
+  assert.ok(provSrc.includes('const fetchSeqRef = useRef(0);'));
+  assert.ok(provSrc.includes('const abortRef = useRef(null);'));
+  assert.ok(provSrc.includes('signal: ctrl.signal'));
+  assert.ok(provSrc.includes('if (ctrl.signal.aborted || seq !== fetchSeqRef.current || readBindingEpoch(cacheKey) !== epochAtStart)'));
+  assert.ok(provSrc.includes("window.addEventListener('cgui:session-provider-changed', onChanged);"));
+  const putStart = provSrc.indexOf('export async function putSessionProviderBinding(');
+  const putFetch = provSrc.indexOf('await fetch(', putStart);
+  const putHead = provSrc.slice(putStart, putFetch);
+  assert.ok(putHead.includes('isLocalSessionProviderAllowed(useStore.getState().remoteAuth, isRestricted)'), 'putSessionProviderBinding 须在发 fetch 前执行双层 Fail-Closed 校验');
+  assert.ok(putHead.includes("return { ok: false, blocked: true, alert: null, error: '仅限本机访问时切换单会话服务商' };"));
+  assert.ok(putHead.includes('bumpBindingEpoch(cacheKey);'), 'PUT 发起前须递增 binding epoch 防止早先 GET 晚到覆写');
+});
+
+check('11. [R1] MobileModelPage 失效提示不再残留旧「单会话服务商选择器」文案，且 ComposerProviderContext 注释一致', () => {
+  assert.equal(appSrc.includes('单会话服务商选择器'), false, 'App.jsx 不得残留旧「单会话服务商选择器」文案');
+  assert.ok(appSrc.includes('当前会话绑定的服务商不可用，请先在桌面端输入框的模型菜单 → 服务商中重新确认或恢复跟随全局。'));
+  assert.ok(selSrc.includes('ChatInput 未透传 session / isRestricted 时'));
+  assert.ok(provSrc.includes('ChatInput 未透传 session / isRestricted 时'));
 });
 
 console.log(`\ncheck-r381-provider-in-model-picker: ${passed} passed, ${failed} failed`);

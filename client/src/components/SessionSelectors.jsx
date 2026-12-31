@@ -691,6 +691,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const remoteAuth = useStore((s) => s.remoteAuth);
   const storeSession = useStore((s) => findSessionByPermKey(s, permKey));
   const targetSession = composerCtx?.session || storeSession;
+  // ChatInput 未透传 session / isRestricted 时，此处按 permKey 从 store 精确解析会话，并仍由全局 remoteAuth 双层 Fail-Closed 门禁收口。
   const isLocalAllowed = isLocalSessionProviderAllowed(remoteAuth, Boolean(composerCtx?.isRestricted));
   const isStreaming = Boolean(composerCtx?.isStreaming);
   const isDraftSession = Boolean(targetSession?.draft && !targetSession?.sessionId);
@@ -823,6 +824,19 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const effortMenuRef = useRef(null);
   const effortLockedRef = useRef(null);
   const prevOpenRef = useRef(false);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  const cacheKeyRef = useRef(bindingCacheKey);
+  const targetIdRef = useRef(targetId);
+  openRef.current = open;
+  cacheKeyRef.current = bindingCacheKey;
+  targetIdRef.current = targetId;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const effectiveCatalogRaw = providerCatalogRaw || fetchedCatalogRaw;
   const providerCatalog = useMemo(
@@ -937,25 +951,34 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
 
   const selectProvider = async (nextProviderId) => {
     if (providerRowDisabled || !bindingCacheKey || !targetId) return;
+    const curCacheKey = bindingCacheKey;
+    const curTargetId = targetId;
     setBusyProvider(true);
     try {
       const res = await putSessionProviderBinding({
         session: targetSession,
-        targetId,
+        targetId: curTargetId,
         isDraft: isDraftSession,
-        cacheKey: bindingCacheKey,
+        cacheKey: curCacheKey,
         permKey,
         nextProviderId,
+        isRestricted: Boolean(composerCtx?.isRestricted),
       });
+      if (!mountedRef.current) return;
+      const sameContext = openRef.current === true
+        && cacheKeyRef.current === curCacheKey
+        && targetIdRef.current === curTargetId;
       if (res?.ok) {
-        setQuery('');
-        setFetchNote('');
-        enterSubmenu('model');
-      } else if (res?.alert) {
+        if (sameContext) {
+          setQuery('');
+          setFetchNote('');
+          enterSubmenu('model');
+        }
+      } else if (res?.alert && sameContext) {
         closeAll({ restoreFocus: true });
       }
     } finally {
-      setBusyProvider(false);
+      if (mountedRef.current) setBusyProvider(false);
     }
   };
 
