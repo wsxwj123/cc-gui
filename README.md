@@ -296,6 +296,47 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.516">v0.2.516</a></b>(2026-12-31)· 新增 1 条 · 优化 2 条 · 修复 2 条</summary>
+
+**新增**
+
+<details><summary>首页新建会话可选独立服务商（r382）</summary>
+
+解锁首页输入框左下角模型卡片的「服务商」行，可在发消息前提前指定独立服务商并联动切换对应模型列表；首条发送前完成草稿级服务商绑定，绑定失败立即中止发送并提示，发送后首页自动复位为「跟随全局」。
+
+</details>
+
+**优化**
+
+<details><summary>生图面板记忆上次服务商（r382）</summary>
+
+打开生图面板时优先恢复上一轮生图（或最近历史任务）使用的服务商，已删除的历史项自动清理并回退首项；生成请求期间切换服务商不会被旧请求返回覆盖。
+
+</details>
+
+<details><summary>侧栏「待处理」收拢条去重（r383）</summary>
+
+仅汇总「待审批」与「未读」会话，不再重复置顶显示当前「运行中」的会话。
+
+</details>
+
+**修复**
+
+<details><summary>窄窗与分屏发送按钮文字裁切（r382 / r383）</summary>
+
+首页中窄态（`<560px`）、会话窄窗格态（`<=540px`）及多窗格分屏态均统一收紧为纯图标按钮，修复分屏且窗格宽于 `560px` 时文字与图标同时挤进 `32px` 按钮被裁切的问题。
+
+</details>
+
+<details><summary>首页草稿独立服务商竞态与存储隔离（r382）</summary>
+
+补齐目录异步加载序号锁、公网受限态自动清理、发送前早退释放孤儿草稿绑定、并发改选防误清与原型键拦截；首页独立绑定态的模型钉选仅存内存，不写入 `localStorage`。
+
+</details>
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.513">v0.2.513</a></b>(2026-12-31)· 新增 7 条 · 优化 6 条 · 修复 5 条</summary>
 
 **新增**
