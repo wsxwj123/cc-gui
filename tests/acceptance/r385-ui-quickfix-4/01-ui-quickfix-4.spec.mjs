@@ -255,6 +255,18 @@ test.describe('r385 四项小修：自动化选目录崩溃、胶囊边框、并
       expect(Math.abs(w1 - w0), `拖动分屏窗格内的正文右边界手柄后正文列宽应变化（${Math.round(w0)} → ${Math.round(w1)}）`).toBeGreaterThanOrEqual(20);
       const b1 = (await mdB.boundingBox()).width;
       expect(Math.abs(b1 - b0), `拖动窗格A的正文手柄不应改变窗格B的正文列宽（${Math.round(b0)} → ${Math.round(b1)}）`).toBeLessThanOrEqual(1);
+
+      const rightHandleB = paneB.locator('[data-testid="chat-width-handle-right"]').first();
+      const hbB = await rightHandleB.boundingBox();
+      await page.mouse.move(hbB.x + hbB.width / 2, hbB.y + hbB.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(hbB.x + hbB.width / 2 - 60, hbB.y + hbB.height / 2, { steps: 8 });
+      await page.mouse.up();
+      await page.waitForTimeout(200);
+      const b2 = (await mdB.boundingBox()).width;
+      expect(Math.abs(b2 - b1), `拖动第二窗格的正文右边界手柄后其正文列宽应变化（${Math.round(b1)} → ${Math.round(b2)}）`).toBeGreaterThanOrEqual(20);
+      const w2 = (await md.boundingBox()).width;
+      expect(Math.abs(w2 - w1), `拖动窗格B的正文手柄不应改变窗格A的正文列宽（${Math.round(w1)} → ${Math.round(w2)}）`).toBeLessThanOrEqual(1);
     } finally {
       await srv.cleanup();
     }
@@ -288,11 +300,13 @@ test.describe('r385 四项小修：自动化选目录崩溃、胶囊边框、并
       await expect(page.locator('[data-testid="sidebar-filter-count"]'), '视图菜单按钮上不应出现筛选数量角标').toHaveCount(0);
       await expect(viewMenuBtn, '视图菜单按钮仍可见且可点').toBeVisible();
 
-      await viewMenuBtn.click();
-      await expect(onlyArchived).toBeVisible({ timeout: 8_000 });
-      await onlyArchived.click();
-      await page.keyboard.press('Escape');
-      await expect(page.locator('[data-cgui="session-row"]').filter({ hasText: active.title }).first(), '关闭「仅看已归档」后活跃会话行恢复显示').toBeVisible({ timeout: 10_000 });
+      // 筛选条上的「重置筛选」仍可用：点它恢复活跃会话列表，角标仍不出现
+      const resetBtn = page.locator('[data-testid="sidebar-reset-filters"]').first();
+      await expect(resetBtn, '开启筛选后筛选条上应出现「重置筛选」按钮').toBeVisible({ timeout: 8_000 });
+      await resetBtn.click();
+      await expect(page.locator('[data-cgui="session-row"]').filter({ hasText: active.title }).first(), '点「重置筛选」后活跃会话行恢复显示').toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('[data-cgui="session-row"]').filter({ hasText: archived.title }), '点「重置筛选」后已归档会话行不再显示').toHaveCount(0);
+      await expect(page.locator('[data-testid="sidebar-filter-count"]'), '重置筛选后视图菜单按钮上仍不出现筛选数量角标').toHaveCount(0);
     } finally {
       await srv.cleanup();
     }
