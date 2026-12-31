@@ -820,7 +820,8 @@ export function CoworkBlocks({
   chatMode = false, chatExpanded = false, chatFoldBar = null, chatUnfoldBar = null,
   blockBase = 0,
 }) {
-  const [override, setOverride] = useState(() => new Map());       // group key → 用户设定展开态
+  const [override, setOverride] = useState(() => new Map());       // 仅无外部持久桶时兜底的局部展开态
+  const [, setRenderTick] = useState(0);
   // r159:总摘要行(扳手 + 最近工具标题)与「过程块自动折叠」开关都去掉了,过程块恒展开。
   // store 的 autoFoldProcess 与 StripAutoContext / StripHeadlessContext 的导出、Provider 都保留(只是这里不再读)。
   // 工作流卡片的归属会话(与 TaskCard 同一把:fork 复制出的卡片共享 tool_use.id)。
@@ -884,6 +885,13 @@ export function CoworkBlocks({
   // 但它们同样挂在 LiveHostContext 下,折叠态应与末段共用同一流式桶(不再去读从未写入的回合表键)。
   const liveTurnHost = isLive || reattachHost;
   const hostLive = liveTurnHost || !!liveHost;
+  const prevHostLiveRef = useRef(hostLive);
+  useEffect(() => {
+    if (prevHostLiveRef.current && !hostLive) {
+      setOverride((p) => (p.size > 0 ? new Map() : p));
+    }
+    prevHostLiveRef.current = hostLive;
+  }, [hostLive]);
   const activeKey = activeGroupKey(segments, liveTurnHost);
   // r157:流式气泡(有 LiveHostContext:主会话流式气泡,r244 起也有子代理页面在跑的那一轮)里活跃组默认收起,
   // 头行按唯一判定承载实时状态行;没有该 context 的回合仍是活跃组默认展开。
@@ -947,12 +955,13 @@ export function CoworkBlocks({
           // r386:折叠态按组在整轮 blocks 中的绝对首块下标存(段起点偏移 + 段内下标),
           // 并入切段/锚点冻结让块在两段之间移动时,同一组仍落同一个键;新组不会撞上旧组的键。
           const foldKey = seg.key + (Number.isInteger(blockBase) && blockBase > 0 ? blockBase : 0);
+          const hasBackingStore = Boolean((hostLive && expandMeta?.bucketKey) || (!hostLive && expandMeta?.turnUuid));
           const persisted = hostLive
             ? getLiveWorkGroupExpanded(expandMeta?.bucketKey, foldKey)
             : getWorkGroupExpanded(expandMeta?.turnUuid, foldKey);
-          const wantOpen = override.has(foldKey)
-            ? override.get(foldKey)
-            : (persisted !== undefined ? persisted : autoOpen);
+          const wantOpen = hasBackingStore
+            ? (persisted !== undefined ? persisted : autoOpen)
+            : (override.has(foldKey) ? override.get(foldKey) : autoOpen);
           const expanded = wantOpen;
           const isHostingThis = Boolean(hostLabel && seg.key === activeKey);
           return (
@@ -962,12 +971,16 @@ export function CoworkBlocks({
               expanded={expanded}
               onToggle={() => {
                 const nextVal = !expanded;
-                if (hostLive && expandMeta?.bucketKey) {
-                  setLiveWorkGroupExpanded(expandMeta.bucketKey, foldKey, nextVal);
-                } else if (!hostLive && expandMeta?.turnUuid) {
-                  setWorkGroupExpanded(expandMeta.turnUuid, foldKey, nextVal);
+                if (hasBackingStore) {
+                  if (hostLive && expandMeta?.bucketKey) {
+                    setLiveWorkGroupExpanded(expandMeta.bucketKey, foldKey, nextVal);
+                  } else {
+                    setWorkGroupExpanded(expandMeta.turnUuid, foldKey, nextVal);
+                  }
+                  setRenderTick((t) => t + 1);
+                } else {
+                  setOverride((p) => { const n = new Map(p); n.set(foldKey, nextVal); return n; });
                 }
-                setOverride((p) => { const n = new Map(p); n.set(foldKey, nextVal); return n; });
               }}
               onRetryTool={onRetryTool}
               movedIds={movedIds}
