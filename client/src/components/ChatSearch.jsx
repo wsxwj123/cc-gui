@@ -13,7 +13,7 @@ const HL = 'cgui-search';
 const HL_ACTIVE = 'cgui-search-active';
 const supportsHighlight = typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight !== 'undefined';
 
-export default function ChatSearch({ containerRef, onClose, scope = null }) {
+export default function ChatSearch({ containerRef, onClose, scope = null, onNavigate = null }) {
   const [query, setQuery] = useState('');
   const [count, setCount] = useState(0);
   const [active, setActive] = useState(0); // 1-based;0 = 无
@@ -103,7 +103,10 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
         const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
         const d = searchScrollDelta(rect, cr, { center, zoom: z });
         if (d != null) {
+          const before = scroller.scrollTop;
           scroller.scrollTop += d;
+          // r388: 用户触发的检索跳转（输入/回车/上下按钮）直接进入阅读态，流式跟底不得把视口吸回底部。
+          if (scroller.scrollTop !== before) onNavigate?.();
           return { moved: true, usedFallback };
         }
         return { moved: false, usedFallback };
@@ -132,7 +135,7 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
       };
       settleRafRef.current = requestAnimationFrame(settle);
     }
-  }, [containerRef, cancelScrollRafs]);
+  }, [containerRef, cancelScrollRafs, onNavigate]);
 
   // 高亮当前激活项 + 滚动到视图。center=true 只由用户导航(go)传 —— 输入触发走默认的
   // "不盲跳",用户按了上一条/下一条才恢复既有的居中归位。

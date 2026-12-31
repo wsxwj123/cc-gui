@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GitBranch, MessageSquare, Minus, Send, Trash2, Loader2 } from './Icon.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
@@ -22,7 +22,7 @@ import { useStore } from '../stores/sessionStore.js';
 const BTW_W = 360;
 const BTW_DOCK_W = 400;
 
-export default function BtwWindow({
+function BtwWindow({
   thread, onSend, onClearThread, onPromoteToSideBranch,
   sessionKey, paneIsActive = true, suppressed = false, mobile = false, openSignal = 0, toggleSignal = 0, onUnreadChange, tabIndex = 0,
 }) {
@@ -337,3 +337,5 @@ export default function BtwWindow({
     </GenuiActionProvider>
   );
 }
+
+export default memo(BtwWindow);

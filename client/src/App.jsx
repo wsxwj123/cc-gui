@@ -7048,8 +7048,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 内容增长 + setAutoScroll 异步,导致"刚上滚就被弹回 + 边界抖动闪烁"。改用 ref
   // 意图锁(不触发渲染),带迟滞;autoScroll state 仅留给「回到底部」按钮显隐。
   const userScrolledAwayRef = useRef(false);
-  // r388: 最近一次真实用户输入（指针/滚轮/触摸/按键）时间戳；程序化跟底/浏览器锚定造成的 scrollTop 回退不算用户上翻。
+  // r388: 最近一次真实用户输入（指针/滚轮/触摸/按键/锚点/选区变化）时间戳；程序化跟底/浏览器锚定造成的 scrollTop 回退不算用户上翻。
   const lastUserScrollInputAtRef = useRef(0);
+  // r388: 正文内按住拖动（拖选文本）期间为 true：边缘自动滚动期间可能不再产生新的指针事件，仍属用户手势。
+  const userDragScrollRef = useRef(false);
   // 区分"程序触发的吸底写入"与"用户手势":吸底自己写 scrollTop 会触发 scroll 事件,
   // 不打这个标记就会被 handleScroll 误判成用户滚动。
   const scrollTransactionRef = useRef(null);
@@ -7067,6 +7069,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     scrollMaxRef.current = 0;
     followWritesRef.current = [];
     userScrolledAwayRef.current = false;
+    userDragScrollRef.current = false;
     setAutoScroll(true);
   }, [scrollOwnerKey]);
   const [chatMessages, setChatMessages] = useState([]);
@@ -7970,37 +7973,113 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, []);
   useEffect(() => {
     const NAV_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', ' ', 'Spacebar', 'Home', 'End']);
-    const markUserInput = (e) => {
-      const el = containerRef.current;
-      if (!el) return;
-      const t = e.target;
-      const inside = t === el || (t && t.nodeType === 1 && el.contains(t));
-      if (!inside) return;
-      if (e.type === 'pointerdown' || e.type === 'pointermove') {
-        // 仅滚动条一侧（事件目标即滚动容器本身）的指针操作算滚动意图；点正文里的按钮/链接不算
-        if (t !== el || (e.type === 'pointermove' && !e.buttons)) return;
-      }
+    const markUserInput = () => {
       lastUserScrollInputAtRef.current = performance.now();
     };
-    const onMove = (e) => { if (e.buttons) markUserInput(e); };
+    const insideContainer = (target) => {
+      const el = containerRef.current;
+      if (!el || !target) return false;
+      return target === el || (target.nodeType === 1 && el.contains(target));
+    };
+    // 滚动条一侧（事件目标即滚动容器本身）的指针操作直接算滚动意图；正文内按下本身不算
+    // （点按钮/链接不滚动），按住拖动越过阈值（拖选文本触发边缘自动滚动）才算。
+    let pointerDownInside = false;
+    let pointerDragging = false;
+    let downX = 0;
+    let downY = 0;
+    const resetPointerDrag = () => {
+      pointerDownInside = false;
+      pointerDragging = false;
+      userDragScrollRef.current = false;
+    };
+    const onPointerDown = (e) => {
+      const el = containerRef.current;
+      if (!el) return;
+      resetPointerDrag();
+      if (e.target === el) {
+        markUserInput();
+        return;
+      }
+      if (e.pointerType === 'touch' || e.button !== 0) return;
+      if (insideContainer(e.target)) {
+        pointerDownInside = true;
+        downX = e.clientX;
+        downY = e.clientY;
+      }
+    };
+    const onPointerMove = (e) => {
+      if (!e.buttons) return;
+      if (e.target === containerRef.current) {
+        markUserInput();
+        return;
+      }
+      if (!pointerDownInside) return;
+      if (!pointerDragging) {
+        const dx = e.clientX - downX;
+        const dy = e.clientY - downY;
+        if (dx * dx + dy * dy < 16) return;
+        pointerDragging = true;
+        userDragScrollRef.current = true;
+      }
+      markUserInput();
+    };
+    const onTouchMove = (e) => {
+      if (insideContainer(e.target)) markUserInput();
+    };
+    const onWheel = (e) => {
+      if (insideContainer(e.target)) markUserInput();
+    };
     const onKey = (e) => {
       if (e.target && (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable)) return;
-      if (NAV_KEYS.has(e.key)) lastUserScrollInputAtRef.current = performance.now();
+      if (NAV_KEYS.has(e.key)) markUserInput();
+    };
+    // 正文内锚点/脚注跳转：原生 <a href="#..."> 的点击由浏览器直接改 scrollTop，不经过拖拽指针。
+    const onClick = (e) => {
+      const el = containerRef.current;
+      const t = e.target;
+      if (!el || !t || t.nodeType !== 1) return;
+      const anchor = t.closest?.('a[href]');
+      if (!anchor || !el.contains(anchor)) return;
+      const raw = anchor.getAttribute('href') || '';
+      if (raw.startsWith('#')) { markUserInput(); return; }
+      try {
+        const url = new URL(anchor.href, document.baseURI);
+        if (url.hash && url.origin === location.origin && url.pathname === location.pathname && url.search === location.search) {
+          markUserInput();
+        }
+      } catch { /* 解析失败不算导航 */ }
+    };
+    // 浏览器原生页内查找（以及拖选文本）先改文档选区再滚动；非折叠选区落在本容器内即算用户导航。
+    const onSelectionChange = () => {
+      const el = containerRef.current;
+      if (!el) return;
+      const sel = window.getSelection?.();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      if (sel.anchorNode && el.contains(sel.anchorNode)) markUserInput();
     };
     const opts = { capture: true, passive: true };
-    window.addEventListener('pointerdown', markUserInput, true);
-    window.addEventListener('pointermove', onMove, opts);
-    window.addEventListener('touchstart', markUserInput, opts);
-    window.addEventListener('touchmove', markUserInput, opts);
-    window.addEventListener('wheel', markUserInput, opts);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('pointermove', onPointerMove, opts);
+    window.addEventListener('pointerup', resetPointerDrag, true);
+    window.addEventListener('pointercancel', resetPointerDrag, true);
+    window.addEventListener('blur', resetPointerDrag);
+    window.addEventListener('touchmove', onTouchMove, opts);
+    window.addEventListener('wheel', onWheel, opts);
     window.addEventListener('keydown', onKey, true);
+    window.addEventListener('click', onClick, true);
+    document.addEventListener('selectionchange', onSelectionChange);
     return () => {
-      window.removeEventListener('pointerdown', markUserInput, true);
-      window.removeEventListener('pointermove', onMove, opts);
-      window.removeEventListener('touchstart', markUserInput, opts);
-      window.removeEventListener('touchmove', markUserInput, opts);
-      window.removeEventListener('wheel', markUserInput, opts);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('pointermove', onPointerMove, opts);
+      window.removeEventListener('pointerup', resetPointerDrag, true);
+      window.removeEventListener('pointercancel', resetPointerDrag, true);
+      window.removeEventListener('blur', resetPointerDrag);
+      window.removeEventListener('touchmove', onTouchMove, opts);
+      window.removeEventListener('wheel', onWheel, opts);
       window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('click', onClick, true);
+      document.removeEventListener('selectionchange', onSelectionChange);
+      resetPointerDrag();
     };
   }, []);
   const writeProgrammaticScroll = useCallback((el, target, kind = 'follow') => {
@@ -8775,10 +8854,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 触控板恰好在这个窗口起手时，第一段上滚也被吞掉，下一 token 又把视口拉回底部。
     if (transactionResult.handled) { persistScrollState(el); return; }
     const movedIntoReading = movedUp || transactionResult.userMovedAway;
-    // r388: 只有真实用户输入在近 450ms 内发生，才把 scrollTop 回退判为用户上翻（WebKit 锚定/跟底写入回弹会误触）。
-    const userScrollIntent = (performance.now() - lastUserScrollInputAtRef.current) < 450;
+    // r388: 真实用户输入（指针拖动/滚轮/触摸/翻页键/锚点跳转/选区变化/窗内检索跳转）在近 450ms 内
+    // （或正文拖选仍按住）才算上翻；intent 只用来过滤无导航、无输入的锚定抖动（WebKit 锚定/跟底写入回弹）。
+    // 程序滚动 transaction 期间背离目标（userMovedAway）本身就是用户把位置拨走，不另等 intent。
+    const userScrollIntent = userDragScrollRef.current
+      || (performance.now() - lastUserScrollInputAtRef.current) < 450;
     if (transactionResult.expired) userScrolledAwayRef.current = distFromBottom > 40;
-    else if (movedIntoReading && userScrollIntent) userScrolledAwayRef.current = true;
+    else if (transactionResult.userMovedAway) userScrolledAwayRef.current = true;
+    else if (movedUp && userScrollIntent) userScrolledAwayRef.current = true;
     // 向上位移立即上锁；贴底 <40 才解锁。保留迟滞只用于解锁，消除边界抖动。
     if (!transactionResult.expired && !movedIntoReading && distFromBottom < 40) userScrolledAwayRef.current = false;
     // 若仍处于切回后的 content-visibility / overflow-anchor 收敛窗且无真实用户输入（wheel/pointer/key），
@@ -9051,7 +9134,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       writeMemScrollSnapshot(node, undefined, { clientHeight, scrollHeight, scrollTop: nextTop });
     } else {
       const adjusted = realignLockedAnchor(node);
-      if (!adjusted && !memScrollAnchorLockRef.current) {
+      if (adjusted) {
+        // r388: 锚定校正刚以 restore 改写了 scrollTop（高度未变）；按钮显隐按校正后的真实位置算。
+        nextTop = node.scrollTop;
+      } else if (!memScrollAnchorLockRef.current) {
         writeMemScrollSnapshot(node, { refreshAnchor: true });
       }
     }
@@ -17279,7 +17365,7 @@ ${statsScopeLabel}`;
       )}
       {/* 窗内检索浮层(Cmd/Ctrl+F)+ 右侧回合进度条(子代理视图打开时不显示)。 */}
       {!showAgentView && searchOpen && (
-        <ChatSearch containerRef={containerRef} scope={historyScope} onClose={() => {
+        <ChatSearch containerRef={containerRef} scope={historyScope} onNavigate={markScrollReading} onClose={() => {
           // 关检索 = 裁剪恢复(视口上方整批卸载)→ 先记下变化前的高度,靠差值把位置搬回去。
           captureMountBeforeRef.current?.();
           setSearchOpen(false);

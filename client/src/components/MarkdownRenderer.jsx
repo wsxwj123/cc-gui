@@ -552,7 +552,9 @@ export function splitStableStreamBlocks(text) {
   // HTML 块类型 1–5（<pre>/<script>/<style>/<textarea>、<!-- -->、<? ?>、<!>、<![CDATA[]]>）可跨空行；
   // 行首出现这些标记时保守回退整段解析，避免把同一 HTML 块从空行处切开。
   const htmlBlockStart = /^ {0,3}(?:<(?:pre|script|style|textarea)(?:[\s>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/im;
-  if (text.includes('$$') || /^ {0,3}\[[^\]\n]+\]:/m.test(text) || htmlBlockStart.test(text)) return { blocks: [], tail: text };
+  // 链接引用定义可嵌在引用块/列表项里（`> [a]: url`、`- [a]: url`）：逐层剥掉行首引用/列表标记后仍以 `[label]:` 开头即回退。
+  const linkRefDefStart = /^[ \t]*(?:(?:>[ \t]*)|(?:(?:[-*+]|\d{1,9}[.)])[ \t]+))*\[[^\]\n]+\]:/m;
+  if (text.includes('$$') || linkRefDefStart.test(text) || htmlBlockStart.test(text)) return { blocks: [], tail: text };
   const blocks = [];
   let fenceChar = '';
   let fenceLen = 0;
@@ -566,7 +568,7 @@ export function splitStableStreamBlocks(text) {
     const line = text.slice(pos, nl);
     const lineEnd = nl < len ? nl + 1 : len;
     if (fenceLen > 0) {
-      const m = line.match(/^ {0,3}(`+|~+)[ \t]*$/);
+      const m = line.match(/^ {0,3}(`+|~+)[ \t]*\r?$/);
       if (m && m[1][0] === fenceChar && m[1].length >= fenceLen) fenceLen = 0;
     } else {
       const m = line.match(/^ {0,3}(`{3,}|~{3,})/);

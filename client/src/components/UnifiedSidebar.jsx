@@ -446,8 +446,18 @@ const FocusedSessionItem = React.memo(function FocusedSessionItem(props) {
   // 仅带子项的行需要当前聚焦 id（给展开的子行判选中）；其余行返回 null 保持稳定。
   const focusSessionId = useStore((s) => (hasChildren ? ((s.paneSessions?.[s.activeTabIndex || 0]?.sessionId) || null) : null));
   const prevSelectedRef = useRef(isSelected);
-  const instantFocus = prevSelectedRef.current !== isSelected;
-  useEffect(() => { prevSelectedRef.current = isSelected; }, [isSelected]);
+  const flipped = prevSelectedRef.current !== isSelected;
+  if (flipped) prevSelectedRef.current = isSelected;
+  // r388: 仅在选中态翻转后的短暂窗口禁用过渡（避免切换聚焦瞬间过渡抢占主线程），之后恢复悬停过渡；
+  // 不能只靠 ref 差异——组件不重渲时 class 会一直留到下次选中变化。
+  const [instantHold, setInstantHold] = useState(false);
+  useEffect(() => {
+    if (!flipped) return undefined;
+    setInstantHold(true);
+    const timer = setTimeout(() => setInstantHold(false), 240);
+    return () => clearTimeout(timer);
+  }, [isSelected]);
+  const instantFocus = flipped || instantHold;
   return (
     <SessionItem
       {...props}
