@@ -4168,7 +4168,8 @@ export const useStore = create((set, get) => ({
   // { lang, code, tabIndex } | null。打开时分屏只渲聚焦窗格 + 右栏让位给 dock。
   artifactDock: null,
   openArtifactDock: (payload) => set({ artifactDock: payload }),
-  closeArtifactDock: () => set({ artifactDock: null }),
+  // r388: 已是关闭态时不写入空 set（避免每次切聚焦触发第二轮全量 store 通知）。
+  closeArtifactDock: () => { if (get().artifactDock) set({ artifactDock: null }); },
   // #3 流式回写:内联块每 token 拿到新 code 同步进 dock,让停靠面板随流式实时刷新(不冻结在
   // 点击瞬间快照)。双闸短路:仅"正被停靠的那个 artifact(id 匹配)"且"code 真变了"才 set,
   // 防流式每 token 空 setState 风暴。
@@ -4374,6 +4375,7 @@ export const useStore = create((set, get) => ({
   setActiveTabIndex: (i) => {
     const cur = get();
     const idx = Math.max(0, Math.min(cur.paneCount - 1, i | 0));
+    if ((cur.activeTabIndex || 0) === idx) return;
     set({ activeTabIndex: idx });
     persistPaneLayoutProjected(get());
   },

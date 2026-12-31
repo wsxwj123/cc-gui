@@ -56,8 +56,12 @@ export default function TurnScrubber({
   scope = null,
   jumpingUuid = null,
   totalTurnCount = null,
+  liveStreaming = false,
 }) {
   const rootRef = useRef(null);
+  // r388: 流式跟底期间由宿主统一驱动，暂停滚动触发的刻度测量（避免每帧读 scrollHeight/clientHeight 触发布局）。
+  const liveStreamingRef = useRef(liveStreaming);
+  liveStreamingRef.current = liveStreaming;
   const cardRef = useRef(null);
   const chatMode = useStore((s) => s.chatMode);
   const uiDensity = useStore((s) => s.uiDensity);
@@ -182,7 +186,7 @@ export default function TurnScrubber({
 
   const measure = useCallback(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || liveStreamingRef.current) return;
     const base = rootRef.current?.offsetParent || el.offsetParent;
     let top = 0;
     let node = el;
@@ -229,7 +233,7 @@ export default function TurnScrubber({
   const syncFocusFromScroll = useCallback(() => {
     const el = containerRef.current;
     const list = turnsRef.current;
-    if (!el || list.length === 0) return;
+    if (!el || list.length === 0 || liveStreamingRef.current) return;
     if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
     if (isProgrammaticScrollActive()) return;
 
@@ -288,15 +292,16 @@ export default function TurnScrubber({
     };
   }, [containerRef, syncFocusFromScroll, firstUuid, lastUuid]);
 
-  // r349 M6: 切换纯聊天模式或空间呼吸密度后下一帧重算刻度轨道与视口焦点，消除位置漂移
+  // r349 M6: 切换纯聊天模式或空间呼吸密度后下一帧重算刻度轨道与视口焦点，消除位置漂移。
+  // r388: 流式期间暂停测量；流式收尾(liveStreaming true→false)后补一次重测与当前回合焦点同步。
   useEffect(() => {
-    if (!hasMultipleTurns) return undefined;
+    if (!hasMultipleTurns || liveStreaming) return undefined;
     const raf = requestAnimationFrame(() => {
       measure();
       syncFocusFromScroll();
     });
     return () => cancelAnimationFrame(raf);
-  }, [chatMode, uiDensity, hasMultipleTurns, measure, syncFocusFromScroll]);
+  }, [chatMode, uiDensity, hasMultipleTurns, liveStreaming, measure, syncFocusFromScroll]);
 
   // 卸载统一清理所有在途定时器、rAF 与锁。
   useEffect(() => () => clearTransientState(), [clearTransientState]);

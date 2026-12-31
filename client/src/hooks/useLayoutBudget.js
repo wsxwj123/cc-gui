@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import { beginResizeSession } from '../utils/resizeGuard.js';
 import { getLayoutDim, setLayoutDim } from '../utils/layoutDims.js';
 import { showDragBadge, hideDragBadge } from './useBoundaryDrag.js';
+import { useStore } from '../stores/sessionStore.js';
 import {
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
@@ -65,6 +66,9 @@ export function useLayoutBudget({
 
   const rightPanelIdRef = useRef(rightPanelId);
   rightPanelIdRef.current = rightPanelId;
+  // r388: 聚焦窗格/窗格数变化由本 hook 内部订阅 store，仅在预算结果确实变化时更新，避免 MainLayout 整树重渲。
+  const recentPaneOrderRef = useRef(Array.isArray(recentPaneOrder) && recentPaneOrder.length ? recentPaneOrder : [activeTabIndex || 0]);
+  const budgetInputsRef = useRef({});
 
   const [stageWidth, setStageWidth] = useState(0);
   const stageWidthRef = useRef(stageWidth);
@@ -139,6 +143,7 @@ export function useLayoutBudget({
   }));
   const budgetRef = useRef(budget);
   budgetRef.current = budget;
+  budgetInputsRef.current = { rightOpen, rightPanelId, panelExpandedToMain };
 
   useLayoutEffect(() => {
     setBudget((prev) => {
@@ -150,7 +155,7 @@ export function useLayoutBudget({
         panelExpandedToMain,
         paneCount,
         activeTabIndex,
-        recentPaneOrder,
+        recentPaneOrder: recentPaneOrderRef.current,
         prevRightOverlay: prev.rightOverlay,
         prevFoldedTabs: prev.foldedTabs,
         prevMaxVisiblePanes: prev.maxVisiblePanes,
@@ -167,6 +172,38 @@ export function useLayoutBudget({
     activeTabIndex,
     recentPaneOrder,
   ]);
+
+  useEffect(() => {
+    const readIdx = (s) => s.activeTabIndex || 0;
+    const readCount = (s) => s.paneCount || 1;
+    let prevIdx = readIdx(useStore.getState());
+    let prevCount = readCount(useStore.getState());
+    return useStore.subscribe((s) => {
+      const idx = readIdx(s);
+      const count = readCount(s);
+      if (idx === prevIdx && count === prevCount) return;
+      prevIdx = idx;
+      prevCount = count;
+      recentPaneOrderRef.current = [idx, ...recentPaneOrderRef.current.filter((i) => i !== idx && i >= 0 && i < count)];
+      const inputs = budgetInputsRef.current;
+      const prev = budgetRef.current;
+      const next = computeLayoutBudget({
+        stageWidth: stageWidthRef.current,
+        rightOpen: inputs.rightOpen,
+        rightPanelId: inputs.rightPanelId,
+        rightWidth: rightWidthRef.current,
+        panelExpandedToMain: inputs.panelExpandedToMain,
+        paneCount: count,
+        activeTabIndex: idx,
+        recentPaneOrder: recentPaneOrderRef.current,
+        prevRightOverlay: prev.rightOverlay,
+        prevFoldedTabs: prev.foldedTabs,
+        prevMaxVisiblePanes: prev.maxVisiblePanes,
+      });
+      // 常规宽度预算结果不变（visiblePaneIndices 恒全量）时不 setState，避免 MainLayout 空重渲。
+      if (!sameBudget(prev, next)) setBudget(next);
+    });
+  }, []);
 
   const userSizedRef = useRef((() => {
     if (Number.isFinite(getLayoutDim('rightW', null))) return true;

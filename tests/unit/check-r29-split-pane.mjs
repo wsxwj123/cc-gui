@@ -33,7 +33,7 @@ import { enqueueHomeDraft, paneMountsSessionDetail, homeView } from '../../clien
 {
   const sidebar = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx', import.meta.url), 'utf8');
   const handleNew = sidebar.slice(sidebar.indexOf('const handleNew = (project)'), sidebar.indexOf('const handleNew = (project)') + 700);
-  assert.match(handleNew, /if \(splitMode\) \{\s*st\.setActiveTabSession\(null\);\s*st\.setPaneMessages\(activeTabIndex, \[\]\);/, 't3: 侧栏+ 分屏分支写 null 到聚焦窗格');
+  assert.match(handleNew, /if \(splitMode\) \{\s*st\.setActiveTabSession\(null\);\s*st\.setPaneMessages\((?:st\.)?activeTabIndex(?:\s*\|\|\s*0)?, \[\]\);/, 't3: 侧栏+ 分屏分支写 null 到聚焦窗格');
   assert.match(handleNew, /seedNewSessionDefaults\(project\.hash\)/, 't3: 侧栏+ 仍 seed 档位继承');
 
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
