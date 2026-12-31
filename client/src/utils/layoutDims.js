@@ -22,7 +22,9 @@ export const SCALAR_DIM_SPECS = Object.freeze({
   rightW:      Object.freeze({ min: 280, max: 960,  def: 472,  cssVar: '--cgui-dim-right-w',       root: true }),
   proseW:      Object.freeze({ min: 560, max: 1240, def: 760,  cssVar: '--cgui-dim-prose-w',       root: true }),
   homeColW:    Object.freeze({ min: 480, max: 1040, def: 720,  cssVar: '--cgui-dim-home-col-w',    root: true }),
-  compTaH:     Object.freeze({ min: 38,  max: 220,  def: 46,   cssVar: '--cgui-dim-comp-ta-h',     root: true }),
+  // r387: 输入框高度只由 ChatInput 的 textarea 内联 height 承载，--cgui-dim-comp-ta-h 无任何样式消费者；
+  // 不再挂到 :root（root:false），避免拖高度时每帧改写根元素内联样式触发全树样式失效。
+  compTaH:     Object.freeze({ min: 38,  max: 220,  def: 46,   cssVar: '--cgui-dim-comp-ta-h',     root: false }),
   setModalW:   Object.freeze({ min: 680, max: 1600, def: 1020, cssVar: '--cgui-dim-set-modal-w',   root: false }),
   setModalH:   Object.freeze({ min: 460, max: 1200, def: 680,  cssVar: '--cgui-dim-set-modal-h',   root: false }),
   setNavW:     Object.freeze({ min: 172, max: 320,  def: 224,  cssVar: '--cgui-dim-set-nav-w',     root: false }),

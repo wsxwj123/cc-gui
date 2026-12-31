@@ -362,12 +362,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const drawerStackRef = useRef(null);
   const pillsRef = useRef(null);
   // r361a: 窄窗格与桌面小分屏（<=540px）经单帧 rAF 合批 ResizeObserver 切换属性收起底栏按钮文字，避免 container-type 劫持内部浮层。
+  // r387: 拖动面板边界时窗格宽度逐帧变化，RO 回调与 rAF 在 data-cgui-resizing 期间早退暂停读取 clientWidth，松手由 cgui:resize-end 单次同步。
   useEffect(() => {
     const el = composerColRef.current;
     if (!el || typeof ResizeObserver !== 'function') return undefined;
     let rafId = 0;
+    const isResizing = () => document.documentElement?.hasAttribute('data-cgui-resizing');
     const measure = () => {
       rafId = 0;
+      if (isResizing()) return;
       const w = el.clientWidth;
       if (w > 0) {
         setNarrowComposer((prev) => {
@@ -378,11 +381,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
     };
     measure();
     const ro = new ResizeObserver(() => {
+      if (isResizing()) return;
       if (!rafId) rafId = requestAnimationFrame(measure);
     });
     ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
     return () => {
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, []);

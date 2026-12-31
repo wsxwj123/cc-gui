@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { beginResizeSession, hasActiveCustomSkin, RESIZE_SLOTS } from '../utils/resizeGuard.js';
+import { beginResizeSession } from '../utils/resizeGuard.js';
 import { getLayoutDim, setLayoutDim } from '../utils/layoutDims.js';
 import { showDragBadge, hideDragBadge } from './useBoundaryDrag.js';
 import {
@@ -257,7 +257,8 @@ export function useLayoutBudget({
     let latestW = startW;
     let moved = false;
     let rafId = 0;
-    const useLiveSheet = hasActiveCustomSkin();
+    // r387: 自定义皮肤与内置主题统一写目标面板内联 !important（内联 important 压过皮肤样式表 important），
+    // 不再按 hasActiveCustomSkin() 分流逐帧改写全局 CSSOM 槽位；取消拖动由 prevInlineW 恢复原内联值。
     const prevInlineW = shellEl ? shellEl.style.getPropertyValue('width') : '';
     const prevInlinePrio = shellEl ? shellEl.style.getPropertyPriority('width') : '';
     const resizeSession = beginResizeSession({ cursor: 'col-resize' });
@@ -265,9 +266,7 @@ export function useLayoutBudget({
 
     const flushFrame = () => {
       rafId = 0;
-      if (useLiveSheet) {
-        resizeSession.setLiveRule(RESIZE_SLOTS.RIGHT_PANEL, 'width', `${latestW}px`, shellEl);
-      } else if (shellEl) {
+      if (shellEl) {
         shellEl.style.setProperty('width', `${latestW}px`, 'important');
       }
       showDragBadge(`${latestW} px`, lastClientX, lastClientY);
@@ -305,7 +304,7 @@ export function useLayoutBudget({
       if (pointerId !== null) {
         try { handleEl?.releasePointerCapture?.(pointerId); } catch {}
       }
-      if (restoreDom && shellEl && !useLiveSheet) {
+      if (restoreDom && shellEl) {
         if (prevInlineW) shellEl.style.setProperty('width', prevInlineW, prevInlinePrio);
         else shellEl.style.removeProperty('width');
       }

@@ -250,14 +250,16 @@ assert.match(guardCss, /artifact-dock.*canvas/);
     assert.match(js, /data-cgui-resizing/, `${skin}/client.js 须包含拖拽期跳帧守卫`);
   }
 
-  // 4. r340 拖拽流畅根治守卫：4 条链路 rAF 合批 + 常规主题走内联、syncPaneW 与 6 处重型面板 RO 暂停 + 历史消息 content-visibility
+  // 4. r340/r387 拖拽流畅根治守卫：4 条链路 rAF 合批 + 拖动期直写目标节点内联 !important（r387 起自定义皮肤与内置主题统一走内联，
+  //    不再逐帧改写全局 CSSOM 槽位触发整文档样式重算）、syncPaneW 与 6 处重型面板 RO 暂停 + 历史消息 content-visibility
   for (const [label, src] of [
     ['useResizable', resizable],
     ['useLayoutBudget', layoutBudget],
     ['ChatWidthResizeHandles', handles],
     ['App(SplitMain)', app],
   ]) {
-    assert.match(src, /hasActiveCustomSkin\(/, `${label} 须按 hasActiveCustomSkin 分流常规主题与第三方皮肤`);
+    assert.doesNotMatch(src, /\.setLiveRule\(/, `${label} 拖动期不得逐帧改写全局 CSSOM 槽位（应写目标节点内联 !important）`);
+    assert.match(src, /'important'/, `${label} 拖动期尺寸写入须使用内联 !important 以压过自定义皮肤样式表`);
     assert.match(src, /requestAnimationFrame\(flushFrame\)/, `${label} 须恢复 rAF 单帧合批`);
     assert.match(src, /cancelAnimationFrame\(rafId\)/, `${label} 清理阶段须 cancelAnimationFrame`);
   }

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { beginResizeSession, hasActiveCustomSkin, RESIZE_SLOTS } from '../utils/resizeGuard.js';
+import { beginResizeSession, hasActiveCustomSkin } from '../utils/resizeGuard.js';
 import { setLayoutDim } from '../utils/layoutDims.js';
 import { showDragBadge, hideDragBadge } from '../hooks/useBoundaryDrag.js';
 import {
@@ -17,6 +17,9 @@ import {
   getEffectiveMaxChatWidth,
   writeChatContentWidth,
 } from '../utils/chatWidth.js';
+
+// r387: 自定义皮肤下单窗格拖动期的临时 --content-max 内联覆盖（仅挂在 [data-cgui-single-chat="1"] 节点，不触碰根级变量）。
+const CSS_VAR_CONTENT_MAX = '--content-max';
 
 // r293: 单窗格消息区隐形左右边界拖柄。
 // 1) 覆盖层与消息滚区同层叠加，动态补偿垂直滚动条宽度（offsetWidth - clientWidth），
@@ -186,9 +189,15 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     const singleChatEl = overlayEl?.closest?.('[data-cgui-single-chat="1"]') || null;
     const paneScopeEl = paneScoped ? (overlayEl?.closest?.('[data-cgui-chat-pane-scope="1"]') || null) : null;
     const badgeEl = badgeRef.current;
-    const useLiveSheet = !paneScoped && hasActiveCustomSkin();
+    // r387: 自定义皮肤下拖动改为目标节点内联 !important（压过皮肤样式表 important），
+    // 不再逐帧改写全局 CSSOM 槽位；松手后恢复原内联状态交还皮肤层叠规则。
+    const useCustomSkin = !paneScoped && hasActiveCustomSkin();
     const prevSingleMax = singleChatEl ? singleChatEl.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
     const prevSingleMaxPrio = singleChatEl ? singleChatEl.style.getPropertyPriority(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
+    const prevContentMax = singleChatEl ? singleChatEl.style.getPropertyValue(CSS_VAR_CONTENT_MAX) : '';
+    const prevContentMaxPrio = singleChatEl ? singleChatEl.style.getPropertyPriority(CSS_VAR_CONTENT_MAX) : '';
+    const prevBadgeOpacity = badgeEl ? badgeEl.style.getPropertyValue('opacity') : '';
+    const prevBadgeOpacityPrio = badgeEl ? badgeEl.style.getPropertyPriority('opacity') : '';
     const prevScopeMax = paneScopeEl ? paneScopeEl.style.getPropertyValue('--content-max') : '';
     const prevScopeMaxPrio = paneScopeEl ? paneScopeEl.style.getPropertyPriority('--content-max') : '';
     const pointerId = e.pointerId;
@@ -202,17 +211,28 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     let finished = false;
     let resizeSession = null;
 
+    const showBadge = () => {
+      if (!badgeEl) return;
+      badgeEl.textContent = `${latestW}px`;
+      badgeEl.classList.add('visible');
+    };
+    const hideBadge = () => {
+      if (!badgeEl) return;
+      badgeEl.classList.remove('visible');
+      badgeEl.textContent = '';
+      if (useCustomSkin) {
+        if (prevBadgeOpacity) badgeEl.style.setProperty('opacity', prevBadgeOpacity, prevBadgeOpacityPrio);
+        else badgeEl.style.removeProperty('opacity');
+      }
+    };
+
     const enterDrag = () => {
       if (isDragging) return;
       isDragging = true;
       handleEl?.classList.add('dragging');
       resizeSession = beginResizeSession({ cursor: 'col-resize' });
-      if (useLiveSheet) {
-        resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE, 'opacity', '1');
-      } else if (badgeEl) {
-        badgeEl.textContent = `${latestW}px`;
-        badgeEl.classList.add('visible');
-      }
+      if (useCustomSkin) badgeEl?.style.setProperty('opacity', '1', 'important');
+      showBadge();
       showDragBadge(`${latestW} px`, lastClientX, lastClientY);
     };
 
@@ -220,15 +240,12 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       rafId = 0;
       if (paneScoped) {
         applyScopedChatContentWidth(paneScopeEl, latestW);
-        if (badgeEl) badgeEl.textContent = `${latestW}px`;
-      } else if (useLiveSheet) {
-        if (!resizeSession) return;
-        resizeSession.setLiveRule(RESIZE_SLOTS.SINGLE_CHAT_MAX, '--content-max', `${latestW}px`);
-        resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', `"${latestW}px"`);
-      } else {
-        if (singleChatEl) singleChatEl.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, `${latestW}px`);
-        if (badgeEl) badgeEl.textContent = `${latestW}px`;
+      } else if (useCustomSkin) {
+        if (singleChatEl) singleChatEl.style.setProperty(CSS_VAR_CONTENT_MAX, `${latestW}px`, 'important');
+      } else if (singleChatEl) {
+        singleChatEl.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, `${latestW}px`);
       }
+      showBadge();
       showDragBadge(`${latestW} px`, lastClientX, lastClientY);
     };
 
@@ -293,17 +310,15 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
 
       if (paneScoped) {
         if (restore || !commit || latestW === Math.round(startW)) restoreScopeInline();
-        if (badgeEl) {
-          badgeEl.classList.remove('visible');
-          badgeEl.textContent = '';
+      } else if (useCustomSkin) {
+        if (singleChatEl) {
+          if (prevContentMax) singleChatEl.style.setProperty(CSS_VAR_CONTENT_MAX, prevContentMax, prevContentMaxPrio);
+          else singleChatEl.style.removeProperty(CSS_VAR_CONTENT_MAX);
         }
-      } else if (!useLiveSheet) {
+      } else {
         restoreSingleChatInline();
-        if (badgeEl) {
-          badgeEl.classList.remove('visible');
-          badgeEl.textContent = '';
-        }
       }
+      hideBadge();
 
       handleEl?.classList.remove('dragging');
       resizeSession?.release();

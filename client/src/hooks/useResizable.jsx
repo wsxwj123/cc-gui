@@ -1,6 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
-import { beginResizeSession, hasActiveCustomSkin } from '../utils/resizeGuard.js';
+import { beginResizeSession } from '../utils/resizeGuard.js';
 import { getLayoutDim, setLayoutDim } from '../utils/layoutDims.js';
 import { showDragBadge, hideDragBadge } from './useBoundaryDrag.js';
 
@@ -130,8 +130,8 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, dimKey
     let rafId = 0;
     let finished = false;
     const hasLiveSlot = liveSlot !== null && liveSlot !== undefined;
-    // r340: 仅存在第三方/自定义皮肤时走全局 CSSOM 槽位，常规内置主题直写目标节点内联样式（零全局 CSSStyleSheet 写入）
-    const useLiveSheet = hasLiveSlot && hasActiveCustomSkin();
+    // r387: 自定义皮肤与内置主题统一直写目标节点内联 !important（内联 important 压过皮肤样式表 important），
+    // 不再按 hasActiveCustomSkin() 分流逐帧改写全局 CSSOM 槽位；取消拖动由 prevInline 恢复原内联值。
     const prevInlineVal = el ? el.style.getPropertyValue(prop) : '';
     const prevInlinePrio = el ? el.style.getPropertyPriority(prop) : '';
     if (!hasLiveSlot) setIsDragging(true);
@@ -140,9 +140,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, dimKey
 
     const flushFrame = () => {
       rafId = 0;
-      if (useLiveSheet) {
-        resizeSession.setLiveRule(liveSlot, prop, `${latest}px`, el);
-      } else if (el) {
+      if (el) {
         el.style.setProperty(prop, `${latest}px`, 'important');
       } else {
         setSize(latest);
@@ -182,7 +180,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, dimKey
       if (pointerId !== null) {
         try { handleEl?.releasePointerCapture?.(pointerId); } catch {}
       }
-      if (restoreDom && el && !useLiveSheet) {
+      if (restoreDom && el) {
         if (prevInlineVal) el.style.setProperty(prop, prevInlineVal, prevInlinePrio);
         else el.style.removeProperty(prop);
       }
