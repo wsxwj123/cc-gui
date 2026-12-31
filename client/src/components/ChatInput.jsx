@@ -1870,7 +1870,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 aria-pressed={!xsFolded}
                 title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
                 className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !xsFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
+                  !xsFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-[var(--cg-warn-ink)] hover:bg-canvas-warm/60'
                 }`}
               >
                 <CornerLeftUp size={14} className="shrink-0" />
