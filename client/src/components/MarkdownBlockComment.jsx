@@ -11,6 +11,8 @@ export { makeMarkdownBlockId, readBlockSnippet };
 export const MarkdownBlockCommentContext = createContext(null);
 // 嵌套抑制 Context：外层可评论块（如 <li>/<blockquote>/<table>）置 true，彻底抑制 li > p / blockquote > p / td > p 双 +
 export const InsideCommentableBlockContext = createContext(false);
+// 流式分块基准偏移 Context：默认 0，供块级评论 ID 还原全文精确偏移
+export const MarkdownBlockOffsetContext = createContext(0);
 
 /** 原地内嵌白色圆角评论卡（li 内嵌末尾、table 外包独立容器） */
 export function MarkdownInlineCommentCard({ blockLabel, snippet, onSubmit, onCancel }) {
@@ -262,6 +264,7 @@ export function MarkdownBlockPlusButton({ visible, onClick }) {
 export function CommentableMarkdownBlock({ tagName, node, children, className = '', isTableWrap = false, asTag = 'div' }) {
   const ctx = useContext(MarkdownBlockCommentContext);
   const inside = useContext(InsideCommentableBlockContext);
+  const baseOffset = useContext(MarkdownBlockOffsetContext);
   const wrapRef = useRef(null);
 
   // 未启用或已处于外层可评论块内部 → 原样输出（0 字节差异 / 零嵌套双 +）
@@ -272,7 +275,7 @@ export function CommentableMarkdownBlock({ tagName, node, children, className = 
     return children;
   }
 
-  const blockId = makeMarkdownBlockId(tagName, node);
+  const blockId = makeMarkdownBlockId(tagName, node, baseOffset);
   const isActive = ctx.activeBlockId === blockId;
   const isHovered = ctx.hoveredBlockId === blockId;
   const isTapped = ctx.tappedBlockId === blockId;

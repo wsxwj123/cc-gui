@@ -1,11 +1,12 @@
 // r347: Markdown 块级评论纯辅助函数（无 JSX，供前端组件与 Node 白盒单测共用）
 
-export function makeMarkdownBlockId(tagName, node) {
+export function makeMarkdownBlockId(tagName, node, baseOffset = 0) {
   const startOff = node?.position?.start?.offset;
   const endOff = node?.position?.end?.offset;
   const tag = String(tagName || 'block').toLowerCase();
   if (Number.isInteger(startOff) && Number.isInteger(endOff)) {
-    return `md-${tag}-${startOff}-${endOff}`;
+    const off = Number.isInteger(baseOffset) && baseOffset > 0 ? baseOffset : 0;
+    return `md-${tag}-${startOff + off}-${endOff + off}`;
   }
   const line = node?.position?.start?.line;
   const col = node?.position?.start?.column;
