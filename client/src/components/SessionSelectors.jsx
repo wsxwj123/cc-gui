@@ -9,7 +9,7 @@ import { ModelBadge, ProviderMark } from './ModelBadge.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { mergeProviderLists, rowIsCurrent, SOURCE_BADGE } from '../utils/providerList.js';
 import { resolveSelectorModel } from '../utils/routing.js';
-import { resolveEffectiveModelContextFromBinding, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
+import { isSafePropertyKey, resolveEffectiveModelContextFromBinding, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
 import { nativeContextWindow } from '../utils/contextWindow.js';
 import { notifyOauthMissing } from '../utils/officialAuth.js';
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickModal.jsx';
@@ -470,6 +470,7 @@ export function useModelCatalog() {
 export async function fetchProviderModelCandidates({
   curProv,
   provider,
+  fetchedKey,
   availableModels = EMPTY_ARRAY,
   customModels = EMPTY_ARRAY,
   fetched = EMPTY_ARRAY,
@@ -503,7 +504,7 @@ export async function fetchProviderModelCandidates({
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   const models = Array.isArray(d.models) ? d.models : [];
   // 实时目录进 store(官方 / 导入项无选择时下拉照旧并入全部);失败 / 空目录不覆盖上一次的目录。
-  const provKey = provider || _modelCatalogState.provider;
+  const provKey = fetchedKey || provider || _modelCatalogState.provider;
   if (models.length && provKey) useStore.getState().setFetchedModels(provKey, models);
   // r125:三类 provider 都走勾选弹窗(P2-1)——目录只作候选,确认的才写回。
   const candidates = stripJunkModels(models);
@@ -561,6 +562,7 @@ export async function savePickedProviderModels({ curProv, candidates = EMPTY_ARR
   const candidateSet = new Set(candidates);
   const selection = ids.filter((id) => candidateSet.has(id));
   if (!selection.length) return { ok: false, skipped: true, note: '未勾选任何模型，未做修改' };
+  if (!isSafePropertyKey(prov.selectionKey)) return { ok: false, skipped: true, note: '服务商标识不合法，未做修改' };
   const r = await fetch(`/api/provider-models/${encodeURIComponent(prov.selectionKey)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -760,7 +762,11 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const effortLockedRef = useRef(null);
   const prevOpenRef = useRef(false);
 
-  const fetched = useStore((s) => s.fetchedByProvider[provider]) || EMPTY_ARRAY;
+  const fetchedCacheKey = isSessionBound
+    ? (effectiveCtx.bindingUnavailable ? '' : (curProv?.id ? `id:${curProv.id}` : (effectiveCtx.providerId ? `id:${effectiveCtx.providerId}` : '')))
+    : provider;
+  const fetched = useStore((s) => (fetchedCacheKey ? s.fetchedByProvider[fetchedCacheKey] : null)) || EMPTY_ARRAY;
+  const safeCustomModels = isSessionBound ? EMPTY_ARRAY : sanitizeCustomModels(customModels);
   const [pickCandidates, setPickCandidates] = useState(null);
   const [pickExisting, setPickExisting] = useState(EMPTY_ARRAY);
   const [pickModalOpen, setPickModalOpen] = useState(false);
@@ -846,7 +852,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     setFetchNote('');
     try {
       const { candidates, existing, note } = await fetchProviderModelCandidates({
-        curProv, provider, availableModels, customModels, fetched, hasSelection,
+        curProv, provider, fetchedKey: fetchedCacheKey, availableModels, customModels: safeCustomModels, fetched, hasSelection,
       });
       setPickExisting(existing || EMPTY_ARRAY);
       if (!candidates.length) {
@@ -925,7 +931,6 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
 
   const q = query.trim().toLowerCase();
   const match = (id, name) => !q || id.toLowerCase().includes(q) || (name || '').toLowerCase().includes(q);
-  const safeCustomModels = sanitizeCustomModels(customModels);
   const customRows = safeCustomModels
     .filter((id) => !availableModels.some((m) => m.id === id))
     .map((id) => ({ id, name: id.replace(/\[1m\]/i, ''), tier: '自定义', source: 'custom', context1m: /\[1m\]/i.test(id) }));

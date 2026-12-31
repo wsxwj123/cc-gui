@@ -215,20 +215,25 @@ export function resolveBgHistModel({ histMsg, items, key, providerEpoch = 0, off
 export function buildBgChatRequest({ key, item, state, items, serverEpoch, clientTurnId, messageUuid } = {}) {
   const st = state || {};
   const eff = resolveEffectiveModelContextForSession(st, key);
-  const official = eff.officialAnthropic;
+  const unavailable = eff.bindingUnavailable;
+  const official = unavailable ? false : eff.officialAnthropic;
   const text = String(item?.text ?? '');
-  const histModel = (!eff.isSessionBound || eff.guardAvailableModels.length > 0)
+  const histModel = (!unavailable && (!eff.isSessionBound || eff.guardAvailableModels.length > 0))
     ? resolveBgHistModel({ histMsg: item?.owner?.histMsg, items, key, providerEpoch: st.providerEpoch || 0, officialAnthropic: official })
     : null;
   const built = buildChatRequestBody({
     prompt: text, clientTurnId, serverEpoch, sessionId: key, cwd: item?.owner?.cwd,
     isCompact: /^\/compact\b/.test(text.trim()), appendSystemPrompt: item?.opts?.appendSystemPrompt, agent: '',
     permissionMode: resolveBgPermissionMode(st.permissionModeBySession, key),
-    autoAuditStatus: st.autoAuditStatus, providerHint: st.currentProvider?.providerHint,
-    modelPin: st.modelBySession?.[key],
+    autoAuditStatus: st.autoAuditStatus,
+    providerHint: eff.isSessionBound ? eff.providerHint : st.currentProvider?.providerHint,
+    modelPin: unavailable ? null : st.modelBySession?.[key],
     histModel,
-    globalModel: eff.fallbackModel, availableModels: eff.guardAvailableModels, customModels: st.customModels, officialAnthropic: official,
-    context1m: st.context1mBySession?.[key],
+    globalModel: unavailable ? null : eff.fallbackModel,
+    availableModels: unavailable ? [] : eff.guardAvailableModels,
+    customModels: eff.isSessionBound ? [] : st.customModels,
+    officialAnthropic: official,
+    context1m: unavailable ? false : st.context1mBySession?.[key],
     effort: typeof st.getEffortFor === 'function' ? st.getEffortFor(key) : undefined,
     modelEffortMeta: st.modelEffortMeta,
     addDirs: st.addDirs, globalRead: st.globalRead, keepAlive: st.persistentChat, maxBudgetUsd: st.maxBudgetUsd,

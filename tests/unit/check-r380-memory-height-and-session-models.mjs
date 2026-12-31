@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   BUILTIN_OFFICIAL_ID,
+  isSafePropertyKey,
   resolveEffectiveModelContextForSession,
   resolveProviderDescriptorById,
   resolveSessionProviderBindingForPermKey,
@@ -302,6 +303,214 @@ check('7. 全局第三方时，独立绑定官方 builtin-official 的会话放�
   const eff = resolveEffectiveModelContextForSession(s, 'sid-off');
   assert.equal(eff.officialAnthropic, true);
   assert.equal(eff.providerName, 'Anthropic');
+});
+
+check('8. [R1-重要1] 全局 customModels 绝不串入独立绑定会话，未绑定会话仍正常放行', () => {
+  const betaEntry = {
+    mode: 'session',
+    binding: { providerId: 'prov-beta', model: null },
+    effective: { providerId: 'prov-beta', name: 'Provider Beta', model: 'beta-model-x', available: true },
+  };
+  const s = makeBaseStore({
+    customModels: ['global-custom-only'],
+    sessionProviderByKey: { 'session:sid-beta': betaEntry },
+    modelBySession: {
+      'sid-beta': 'global-custom-only',
+      'sid-alpha': 'global-custom-only',
+    },
+  });
+  // 独立绑定会话不得放行全局 customModels，应拦截并回落 Beta 默认模型
+  assert.equal(resolveSelectorModel(s, 'sid-beta'), 'beta-model-x');
+  const bgBeta = buildBgChatRequest({
+    key: 'sid-beta',
+    item: { text: 'hi', owner: { cwd: '/tmp/ws' } },
+    state: s,
+    items: [],
+  });
+  assert.equal(bgBeta.body.model, 'beta-model-x');
+
+  // 跟随全局的会话照常放行全局 customModels
+  assert.equal(resolveSelectorModel(s, 'sid-alpha'), 'global-custom-only');
+  const bgAlpha = buildBgChatRequest({
+    key: 'sid-alpha',
+    item: { text: 'hi', owner: { cwd: '/tmp/ws' } },
+    state: s,
+    items: [],
+  });
+  assert.equal(bgAlpha.body.model, 'global-custom-only');
+
+  const selectorsSrc = fs.readFileSync(path.join(root, 'client/src/components/SessionSelectors.jsx'), 'utf8');
+  assert.ok(selectorsSrc.includes('const safeCustomModels = isSessionBound ? EMPTY_ARRAY : sanitizeCustomModels(customModels);'));
+  const appSrc = fs.readFileSync(path.join(root, 'client/src/App.jsx'), 'utf8');
+  assert.ok(appSrc.includes('customModels: effectiveModelCtx.isSessionBound ? EMPTY_ARRAY : guardCustom'));
+  assert.ok(appSrc.includes('customModels: _effSend.isSessionBound ? EMPTY_ARRAY : _stM.customModels'));
+});
+
+check('9. [R1-重要2] 发送链路透传单会话 providerHint，避免 autoAuditStatus 未就绪时 gateThirdPartyAuto 误判', () => {
+  // 场景 A：全局为官方 Anthropic、autoAuditStatus 尚未加载，但会话独立绑定第三方 Beta → auto 必须降级为 default
+  const betaEntry = {
+    mode: 'session',
+    binding: { providerId: 'prov-beta', model: null },
+    effective: { providerId: 'prov-beta', name: 'Provider Beta', model: 'beta-model-x', available: true },
+  };
+  const sGlobalOfficial = makeBaseStore({
+    currentProvider: { providerHint: 'anthropic', protocol: 'anthropic', baseUrl: '' },
+    autoAuditStatus: null,
+    permissionModeBySession: { 'sid-beta': 'auto', 'sid-global': 'auto' },
+    sessionProviderByKey: { 'session:sid-beta': betaEntry },
+  });
+  const bgBeta = buildBgChatRequest({
+    key: 'sid-beta',
+    item: { text: 'run', owner: { cwd: '/tmp/ws' } },
+    state: sGlobalOfficial,
+    items: [],
+  });
+  assert.equal(bgBeta.autoDowngraded, true);
+  assert.equal(bgBeta.body.permissionMode, 'default');
+
+  const bgGlobal = buildBgChatRequest({
+    key: 'sid-global',
+    item: { text: 'run', owner: { cwd: '/tmp/ws' } },
+    state: sGlobalOfficial,
+    items: [],
+  });
+  assert.equal(bgGlobal.autoDowngraded, false);
+  assert.equal(bgGlobal.body.permissionMode, 'auto');
+
+  // 场景 B：全局为第三方、autoAuditStatus 尚未加载，但会话独立绑定官方 builtin-official → auto 不降级
+  const officialEntry = {
+    mode: 'session',
+    binding: { providerId: BUILTIN_OFFICIAL_ID, model: null },
+    effective: { providerId: BUILTIN_OFFICIAL_ID, name: 'Claude 官方', model: null, available: true },
+  };
+  const sGlobalThird = makeBaseStore({
+    currentProvider: { providerHint: 'custom', protocol: 'anthropic', baseUrl: 'http://127.0.0.1:8789' },
+    autoAuditStatus: null,
+    permissionModeBySession: { 'sid-off': 'auto' },
+    sessionProviderByKey: { 'session:sid-off': officialEntry },
+  });
+  const bgOff = buildBgChatRequest({
+    key: 'sid-off',
+    item: { text: 'run', owner: { cwd: '/tmp/ws' } },
+    state: sGlobalThird,
+    items: [],
+  });
+  assert.equal(bgOff.autoDowngraded, false);
+  assert.equal(bgOff.body.permissionMode, 'auto');
+
+  const appSrc = fs.readFileSync(path.join(root, 'client/src/App.jsx'), 'utf8');
+  assert.ok(appSrc.includes('gateThirdPartyAuto(permissionMode, _stAuto.autoAuditStatus, _sendProviderHint)'));
+  assert.ok(appSrc.includes('providerHint: _sendProviderHint,'));
+});
+
+check('10. [R1-重要3] 独立绑定会话 fallbackModel 为空时不泄漏全局 currentModel', () => {
+  const emptyProvRaw = {
+    ...RAW_PROVIDERS,
+    customProviders: [
+      ...RAW_PROVIDERS.customProviders,
+      { id: 'prov-empty', name: 'Empty Provider', type: 'anthropic', baseURL: 'https://empty.example.com', models: [], defaultModel: '' },
+    ],
+  };
+  const emptyEntry = {
+    mode: 'session',
+    binding: { providerId: 'prov-empty', model: null },
+    effective: { providerId: 'prov-empty', name: 'Empty Provider', model: null, available: true },
+  };
+  const s = makeBaseStore({
+    providerCatalogRaw: emptyProvRaw,
+    sessionProviderByKey: { 'session:sid-empty': emptyEntry },
+    modelBySession: {},
+  });
+  assert.equal(resolveSelectorModel(s, 'sid-empty'), '');
+});
+
+check('11. [R1-重要4/建议1] 原型保留键拦截与 draft- 最长后缀匹配防跨草稿串扰', () => {
+  assert.equal(isSafePropertyKey('__proto__'), false);
+  assert.equal(isSafePropertyKey('constructor'), false);
+  assert.equal(isSafePropertyKey('prototype'), false);
+  assert.equal(isSafePropertyKey('prov-beta'), true);
+
+  // 原型保留键作为 providerId / selectionKey 时，不得读到原型链方法或触发异常
+  const protoRaw = {
+    customProviders: [],
+    providers: [{ id: 'constructor', name: 'Bad', category: null, models: ['m-safe'] }],
+    openaiProviders: [{ id: 'prototype', name: 'BadOAI', models: ['oai-safe'] }],
+  };
+  const d1 = resolveProviderDescriptorById(protoRaw, 'constructor', {});
+  assert.equal(d1.hasSelection, false);
+  assert.deepEqual(d1.availableModels.map((m) => m.id), ['m-safe']);
+  const d2 = resolveProviderDescriptorById(protoRaw, 'prototype', {});
+  assert.equal(d2.hasSelection, false);
+  assert.deepEqual(d2.availableModels.map((m) => m.id), ['oai-safe']);
+
+  // 短后缀 draft:1 先于长后缀 draft:abc-1 插入，查询 draft-proj1-abc-1 必须命中更长的 draft:abc-1
+  const shortEntry = { mode: 'session', binding: { providerId: 'prov-alpha', model: null }, effective: { providerId: 'prov-alpha', name: 'Alpha', model: 'alpha-model-1', available: true } };
+  const longEntry = { mode: 'session', binding: { providerId: 'prov-beta', model: null }, effective: { providerId: 'prov-beta', name: 'Beta', model: 'beta-model-x', available: true } };
+  const s = makeBaseStore({
+    paneSessions: [],
+    selectedSession: null,
+    sessionProviderByKey: {
+      'draft:1': shortEntry,
+      'draft:abc-1': longEntry,
+    },
+  });
+  assert.equal(resolveSessionProviderBindingForPermKey(s, 'draft-proj1-abc-1'), longEntry);
+  assert.equal(resolveSessionProviderBindingForPermKey(s, 'draft-proj1-1'), shortEntry);
+
+  const selectorsSrc = fs.readFileSync(path.join(root, 'client/src/components/SessionSelectors.jsx'), 'utf8');
+  assert.ok(selectorsSrc.includes('if (!isSafePropertyKey(prov.selectionKey))'));
+});
+
+check('12. [R1-重要5/建议2/建议3] 绑定失效显式拦截绝不放行旧残留 + 缓存键隔离 + 空默认切入清理旧 pin', () => {
+  // 形态 A：目录已加载但绑定的服务商已被删除（catalogLoaded === true && found === false）
+  const deletedEntry = {
+    mode: 'session',
+    binding: { providerId: 'prov-deleted', model: null },
+    effective: { providerId: 'prov-deleted', name: 'Deleted Provider', model: 'deleted-m1', available: true },
+  };
+  const sDeleted = makeBaseStore({
+    sessionProviderByKey: { 'session:sid-del': deletedEntry },
+    modelBySession: { 'sid-del': 'alpha-model-1' },
+    paneSessions: [{ sessionId: 'sid-del', model: 'alpha-model-1' }],
+  });
+  const effDel = resolveEffectiveModelContextForSession(sDeleted, 'sid-del');
+  assert.equal(effDel.bindingUnavailable, true);
+  assert.deepEqual(effDel.availableModels, []);
+  assert.equal(effDel.fallbackModel, '');
+  assert.equal(resolveSelectorModel(sDeleted, 'sid-del'), '');
+  const bgDel = buildBgChatRequest({
+    key: 'sid-del',
+    item: { text: 'hello', owner: { cwd: '/tmp/ws', histMsg: { model: 'alpha-model-1' } } },
+    state: sDeleted,
+    items: [],
+  });
+  assert.equal(bgDel.body.model, null);
+
+  // 形态 B：服务端明确返回 effective.available === false（即使目录尚未加载）
+  const unavailableEntry = {
+    mode: 'session',
+    binding: { providerId: 'prov-beta', model: null },
+    effective: { providerId: 'prov-beta', name: 'Provider Beta', model: 'beta-model-x', available: false },
+  };
+  const sUnavail = makeBaseStore({
+    providerCatalogRaw: null,
+    sessionProviderByKey: { 'session:sid-unavail': unavailableEntry },
+    modelBySession: { 'sid-unavail': 'alpha-model-1' },
+  });
+  assert.equal(resolveEffectiveModelContextForSession(sUnavail, 'sid-unavail').bindingUnavailable, true);
+  assert.equal(resolveSelectorModel(sUnavail, 'sid-unavail'), '');
+  assert.equal(buildBgChatRequest({
+    key: 'sid-unavail',
+    item: { text: 'hello', owner: { cwd: '/tmp/ws' } },
+    state: sUnavail,
+    items: [],
+  }).body.model, null);
+
+  // 建议 2 & 3 源码守卫
+  const selectorsSrc = fs.readFileSync(path.join(root, 'client/src/components/SessionSelectors.jsx'), 'utf8');
+  assert.ok(selectorsSrc.includes('const fetchedCacheKey = isSessionBound'));
+  const provSelSrc = fs.readFileSync(path.join(root, 'client/src/components/SessionProviderSelector.jsx'), 'utf8');
+  assert.ok(provSelSrc.includes('else if (!nextModel && curPin && !inNewProvider(curPin))'));
 });
 
 console.log(`\ncheck-r380-memory-height-and-session-models: ${passed} passed, ${failed} failed`);

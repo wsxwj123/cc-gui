@@ -165,9 +165,11 @@ export function SessionProviderSelector({
               || desc.defaultModel
               || desc.availableModels[0]?.id
               || '';
-            // 仅更新本会话的模型钉选，绝不改写全局 currentModel 或其他窗格
+            // 仅更新或清理本会话的模型钉选，绝不改写全局 currentModel 或其他窗格
             if (nextModel && (!curPin || !inNewProvider(curPin))) {
               curSt.setModelFor(permKey, nextModel);
+            } else if (!nextModel && curPin && !inNewProvider(curPin)) {
+              curSt.clearModelFor?.(permKey);
             }
           } else {
             const curPin = st.modelBySession?.[permKey] || '';

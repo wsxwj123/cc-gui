@@ -13,9 +13,18 @@ const OFFICIAL_CLI_ALIAS_MODELS = Object.freeze([
 ]);
 
 const DRAFT_ID_TAIL_RE = /-(d\d+-\d+)$/;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isSafePropertyKey(key) {
+  return typeof key === 'string' && key.length > 0 && !DANGEROUS_KEYS.has(key);
+}
 
 function hasOwn(obj, key) {
-  return Boolean(obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key));
+  return Boolean(obj && typeof obj === 'object' && isSafePropertyKey(key) && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+function readOwn(obj, key) {
+  return hasOwn(obj, key) ? obj[key] : undefined;
 }
 
 function uniqueNonEmptyStrings(list) {
@@ -107,12 +116,14 @@ export function resolveSessionProviderBindingForPermKey(s, permKey, opts = {}) {
       const dk = `draft:${tailMatch[1]}`;
       if (hasOwn(map, dk)) return isBoundSessionProviderEntry(map[dk]) ? map[dk] : null;
     }
-    // 兜底匹配非 `d<ts>-<seq>` 形态的自定义 draftId（如 `draft-<hash>-<customDraftId>`）
+    // 兜底匹配非 `d<ts>-<seq>` 形态的自定义 draftId（如 `draft-<hash>-<customDraftId>`）；
+    // 按 draftId 长度降序匹配，避免短后缀抢先截胡造成跨草稿串扰。
     const prefixLen = 'draft-'.length;
-    for (const k of Object.keys(map)) {
-      if (!k.startsWith('draft:')) continue;
-      const draftId = k.slice('draft:'.length);
-      if (!draftId) continue;
+    const draftCandidates = Object.keys(map)
+      .filter((k) => k.startsWith('draft:') && k.length > 'draft:'.length)
+      .map((k) => ({ key: k, draftId: k.slice('draft:'.length) }))
+      .sort((a, b) => b.draftId.length - a.draftId.length);
+    for (const { key: k, draftId } of draftCandidates) {
       if (permKey.length > prefixLen + draftId.length && permKey.endsWith(`-${draftId}`)) {
         return isBoundSessionProviderEntry(map[k]) ? map[k] : null;
       }
@@ -194,7 +205,8 @@ export function resolveProviderDescriptorById(rawProviders, providerId, selectio
     || claude?.id === BUILTIN_OFFICIAL_ID;
   if (claude || isOfficial) {
     const selectionKey = isOfficial ? BUILTIN_OFFICIAL_ID : claude.id;
-    const selArr = Array.isArray(selMap[selectionKey]) ? uniqueNonEmptyStrings(selMap[selectionKey]) : [];
+    const rawSel = readOwn(selMap, selectionKey);
+    const selArr = Array.isArray(rawSel) ? uniqueNonEmptyStrings(rawSel) : [];
     const hasSelection = selArr.length > 0;
     if (isOfficial) {
       let rows = [];
@@ -285,7 +297,8 @@ export function resolveProviderDescriptorById(rawProviders, providerId, selectio
     .find((p) => p?.id === pid);
   if (openai) {
     const selectionKey = openai.id;
-    const selArr = Array.isArray(selMap[selectionKey]) ? uniqueNonEmptyStrings(selMap[selectionKey]) : [];
+    const rawSel = readOwn(selMap, selectionKey);
+    const selArr = Array.isArray(rawSel) ? uniqueNonEmptyStrings(rawSel) : [];
     const hasSelection = selArr.length > 0;
     const rawModels = uniqueNonEmptyStrings(openai.models);
     const chosenIds = hasSelection ? selArr : rawModels;
@@ -348,6 +361,7 @@ export function resolveEffectiveModelContextFromBinding({
     return {
       isSessionBound: false,
       bindingState: null,
+      bindingUnavailable: false,
       providerId: null,
       providerName: globalProviderName || '',
       curProv: null,
@@ -359,6 +373,7 @@ export function resolveEffectiveModelContextFromBinding({
       guardAvailableModels: globalAvail,
       fallbackModel: globalCurrentModel || '',
       catalogLoaded: true,
+      providerFound: true,
     };
   }
 
@@ -373,6 +388,32 @@ export function resolveEffectiveModelContextFromBinding({
       globalModel: globalCurrentModel || '',
     },
   );
+  // 已加载目录仍未找到该服务商，或服务端已明确判定该绑定失效：显式标记 bindingUnavailable，
+  // 绝不因空列表退化为放行残留旧全局模型。
+  const bindingUnavailable = Boolean(
+    (desc.catalogLoaded && !desc.found)
+    || bindingState.effective?.available === false,
+  );
+  if (bindingUnavailable) {
+    return {
+      isSessionBound: true,
+      bindingState,
+      bindingUnavailable: true,
+      providerId: bindingState.binding.providerId,
+      providerName: desc.providerName || bindingState.effective?.name || bindingState.binding.providerId,
+      curProv: null,
+      hasSelection: false,
+      officialAnthropic: false,
+      providerHint: 'custom',
+      protocol: 'anthropic',
+      availableModels: [],
+      guardAvailableModels: [],
+      fallbackModel: '',
+      catalogLoaded: desc.catalogLoaded,
+      providerFound: false,
+    };
+  }
+
   const fallbackModel = (typeof bindingState.binding?.model === 'string' && bindingState.binding.model.trim())
     || (typeof bindingState.effective?.model === 'string' && bindingState.effective.model.trim())
     || desc.defaultModel
@@ -381,6 +422,7 @@ export function resolveEffectiveModelContextFromBinding({
   return {
     isSessionBound: true,
     bindingState,
+    bindingUnavailable: false,
     providerId: bindingState.binding.providerId,
     providerName: desc.providerName || bindingState.effective?.name || bindingState.binding.providerId,
     curProv: desc.curProv,
@@ -389,10 +431,11 @@ export function resolveEffectiveModelContextFromBinding({
     providerHint: desc.officialAnthropic ? 'anthropic' : 'custom',
     protocol: desc.protocol,
     availableModels: desc.availableModels,
-    // 目录尚未加载或未命中该 provider 时跳过白名单拦截，避免开机竞态误杀已 pin 的第三方模型
+    // 目录尚未加载完成时跳过白名单拦截，避免开机竞态误杀已 pin 的第三方模型
     guardAvailableModels: desc.found ? desc.availableModels : [],
     fallbackModel,
-    catalogLoaded: desc.found,
+    catalogLoaded: desc.catalogLoaded,
+    providerFound: desc.found,
   };
 }
 

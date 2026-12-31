@@ -153,14 +153,16 @@ export function makeProviderModelGuard({ availableModels, customModels, official
 export function resolveSelectorModel(s, permKey) {
   if (!s) return '';
   // r16-1 + r380: 若该 permKey 绑定了独立 Provider，使用本会话 Provider 的白名单与兜底默认模型，
-  // 绝不用全局 availableModels 误杀独立绑定会话的模型；未绑定时与既有全局路径 100% 等价。
+  // 绝不用全局 availableModels / customModels / currentModel 污染独立绑定会话；未绑定时与既有全局路径 100% 等价。
   const ctx = resolveEffectiveModelContextForSession(s, permKey);
+  if (ctx.bindingUnavailable) return '';
   const officialAnthropic = ctx.officialAnthropic;
   const guardAvail = ctx.guardAvailableModels;
+  const effectiveCustom = ctx.isSessionBound ? [] : s.customModels;
   const inProvider = (Array.isArray(guardAvail) && guardAvail.length)
     ? makeProviderModelGuard({
       availableModels: guardAvail,
-      customModels: s.customModels,
+      customModels: effectiveCustom,
       officialAnthropic,
     })
     : () => true;
@@ -172,7 +174,7 @@ export function resolveSelectorModel(s, permKey) {
     ? [...(s.paneSessions || []), s.selectedSession].find((x) => x?.sessionId === permKey)?.model
     : null;
   const meta = inProvider(rawMeta) ? rawMeta : null;
-  const fallback = ctx.isSessionBound ? (ctx.fallbackModel || s.currentModel) : s.currentModel;
+  const fallback = ctx.isSessionBound ? (ctx.fallbackModel || '') : s.currentModel;
   const base = pin || meta || fallback;
   const ctx1m = permKey ? !!s.context1mBySession?.[permKey] : false;
   return (base && ctx1m && !/\[1m\]/i.test(base)) ? `${base}[1m]` : base;

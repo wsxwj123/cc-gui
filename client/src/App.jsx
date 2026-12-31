@@ -6820,11 +6820,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 不带 [1m](用户显式关掉)时 setModelFor 的 syncContext1m 已把标记清掉,不会误补。
   const context1mFlag = useStore((s) => !!(selectedSession?.sessionId && s.context1mBySession[selectedSession.sessionId]));
   // r16-1 + r380: 三个 selector 取基元/数组引用,guard 用 useMemo 构造 —— 避免 React #185。
+  // 独立绑定会话禁止混入全局 customModels；绑定已失效时直接拦截，绝不退化为放行旧残留。
   const modelGuard = useMemo(
-    () => ((Array.isArray(effectiveGuardAvailable) && effectiveGuardAvailable.length)
-      ? makeProviderModelGuard({ availableModels: effectiveGuardAvailable, customModels: guardCustom, officialAnthropic: guardOfficial })
-      : () => true), // available 未加载(开机窗口)一律放行,避免徽章闪一下全局默认
-    [effectiveGuardAvailable, guardCustom, guardOfficial],
+    () => (effectiveModelCtx.bindingUnavailable
+      ? () => false
+      : ((Array.isArray(effectiveGuardAvailable) && effectiveGuardAvailable.length)
+        ? makeProviderModelGuard({
+          availableModels: effectiveGuardAvailable,
+          customModels: effectiveModelCtx.isSessionBound ? EMPTY_ARRAY : guardCustom,
+          officialAnthropic: guardOfficial,
+        })
+        : () => true)), // available 未加载(开机窗口)一律放行,避免徽章闪一下全局默认
+    [effectiveModelCtx.bindingUnavailable, effectiveModelCtx.isSessionBound, effectiveGuardAvailable, guardCustom, guardOfficial],
   );
   // r26-F1 + r380: 兜底链每一环都过同一 modelGuard；独立绑定会话在目录未就绪前跳过未校验的 historyModel。
   const resolvedModelBase = (modelGuard(pinnedModel) ? pinnedModel : null)
@@ -10052,7 +10059,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r196:判据抽到 chatRequest.gateThirdPartyAuto(后台排空经 buildChatRequestBody 用同一判据)。写回档位与提示仍在这里
       // (下面的等待之前,时序不变);组请求体时传进去的已是门控后的档位,那里同一组输入再判一次是空操作。
       const _stAuto = useStore.getState();
-      if (gateThirdPartyAuto(permissionMode, _stAuto.autoAuditStatus, _stAuto.currentProvider?.providerHint).downgraded) {
+      // r80(B1) + r380: 单会话独立绑定 Provider 时，按该绑定 Provider 解析 providerHint、官方标志、白名单与兜底模型，
+      // 绝不用全局 availableModels / customModels 污染或误杀独立绑定会话；绑定失效时禁止退化放行。
+      const _effSend = resolveEffectiveModelContextForSession(_stAuto, sessionQueueKey, { session: selectedSession });
+      const _sendProviderHint = _effSend.isSessionBound ? _effSend.providerHint : _stAuto.currentProvider?.providerHint;
+      if (gateThirdPartyAuto(permissionMode, _stAuto.autoAuditStatus, _sendProviderHint).downgraded) {
         permissionMode = 'default';
         _stAuto.setPermissionMode('default', sessionQueueKey);
         setProviderSwitchNotice({ text: AUTO_DOWNGRADE_NOTICE });
@@ -10062,14 +10073,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 模型解析(#8/U1/U4/BK-0 四轮 bug 聚集地)→ 纯逻辑抽到 utils/routing.js,
       // 语义不变,详细注释与测试见那里(npm run test:routing)。
       const _stM = useStore.getState();
-      // r80(B1) + r380: 单会话独立绑定 Provider 时，按该绑定 Provider 解析官方标志、白名单与兜底模型，
-      // 绝不用全局 availableModels 误杀独立绑定会话选中的模型。
-      const _effSend = resolveEffectiveModelContextForSession(_stM, sessionQueueKey, { session: selectedSession });
-      const _officialM = _effSend.officialAnthropic;
+      const _sendUnavailable = _effSend.bindingUnavailable;
+      const _officialM = _sendUnavailable ? false : _effSend.officialAnthropic;
       const _pin = _stM.modelBySession[sessionQueueKey];
       // r208:按发送开头那份消息快照算(originMessagesAtStart,见 handleSend 开头)——上面拍文件快照的等待(含大目录询问)期间
       // 用户可能已把窗格切到别的会话,现读窗格会按那个会话的历史模型发出。下面的 _queueOwner 同理。
-      const _hist = (!_effSend.isSessionBound || _effSend.guardAvailableModels.length > 0)
+      const _hist = (!_sendUnavailable && (!_effSend.isSessionBound || _effSend.guardAvailableModels.length > 0))
         ? resolveHistModel(originMessagesAtStart, _stM.providerEpoch || 0, _officialM)
         : null;
       // r196 F1:入队快照在这里就取好(与 _hist 同一时刻、下面几段等待之前);409 退回排队时用它。等待期间用户可能已切到
@@ -10135,14 +10144,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         agent: activeAgent,
         permissionMode,
         autoAuditStatus: _stAuto.autoAuditStatus,
-        providerHint: _stAuto.currentProvider?.providerHint,
-        modelPin: _pin,
-        histModel: _hist,
-        globalModel: _effSend.fallbackModel,
-        availableModels: _effSend.guardAvailableModels,
-        customModels: _stM.customModels,
+        providerHint: _sendProviderHint,
+        modelPin: _sendUnavailable ? null : _pin,
+        histModel: _sendUnavailable ? null : _hist,
+        globalModel: _sendUnavailable ? null : _effSend.fallbackModel,
+        availableModels: _sendUnavailable ? EMPTY_ARRAY : _effSend.guardAvailableModels,
+        customModels: _effSend.isSessionBound ? EMPTY_ARRAY : _stM.customModels,
         officialAnthropic: _officialM,
-        context1m: _c1m,
+        context1m: _sendUnavailable ? false : _c1m,
         effort: _effortRaw,
         modelEffortMeta: _effortMeta,
         addDirs,
@@ -19332,7 +19341,10 @@ function MobileModelPage({ permKey }) {
   const provider = isSessionBound ? effectiveCtx.providerName : (catalog.provider || storeProvider);
   const curProv = isSessionBound ? effectiveCtx.curProv : catalog.curProv;
   const hasSelection = isSessionBound ? effectiveCtx.hasSelection : catalog.hasSelection;
-  const fetched = useStore((s) => s.fetchedByProvider[provider]) || EMPTY_ARRAY;
+  const fetchedCacheKey = isSessionBound
+    ? (effectiveCtx.bindingUnavailable ? '' : (curProv?.id ? `id:${curProv.id}` : (effectiveCtx.providerId ? `id:${effectiveCtx.providerId}` : '')))
+    : provider;
+  const fetched = useStore((s) => (fetchedCacheKey ? s.fetchedByProvider[fetchedCacheKey] : null)) || EMPTY_ARRAY;
   const [customInput, setCustomInput] = useState('');
   const [fetchNote, setFetchNote] = useState('');
   const [fetching, setFetching] = useState(false);
@@ -19358,7 +19370,7 @@ function MobileModelPage({ permKey }) {
     useStore.getState().setModelFor(permKey, has1m ? base : `${base}[1m]`);
   };
   const addCustom = (v) => { useStore.getState().addCustomModel(v); pick(v); };
-  const safeCustomModels = sanitizeCustomModels(customModels);
+  const safeCustomModels = isSessionBound ? EMPTY_ARRAY : sanitizeCustomModels(customModels);
   // r304: 手机端「拉取最新」复用桌面同一条候选拉取 + ModelPickModal 勾选写回链路。
   useEffect(() => {
     if (isMobileRestricted) setPickCandidates(null);
@@ -19368,7 +19380,7 @@ function MobileModelPage({ permKey }) {
     setFetching(true); setFetchNote('');
     try {
       const { candidates, existing, note } = await fetchProviderModelCandidates({
-        curProv, provider, availableModels, customModels: safeCustomModels, fetched, hasSelection,
+        curProv, provider, fetchedKey: fetchedCacheKey, availableModels, customModels: safeCustomModels, fetched, hasSelection,
       });
       if (!candidates.length) {
         setFetchNote(note);
