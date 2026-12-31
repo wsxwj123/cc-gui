@@ -30,6 +30,24 @@ import {
 } from '../utils/pricing.js';
 import { copyText } from '../utils/clipboard.js';
 import { shouldShowBottomCopy } from '../utils/scroll.js';
+
+// r387: 同一事件回合内（如松手时 cgui:resize-end 逐气泡同步）共享同一次滚动容器高度读取，
+// 避免多个气泡各自重复读 scroller.clientHeight 触发同步布局；微任务结束即失效，不缓存跨帧几何。
+const _scrollerViewHCOfTask = new Map();
+let _scrollerViewHClearQueued = false;
+function readScrollerViewH(scroller) {
+  if (_scrollerViewHCOfTask.has(scroller)) return _scrollerViewHCOfTask.get(scroller);
+  const h = scroller.clientHeight;
+  _scrollerViewHCOfTask.set(scroller, h);
+  if (!_scrollerViewHClearQueued) {
+    _scrollerViewHClearQueued = true;
+    queueMicrotask(() => {
+      _scrollerViewHClearQueued = false;
+      _scrollerViewHCOfTask.clear();
+    });
+  }
+  return h;
+}
 import { useStore, roundStripEnd } from '../stores/sessionStore.js';
 import { TASK_TOOL_NAMES, rebuildTodosFromTaskCalls } from '../utils/todos.js';
 import {
@@ -1135,7 +1153,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, forkDisabled = fa
     let rafId = 0;
     const measure = () => {
       rafId = 0;
-      const next = shouldShowBottomCopy({ bubbleH: el.offsetHeight, viewH: scroller.clientHeight });
+      const next = shouldShowBottomCopy({ bubbleH: el.offsetHeight, viewH: readScrollerViewH(scroller) });
       setShowBottomCopy((prev) => (prev === next ? prev : next));
     };
     const onObs = () => {

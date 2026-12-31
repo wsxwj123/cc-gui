@@ -183,7 +183,7 @@ import { extractTurnReplySummary } from './utils/turnWave.js';
 import ChatWidthResizeHandles from './components/ChatWidthResizeHandles.jsx';
 import { STORAGE_KEY_CHAT_CONTENT_WIDTH, readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { FONT_SCALES, applyFontScaleToDocument } from './utils/fontScale.js';
-import { beginResizeSession, clearLiveSlots, hasActiveCustomSkin, RESIZE_SLOTS, setPersistentLiveRule } from './utils/resizeGuard.js';
+import { beginResizeSession, clearLiveSlots, RESIZE_SLOTS, setPersistentLiveRule } from './utils/resizeGuard.js';
 import { LoadingMark } from './components/LoadingBits.jsx';
 import { LiveStatusLine } from './components/LiveStatusLine.jsx';
 import { liveStatusLabel, isLiveLineHostedByGroup, formatHookHeartbeatStatus, formatApiRetryStatus } from './utils/liveStatus.js';
@@ -2751,9 +2751,15 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     const leftNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === leftIdx);
     const rightNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === rightIdx);
     if (!leftNode || !rightNode) return;
+    const rowEl = rowRef.current;
+    // r387: 起拖瞬间把接下来要反复读取的窗格/行 clientWidth 各读一次并复用（同一同步任务内无布局变更），
+    // 原先同一批读数在 startLeft/pairTotal/溢出判断/起拖宽/上限五处重复触发同步布局。
     // clientWidth 在 Chromium 与 macOS WKWebView 下均为布局 px，与 PANE_MIN_WIDTH_PX 及 dx/zoom 同空间。
-    const startLeft = leftNode.clientWidth;
-    const pairTotal = leftNode.clientWidth + rightNode.clientWidth;
+    const rowClientW = rowEl ? rowEl.clientWidth : 0;
+    const paneStartWidthsByEl = new Map();
+    for (const el of paneEls) paneStartWidthsByEl.set(el, el.clientWidth);
+    const startLeft = paneStartWidthsByEl.get(leftNode) || 0;
+    const pairTotal = startLeft + (paneStartWidthsByEl.get(rightNode) || 0);
     if (startLeft <= 0 || pairTotal <= 0) return;
     let zoom = 1;
     try {
@@ -2765,7 +2771,6 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     let lastClientY = e.clientY;
     const initialWeights = weightsRef.current;
     let latestWeights = initialWeights;
-    const rowEl = rowRef.current;
     const visiblePaneEls = paneEls.filter((el) => el.getAttribute('data-pane-hidden') !== '1');
     const stStart = useStore.getState();
     const visibleMinSum = visiblePaneEls.reduce((acc, el) => {
@@ -2775,22 +2780,20 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     }, 0);
     // r299 / r365: 拖拽溢出态判定与渲染态 isOverflowing 100% 同源，计入支线 320px 渲染保底宽度。
     const isOverflowDrag = Boolean(
-      rowEl && visibleMinSum > rowEl.clientWidth + 1,
+      rowEl && visibleMinSum > rowClientW + 1,
     );
     const startPaneWidths = Array.from({ length: paneCount }, () => PANE_MIN_WIDTH_PX);
     for (const el of paneEls) {
       const idx = Number(el.getAttribute('data-pane-index'));
-      if (Number.isInteger(idx) && idx >= 0 && idx < paneCount && el.clientWidth > 0) {
-        startPaneWidths[idx] = Math.max(PANE_MIN_WIDTH_PX, Math.round(el.clientWidth));
+      const w = paneStartWidthsByEl.get(el) || 0;
+      if (Number.isInteger(idx) && idx >= 0 && idx < paneCount && w > 0) {
+        startPaneWidths[idx] = Math.max(PANE_MIN_WIDTH_PX, Math.round(w));
       }
     }
     let latestWidths = startPaneWidths;
-    const maxOverflowPanePx = Math.max(1200, Math.round(rowEl?.clientWidth || 1200));
+    const maxOverflowPanePx = Math.max(1200, Math.round(rowClientW || 1200));
     let moved = false;
     let rafId = 0;
-    const leftSlot = RESIZE_SLOTS.PANE_BASE + leftIdx;
-    const rightSlot = RESIZE_SLOTS.PANE_BASE + rightIdx;
-    const useLiveSheet = hasActiveCustomSkin();
     const prevLeftFlex = leftNode.style.getPropertyValue('flex-grow');
     const prevLeftFlexPrio = leftNode.style.getPropertyPriority('flex-grow');
     const prevRightFlex = rightNode.style.getPropertyValue('flex-grow');
@@ -2805,25 +2808,10 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     };
     const resizeSession = beginResizeSession({ cursor: 'col-resize' });
 
+    // r387: 自定义皮肤与内置主题统一写目标窗格内联 !important（内联 important 压过皮肤样式表 important），
+    // 不再按 hasActiveCustomSkin() 分流逐帧改写全局 CSSOM 槽位；松手后清掉 important 交还皮肤层叠规则。
     const applyLiveFlexGrow = (arr, widthsArr = null) => {
       if (!Array.isArray(arr)) return;
-      if (useLiveSheet) {
-        if (Number.isFinite(arr[leftIdx])) {
-          resizeSession.setLiveRule(leftSlot, 'flex-grow', String(arr[leftIdx]), leftNode);
-        }
-        if (Number.isFinite(arr[rightIdx])) {
-          resizeSession.setLiveRule(rightSlot, 'flex-grow', String(arr[rightIdx]), rightNode);
-        }
-        if (isOverflowDrag && Array.isArray(widthsArr)) {
-          if (Number.isFinite(widthsArr[leftIdx])) {
-            resizeSession.setLiveRule(leftSlot, 'min-width', `${widthsArr[leftIdx]}px`, leftNode);
-          }
-          if (Number.isFinite(widthsArr[rightIdx])) {
-            resizeSession.setLiveRule(rightSlot, 'min-width', `${widthsArr[rightIdx]}px`, rightNode);
-          }
-        }
-        return;
-      }
       if (Number.isFinite(arr[leftIdx])) {
         leftNode.style.setProperty('flex-grow', String(arr[leftIdx]), 'important');
       }
@@ -2910,7 +2898,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       if (pointerId !== null) {
         try { handleEl?.releasePointerCapture?.(pointerId); } catch {}
       }
-      if (restoreDom && !useLiveSheet) {
+      if (restoreDom) {
         restoreProp(leftNode, 'flex-grow', prevLeftFlex, prevLeftFlexPrio);
         restoreProp(rightNode, 'flex-grow', prevRightFlex, prevRightFlexPrio);
         if (isOverflowDrag) {
@@ -2977,13 +2965,11 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       } else {
         saved = saveWeightsFor(paneCount, latestWeights);
       }
-      if (!useLiveSheet) {
-        if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]));
-        if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]));
-        if (isOverflowDrag) {
-          restoreProp(leftNode, 'min-width', prevLeftMinW, prevLeftMinWPrio);
-          restoreProp(rightNode, 'min-width', prevRightMinW, prevRightMinWPrio);
-        }
+      if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]));
+      if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]));
+      if (isOverflowDrag) {
+        restoreProp(leftNode, 'min-width', prevLeftMinW, prevLeftMinWPrio);
+        restoreProp(rightNode, 'min-width', prevRightMinW, prevRightMinWPrio);
       }
       try {
         flushSync(() => {
@@ -6934,7 +6920,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!scrollShellEl || !paneShellEl) return undefined;
     let rafId = 0;
     let lastH = 0;
+    // r387: 拖动输入框上边界/分屏边界期间滚区高度逐帧变化，RO 不再逐帧读 clientHeight 写 --cgui-scroll-area-h，
+    // 松手由 cgui:resize-end 一次性同步（与 r340 各重型面板 RO 同策略）。
+    const isResizing = () => document.documentElement?.hasAttribute('data-cgui-resizing');
     const sync = () => {
+      if (isResizing()) return;
       const h = Math.round(scrollShellEl.clientHeight || 0);
       if (h > 0 && h !== lastH) {
         lastH = h;
@@ -6942,6 +6932,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       }
     };
     const scheduleSync = () => {
+      if (isResizing()) return;
       if (rafId) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
         rafId = 0;
@@ -6949,11 +6940,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       });
     };
     sync();
+    window.addEventListener('cgui:resize-end', scheduleSync);
     if (typeof ResizeObserver === 'undefined') {
       window.addEventListener('resize', scheduleSync);
       return () => {
         if (rafId) cancelAnimationFrame(rafId);
         window.removeEventListener('resize', scheduleSync);
+        window.removeEventListener('cgui:resize-end', scheduleSync);
       };
     }
     const ro = new ResizeObserver(scheduleSync);
@@ -6961,6 +6954,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', scheduleSync);
     };
   }, [scrollShellEl, paneShellEl]);
   // 渐进挂载:挂载集合变化(向上补齐 / 搜索期开关 / 跳转)**之前**读一次 scrollHeight。
@@ -8593,6 +8587,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
   const handleScroll = () => {
     if (!containerRef.current) return;
+    // r387: 拖动面板/输入框边界期间内容逐帧重排可能触发浏览器滚动锚定 scroll 事件；拖动期跳过读几何，
+    // 避免每帧同步布局（松手后的布局补偿由各 resize-end 同步点处理）。
+    if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
     const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
     // 容器隐藏（display:none 致 clientHeight === 0）触发的归零滚动事件一律忽略，保护记忆位置。
     if (clientHeight <= 0) return;

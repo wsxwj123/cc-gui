@@ -99,7 +99,7 @@ export function DragSizeBadgePortal() {
 /**
  * 统一边界拖拽 Hook：
  * - Pointer Events + setPointerCapture + onPointerCancel + rAF 单帧合批
- * - 常规内置主题直写 CSS 变量（外层 5 维挂 :root，其余局部维度挂 targetRef）；第三方皮肤交由 resizeGuard 槽位
+ * - 直写 CSS 变量（挂 :root 的维度在自定义皮肤下带 !important，其余局部维度挂 targetRef）；不再逐帧改写全局 CSSOM 槽位
  * - 拖拽期更新全局 portal drag-size-badge（z-[10080]）
  */
 export function useBoundaryDrag({
@@ -118,8 +118,6 @@ export function useBoundaryDrag({
   scaleX = 1,
   scaleY = 1,
   cursor = null,
-  resizeSlot = null,
-  resizeSlotProp = 'width',
   getStartValue = null,
   getStartValueY = null,
   formatBadge = null,
@@ -145,15 +143,14 @@ export function useBoundaryDrag({
   const isRootX = Boolean(specX?.root);
   const isRootY = Boolean(specY?.root);
 
-  const writeVar = useCallback((varName, pxVal, isRoot, session, slot, prop) => {
+  // r387: 自定义皮肤下根级布局变量改用内联 !important（内联 important 压过皮肤样式表 important），
+  // 不再逐帧改写全局 CSSOM 槽位触发整文档样式重算；内置主题维持原有无优先级内联写入。
+  const writeVar = useCallback((varName, pxVal, isRoot, priority = '') => {
     if (!varName) return;
     const valStr = `${Math.round(pxVal)}px`;
-    if (hasActiveCustomSkin() && session && slot !== null && slot !== undefined) {
-      session.setLiveRule(slot, prop, valStr);
-    }
     const el = isRoot ? document.documentElement : (targetRef?.current || null);
     if (el?.style) {
-      el.style.setProperty(varName, valStr);
+      el.style.setProperty(varName, valStr, priority);
     }
   }, [targetRef]);
 
@@ -168,6 +165,7 @@ export function useBoundaryDrag({
 
     const effCursor = cursor || (axis === 'xy' ? 'nwse-resize' : axis === 'y' ? 'row-resize' : 'col-resize');
     const session = beginResizeSession({ cursor: effCursor });
+    const rootWritePriority = hasActiveCustomSkin() ? 'important' : '';
     setDragging(true);
 
     const startX = e.clientX;
@@ -201,10 +199,10 @@ export function useBoundaryDrag({
       if (!dirty) return;
       dirty = false;
       if (axis === 'x' || axis === 'xy') {
-        writeVar(effCssVarX, latestX, isRootX, session, resizeSlot, resizeSlotProp);
+        writeVar(effCssVarX, latestX, isRootX, rootWritePriority);
       }
       if (axis === 'y' || axis === 'xy') {
-        writeVar(effCssVarY, latestY, isRootY, session, null, 'height');
+        writeVar(effCssVarY, latestY, isRootY, rootWritePriority);
       }
       onChange?.(axis === 'y' ? latestY : latestX, latestY);
       setDragBadge({ text: computeBadgeText(latestX, latestY), x: lastClientX, y: lastClientY });
@@ -266,7 +264,7 @@ export function useBoundaryDrag({
     axis, cursor, defaultValue, defaultValueY, dimKey, dimKeyY,
     effCssVarX, effCssVarY, effMaxX, effMaxY, effMinX, effMinY,
     formatBadge, getStartValue, getStartValueY, isRootX, isRootY,
-    onChange, onCommit, resizeSlot, resizeSlotProp, scaleX, scaleY, writeVar,
+    onChange, onCommit, scaleX, scaleY, writeVar,
   ]);
 
   const onDoubleClick = useCallback((e) => {
