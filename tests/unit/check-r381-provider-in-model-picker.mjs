@@ -60,8 +60,8 @@ check('3. ModelSelector 顶层 root 菜单严格保持 服务商 → 模型 → 
   assert.ok(idxProv > 0 && idxModel > idxProv && idxEffort > idxModel, 'root 三行顺序必须为 服务商 → 模型 → 思考强度');
   assert.ok(rootBlock.includes('disabled={providerRowDisabled}'), '服务商行须在禁用态设置原生 disabled');
   assert.ok(rootBlock.includes("aria-disabled={providerRowDisabled ? 'true' : undefined}"), '服务商行须同步设置 aria-disabled');
-  assert.ok(selSrc.includes('const providerRowDisabled = !isLocalAllowed || busyProvider || isStreaming || !targetId;'));
-  assert.ok(selSrc.includes("'发送开启会话后可单独指定'"), '无 targetId 时须有 title 提示');
+  assert.ok(selSrc.includes('const providerRowDisabled = !isLocalAllowed || busyProvider || isStreaming || (!targetId && !isHomeDraft);'));
+  assert.ok(selSrc.includes('(!targetId && !isHomeDraft)'), '非首页且无 targetId 时仍保持禁用');
   assert.ok(selSrc.includes("`跟随全局（${globalProvLabel}）` : '跟随全局'"), '默认须显示「跟随全局」');
 });
 

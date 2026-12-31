@@ -2226,6 +2226,16 @@ export const useStore = create((set, get) => ({
       },
     }));
   },
+  clearSessionProviderState: (key) => {
+    if (typeof key !== 'string' || !key || isDangerousObjectKey(key)) return;
+    set((s) => {
+      const cur = s.sessionProviderByKey;
+      if (!cur || !Object.prototype.hasOwnProperty.call(cur, key)) return s;
+      const next = { ...cur };
+      delete next[key];
+      return { sessionProviderByKey: next };
+    });
+  },
   clearSessionProviderStates: () => set({ sessionProviderByKey: {} }),
   setSessionProviderAlert: (kind) => set({
     sessionProviderAlert: (kind === 'store_corrupt' || kind === 'fp_key_corrupt') ? kind : null,

@@ -1,9 +1,10 @@
 // r380: 单会话独立 Provider 的模型目录与校验上下文解析（纯函数，零 React/DOM/store 依赖，裸 Node 可单测）。
 // 统一收口 ModelSelector / MobileModelPage / resolveSelectorModel / App.jsx 徽章与发送 / backgroundDrain
 // 对 sessionProviderByKey 的读取与目标 Provider 模型白名单解析，避免独立绑定会话被全局目录串扰或误杀。
-import { queueKeyFor } from './steerQueue.js';
+import { HOME_DRAFT_KEY, queueKeyFor } from './steerQueue.js';
 
 export const BUILTIN_OFFICIAL_ID = 'builtin-official';
+export const HOME_DRAFT_BINDING_KEY = 'home-draft';
 
 const OFFICIAL_CLI_ALIAS_MODELS = Object.freeze([
   Object.freeze({ id: 'sonnet', name: 'Sonnet (alias)', tier: 'Sonnet', context1m: false, source: 'cli-alias' }),
@@ -86,6 +87,12 @@ export function resolveSessionProviderBindingForPermKey(s, permKey, opts = {}) {
   }
 
   if (typeof permKey !== 'string' || !permKey) return null;
+
+  if (permKey === HOME_DRAFT_KEY) {
+    return hasOwn(map, HOME_DRAFT_BINDING_KEY) && isBoundSessionProviderEntry(map[HOME_DRAFT_BINDING_KEY])
+      ? map[HOME_DRAFT_BINDING_KEY]
+      : null;
+  }
 
   const sessionKey = `session:${permKey}`;
   if (hasOwn(map, sessionKey)) {

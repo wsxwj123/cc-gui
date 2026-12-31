@@ -259,6 +259,31 @@ const revokeRefPreview = (r) => { if (r?.kind === 'upload' && r.preview) URL.rev
 function readPromptDraft() {
   try { return localStorage.getItem(PROMPT_DRAFT_KEY) || ''; } catch { return ''; }
 }
+const LAST_PROVIDER_KEY = 'cgui-image-last-provider-id';
+function readLastProviderId() {
+  try { return localStorage.getItem(LAST_PROVIDER_KEY) || ''; } catch { return ''; }
+}
+function writeLastProviderId(id) {
+  try {
+    if (id) localStorage.setItem(LAST_PROVIDER_KEY, id);
+    else localStorage.removeItem(LAST_PROVIDER_KEY);
+  } catch { /* 记不住就只在内存里记 */ }
+}
+function pickDefaultProviderId(list, {
+  preferId = '', currentId = '', userPicked = false, historyList = [],
+} = {}) {
+  const items = Array.isArray(list) ? list : [];
+  if (!items.length) return '';
+  const has = (id) => Boolean(id && items.some((p) => p.id === id));
+  const lastId = readLastProviderId();
+  if (has(preferId)) return preferId;
+  // 仅当用户手动选过或当前值与本地记忆一致时保留 currentId，避免首屏竞态抢在 history 返回前锁死 list[0]。
+  if (has(currentId) && (userPicked || (lastId && currentId === lastId))) return currentId;
+  if (has(lastId)) return lastId;
+  const histMatch = (Array.isArray(historyList) ? historyList : []).find((h) => has(h?.providerId));
+  if (histMatch?.providerId) return histMatch.providerId;
+  return items[0]?.id || '';
+}
 function readTaskView() {
   try { return localStorage.getItem(TASK_VIEW_KEY) === 'list' ? 'list' : 'grid'; } catch { return 'grid'; }
 }
@@ -1197,6 +1222,9 @@ export default function ImagePanel() {
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const promptRef = useRef(null);
   const refFileRef = useRef(null);
+  const userPickedProviderRef = useRef(false);
+  const historyRef = useRef([]);
+  const providersRef = useRef([]);
   // r58: 关面板时把还挂着的 objectURL 撤掉。用 ref 镜像 refs 是为了让卸载 effect 的依赖
   // 数组保持空 —— 依赖 refs 的话每次增删都会跑一遍清理,把当前正在显示的预览撤没。
   const refsRef = useRef([]);
@@ -1213,8 +1241,17 @@ export default function ImagePanel() {
       const r = await fetch('/api/image-providers');
       const d = await r.json();
       const list = d.providers || [];
+      providersRef.current = list;
+      if (preferId && list.some((p) => p.id === preferId)) {
+        userPickedProviderRef.current = true;
+      }
       setProviders(list);
-      setSelId((cur) => preferId || (list.some((p) => p.id === cur) ? cur : (list[0]?.id || '')));
+      setSelId((cur) => pickDefaultProviderId(list, {
+        preferId,
+        currentId: cur,
+        userPicked: userPickedProviderRef.current,
+        historyList: historyRef.current,
+      }));
     } catch { /* 面板打开时后端未就绪:留空列表,用户点刷新即可 */ }
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -1273,7 +1310,19 @@ export default function ImagePanel() {
       const r = await fetch('/api/image/history');
       const d = await r.json();
       const list = Array.isArray(d.history) ? d.history : [];
+      historyRef.current = list;
       setHistory(list);
+      const provList = providersRef.current;
+      // 冷启动竞态兜底：若 localStorage 无有效记忆且用户未手选，load() 先返回设了 list[0]，
+      // 这里按历史最近任务补切回对应且仍存在的 provider。
+      if (provList.length && !userPickedProviderRef.current) {
+        const lastId = readLastProviderId();
+        const hasValidLast = Boolean(lastId && provList.some((p) => p.id === lastId));
+        if (!hasValidLast) {
+          const histProvId = list.find((h) => h?.providerId && provList.some((p) => p.id === h.providerId))?.providerId || '';
+          if (histProvId) setSelId((cur) => (cur === histProvId ? cur : histProvId));
+        }
+      }
       // r123 R5-3:被清掉的那条已不在历史里(被删除)→ 记号作废,免得 localStorage 里留一个指向不存在记录的脏值。
       if (dismissedPreviewId && !list.some((h) => h.id === dismissedPreviewId)) {
         dismissedPreviewId = ''; writeDismissedPreview(''); setDismissedId('');
@@ -1554,6 +1603,7 @@ export default function ImagePanel() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || `生成失败（${r.status}）`);
       if (!d.jobId) throw new Error('服务端未返回任务标识');
+      writeLastProviderId(selId);
       // r95:受理成功就把预览区指向新任务 —— 否则新任务跑着,预览区还挂着上一轮的图。
       // 新任务不是 done,下面的预览区 done 门控自然就不渲染旧图了,不必另加"清预览"开关。
       setCurrentId(d.jobId);
@@ -1966,7 +2016,11 @@ export default function ImagePanel() {
             aria-label="生图 Provider"
             className="flex-1"
             value={selId}
-            onChange={setSelId}
+            onChange={(nextId) => {
+              userPickedProviderRef.current = true;
+              writeLastProviderId(nextId);
+              setSelId(nextId);
+            }}
             disabled={!providers.length}
             placeholder="还没有生图 provider"
             options={providers.length
