@@ -57,6 +57,7 @@ import {
 } from '../utils/agentView.js';
 import { invalidateWorkflowSnapshotCache } from '../utils/workflowView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
+import { HOME_DRAFT_BINDING_KEY } from '../utils/sessionProviderModel.js';
 import { attachmentMetaForPersistence, attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings, writeDraftAttachmentsMirror, readDraftAttachmentsMirror, moveDraftAttachmentsMirror, findMissingUploads, newDraftAttachmentId } from '../utils/attachments.js';
 import {
   CONTEXT_CHIP_LIMITS,
@@ -2218,7 +2219,7 @@ export const useStore = create((set, get) => ({
   providerModelSelections: {},
   sessionProviderAlert: null, // null | 'store_corrupt' | 'fp_key_corrupt'
   setSessionProviderState: (key, data) => {
-    if (typeof key !== 'string' || !key) return;
+    if (typeof key !== 'string' || !key || isDangerousObjectKey(key)) return;
     set((s) => ({
       sessionProviderByKey: {
         ...s.sessionProviderByKey,
@@ -3491,7 +3492,14 @@ export const useStore = create((set, get) => ({
     if (!model) return;
     if (key) {
       const map = { ...get().modelBySession, [key]: model };
-      writeLs('cgui-model-by-session', map);
+      const homeBound = get().sessionProviderByKey?.[HOME_DRAFT_BINDING_KEY]?.mode === 'session';
+      if (homeBound && Object.prototype.hasOwnProperty.call(map, HOME_DRAFT_KEY)) {
+        const persisted = { ...map };
+        delete persisted[HOME_DRAFT_KEY];
+        writeLs('cgui-model-by-session', persisted);
+      } else {
+        writeLs('cgui-model-by-session', map);
+      }
       // 只写本会话的钉选,不动全局 currentModel —— 否则分屏下在 A 窗格选模型会污染
       // 全局,未钉选的 B/C 窗格(尤其切过 provider、historyModel 被 epoch 门控失效后)
       // 回退到这个被改过的全局值 → 看起来"所有窗格共用模型"。单窗格显示靠 pinnedModel

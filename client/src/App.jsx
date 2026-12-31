@@ -4463,6 +4463,8 @@ function HomeState({ tabIndex = 0 }) {
     if (!project || attachmentBlockReason(attachments)) return;
     const capturedCwdEpoch = cwdEpochRef.current;
     homeSendingRef.current = true;
+    let boundDraftId = null;
+    let draftEnqueued = false;
     try {
       const currentHomeChips = useStore.getState().draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
       if (currentHomeChips.length > 0 && useStore.getState().remoteAccessProfile === 'readonly-approve') {
@@ -4534,28 +4536,30 @@ function HomeState({ tabIndex = 0 }) {
       );
 
       // r382: 首页新建会话若提前选定了独立服务商，在创建 worktree / 入队首发前先生成 draftId 并完成草稿级绑定。
-      // 绑定失败立即中止发送并提示，严禁静默回退到全局服务商误发。
+      // 绑定失败立即中止发送并提示，严禁静默回退到全局服务商误发；若后续任意步骤早退，finally 自动释放孤儿草稿绑定。
       const _did = newDraftId();
       const homeBinding = useStore.getState().sessionProviderByKey?.[HOME_DRAFT_BINDING_KEY];
-      const hasHomeProviderBinding = Boolean(
-        homeBinding?.mode === 'session' && homeBinding?.binding?.providerId,
-      );
+      const capturedHomeProviderId = homeBinding?.mode === 'session' ? (homeBinding?.binding?.providerId || null) : null;
+      const hasHomeProviderBinding = Boolean(capturedHomeProviderId);
       if (hasHomeProviderBinding) {
         const bindRes = await putSessionProviderBinding({
           targetId: _did,
           isDraft: true,
           cacheKey: `draft:${_did}`,
           permKey: null,
-          nextProviderId: homeBinding.binding.providerId,
+          nextProviderId: capturedHomeProviderId,
           isRestricted: isHomeRestricted,
           skipModelSync: true,
           silentError: true,
         });
-        if (cwdEpochRef.current !== capturedCwdEpoch) return;
         if (!bindRes?.ok) {
-          setAttachmentError(bindRes?.error || '绑定新会话服务商失败，已中止发送');
+          if (cwdEpochRef.current === capturedCwdEpoch) {
+            setAttachmentError(bindRes?.error || '绑定新会话服务商失败，已中止发送');
+          }
           return;
         }
+        boundDraftId = _did;
+        if (cwdEpochRef.current !== capturedCwdEpoch) return;
       }
 
       let targetProject = project;
@@ -4640,8 +4644,12 @@ function HomeState({ tabIndex = 0 }) {
         setAttachmentError(queueSaveFailedNotice({ hasAttachments: attachments.length > 0, fromComposer: true }));
         return;
       }
+      draftEnqueued = true;
       if (hasHomeProviderBinding) {
-        useStore.getState().clearSessionProviderState(HOME_DRAFT_BINDING_KEY);
+        const latestHome = useStore.getState().sessionProviderByKey?.[HOME_DRAFT_BINDING_KEY];
+        if (latestHome?.mode === 'session' && latestHome?.binding?.providerId === capturedHomeProviderId) {
+          useStore.getState().clearSessionProviderState(HOME_DRAFT_BINDING_KEY);
+        }
       }
       try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
       setText(() => '');
@@ -4649,6 +4657,21 @@ function HomeState({ tabIndex = 0 }) {
       useStore.getState().clearDraftContextChips(HOME_DRAFT_KEY);
       setRestoredOrphan(null);
     } finally {
+      if (boundDraftId && !draftEnqueued) {
+        const orphanCacheKey = `draft:${boundDraftId}`;
+        void putSessionProviderBinding({
+          targetId: boundDraftId,
+          isDraft: true,
+          cacheKey: orphanCacheKey,
+          permKey: null,
+          nextProviderId: null,
+          isRestricted: isHomeRestricted,
+          skipModelSync: true,
+          silentError: true,
+        }).finally(() => {
+          useStore.getState().clearSessionProviderState(orphanCacheKey);
+        });
+      }
       homeSendingRef.current = false;
     }
   };

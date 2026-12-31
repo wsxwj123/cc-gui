@@ -53,7 +53,7 @@ check('2. ImagePanel: 记忆 key、优先序（显式 > 手选/记忆 > 历史 >
   assert.ok(src.includes('function pickDefaultProviderId('));
   assert.ok(src.includes('userPickedProviderRef.current = true;'));
   assert.ok(src.includes('writeLastProviderId(nextId);'));
-  assert.ok(src.includes('writeLastProviderId(selId);'));
+  assert.ok(src.includes('writeLastProviderId(submitProviderId);'));
   // 冷启动 history 晚到时若无有效 localStorage 记忆且未手选，允许按历史补切
   assert.ok(src.includes('if (!hasValidLast)') && src.includes('histProvId'));
   // 动态执行 pickDefaultProviderId 校验优先序与删除回落
@@ -108,7 +108,7 @@ check('4. SessionSelectors / SessionProviderSelector / App: 首页草稿选服�
   assert.ok(provSrc.includes('if (!skipModelSync && resolvedPermKey)'));
   assert.ok(selSrc.includes('const isHomeDraft = permKey === HOME_DRAFT_KEY;'));
   assert.ok(selSrc.includes('const providerRowDisabled = !isLocalAllowed || busyProvider || isStreaming || (!targetId && !isHomeDraft);'));
-  assert.ok(!selSrc.includes('发送开启会话后可单独指定'));
+  assert.ok(selSrc.includes("(!targetId && !isHomeDraft)\n        ? '发送开启会话后可单独指定'"));
   assert.ok(selSrc.includes('clearSessionProviderState(HOME_DRAFT_BINDING_KEY)'));
   assert.ok(appSrc.includes('HOME_DRAFT_BINDING_KEY'));
   assert.ok(appSrc.includes('putSessionProviderBinding({'));
@@ -117,6 +117,15 @@ check('4. SessionSelectors / SessionProviderSelector / App: 首页草稿选服�
   const putPos = appSrc.indexOf('const bindRes = await putSessionProviderBinding({');
   const wtPos = appSrc.indexOf('let targetProject = project;');
   assert.ok(putPos > 0 && wtPos > putPos, '首页草稿服务商绑定须位于创建 worktree 之前，失败零副作用');
+  // 审查 R1 修复断言：首页服务商竞态锁/!desc.found、孤儿草稿释放/并发防误清、存储域防泄漏、生图版本号防覆写
+  assert.ok(selSrc.includes('homeSelectSeqRef') && selSrc.includes('if (!desc.found)'));
+  assert.ok(selSrc.includes('customModels: sanitizeCustomModels(st.customModels)'));
+  assert.ok(appSrc.includes('if (boundDraftId && !draftEnqueued)') && appSrc.includes('latestHome?.binding?.providerId === capturedHomeProviderId'));
+  assert.ok(storeSrc.includes('setSessionProviderState: (key, data) => {\n    if (typeof key !== \'string\' || !key || isDangerousObjectKey(key)) return;'));
+  assert.ok(storeSrc.includes('delete persisted[HOME_DRAFT_KEY];'));
+  const imgSrc = read('client/src/components/ImagePanel.jsx');
+  assert.ok(imgSrc.includes('providerPickVersionRef.current === submitPickVersion'));
+  assert.ok(imgSrc.includes("writeLastProviderId('')"));
 });
 
 console.log(`\ncheck-r382-image-last-send-icon-home-provider: ${passed} passed, 0 failed`);

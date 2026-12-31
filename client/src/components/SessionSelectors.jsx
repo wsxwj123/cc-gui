@@ -826,6 +826,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const effortLockedRef = useRef(null);
   const prevOpenRef = useRef(false);
   const mountedRef = useRef(true);
+  const homeSelectSeqRef = useRef(0);
   const openRef = useRef(open);
   const cacheKeyRef = useRef(bindingCacheKey);
   const targetIdRef = useRef(targetId);
@@ -836,6 +837,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      homeSelectSeqRef.current += 1;
     };
   }, []);
 
@@ -857,7 +859,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     : isStreaming
       ? '当前会话正在生成中，结束后可切换服务商'
       : (!targetId && !isHomeDraft)
-        ? ''
+        ? '发送开启会话后可单独指定'
         : bindingUnavailable
           ? (bindingEntry?.effective?.unavailableReason || '当前会话绑定的服务商已失效，点击重新确认或恢复跟随全局')
           : isSessionBound
@@ -950,9 +952,18 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     if (!isLocalAllowed && view === 'provider') setView('root');
   }, [isLocalAllowed, view]);
 
+  useEffect(() => {
+    if (!isHomeDraft) return;
+    if (remoteAuth?.resolved === true && (remoteAuth?.viaTunnel === true || remoteAuth?.isLocal !== true)) {
+      homeSelectSeqRef.current += 1;
+      useStore.getState().clearSessionProviderState(HOME_DRAFT_BINDING_KEY);
+    }
+  }, [isHomeDraft, remoteAuth?.resolved, remoteAuth?.viaTunnel, remoteAuth?.isLocal]);
+
   const selectProvider = async (nextProviderId) => {
     if (isHomeDraft) {
       if (!isLocalAllowed || busyProvider || isStreaming) return;
+      const seq = ++homeSelectSeqRef.current;
       const st = useStore.getState();
       if (nextProviderId === null) {
         st.clearSessionProviderState(HOME_DRAFT_BINDING_KEY);
@@ -963,7 +974,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           const inGlobal = globalAvail.length > 0
             ? makeProviderModelGuard({
               availableModels: globalAvail,
-              customModels: EMPTY_ARRAY,
+              customModels: sanitizeCustomModels(st.customModels),
               officialAnthropic: globalOfficial,
             })
             : () => true;
@@ -973,15 +984,24 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
         if (!isSafePropertyKey(nextProviderId)) return;
         let raw = st.providerCatalogRaw || fetchedCatalogRaw || getCachedProviderList();
         if (!raw) {
+          setBusyProvider(true);
           try {
             raw = await fetchProviderList();
             if (raw && mountedRef.current) {
               setFetchedCatalogRaw(raw);
               useStore.setState({ providerCatalogRaw: raw });
             }
-          } catch {}
+          } catch (err) {
+            if (mountedRef.current && homeSelectSeqRef.current === seq) {
+              setProviderCatalogErr(err?.message || '服务商列表加载失败');
+            }
+          } finally {
+            if (mountedRef.current && homeSelectSeqRef.current === seq) {
+              setBusyProvider(false);
+            }
+          }
         }
-        if (!mountedRef.current || cacheKeyRef.current !== HOME_DRAFT_BINDING_KEY) return;
+        if (!mountedRef.current || homeSelectSeqRef.current !== seq || cacheKeyRef.current !== HOME_DRAFT_BINDING_KEY) return;
         const curSt = useStore.getState();
         if (!isLocalSessionProviderAllowed(curSt.remoteAuth, Boolean(composerCtx?.isRestricted))) return;
         const desc = resolveProviderDescriptorById(
@@ -994,7 +1014,10 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
             globalModel: curSt.currentModel,
           },
         );
-        if (desc.catalogLoaded && !desc.found) return;
+        if (!desc.found) {
+          setProviderCatalogErr('服务商列表尚未就绪或目标已不存在，请刷新后重试');
+          return;
+        }
         curSt.setSessionProviderState(HOME_DRAFT_BINDING_KEY, {
           ok: true,
           mode: 'session',
@@ -1021,7 +1044,9 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           curSt.setModelFor(HOME_DRAFT_KEY, desc.defaultModel);
         }
       }
-      const sameContext = openRef.current === true && cacheKeyRef.current === HOME_DRAFT_BINDING_KEY;
+      const sameContext = openRef.current === true
+        && homeSelectSeqRef.current === seq
+        && cacheKeyRef.current === HOME_DRAFT_BINDING_KEY;
       if (sameContext) {
         setQuery('');
         setFetchNote('');

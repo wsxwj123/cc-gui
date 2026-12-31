@@ -1223,6 +1223,7 @@ export default function ImagePanel() {
   const promptRef = useRef(null);
   const refFileRef = useRef(null);
   const userPickedProviderRef = useRef(false);
+  const providerPickVersionRef = useRef(0);
   const historyRef = useRef([]);
   const providersRef = useRef([]);
   // r58: 关面板时把还挂着的 objectURL 撤掉。用 ref 镜像 refs 是为了让卸载 effect 的依赖
@@ -1244,6 +1245,12 @@ export default function ImagePanel() {
       providersRef.current = list;
       if (preferId && list.some((p) => p.id === preferId)) {
         userPickedProviderRef.current = true;
+        providerPickVersionRef.current += 1;
+      } else if (list.length) {
+        const lastId = readLastProviderId();
+        if (lastId && !list.some((p) => p.id === lastId)) {
+          writeLastProviderId('');
+        }
       }
       setProviders(list);
       setSelId((cur) => pickDefaultProviderId(list, {
@@ -1578,9 +1585,12 @@ export default function ImagePanel() {
       setErr('角色 / 风格参考（--cref / --oref / --sref）的值只能是公网图片链接：请对该图先「上传换链接」，或直接用「添加图片链接」填一个链接');
       return;
     }
+    const submitProviderId = selId;
+    const submitPickVersion = providerPickVersionRef.current;
+    userPickedProviderRef.current = true;
     setSubmitting(true); setErr('');
     try {
-      const payload = { providerId: selId, prompt };
+      const payload = { providerId: submitProviderId, prompt };
       // r94:本次参数与 provider 默认值在服务端浅合并(本次值优先);没覆盖就不发这个键。
       if (mjSelected && Object.keys(mjOverrides).length) payload.mjParams = mjOverrides;
       if (refs.length) {
@@ -1603,7 +1613,9 @@ export default function ImagePanel() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || `生成失败（${r.status}）`);
       if (!d.jobId) throw new Error('服务端未返回任务标识');
-      writeLastProviderId(selId);
+      if (providerPickVersionRef.current === submitPickVersion) {
+        writeLastProviderId(submitProviderId);
+      }
       // r95:受理成功就把预览区指向新任务 —— 否则新任务跑着,预览区还挂着上一轮的图。
       // 新任务不是 done,下面的预览区 done 门控自然就不渲染旧图了,不必另加"清预览"开关。
       setCurrentId(d.jobId);
@@ -2018,6 +2030,7 @@ export default function ImagePanel() {
             value={selId}
             onChange={(nextId) => {
               userPickedProviderRef.current = true;
+              providerPickVersionRef.current += 1;
               writeLastProviderId(nextId);
               setSelId(nextId);
             }}
