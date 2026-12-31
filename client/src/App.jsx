@@ -140,7 +140,7 @@ import { GenuiActionProvider, useGenuiActionCapability } from './genui/host/acti
 import { TurnBubble, StripRoundContext, LiveHostContext, WorkTimelineItems } from './components/TurnBubble.jsx';
 import {
   SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchControlBar, SideBranchNoticeBanner,
-  SideBranchInheritAnchorBar, SideBranchBoundaryDivider,
+  SideBranchInheritAnchorBar,
 } from './components/SideBranchUi.jsx';
 import {
   SubsessionProposalActionsContext,
@@ -7984,23 +7984,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   ));
   const isActiveSideBranch = Boolean(!isDraftSideBranch && currentSideBranch);
   const canFoldInherited = Boolean(isActiveSideBranch && activeInheritanceSummary);
-  const [inheritedExpandedBySid, setInheritedExpandedBySid] = useState({});
-  const inheritedExpanded = Boolean(
-    selectedSession?.sessionId && inheritedExpandedBySid[selectedSession.sessionId] === true,
-  );
-  const [expandingInherited, setExpandingInherited] = useState(false);
   const [locatingSource, setLocatingSource] = useState(false);
-  const expandInheritLockRef = useRef({ active: false, gen: 0, sid: null });
   const locateSourceLockRef = useRef({ active: false, gen: 0, sid: null });
   const pendingDraftBranchSendRef = useRef(null);
   const [pendingDraftSendTick, setPendingDraftSendTick] = useState(0);
-
-  useEffect(() => {
-    expandInheritLockRef.current.gen += 1;
-    expandInheritLockRef.current.active = false;
-    expandInheritLockRef.current.sid = selectedSession?.sessionId || null;
-    setExpandingInherited(false);
-  }, [selectedSession?.sessionId, paneId]);
 
   useEffect(() => {
     locateSourceLockRef.current.gen += 1;
@@ -8013,7 +8000,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => finalizedMessages.some((m) => m?.inherited === true),
     [finalizedMessages],
   );
-  const isInheritFoldActive = Boolean(canFoldInherited && !inheritedExpanded);
+  const isInheritFoldActive = Boolean(canFoldInherited);
   const reachedInheritBoundary = hasLoadedInherited || !canLoadOlder;
   const freezeOlderPagingForFold = Boolean(isInheritFoldActive && reachedInheritBoundary);
   const displayFinalizedMessages = useMemo(
@@ -15443,105 +15430,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     stNow.setActiveTabIndex(idxNow);
   }, [effectiveSideBranchParentId, effectiveSideBranchProjectHash, selectedSession?.projectPath, selectedProject?.path, paneIndexNow]);
 
-  // r365: 展开 / 收起继承历史（窗格独立锁、切会话中止、最多 8 页自动补拉触界并定位分界线）
-  const handleToggleInherited = useCallback(async () => {
-    const sel = getLocalSession();
-    const sid = sel?.sessionId;
-    const ph = sel?.projectHash;
-    if (!sid || !ph || !canFoldInherited) return;
-    if (inheritedExpanded) {
-      setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: false }));
-      return;
-    }
-    if (expandInheritLockRef.current.active && expandInheritLockRef.current.sid === sid) return;
-    const gen = ++expandInheritLockRef.current.gen;
-    expandInheritLockRef.current.active = true;
-    expandInheritLockRef.current.sid = sid;
-
-    const scrollToBoundaryOrTop = (toTop = false) => {
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          const el = containerRef.current;
-          if (!el || expandInheritLockRef.current.gen !== gen) return;
-          if (toTop) {
-            userScrolledAwayRef.current = true;
-            writeProgrammaticScroll(el, 0, 'jump');
-            setAutoScroll(false);
-            return;
-          }
-          const boundaryEl = el.querySelector('[data-testid="side-branch-inherit-boundary"]');
-          if (boundaryEl) {
-            userScrolledAwayRef.current = true;
-            const targetTop = Math.max(0, relativeOffsetTop(boundaryEl, el) - 24);
-            writeProgrammaticScroll(el, targetTop, 'jump');
-            setAutoScroll(false);
-            return;
-          }
-          const firstInherited = el.querySelector('[data-inherited-msg="1"]');
-          if (firstInherited) {
-            userScrolledAwayRef.current = true;
-            const targetTop = Math.max(0, relativeOffsetTop(firstInherited, el) - 24);
-            writeProgrammaticScroll(el, targetTop, 'jump');
-            setAutoScroll(false);
-          }
-        });
-      });
-    };
-
-    try {
-      const tabNow = paneIndexNow();
-      if (tabNow < 0) return;
-      const stInit = useStore.getState();
-      const curMsgs = stInit.paneMessagesSid?.[tabNow] === sid ? (stInit.paneMessages?.[tabNow] || []) : [];
-      const curPaging = stInit.historyPagingByTab?.[tabNow] || null;
-      let foundInherited = curMsgs.some((m) => m?.inherited === true);
-      let hasMoreNow = Boolean(curPaging?.sessionId === sid && curPaging.hasMore && !curPaging.capped);
-
-      if (!foundInherited && hasMoreNow) {
-        setExpandingInherited(true);
-        const MAX_PULL_PAGES = 8;
-        let pulled = 0;
-        while (pulled < MAX_PULL_PAGES && !foundInherited && hasMoreNow) {
-          if (expandInheritLockRef.current.gen !== gen) return;
-          const curIdx = paneIndexNow();
-          if (curIdx < 0 || useStore.getState().paneSessions?.[curIdx]?.sessionId !== sid) return;
-          const ok = await useStore.getState().loadOlderMessages(sid, ph, { tab: curIdx });
-          if (expandInheritLockRef.current.gen !== gen) return;
-          const stStep = useStore.getState();
-          if (stStep.paneSessions?.[curIdx]?.sessionId !== sid) return;
-          pulled += 1;
-          const msgsAfter = stStep.paneMessagesSid?.[curIdx] === sid ? (stStep.paneMessages?.[curIdx] || []) : [];
-          const pagingAfter = stStep.historyPagingByTab?.[curIdx] || null;
-          foundInherited = msgsAfter.some((m) => m?.inherited === true);
-          hasMoreNow = Boolean(pagingAfter?.sessionId === sid && pagingAfter.hasMore && !pagingAfter.capped);
-          if (!ok) break;
-        }
-        if (expandInheritLockRef.current.gen !== gen) return;
-        setMountFrom(0);
-        setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: true }));
-        if (!foundInherited && hasMoreNow) {
-          scrollToBoundaryOrTop(true);
-          useStore.getState().showSideBranchNotice({
-            tone: 'info',
-            text: '已连续加载 8 页仍未触及继承分界线，可继续点击顶部「加载更早的消息」手动向前查看',
-          });
-        } else {
-          scrollToBoundaryOrTop(false);
-        }
-        return;
-      }
-
-      setMountFrom(0);
-      setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: true }));
-      scrollToBoundaryOrTop(false);
-    } finally {
-      if (expandInheritLockRef.current.gen === gen) {
-        expandInheritLockRef.current.active = false;
-        setExpandingInherited(false);
-      }
-    }
-  }, [canFoldInherited, inheritedExpanded, getLocalSession, paneIndexNow, relativeOffsetTop, writeProgrammaticScroll]);
-
   // r365: 母会话窗格内执行定位高亮（支持多步工具回合 coveredUuids、跨页向前最多 8 页拉取、防重入与切会话中止）
   const executeLocateMessageInThisPane = useCallback(async (targetUuid) => {
     const sel = getLocalSession();
@@ -17262,17 +17150,14 @@ ${statsScopeLabel}`;
           onQuoteLastReply={quoteToParent}
           onCloseSplit={handleCloseSideBranchSplit}
           onCancelDraftCreate={handleCancelDraftCreate}
+          locating={locatingSource}
+          onLocateSource={handleLocateSource}
           anchorSlot={(isDraftSideBranch || canFoldInherited) ? (
             <SideBranchInheritAnchorBar
               isDraft={isDraftSideBranch}
               parentTitle={sideBranchParentTitle}
               upToUuid={isDraftSideBranch ? selectedSession?.upToUuid : null}
               summary={activeInheritanceSummary}
-              expanded={inheritedExpanded}
-              expanding={expandingInherited}
-              locating={locatingSource}
-              onToggleExpand={canFoldInherited ? handleToggleInherited : null}
-              onLocateSource={handleLocateSource}
             />
           ) : null}
         />
@@ -17613,7 +17498,6 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
                     已折叠来自主会话的 {activeInheritanceSummary?.inheritedTurnCount > 0 ? `${activeInheritanceSummary.inheritedTurnCount} 轮` : `${activeInheritanceSummary?.inheritedItemCount || 0} 条`}继承历史
                   </span>
-                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-faint">在下方发送消息开始支线对话，或点击上方「展开继承历史」查看上下文</span>
                 </div>
               ) : selectedSession?.draft ? '开始你的第一条消息 ↓'
                 : (historyLoad?.failed === 'forbidden' && historyLoad.sessionId === selectedSession?.sessionId) ? (
@@ -17670,57 +17554,6 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 const canOpenBranch = canCreateSideBranchByAuth(paneRemoteAuth);
                 const msgListOpenBranch = canOpenBranch ? openSideBranchAtTurn : null;
                 const forkDisabledByAuth = !canForkByAuth(paneRemoteAuth);
-                if (canFoldInherited && inheritedExpanded) {
-                  let lastInhIdx = -1;
-                  for (let k = peerPlacement.list.length - 1; k >= 0; k -= 1) {
-                    if (peerPlacement.list[k]?.inherited === true) { lastInhIdx = k; break; }
-                  }
-                  if (lastInhIdx >= 0) {
-                    const inhSlice = peerPlacement.list.slice(0, lastInhIdx + 1);
-                    const ownSlice = peerPlacement.list.slice(lastInhIdx + 1);
-                    return (
-                      <>
-                        <div data-testid="side-branch-inherited-messages" data-inherited-msg="1">
-                          <MessageList
-                            messages={inhSlice}
-                            onRetryTurn={stableRetryTurn}
-                            onRetryTool={stableRetryTool}
-                            onRollback={stableRollback}
-                            onFork={forkCurrentSession}
-                            forkDisabled={forkDisabledByAuth}
-                            onOpenSideBranch={msgListOpenBranch}
-                            onQuoteToParent={currentSideBranch ? quoteToParent : null}
-                            retryActiveUuid={retryActiveUuid}
-                            hiddenSendIds={sendNoticeSeen.perTurn}
-                            liveHostUuid={reattachHostUuid}
-                            liveHostValue={reattachHostValue}
-                            liveActiveUuid={reattachActiveUuid}
-                            isReadOnly={isSessionReadOnly}
-                          />
-                        </div>
-                        <SideBranchBoundaryDivider />
-                        {ownSlice.length > 0 && (
-                          <MessageList
-                            messages={ownSlice}
-                            onRetryTurn={stableRetryTurn}
-                            onRetryTool={stableRetryTool}
-                            onRollback={stableRollback}
-                            onFork={forkCurrentSession}
-                            forkDisabled={forkDisabledByAuth}
-                            onOpenSideBranch={msgListOpenBranch}
-                            onQuoteToParent={currentSideBranch ? quoteToParent : null}
-                            retryActiveUuid={retryActiveUuid}
-                            hiddenSendIds={sendNoticeSeen.perTurn}
-                            liveHostUuid={reattachHostUuid}
-                            liveHostValue={reattachHostValue}
-                            liveActiveUuid={reattachActiveUuid}
-                            isReadOnly={isSessionReadOnly}
-                          />
-                        )}
-                      </>
-                    );
-                  }
-                }
                 return (
                   <MessageList
                     messages={peerPlacement.list}
