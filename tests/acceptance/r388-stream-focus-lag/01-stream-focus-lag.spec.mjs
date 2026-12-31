@@ -159,27 +159,45 @@ test('T02 [行为1] 分屏切换聚焦主线程工作量：4 次交替切换的 
     };
     const panes = page.locator('[data-cgui="pane"]');
     const dTasks = [];
+    const idleTasks = [];
+    const dScripts = [];
+    const idleScripts = [];
     const readTotals = [];
+    const pick = (m) => ({ task: (m.TaskDuration || 0) * 1000, script: (m.ScriptDuration || 0) * 1000 });
     for (let round = 0; round < 4; round += 1) {
       const target = round % 2 === 0 ? 1 : 0;
       const box = await panes.nth(target).boundingBox();
-      const m0 = await readMetrics();
+      // 同页同负载的空闲基线窗（不点击、同样 320ms）：扣掉背景定时器/动画等与切换焦点无关的主线程工作
+      const b0 = pick(await readMetrics());
+      await page.waitForTimeout(320);
+      const b1 = pick(await readMetrics());
+      const idleTask = Math.round(b1.task - b0.task);
+      const idleScript = Math.round(b1.script - b0.script);
+      idleTasks.push(idleTask);
+      idleScripts.push(idleScript);
+      // 点击窗口
+      const m0 = pick(await readMetrics());
       await startLag(page);
       await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.4);
       await page.waitForTimeout(320);
       const s = await stopLag(page);
-      const m1 = await readMetrics();
-      const dTask = Math.round(((m1.TaskDuration || 0) - (m0.TaskDuration || 0)) * 1000);
+      const m1 = pick(await readMetrics());
+      const dTask = Math.round(m1.task - m0.task);
+      const dScript = Math.round(m1.script - m0.script);
       dTasks.push(dTask);
+      dScripts.push(dScript);
       readTotals.push(s.readTotal);
       const focused = await page.evaluate(() => [...document.querySelectorAll('[data-cgui="pane"]')].map((el) => el.getAttribute('data-pane-focused')));
       expect(focused[target], `第 ${round + 1} 次点击后目标窗格应获得焦点`).toBe('1');
-      console.log(`[T02] round${round} dTask=${dTask}ms reads=${s.readTotal} ${fmt(s.reads)}`);
+      console.log(`[T02] round${round} clickTask=${dTask}ms idleTask=${idleTask}ms clickScript=${dScript}ms idleScript=${idleScript}ms reads=${s.readTotal} ${fmt(s.reads)}`);
     }
-    const medTask = median(dTasks);
+    const netTasks = dTasks.map((v, i) => v - idleTasks[i]);
+    const netScripts = dScripts.map((v, i) => v - idleScripts[i]);
+    const medNetTask = median(netTasks);
+    const medNetScript = median(netScripts);
     const medReads = median(readTotals);
-    console.log(`[T02] median dTask=${medTask}ms reads=${medReads}`, fmt({ dTasks, readTotals }));
-    expect(medTask, `切换聚焦 4 次的主线程 TaskDuration 增量中位数应 ≤ 12ms（实测 ${medTask}ms，各次 ${fmt(dTasks)}）`).toBeLessThanOrEqual(12);
+    console.log(`[T02] median netTask=${medNetTask}ms netScript=${medNetScript}ms reads=${medReads}`, fmt({ dTasks, idleTasks, netTasks, dScripts, idleScripts, netScripts, readTotals }));
+    expect(medNetTask, `切换聚焦相对同页空闲基线的 TaskDuration 净增量中位数应 ≤ 12ms（实测 ${medNetTask}ms，净各次 ${fmt(netTasks)}）`).toBeLessThanOrEqual(12);
     expect(medReads, `切换聚焦期间布局读取次数中位数应 ≤ 4（实测 ${medReads}，各次 ${fmt(readTotals)}）`).toBeLessThanOrEqual(4);
   } finally {
     await srv.stop();
