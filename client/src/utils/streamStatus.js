@@ -593,6 +593,9 @@ export function estimateThinkingCjkWeightedLen(text) {
 const WORK_GROUP_EXPANDED_LRU_MAX = 200;
 const liveWorkExpandedBuckets = new Map(); // bucketKey (sessionId | draftKey) -> Map<segKey, boolean>
 const workGroupExpandedMap = new Map();    // `${turnUuid}:${segKey}` -> boolean (200 LRU)
+// r386:同一回合在定稿本地副本(chat-assistant-*)、历史真实 uuid 之间换过身份,展开态须共用同一组成员。
+// uuid -> Set<uuid>(同回合所有别名共用同一个集合,集合内成员互相可见)
+const workGroupTurnAliases = new Map();
 
 function lruSetWorkGroupExpanded(compositeKey, val) {
   if (workGroupExpandedMap.has(compositeKey)) {
@@ -603,6 +606,34 @@ function lruSetWorkGroupExpanded(compositeKey, val) {
     const oldest = workGroupExpandedMap.keys().next().value;
     if (oldest === undefined) break;
     workGroupExpandedMap.delete(oldest);
+  }
+}
+
+// r386:登记同一回合的多个 uuid 别名(定稿本地副本 + 流里收到的 assistant uuid + 历史 turn uuid),
+// 让完成后用户手点的展开态在本地副本换成历史回合时沿用同一份记录。已有记录迁给全体成员。
+export function linkWorkGroupTurnAliases(turnUuids) {
+  const list = [...new Set(
+    (Array.isArray(turnUuids) ? turnUuids : [turnUuids]).filter((u) => typeof u === 'string' && u),
+  )];
+  if (list.length === 0) return;
+  const merged = new Set(list);
+  for (const u of list) {
+    const prev = workGroupTurnAliases.get(u);
+    if (prev) for (const m of prev) merged.add(m);
+  }
+  if (merged.size <= 1) return;
+  const segVals = new Map();
+  for (const [key, val] of [...workGroupExpandedMap.entries()]) {
+    const ci = key.indexOf(':');
+    if (ci < 0) continue;
+    if (!merged.has(key.slice(0, ci))) continue;
+    segVals.set(key.slice(ci + 1), val);
+  }
+  for (const u of merged) workGroupTurnAliases.set(u, merged);
+  if (segVals.size) {
+    for (const u of merged) {
+      for (const [segKey, val] of segVals) lruSetWorkGroupExpanded(`${u}:${segKey}`, val);
+    }
   }
 }
 
@@ -644,27 +675,41 @@ export function clearLiveWorkGroupBucket(bucketKey) {
   liveWorkExpandedBuckets.delete(bucketKey);
 }
 
-export function commitLiveWorkGroupBucketToTurns(bucketKey, turnUuids) {
-  if (!bucketKey) return;
-  const bucket = liveWorkExpandedBuckets.get(bucketKey);
-  if (!bucket || bucket.size === 0) {
-    liveWorkExpandedBuckets.delete(bucketKey);
-    return;
-  }
-  const uuids = Array.isArray(turnUuids) ? turnUuids : [turnUuids];
-  for (const uuid of uuids) {
+// r386:回复完成时的结算折叠:该轮流式桶里的展开态不再继承进回合表;流入的桶整桶丢弃,
+// 本轮涉及的 turn uuid(定稿本地副本、流中 assistant uuid、历史回合 uuid)已有记录也清掉,
+// 使定稿副本与历史回合开局一律是折叠默认态。停止/出错收尾经 clearLiveWorkGroupBucket 同理归零。
+export function settleLiveWorkGroupBucket(bucketKey, turnUuids = []) {
+  if (bucketKey) liveWorkExpandedBuckets.delete(bucketKey);
+  const list = Array.isArray(turnUuids) ? turnUuids : [turnUuids];
+  const owners = new Set();
+  for (const uuid of list) {
     if (typeof uuid !== 'string' || !uuid) continue;
-    for (const [segKey, val] of bucket.entries()) {
-      lruSetWorkGroupExpanded(`${uuid}:${segKey}`, val);
-    }
+    owners.add(uuid);
+    const members = workGroupTurnAliases.get(uuid);
+    if (members) for (const m of members) owners.add(m);
   }
-  liveWorkExpandedBuckets.delete(bucketKey);
+  if (owners.size === 0) return;
+  for (const key of [...workGroupExpandedMap.keys()]) {
+    const ci = key.indexOf(':');
+    if (ci < 0) continue;
+    if (owners.has(key.slice(0, ci))) workGroupExpandedMap.delete(key);
+  }
 }
 
 export function getWorkGroupExpanded(turnUuid, segKey) {
   if (!turnUuid || segKey == null) return undefined;
   const k = `${turnUuid}:${segKey}`;
-  if (!workGroupExpandedMap.has(k)) return undefined;
+  if (!workGroupExpandedMap.has(k)) {
+    const members = workGroupTurnAliases.get(turnUuid);
+    if (members) {
+      for (const m of members) {
+        if (m === turnUuid) continue;
+        const mk = `${m}:${segKey}`;
+        if (workGroupExpandedMap.has(mk)) return workGroupExpandedMap.get(mk);
+      }
+    }
+    return undefined;
+  }
   const v = workGroupExpandedMap.get(k);
   // 命中刷新 LRU 顺序
   workGroupExpandedMap.delete(k);
@@ -674,5 +719,10 @@ export function getWorkGroupExpanded(turnUuid, segKey) {
 
 export function setWorkGroupExpanded(turnUuid, segKey, expanded) {
   if (!turnUuid || segKey == null) return;
+  const members = workGroupTurnAliases.get(turnUuid);
+  if (members && members.size > 1) {
+    for (const m of members) lruSetWorkGroupExpanded(`${m}:${segKey}`, expanded);
+    return;
+  }
   lruSetWorkGroupExpanded(`${turnUuid}:${segKey}`, expanded);
 }

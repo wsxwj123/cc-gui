@@ -782,6 +782,7 @@ export function CoworkBlocks({
   blocks, isLive = false, onRetryTool,
   dockKeyPrefix = 'blocks', trailing = null,
   chatMode = false, chatExpanded = false, chatFoldBar = null, chatUnfoldBar = null,
+  blockBase = 0,
 }) {
   const [override, setOverride] = useState(() => new Map());       // group key → 用户设定展开态
   // r159:总摘要行(扳手 + 最近工具标题)与「过程块自动折叠」开关都去掉了,过程块恒展开。
@@ -843,11 +844,14 @@ export function CoworkBlocks({
   // r186:重新接上一条在跑的回合、内容由历史回合画时,App 只给「正在跑的那一轮」的历史回合包一层
   // reattach:true 的宿主值 —— 它按「正在生成」对待头行承载(isLive 本身不变:正文 / 思考的流式样式不动)。
   const reattachHost = !!liveHost?.reattach;
-  const hostLive = isLive || reattachHost;
-  const activeKey = activeGroupKey(segments, hostLive);
+  // r386:并入切段后流式气泡是多个 TurnBubble(非末段 uuid='streaming-<i>'、isLive=false),
+  // 但它们同样挂在 LiveHostContext 下,折叠态应与末段共用同一流式桶(不再去读从未写入的回合表键)。
+  const liveTurnHost = isLive || reattachHost;
+  const hostLive = liveTurnHost || !!liveHost;
+  const activeKey = activeGroupKey(segments, liveTurnHost);
   // r157:流式气泡(有 LiveHostContext:主会话流式气泡,r244 起也有子代理页面在跑的那一轮)里活跃组默认收起,
   // 头行按唯一判定承载实时状态行;没有该 context 的回合仍是活跃组默认展开。
-  const hostMode = !!liveHost && hostLive;
+  const hostMode = !!liveHost && liveTurnHost;
   // 宿主值带 label(r186 重接:词取自重新接上的流,与原来底部那行同源)时用它,否则按本组 blocks 取词。
   const baseHostLabel = hostMode && isLiveLineHostedByGroup({
     blocks: list, stopping: !!liveHost.stopping, compacting: !!liveHost.compacting, chatMode,
@@ -904,11 +908,14 @@ export function CoworkBlocks({
         case 'group': {
           // r198:组里有被转到后台的命令时默认展开(直播与回看一致):它还在后台跑,「已移到后台运行 · 任务 …」要看得见。
           const autoOpen = hasMovedCommand(seg.items, movedIds) || (hostMode ? false : (seg.key === activeKey));
+          // r386:折叠态按组在整轮 blocks 中的绝对首块下标存(段起点偏移 + 段内下标),
+          // 并入切段/锚点冻结让块在两段之间移动时,同一组仍落同一个键;新组不会撞上旧组的键。
+          const foldKey = seg.key + (Number.isInteger(blockBase) && blockBase > 0 ? blockBase : 0);
           const persisted = hostLive
-            ? getLiveWorkGroupExpanded(expandMeta?.bucketKey, seg.key)
-            : getWorkGroupExpanded(expandMeta?.turnUuid, seg.key);
-          const wantOpen = override.has(seg.key)
-            ? override.get(seg.key)
+            ? getLiveWorkGroupExpanded(expandMeta?.bucketKey, foldKey)
+            : getWorkGroupExpanded(expandMeta?.turnUuid, foldKey);
+          const wantOpen = override.has(foldKey)
+            ? override.get(foldKey)
             : (persisted !== undefined ? persisted : autoOpen);
           const expanded = wantOpen;
           const isHostingThis = Boolean(hostLabel && seg.key === activeKey);
@@ -920,11 +927,11 @@ export function CoworkBlocks({
               onToggle={() => {
                 const nextVal = !expanded;
                 if (hostLive && expandMeta?.bucketKey) {
-                  setLiveWorkGroupExpanded(expandMeta.bucketKey, seg.key, nextVal);
+                  setLiveWorkGroupExpanded(expandMeta.bucketKey, foldKey, nextVal);
                 } else if (!hostLive && expandMeta?.turnUuid) {
-                  setWorkGroupExpanded(expandMeta.turnUuid, seg.key, nextVal);
+                  setWorkGroupExpanded(expandMeta.turnUuid, foldKey, nextVal);
                 }
-                setOverride((p) => { const n = new Map(p); n.set(seg.key, nextVal); return n; });
+                setOverride((p) => { const n = new Map(p); n.set(foldKey, nextVal); return n; });
               }}
               onRetryTool={onRetryTool}
               movedIds={movedIds}
@@ -1374,6 +1381,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, forkDisabled = fa
               <CoworkBlocks
                 blocks={renderBlocks}
                 isLive={isLiveStream}
+                blockBase={Number.isInteger(turn._streamBlockBase) ? turn._streamBlockBase : 0}
                 onRetryTool={onRetryTool}
                 dockKeyPrefix={turn.uuid}
                 trailing={trailing}
