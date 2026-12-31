@@ -9,7 +9,7 @@ import { ModelBadge, ProviderMark } from './ModelBadge.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { mergeProviderLists, rowIsCurrent, SOURCE_BADGE } from '../utils/providerList.js';
 import { resolveSelectorModel } from '../utils/routing.js';
-import { isSafePropertyKey, resolveEffectiveModelContextFromBinding, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
+import { isSafePropertyKey, resolveEffectiveModelContextFromBinding, resolveProviderOperationTarget, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
 import { nativeContextWindow } from '../utils/contextWindow.js';
 import { notifyOauthMissing } from '../utils/officialAuth.js';
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickModal.jsx';
@@ -475,13 +475,31 @@ export async function fetchProviderModelCandidates({
   customModels = EMPTY_ARRAY,
   fetched = EMPTY_ARRAY,
   hasSelection = false,
+  isSessionBound = false,
+  bindingUnavailable = false,
+  allowGlobalFallback = true,
 }) {
-  let prov = curProv || _modelCatalogState.curProv;
-  if (!prov) {
+  const target = resolveProviderOperationTarget({
+    curProv,
+    globalCurProv: _modelCatalogState.curProv,
+    isSessionBound,
+    bindingUnavailable,
+    allowGlobalFallback,
+  });
+  if (target.blocked) {
+    return {
+      prov: null,
+      candidates: [],
+      existing: [],
+      note: `拉取失败：${target.reason}`,
+    };
+  }
+  let prov = target.prov;
+  if (!prov && !target.noGlobalFallback) {
     try { await loadModelCatalog(false); } catch {}
     prov = _modelCatalogState.curProv;
   }
-  if (!prov) {
+  if (!prov && !target.noGlobalFallback) {
     try {
       prov = resolveCurrentProvider(await fetchProviderList());
       if (prov) _patchModelCatalog({ curProv: prov });
@@ -504,7 +522,9 @@ export async function fetchProviderModelCandidates({
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   const models = Array.isArray(d.models) ? d.models : [];
   // 实时目录进 store(官方 / 导入项无选择时下拉照旧并入全部);失败 / 空目录不覆盖上一次的目录。
-  const provKey = fetchedKey || provider || _modelCatalogState.provider;
+  const provKey = target.noGlobalFallback
+    ? (fetchedKey || (prov?.id ? `id:${prov.id}` : ''))
+    : (fetchedKey || provider || _modelCatalogState.provider);
   if (models.length && provKey) useStore.getState().setFetchedModels(provKey, models);
   // r125:三类 provider 都走勾选弹窗(P2-1)——目录只作候选,确认的才写回。
   const candidates = stripJunkModels(models);
@@ -529,8 +549,23 @@ export async function fetchProviderModelCandidates({
 // 激活 provider 的模型快照,故 provider-change 事件后重读 /api/model 即见新列表。
 // 官方 / 导入项(P2-2):选择 = 弹窗最终勾选 ∩ 本次目录,写进每 provider 模型选择存储
 // (PUT /api/provider-models/<键>);服务端 /api/model 随即只给选择 + 当前模型 + 别名。
-export async function savePickedProviderModels({ curProv, candidates = EMPTY_ARRAY, ids = EMPTY_ARRAY }) {
-  const prov = curProv || _modelCatalogState.curProv;
+export async function savePickedProviderModels({
+  curProv,
+  candidates = EMPTY_ARRAY,
+  ids = EMPTY_ARRAY,
+  isSessionBound = false,
+  bindingUnavailable = false,
+  allowGlobalFallback = true,
+}) {
+  const target = resolveProviderOperationTarget({
+    curProv,
+    globalCurProv: _modelCatalogState.curProv,
+    isSessionBound,
+    bindingUnavailable,
+    allowGlobalFallback,
+  });
+  if (target.blocked) throw new Error(target.reason);
+  const prov = target.prov;
   if (!prov || !ids.length) return { ok: false, skipped: true, note: '' };
   if (prov.kind === 'custom') {
     const nextModels = replaceModelLines(prov.models || [], candidates, ids);
@@ -676,10 +711,12 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     globalCurrentModel,
   ]);
   const isSessionBound = effectiveCtx.isSessionBound;
+  const bindingUnavailable = effectiveCtx.bindingUnavailable;
   const availableModels = isSessionBound ? effectiveCtx.availableModels : globalAvailableModels;
   const provider = isSessionBound ? effectiveCtx.providerName : catalog.provider;
   const curProv = isSessionBound ? effectiveCtx.curProv : catalog.curProv;
   const hasSelection = isSessionBound ? effectiveCtx.hasSelection : catalog.hasSelection;
+  const boundFetchBlocked = isSessionBound && (!curProv || bindingUnavailable);
   const providerHint = isSessionBound ? effectiveCtx.providerHint : (globalCurrentProvider?.providerHint || 'anthropic');
   const openAIProtocol = isSessionBound
     ? (effectiveCtx.protocol === 'openai')
@@ -843,6 +880,10 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   }, [open, view, closeSubmenu]);
 
   const doFetch = async () => {
+    if (boundFetchBlocked) {
+      setFetchNote('当前会话绑定的服务商不可用，无法拉取模型');
+      return;
+    }
     // r349 M3: 点击「拉取」先立即关闭主卡 model-hub-popover 再打开 ModelPickModal，彻底避免双层叠加与 Esc 冲突
     closeAll({ restoreFocus: false });
     setPickModalOpen(true);
@@ -852,7 +893,15 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     setFetchNote('');
     try {
       const { candidates, existing, note } = await fetchProviderModelCandidates({
-        curProv, provider, fetchedKey: fetchedCacheKey, availableModels, customModels: safeCustomModels, fetched, hasSelection,
+        curProv,
+        provider,
+        fetchedKey: fetchedCacheKey,
+        availableModels,
+        customModels: safeCustomModels,
+        fetched,
+        hasSelection,
+        isSessionBound,
+        bindingUnavailable,
       });
       setPickExisting(existing || EMPTY_ARRAY);
       if (!candidates.length) {
@@ -873,8 +922,12 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     setPickModalOpen(false);
     setPickCandidates(null);
     setPickEmptyMsg('');
+    if (boundFetchBlocked) {
+      setFetchNote('当前会话绑定的服务商不可用，已禁止写回全局服务商');
+      return;
+    }
     try {
-      const res = await savePickedProviderModels({ curProv, candidates, ids });
+      const res = await savePickedProviderModels({ curProv, candidates, ids, isSessionBound, bindingUnavailable });
       if (res.note) setFetchNote(res.note);
       // 回写模型后立即同步思考强度能力回落
       const latestModel = resolveSelectorModel(useStore.getState(), permKey);
@@ -908,9 +961,10 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   };
 
   const handleCustomSubmit = () => {
+    if (bindingUnavailable) return;
     const id = customInput.trim();
     if (!id) return;
-    useStore.getState().addCustomModel(id);
+    if (!isSessionBound) useStore.getState().addCustomModel(id);
     setCustomInput('');
     selectModel(id);
   };
@@ -939,10 +993,12 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     .filter((id) => match(id, id))
     .map((id) => ({ id, name: id }));
 
-  if (!currentModel) return null;
+  if (!currentModel && !isSessionBound) return null;
 
   const isComposer = variant === 'composer';
-  const shortModelLabel = formatComposerModelLabel(currentModel);
+  const shortModelLabel = currentModel
+    ? formatComposerModelLabel(currentModel)
+    : (bindingUnavailable ? '绑定不可用' : '未选择模型');
   const composerLabel = isComposer ? shortModelLabel : '';
 
   const hubPopoverClassName = view === 'root'
@@ -970,12 +1026,14 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
         className={isComposer
           ? 'flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control cg-hover transition-colors min-w-0 max-w-full overflow-hidden'
           : `flex items-center gap-1 md:h-7 max-md:py-1 rounded-control cg-hover transition-colors overflow-hidden ${compact ? 'px-2' : 'px-2.5'}`}
-        title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''} · 思考强度: ${locked ? '不支持' : displayEffort.label}`}
+        title={bindingUnavailable
+          ? `当前会话绑定的服务商（${provider || '独立服务商'}）不可用，请重新确认或恢复跟随全局`
+          : `模型: ${currentModel || '未选择模型'}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''} · 思考强度: ${locked ? '不支持' : displayEffort.label}`}
       >
-        <Cpu size={14} className={`${isComposer ? 'cgui-model-icon ' : ''}text-ink-muted shrink-0`} />
+        <Cpu size={14} className={`${isComposer ? 'cgui-model-icon ' : ''}${bindingUnavailable ? 'text-error' : 'text-ink-muted'} shrink-0`} />
         {isComposer ? (
           <>
-            <span className="ctrl-label cgui-model-label text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[184px]">
+            <span className={`ctrl-label cgui-model-label text-[length:var(--fs-ui)] leading-[1.2] font-body whitespace-nowrap min-w-0 truncate max-w-[184px] ${bindingUnavailable ? 'text-error font-medium' : 'text-ink-soft'}`}>
               {composerLabel}
             </span>
             {has1m && (
@@ -989,7 +1047,13 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           </>
         ) : (
           <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
-            <ModelBadge model={currentModel} compact={compact} />
+            {currentModel ? (
+              <ModelBadge model={currentModel} compact={compact} />
+            ) : (
+              <span className={`text-[length:var(--fs-ui)] leading-[1.2] font-body truncate ${bindingUnavailable ? 'text-error font-medium' : 'text-ink-muted'}`}>
+                {shortModelLabel}
+              </span>
+            )}
             {provider && provider !== 'Anthropic' && !compact && (
               <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
             )}
@@ -1093,8 +1157,9 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 aria-checked={has1m}
                 data-testid="model-1m-toggle"
                 onClick={toggle1m}
+                disabled={bindingUnavailable || !currentModel}
                 title={native1m ? '该模型原生支持 1M 上下文' : '追加或移除 [1m] 上下文后缀'}
-                className={`px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] font-mono shrink-0 transition-colors border ${
+                className={`px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] font-mono shrink-0 transition-colors border disabled:opacity-45 disabled:cursor-not-allowed ${
                   has1m
                     ? 'bg-accent text-on-accent border-accent'
                     : 'bg-canvas-warm text-ink-muted border-canvas-deep hover:text-ink'
@@ -1106,8 +1171,9 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 type="button"
                 data-testid="model-fetch-btn"
                 onClick={doFetch}
-                disabled={fetching}
-                className="px-1.5 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] border border-canvas-deep bg-canvas-warm text-ink-soft hover:text-ink rounded disabled:opacity-50 shrink-0 transition-colors"
+                disabled={fetching || boundFetchBlocked}
+                title={boundFetchBlocked ? '当前会话绑定的服务商不可用，无法拉取模型' : undefined}
+                className="px-1.5 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] border border-canvas-deep bg-canvas-warm text-ink-soft hover:text-ink rounded disabled:opacity-50 disabled:cursor-not-allowed shrink-0 transition-colors"
               >
                 {fetching ? '拉取中…' : '拉取'}
               </button>
@@ -1115,6 +1181,11 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
 
             {/* 紧凑搜索框 + 独立紧凑自定义模型 ID 行 */}
             <div className="shrink-0 px-2.5 py-2 border-b border-canvas-deep/70 bg-canvas space-y-1.5">
+              {bindingUnavailable && (
+                <div className="text-[length:var(--fs-ui)] text-error font-body leading-snug">
+                  当前会话绑定的服务商不可用，请在单会话服务商选择器重新确认或切回「跟随全局」。
+                </div>
+              )}
               {currentForeign && (
                 <div className="text-[length:var(--fs-ui)] text-warning font-body leading-snug">
                   当前模型 <code className="font-mono">{currentModel}</code> 不属于当前 Provider，请改选或切换 Provider。
@@ -1132,15 +1203,16 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 <input
                   type="text"
                   value={customInput}
+                  disabled={bindingUnavailable}
                   onChange={(e) => setCustomInput(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) handleCustomSubmit(); }}
                   placeholder="自定义模型 ID..."
-                  className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded-md px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink focus:outline-none focus:border-accent/50"
+                  className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded-md px-2 py-1 text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink focus:outline-none focus:border-accent/50 disabled:opacity-50"
                 />
                 <button
                   type="button"
                   onClick={handleCustomSubmit}
-                  disabled={!customInput.trim()}
+                  disabled={bindingUnavailable || !customInput.trim()}
                   className="px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-accent text-on-accent rounded-md hover:bg-accent-hover disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors shrink-0"
                 >
                   应用

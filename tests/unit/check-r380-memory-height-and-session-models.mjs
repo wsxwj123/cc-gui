@@ -14,6 +14,7 @@ import {
   isSafePropertyKey,
   resolveEffectiveModelContextForSession,
   resolveProviderDescriptorById,
+  resolveProviderOperationTarget,
   resolveSessionProviderBindingForPermKey,
 } from '../../client/src/utils/sessionProviderModel.js';
 import { resolveSelectorModel } from '../../client/src/utils/routing.js';
@@ -511,6 +512,68 @@ check('12. [R1-重要5/建议2/建议3] 绑定失效显式拦截绝不放行旧�
   assert.ok(selectorsSrc.includes('const fetchedCacheKey = isSessionBound'));
   const provSelSrc = fs.readFileSync(path.join(root, 'client/src/components/SessionProviderSelector.jsx'), 'utf8');
   assert.ok(provSelSrc.includes('else if (!nextModel && curPin && !inNewProvider(curPin))'));
+});
+
+check('13. [R2-重要1] ModelSelector 在独立绑定失效或空默认模型下保持可见触发器与明确占位文案', () => {
+  const selectorsSrc = fs.readFileSync(path.join(root, 'client/src/components/SessionSelectors.jsx'), 'utf8');
+  assert.ok(
+    selectorsSrc.includes('if (!currentModel && !isSessionBound) return null;'),
+    'ModelSelector 不得在 isSessionBound 且 currentModel 为空时返回 null 隐藏整按钮',
+  );
+  assert.equal(
+    selectorsSrc.includes('if (!currentModel) return null;'),
+    false,
+    '不得保留无条件 if (!currentModel) return null',
+  );
+  assert.ok(selectorsSrc.includes("bindingUnavailable ? '绑定不可用' : '未选择模型'"), '失效态与空默认态须有明确占位文案');
+  assert.ok(selectorsSrc.includes('disabled={fetching || boundFetchBlocked}'), '绑定态不可用/缺 curProv 时须禁用拉取按钮');
+  assert.ok(selectorsSrc.includes('disabled={bindingUnavailable}'), '绑定失效态须禁用自定义模型输入框防错误写入');
+  assert.ok(selectorsSrc.includes('if (bindingUnavailable) return;'), 'handleCustomSubmit 须拦截失效绑定写入');
+});
+
+check('14. [R2-重要2] 绑定态拉取与写回严禁回退全局 _modelCatalogState.curProv（运行时纯函数 + 源码接线）', () => {
+  const globalProv = { kind: 'custom', id: 'prov-alpha', name: 'Provider Alpha', models: ['alpha-model-1'] };
+  const boundProv = { kind: 'custom', id: 'prov-beta', name: 'Provider Beta', models: ['beta-model-x'] };
+
+  // 独立绑定态且 curProv 为空 → 拒绝并绝不回退 globalProv
+  const rMissing = resolveProviderOperationTarget({ curProv: null, globalCurProv: globalProv, isSessionBound: true, bindingUnavailable: false });
+  assert.equal(rMissing.blocked, true);
+  assert.equal(rMissing.prov, null);
+  assert.ok(rMissing.reason.includes('禁止操作全局服务商'));
+
+  // 独立绑定态且 bindingUnavailable 为真（即便传了旧 curProv）→ 拒绝
+  const rUnavail = resolveProviderOperationTarget({ curProv: boundProv, globalCurProv: globalProv, isSessionBound: true, bindingUnavailable: true });
+  assert.equal(rUnavail.blocked, true);
+  assert.equal(rUnavail.prov, null);
+
+  // 显式 allowGlobalFallback: false 且缺 curProv → 拒绝
+  const rNoFallback = resolveProviderOperationTarget({ curProv: null, globalCurProv: globalProv, allowGlobalFallback: false });
+  assert.equal(rNoFallback.blocked, true);
+  assert.equal(rNoFallback.prov, null);
+
+  // 独立绑定态且 curProv 有效 → 精准返回本会话 boundProv
+  const rBoundOk = resolveProviderOperationTarget({ curProv: boundProv, globalCurProv: globalProv, isSessionBound: true, bindingUnavailable: false });
+  assert.equal(rBoundOk.blocked, false);
+  assert.equal(rBoundOk.prov, boundProv);
+
+  // 非绑定态缺 curProv → 正常回退 globalProv
+  const rGlobalOk = resolveProviderOperationTarget({ curProv: null, globalCurProv: globalProv, isSessionBound: false, bindingUnavailable: false });
+  assert.equal(rGlobalOk.blocked, false);
+  assert.equal(rGlobalOk.prov, globalProv);
+
+  // 核查 SessionSelectors.jsx 与 App.jsx MobileModelPage 接线
+  const selectorsSrc = fs.readFileSync(path.join(root, 'client/src/components/SessionSelectors.jsx'), 'utf8');
+  assert.equal((selectorsSrc.match(/resolveProviderOperationTarget\(/g) || []).length >= 2, true, 'fetch 与 save 两处均须走 resolveProviderOperationTarget');
+  assert.ok(selectorsSrc.includes('savePickedProviderModels({ curProv, candidates, ids, isSessionBound, bindingUnavailable })'));
+  const appSrc = fs.readFileSync(path.join(root, 'client/src/App.jsx'), 'utf8');
+  assert.ok(appSrc.includes('disabled={fetching || isMobileRestricted || boundFetchBlocked}'), 'MobileModelPage 须在 boundFetchBlocked 时禁用拉取');
+  assert.ok(appSrc.includes('savePickedProviderModels({ curProv, candidates, ids, isSessionBound, bindingUnavailable })'), 'MobileModelPage 保存须传 isSessionBound/bindingUnavailable');
+});
+
+check('15. [R2-建议1] sessionStore.js clearModelFor 与 setFetchedModels 拦截原型保留键', () => {
+  const storeSrc = fs.readFileSync(path.join(root, 'client/src/stores/sessionStore.js'), 'utf8');
+  assert.ok(storeSrc.includes('clearModelFor: (key) => {\n    if (!key || isDangerousObjectKey(key)) return;'), 'clearModelFor 须经 isDangerousObjectKey 守卫');
+  assert.ok(storeSrc.includes('setFetchedModels: (provider, models) => {\n    if (!provider || isDangerousObjectKey(provider)) return;'), 'setFetchedModels 须经 isDangerousObjectKey 守卫');
 });
 
 console.log(`\ncheck-r380-memory-height-and-session-models: ${passed} passed, ${failed} failed`);

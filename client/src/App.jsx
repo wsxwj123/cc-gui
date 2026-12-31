@@ -19337,10 +19337,12 @@ function MobileModelPage({ permKey }) {
     globalCurrentModel,
   ]);
   const isSessionBound = effectiveCtx.isSessionBound;
+  const bindingUnavailable = effectiveCtx.bindingUnavailable;
   const availableModels = isSessionBound ? effectiveCtx.availableModels : globalAvailableModels;
   const provider = isSessionBound ? effectiveCtx.providerName : (catalog.provider || storeProvider);
   const curProv = isSessionBound ? effectiveCtx.curProv : catalog.curProv;
   const hasSelection = isSessionBound ? effectiveCtx.hasSelection : catalog.hasSelection;
+  const boundFetchBlocked = isSessionBound && (!curProv || bindingUnavailable);
   const fetchedCacheKey = isSessionBound
     ? (effectiveCtx.bindingUnavailable ? '' : (curProv?.id ? `id:${curProv.id}` : (effectiveCtx.providerId ? `id:${effectiveCtx.providerId}` : '')))
     : provider;
@@ -19369,18 +19371,30 @@ function MobileModelPage({ permKey }) {
     if (!base) return;
     useStore.getState().setModelFor(permKey, has1m ? base : `${base}[1m]`);
   };
-  const addCustom = (v) => { useStore.getState().addCustomModel(v); pick(v); };
+  const addCustom = (v) => {
+    if (bindingUnavailable) return;
+    if (!isSessionBound) useStore.getState().addCustomModel(v);
+    pick(v);
+  };
   const safeCustomModels = isSessionBound ? EMPTY_ARRAY : sanitizeCustomModels(customModels);
   // r304: 手机端「拉取最新」复用桌面同一条候选拉取 + ModelPickModal 勾选写回链路。
   useEffect(() => {
-    if (isMobileRestricted) setPickCandidates(null);
-  }, [isMobileRestricted]);
+    if (isMobileRestricted || boundFetchBlocked) setPickCandidates(null);
+  }, [isMobileRestricted, boundFetchBlocked]);
   const doFetch = async () => {
-    if (isMobileRestricted) return;
+    if (isMobileRestricted || boundFetchBlocked) return;
     setFetching(true); setFetchNote('');
     try {
       const { candidates, existing, note } = await fetchProviderModelCandidates({
-        curProv, provider, fetchedKey: fetchedCacheKey, availableModels, customModels: safeCustomModels, fetched, hasSelection,
+        curProv,
+        provider,
+        fetchedKey: fetchedCacheKey,
+        availableModels,
+        customModels: safeCustomModels,
+        fetched,
+        hasSelection,
+        isSessionBound,
+        bindingUnavailable,
       });
       if (!candidates.length) {
         setFetchNote(note);
@@ -19393,11 +19407,11 @@ function MobileModelPage({ permKey }) {
     setFetching(false);
   };
   const applyPick = async (ids) => {
-    if (isMobileRestricted) { setPickCandidates(null); return; }
+    if (isMobileRestricted || boundFetchBlocked) { setPickCandidates(null); return; }
     const candidates = pickCandidates || [];
     setPickCandidates(null);
     try {
-      const res = await savePickedProviderModels({ curProv, candidates, ids });
+      const res = await savePickedProviderModels({ curProv, candidates, ids, isSessionBound, bindingUnavailable });
       if (res.note) setFetchNote(res.note);
     } catch (e) { setFetchNote('保存失败：' + e.message); }
   };
@@ -19413,14 +19427,21 @@ function MobileModelPage({ permKey }) {
   return (
     <div className="py-1">
       <div className="px-4 py-2.5 border-b border-canvas-deep/40 space-y-2">
+        {bindingUnavailable && (
+          <div className="text-[length:var(--fs-ui)] text-error font-body leading-snug">
+            当前会话绑定的服务商不可用，请在单会话服务商选择器重新确认或切回「跟随全局」。
+          </div>
+        )}
         <div className="flex gap-2">
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型…"
             className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink focus:outline-none focus:border-accent" />
           <button
             type="button"
-            onClick={() => { if (!isMobileRestricted) void doFetch(); }}
-            disabled={fetching || isMobileRestricted}
-            title={isMobileRestricted ? '公网受限模式禁止拉取并写回模型列表' : undefined}
+            onClick={() => { if (!isMobileRestricted && !boundFetchBlocked) void doFetch(); }}
+            disabled={fetching || isMobileRestricted || boundFetchBlocked}
+            title={isMobileRestricted
+              ? '公网受限模式禁止拉取并写回模型列表'
+              : (boundFetchBlocked ? '当前会话绑定的服务商不可用，无法拉取模型' : undefined)}
             className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-accent text-accent rounded-lg disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
           >
             {fetching ? '拉取中…' : '拉取最新'}
@@ -19428,12 +19449,12 @@ function MobileModelPage({ permKey }) {
         </div>
         {/* 修正批#5:自定义模型 ID 输入框移到页顶(与桌面弹层一致),列表长了不用滚着找。 */}
         <div className="flex gap-2">
-          <input value={customInput} onChange={(e) => setCustomInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) { const v = customInput.trim(); if (v) { addCustom(v); setCustomInput(''); } } }}
+          <input value={customInput} disabled={bindingUnavailable} onChange={(e) => setCustomInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) { const v = customInput.trim(); if (v && !bindingUnavailable) { addCustom(v); setCustomInput(''); } } }}
             placeholder="自定义模型 ID…"
-            className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink focus:outline-none focus:border-accent" />
-          <button onClick={() => { const v = customInput.trim(); if (v) { addCustom(v); setCustomInput(''); } }}
-            disabled={!customInput.trim()}
+            className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink focus:outline-none focus:border-accent disabled:opacity-50" />
+          <button onClick={() => { const v = customInput.trim(); if (v && !bindingUnavailable) { addCustom(v); setCustomInput(''); } }}
+            disabled={bindingUnavailable || !customInput.trim()}
             className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-accent text-on-accent rounded-lg disabled:bg-canvas-deep disabled:text-ink-ghost">应用</button>
         </div>
         {fetchNote && <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">{fetchNote}</div>}

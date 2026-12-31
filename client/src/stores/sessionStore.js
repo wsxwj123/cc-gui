@@ -3499,7 +3499,7 @@ export const useStore = create((set, get) => ({
   },
   // r380: 仅清理指定会话的过时模型钉选（如单会话切回「跟随全局」且原绑定模型不在全局白名单内），绝不动全局与其他窗格。
   clearModelFor: (key) => {
-    if (!key) return;
+    if (!key || isDangerousObjectKey(key)) return;
     const cur = get().modelBySession || {};
     if (!Object.prototype.hasOwnProperty.call(cur, key)) return;
     const next = { ...cur };
@@ -3797,7 +3797,7 @@ export const useStore = create((set, get) => ({
   // closing/reopening the picker instead of vanishing with the component's state.
   fetchedByProvider: {},
   setFetchedModels: (provider, models) => {
-    if (!provider) return;
+    if (!provider || isDangerousObjectKey(provider)) return;
     set({ fetchedByProvider: { ...get().fetchedByProvider, [provider]: Array.isArray(models) ? models : [] } });
   },
   // User-defined model ids, persisted GUI-side and merged into the model list so

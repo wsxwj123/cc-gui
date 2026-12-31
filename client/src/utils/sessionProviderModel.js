@@ -455,3 +455,30 @@ export function resolveEffectiveModelContextForSession(s, permKey, opts = {}) {
     globalCurrentModel: st.currentModel,
   });
 }
+
+/**
+ * 解析「拉取模型候选 / 保存勾选模型」允许操作的目标 Provider。
+ * 当处于单会话独立绑定态（或显式关闭 allowGlobalFallback）时，严禁回退至全局 globalCurProv，
+ * 避免失效绑定或目录未就绪窗口误操作全局服务商配置。
+ */
+export function resolveProviderOperationTarget({
+  curProv = null,
+  globalCurProv = null,
+  isSessionBound = false,
+  bindingUnavailable = false,
+  allowGlobalFallback = true,
+} = {}) {
+  const noGlobalFallback = Boolean(isSessionBound) || allowGlobalFallback === false;
+  if (noGlobalFallback) {
+    if (!curProv || bindingUnavailable) {
+      return {
+        prov: null,
+        blocked: true,
+        noGlobalFallback: true,
+        reason: '当前会话绑定的服务商不可用，已禁止操作全局服务商',
+      };
+    }
+    return { prov: curProv, blocked: false, noGlobalFallback: true, reason: '' };
+  }
+  return { prov: curProv || globalCurProv || null, blocked: false, noGlobalFallback: false, reason: '' };
+}
