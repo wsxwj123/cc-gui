@@ -398,7 +398,7 @@ await check('M2-4: sessionStore 单调 wsSeq/reqSeq 防倒灌、防 idle 复活�
   assert.equal(useStore.getState().sdkSessionStateBySid.s2?.state, 'requires_action');
 });
 
-await check('M2-5: computePendingSessions 过滤已归档、纯 WS 未展开兜底、严格优先级排序与显式 idle 防复活', () => {
+await check('M2-5: computePendingSessions 过滤已归档、排除运行中仅收拢待审批与未读、纯 WS 未展开兜底与优先级排序', () => {
   const res = computePendingSessions({
     projects: [
       { hash: 'p1', path: '/ws/proj-alpha' },
@@ -431,18 +431,17 @@ await check('M2-5: computePendingSessions 过滤已归档、纯 WS 未展开兜�
     },
   });
 
-  assert.equal(res.counts.total, 4);
+  assert.equal(res.counts.total, 3);
   assert.equal(res.counts.requiresAction, 1);
-  assert.equal(res.counts.running, 1);
+  assert.equal(res.counts.running, 0);
   assert.equal(res.counts.unread, 2);
   assert.deepEqual(res.items.map((x) => [x.sessionId, x.kind]), [
     ['sReqUnexpanded', 'requires_action'],
-    ['sRun', 'running'],
     ['sUnread', 'unread'],
     ['sNoHash', 'unread'],
   ]);
   assert.equal(res.items[0].projectName, 'proj-alpha');
-  assert.equal(res.items[3].projectHash, null, '缺失 projectHash 保持安全 null');
+  assert.equal(res.items[2].projectHash, null, '缺失 projectHash 保持安全 null');
 });
 
 await check('M2-6: markSessionsRecentlyDeleted 与 isRecentlyDeleted 10s 窗口短路守卫', async () => {
