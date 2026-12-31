@@ -1,0 +1,12 @@
+{
+  "version": "0.2.517",
+  "date": "2026-12-31",
+  "groups": [
+    {
+      "title": "修复",
+      "items": [
+        "**修复 macOS 公开版 CI 打包校验失败**：无签名公开版 CI 构建跳过外层 `CC-GUI.app` 的 `codesign --verify` 检查（保留嵌套 `CuaDriver.app` 原签名与 entitlements 校验、内置运行时与 `node-pty` 烟测），接续发布 `0.2.516`（及 `r382`/`r383`）全部功能与修复。"
+      ]
+    }
+  ]
+}

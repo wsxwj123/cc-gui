@@ -101,7 +101,11 @@ jobs:
         run: |
           set -euo pipefail
           APP="src-tauri/target/release/bundle/macos/CC-GUI.app"
-          /usr/bin/codesign --verify --deep --strict "$APP"
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            /usr/bin/codesign --verify --deep --strict "$APP"
+          else
+            echo "unsigned macOS CI build: skipping outer CC-GUI.app codesign verification"
+          fi
           VENDOR_DRIVER="vendor/cua-driver/CuaDriver.app"
           NEST_DRIVER="$APP/Contents/Resources/_up_/vendor/cua-driver/CuaDriver.app"
           if [ -d "$VENDOR_DRIVER" ] || [ -d "$NEST_DRIVER" ]; then
