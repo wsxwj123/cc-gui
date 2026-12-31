@@ -5063,11 +5063,11 @@ function HomeState({ tabIndex = 0 }) {
                     openProjectListbox(event.key);
                   }
                 }}
-                className="flex w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
+                className="inline-flex max-w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
                 title={project ? formatPath(project.path) : '选择工作区'}
               >
                 <FolderOpen size={14} className="text-ink-faint shrink-0" />
-                <span className="truncate min-w-0 flex-1 text-left">{project ? formatPathShort(project.path) : '选择工作区'}</span>
+                <span className="truncate min-w-0 text-left">{project ? formatPathShort(project.path) : '选择工作区'}</span>
                 <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
               </button>
               <AnchoredPopover anchorRef={projBtnRef} open={projOpen}
