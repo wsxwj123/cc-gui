@@ -1551,6 +1551,12 @@ function useResolvedWindow(model, { sessionId = null, draftId = null } = {}) {
 // 「已完成」不显示重新运行(用户报的 bug)。新活动到达且处于终态时复活为 working(清 finishedAt)。
 // 只在 assistant 侧(message_start / 整条 assistant 消息)调用,不在 user/tool_result 侧,否则
 // 完成后迟到的 tool_result 对账会误复活。终态判断做门控,避免每 token 抖动。
+// r391:用户发送流收到「可续跑的非终态 done」(服务端带 idlePaused:true —— 主回合 result 后转空闲、常驻进程仍在)
+// 且本流零产出时的空回复确认观察窗。窗口内同 pid 若被主回合续跑复活,后台轮询(1.5s 周期)会发现并自动重接,
+// 重接流抢占 streamTurnToken 使本流 isCurrentTurn() 变假 → 不再判空回复;窗口过后仍无复活才按终态空回复提示。
+// 7s 覆盖最常见的复活延迟(假命令行复现样本 4.6s)加一轮轮询(1.5s)后仍有余量;任何新流开始时(含自动重接)还会立即清掉待定定时器。
+// 真正的终态空回复只推迟这几秒出现。
+const IDLE_PAUSED_EMPTY_CONFIRM_MS = 7000;
 const AGENT_TERMINAL_STATUS = ['done', 'error', 'stopped'];
 function reviveAgentIfTerminal(store, agentId) {
   if (!agentId) return;
@@ -7204,6 +7210,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 每次真正进入发送/reattach 起流前同步递增。旧 finally 的异步轮询只认自己的 token，
   // 不再等 /api/chat 返回 pid 才判断新回合是否已经开始。
   const streamTurnTokenRef = useRef(0);
+  // r391:等待观察窗确认的空回复提示定时器(非终态 idlePaused done 之后);有新流开始(含自动重接待复活进程)立即作废。
+  const pendingEmptyNoticeTimerRef = useRef(null);
   // r177:本窗格切会话的次数(切会话清理处递增,草稿升级成真会话不算)。发送开始时记下,
   // POST 返回后对比 —— 变过就说明发起之后离开过这个会话,最初那次发送让位(见 shouldYieldOrphanSend)。
   const paneSwitchCountRef = useRef(0);
@@ -7253,6 +7261,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     releasePaneStreamReg();
     if (abortRef.current) { try { abortRef.current.abort(); } catch {} abortRef.current = null; }
     if (attachRetryTimerRef.current) { clearTimeout(attachRetryTimerRef.current); attachRetryTimerRef.current = null; }
+    // r391:断开本端 SSE 的这一刻(切会话真正离开 / 卸载 / 关窗格),挂起等待观察窗的空回复提示一并作废。
+    // 此前只在新流开始处清:切走后旧流的 isCurrentTurn() 仍为真(token 未变),卸载后组件已拆除,
+    // 定时器到点会向已离开窗格的 chatMessages 写入提示,或对已卸载组件 setState。
+    // 只放在 detachStream 内:草稿升级(isPromotion)与 /clear 换绑不走这里,正在观察的提示不受影响。
+    if (pendingEmptyNoticeTimerRef.current) {
+      clearTimeout(pendingEmptyNoticeTimerRef.current);
+      pendingEmptyNoticeTimerRef.current = null;
+    }
     activeProcRef.current = null;
     // r119:丢掉挂起的流式提交(卸载/切会话)。收尾路径(broken 流的 finally)也会再 cancel
     // 一次,幂等;此处保证"组件已经拆了"这一刻不再有任何排队中的帧回调。
@@ -9798,6 +9814,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
     // 本次真正起流的 generation。必须在任何 await、updateStreaming(true) 和用户消息写入前
     // 同步抢占；否则旧回合 finally 的落盘轮询会在本回合尚未拿到 pid 时误判为“没有新回合”。
+    // r391:任何新流开始(新回合 / 自动重接)都作废上一流待定的空回复提示确认 —— 重接到同一 pid 的活流程即说明上次收尾不是终态。
+    if (pendingEmptyNoticeTimerRef.current) {
+      clearTimeout(pendingEmptyNoticeTimerRef.current);
+      pendingEmptyNoticeTimerRef.current = null;
+    }
     const streamTurnToken = ++streamTurnTokenRef.current;
     const isCurrentTurn = () => isCurrentStreamTurn(streamTurnTokenRef.current, streamTurnToken);
     const paneSwitchCountAtSend = paneSwitchCountRef.current; // r177:POST 返回后的让位判据用
@@ -10868,6 +10889,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       };
       // 本流是否收到过 done 事件(正常收尾)。
       let sawDoneEvent = false;
+      // r391:本流收到过带 idlePaused:true 的非终态 done(服务端转空闲、同进程可被续跑复活),空回复判定须等观察窗确认。
+      let sawIdlePausedDone = false;
       // r29:CLI 2.1.x 的 /clear 已是「轮换新会话」语义 —— 流里先发
       // conversation_reset(session_id=旧,new_conversation_id=新)再发 init(新 sid)。
       // 记下旧 sid,init 到达时允许窗格换绑(见 isResetBindingOrigin)。
@@ -12254,7 +12277,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           //   - type:"error"  (our server's stderr/spawn fail wrapper)
           //   - type:"result" with is_error:true (CLI's own error envelope,
           //     e.g. "No conversation found with session ID: ...")
-          if (event.type === 'error' || (event.type === 'result' && (event.is_error || /^error_/.test(event.subtype || '')))) {
+          if (event.type === 'error' || (event.type === 'result' && (event.is_error || /^error_/.test(event.subtype || '')) && !event.parent_tool_use_id)) {
             // P1-1:服务端把 CLI stdout 里任意非 JSON 行(banner/调试/ANSI 噪声)包成
             // {type:'error',error:'bad-line'}。这类是良性噪声,绝不能当致命错误弹❌+break
             // 中止整轮(否则后续有效事件含 result 全丢,进程其实还在跑)。直接跳过。
@@ -12483,7 +12506,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 占用瞬间虚高爆表(实测第三方可冲到 500k/200k)→ 误触发 auto-compact。徽章的
           // 「当前上下文占用」只取单次调用口径,已由 message_start/message_delta
           // 实时提供(末次调用 = 当前真实上下文)。compact 回合的 usage 也是旧大上下文,同样不取。
-          if (event.type === 'result' && !isCompact && (event.usage || event.modelUsage)) {
+          // r391:带 parent_tool_use_id 的子代理/内部 result 不得覆盖主回合的用量/耗时/成本/建议状态/错误判定(顶层判据与 !event.parent_tool_use_id 对齐)。
+          if (event.type === 'result' && !isCompact && (event.usage || event.modelUsage) && !event.parent_tool_use_id) {
             resultUsage = resolveTurnUsage(event.usage, event.modelUsage, turnModel);
             // R251-2: 无 turn_metrics 时的回落耗时统一优先 duration_ms（与磁盘 system/turn_duration 同源）
             if (typeof event.duration_ms === 'number' && event.duration_ms > 0) {
@@ -12502,7 +12526,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // ⚠️ 红线:只读 contextWindow;modelUsage 里的聚合用量(整轮累计口径)与
           // result.usage 都不准当"当前占用",绝不写入徽章分子(分子仍只来自
           // message_start/message_delta)。
-          if (event.type === 'result' && event.modelUsage) {
+          if (event.type === 'result' && event.modelUsage && !event.parent_tool_use_id) {
             const cliWin = pickCliContextWindow(event.modelUsage, turnModel);
             if (cliWin) {
               const winScope = streamSid
@@ -12524,12 +12548,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           }
           // 输入预测(A):result 之后 server 留 4s 等待窗收 prompt_suggestion,期间流
           // 还没结束。如实标注在等什么(建议到达/超时收尾/中间 result 后新内容都会清)。
-          if (event.type === 'result' && !event.is_error && suggestOnClient && !isCompact && !isClear) {
+          if (event.type === 'result' && !event.is_error && suggestOnClient && !isCompact && !isClear && !event.parent_tool_use_id) {
             setLiveStatus({ text: '正在预测下一步输入…' });
           }
           // Z1:CLI 在 result 事件上报本轮实际成本 total_cost_usd,比单价表估算
           // 权威。compact 回合除外(其成本属压缩开销,且 usage 是压缩前旧上下文)。
-          if (event.type === 'result' && !isCompact && typeof event.total_cost_usd === 'number' && event.total_cost_usd > 0) {
+          if (event.type === 'result' && !isCompact && typeof event.total_cost_usd === 'number' && event.total_cost_usd > 0 && !event.parent_tool_use_id) {
             resultCostUsd = event.total_cost_usd;
           }
           // 粗粒度兜底收口:主收口是 task_notification(精确、按 tool_use_id)。但不发 task_notification
@@ -12599,6 +12623,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             streamSawDone = true;
             if (Number.isFinite(event.turnEpoch) && event.turnEpoch > 0) streamLastTurnEpoch = event.turnEpoch;
             if (event.procExited === true) streamProcExited = true;
+            if (event.idlePaused === true) sawIdlePausedDone = true;
             setStreamConnNotice(null);
             break;
           }
@@ -12776,7 +12801,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             usage: null,
           }]);
         }
-      } else if (!sawError && !sawGap && !reattachPid && sawDoneEvent) {
+      } else if (!sawError && !sawGap && !reattachPid && sawDoneEvent && isCurrentTurn()) {
         // r384: 只有本流正常收到 done（服务端所有正常收尾都会发 done）才判为空回复。
         // 流在首个内容前被掐断（无 done，随后 1.5 秒自动重连）或被另一连接接管
         // （sawTakeover break）时不会走到这里，不再误报「没有返回任何内容」。
@@ -12792,20 +12817,37 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // is "nothing left to stream" (the reply is already in jsonl), NOT
         // "provider returned nothing" — warning there is a false positive (the
         // ⚠️ that intermittently appeared at the end of a good reply).
-        const msg = 'provider 没有返回任何内容。常见原因：① 会话上下文已满（看顶部 token 占比，接近/超过上限时上游会拒绝整个请求 → 用 /compact 压缩或新建会话）；② 认证失败 401 或模型不存在（检查 key 与模型，或切换其它 provider）。';
-        setChatMessages((prev) => [...prev, {
-          uuid: 'chat-empty-' + Date.now(),
-          type: 'turn',
-          localNotice: 'empty', // r178:本地提示,无历史孪生(见 utils/localNotice.js)
-          ownerKey: streamSid || sessionQueueKey,
-          timestamp: new Date().toISOString(),
-          model: streamingModel,
-          text: [msg],
-          thinking: [],
-          toolCalls: [],
-          blocks: [{ type: 'text', content: msg }],
-          usage: null,
-        }]);
+        const appendEmptyReplyNotice = () => {
+          if (!isCurrentTurn()) return; // r391:只由当前回合落提示,旧流/已被接替的流不得再追加
+          const msg = 'provider 没有返回任何内容。常见原因：① 会话上下文已满（看顶部 token 占比，接近/超过上限时上游会拒绝整个请求 → 用 /compact 压缩或新建会话）；② 认证失败 401 或模型不存在（检查 key 与模型，或切换其它 provider）。';
+          setChatMessages((prev) => [...prev, {
+            uuid: 'chat-empty-' + Date.now(),
+            type: 'turn',
+            localNotice: 'empty', // r178:本地提示,无历史孪生(见 utils/localNotice.js)
+            ownerKey: streamSid || sessionQueueKey,
+            timestamp: new Date().toISOString(),
+            model: streamingModel,
+            text: [msg],
+            thinking: [],
+            toolCalls: [],
+            blocks: [{ type: 'text', content: msg }],
+            usage: null,
+          }]);
+        };
+        // r391:idlePaused 的非终态 done 只说明「主回合 result 后转空闲、进程仍在」,同一进程可能随即被续跑活动复活
+        // (支线先吐空 result 后同进程继续输出)。这时立刻判空回复会与复活后的实时状态行/正文同屏 ——
+        // 延后到观察窗结束再判:期间同 pid 若被主回合续跑复活,后台轮询(1.5s 周期)会发现并自动重接,
+        // 重接流抢占 streamTurnToken 使本流 isCurrentTurn() 变假 → 不落提示;窗口过后仍由本流独占当前回合,
+        // 才按终态空回复提示(真正终态空回复的提示只推迟观察窗)。
+        if (sawIdlePausedDone && streamProcExited !== true) {
+          pendingEmptyNoticeTimerRef.current = setTimeout(() => {
+            pendingEmptyNoticeTimerRef.current = null;
+            if (!isCurrentTurn()) return;
+            appendEmptyReplyNotice();
+          }, IDLE_PAUSED_EMPTY_CONFIRM_MS);
+        } else {
+          appendEmptyReplyNotice();
+        }
       }
     } catch (err) {
       // r151b:点卡片发出的这条中途出错(断网 / 非 JSON 应答):消息状态以服务端为准,刷新卡片。

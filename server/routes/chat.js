@@ -314,7 +314,8 @@ export function isMainAgentTurnActivity(m) {
 export function queueStartKind(mark, event) {
   const current = mark === 'turnStarted' || mark === 'activity' ? mark : 'idle';
   if (!event || typeof event !== 'object') return { mark: current, kind: null };
-  if (event.type === 'result') return { mark: 'idle', kind: null };
+  // r391:只有顶层 result 代表主回合结束;带 parent_tool_use_id 的子代理/内部 result 不改队列状态。
+  if (event.type === 'result' && !event.parent_tool_use_id) return { mark: 'idle', kind: null };
   if (event.type === 'command_lifecycle') {
     if (event.state !== 'started') return { mark: current, kind: null };
     return current === 'activity' ? { mark: current, kind: 'absorbed' } : { mark: 'turnStarted', kind: 'turn' };
@@ -336,7 +337,7 @@ const releasingForShutdown = new Set();
 export function trackQueueLifecycle(slot, procId, m, lifecycle) {
   const { mark, kind } = queueStartKind(slot.queueMark, m);
   slot.queueMark = mark;
-  if (m?.type === 'result') slot.queuedTurn = false;
+  if (m?.type === 'result' && !m.parent_tool_use_id) slot.queuedTurn = false;
   if (!lifecycle) return null;
   // 第二批第 22 条:回合中途不带优先级推入(⚡ 并入、steer)、没赶上工具边界而在这一轮之后单独成轮的(pushToBusySlot 记在
   // slot.midTurnPushes),开始后同样算「排队回合在跑」。不按优先级一律记:POST /api/chat 自己的提问同样登记在账本里、同样有
@@ -6928,7 +6929,10 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
       if (slot.sdkSessionState && slot.sdkSessionState !== 'idle') {
         emitSessionIdleIfNeeded(slot);
       }
-      deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: (slot.turnEpoch | 0) + 1 }));
+      // r391:这条 done 不是进程终态 —— 只是主回合 result 后转空闲、进程仍在,可被主回合续跑活动复活(见下方复活守卫)。
+      // idlePaused 明确标出「可续跑的空闲收尾」:客户端据此不得在收到它的瞬间判定空回复(r391 T02 误弹),
+      // 既有字段(procExited/keepAlive/exitCode/turnEpoch)语义与 done 断流行为一律不变。
+      deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0, keepAlive: true, procExited: false, idlePaused: true, turnEpoch: (slot.turnEpoch | 0) + 1 }));
       // r372 M3: 真正收尾、会话转空闲并发完 done 后再触发异步旁路预测，避免 4s 子代理去抖窗误杀。
       flushPendingPredict();
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
@@ -7113,7 +7117,9 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         if (
           m.type === 'assistant'
           || m.type === 'stream_event'
-          || m.type === 'result'
+          // r391:只有顶层 result 才代表主回合结束;带 parent_tool_use_id 的子代理/内部 result
+          // 不得提前清零 api_retry 等待保护窗(与本次顶层 result 判据 !parent_tool_use_id 对齐)。
+          || (m.type === 'result' && !m.parent_tool_use_id)
           || (m.type === 'tool_progress' && m.heartbeat !== true)
         ) {
           slot.retryWaitUntil = 0;
@@ -7169,7 +7175,8 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
         if (m.type === 'system' && m.subtype === 'init') cliStartPhase = false; // r225 第 20e 条
         // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
-        if (m.type === 'result' && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
+        // r391:带 parent_tool_use_id 的 result 是子代理/内部 result,与客户端顶层判据(!event.parent_tool_use_id)对齐,不参与顶层收尾链路。
+        if (m.type === 'result' && !m.parent_tool_use_id && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
           slot.sessionId = m.session_id;
           migrateDraftSubagentBypass(slot, m.session_id);
@@ -7400,7 +7407,7 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         // task_started 的条目已由上面建好,这里只往条目上补字段。只写簿记 + 不等待的转后台请求;异常吞掉只记日志,不打断消息泵。
         try { applyBackgroundSignals(slot, m); } catch (e) { console.warn('[bg] 转到后台簿记异常:', e?.message || e); }
         // r217(接口 3.3):带回退点启动的进程在 system/init 之前给出错误结果 → 删回退点,先发 cgui_rewind_cleared,再照常发这条结果。
-        if (rewindStartPending && m.type === 'result' && m.is_error) await clearRewindOnStartFailure(m.errors?.[0] ?? m.result);
+        if (rewindStartPending && m.type === 'result' && !m.parent_tool_use_id && m.is_error) await clearRewindOnStartFailure(m.errors?.[0] ?? m.result);
         // r372 F1 / r376 S4: 本回合或槽位未启用原生建议时（总闸关/增强旁路接管/第三方熔断/defer 复用），忽略非预期的原生 prompt_suggestion。
         const slotIsOfficial = slot.providerMode === 'session'
           ? !(slot.thirdPartyProvider === true)
@@ -7410,7 +7417,7 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         }
         // r376: 草稿首条消息成功产出 result（非错误、未被路由吊销中止）时，先完成原子迁移再推送 SSE result，
         // 确保客户端读到 result/done 后立即查到正式会话继承的服务商绑定；首条失败/中断则不迁移、保留草稿。
-        if (m.type === 'result' && slot.draftId && slot.sessionId && !slot.draftBindingMigrated && !m.is_error && slot.terminateReason !== 'route_revoked') {
+        if (m.type === 'result' && !m.parent_tool_use_id && slot.draftId && slot.sessionId && !slot.draftBindingMigrated && !m.is_error && slot.terminateReason !== 'route_revoked') {
           slot.draftBindingMigrated = true;
           try {
             await migrateDraftBindingToSession(slot.draftId, slot.sessionId);
@@ -7502,7 +7509,10 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
             slot.earlyLines = slot.earlyLines.filter((l) => !l.startsWith('{"type":"done"'));
           }
         }
-        if (m.type === 'result') {
+        // r391:顶层 result 判据与客户端一致 —— 带 parent_tool_use_id 的子代理/内部 result 已在上面照常 deliverLine,
+        // 绝不进本分支:不设 lastResultLine(turn-complete 通知只认顶层 result)、不算用量/回合指标、不挂收尾计时器、不 finalize。
+        // 否则空转的中间 result 会在主回合继续输出前先发 done(空闲收尾),客户端据此把本流当终态空回复误弹提示。
+        if (m.type === 'result' && !m.parent_tool_use_id) {
           lastResultLine = line;
           slot.lastResultAt = Date.now(); // stop 端点优雅窗判据(见 /stop 注释)
           slot.lastResultError = !!m.is_error; // R13:本回合真实终态用(completed / failed)
