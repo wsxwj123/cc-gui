@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useMemo, useState, useRef, useSyncExternalStore } from 'react';
 import {
   Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X,
   ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search,
@@ -12,6 +12,7 @@ import { BUILTIN_BROWSER_UI_ENABLED } from '../utils/layoutBudget.js';
 import { UiSelect } from './UiSelect.jsx';
 import { buildEnvSelectOptions } from '../utils/uiSelect.js';
 import { isTauri } from '../utils/pickDirectory.js';
+import { DEFAULT_SCREENSHOT_ACCELERATOR, buildShortcutGroups, filterShortcutGroups } from '../utils/shortcutCatalog.js';
 import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { desktopNotifyEnabled, NOTIFY_PREF_KEY } from '../utils/desktopNotify.js';
@@ -190,7 +191,7 @@ const SETTINGS_INDEX = [
   { id: 'set-screenshot-hotkey', tab: 'notifications', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
   { id: 'set-media-lyrics', tab: 'notifications', title: '同步歌词与媒体桥（lrclib.net）', keys: '歌词 lrclib 音乐 媒体 滚动歌词 同步歌词 lyrics media music' },
   { id: 'set-control-feed', tab: 'notifications', title: '推送更新与每日金句', keys: '推送 更新 金句 公告 feed control-feed 公钥 ed25519 安全更新 每日金句' },
-  { id: 'set-shortcuts', tab: 'shortcuts', title: '键盘快捷键速查', keys: '快捷键 键盘 shortcut hotkey cmd ctrl esc 纯聊天 分屏' },
+  { id: 'set-shortcuts', tab: 'shortcuts', title: '键盘快捷键速查', keys: '快捷键 键盘 shortcut hotkey cmd ctrl esc 纯聊天 分屏 聚焦输入框 左侧栏 侧栏搜索 全局截图 灯箱 引用面板 补全 排队 并入 预览 权限 搜索' },
   { id: 'set-provider', tab: 'provider', title: 'Provider、密钥池与代理超时', keys: 'provider 服务商 api key 密钥池 代理 8788 8789 超时 300s 切换 中转' },
   { id: 'set-disable-response-compression', tab: 'provider', title: '禁用模型响应压缩', keys: '压缩 compression gzip 代理 截断 中转 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION' },
   { id: 'set-usage', tab: 'usage', title: '用量统计与 30 天热力图', keys: '用量 热力图 统计 账单 模型 分摊 token cost usage heatmap' },
@@ -241,45 +242,68 @@ const SETTINGS_INDEX = [
 ].filter((it) => BUILTIN_BROWSER_UI_ENABLED || (it.tab !== 'browser' && it.id !== 'set-chat-web-link-mode'));
 export const tabOf = (section) => normalizeSettingsTab(SETTINGS_INDEX.find((it) => it.id === section)?.tab);
 
-const SHORTCUT_GROUPS_DATA = [
-  ['全局与导航', [
-    ['Cmd/Ctrl + ,', '打开或关闭居中悬浮设置中心'],
-    ['Cmd/Ctrl + Shift + C', '一键切换纯聊天与完整研发模式（内置终端内自动放行）'],
-    ['Cmd/Ctrl + N', '回到新建对话首页'],
-    ['Cmd/Ctrl + J', '展开或收起右侧工作区画布'],
-    ['Cmd/Ctrl + \\', '切换分屏布局'],
-    ['Cmd/Ctrl + /', '打开设置中心「快捷键」页'],
-    ['Ctrl + Tab', '分屏时轮换聚焦窗格'],
-  ]],
-  ['画布与设置直达', [
-    ['Cmd/Ctrl + 1 … 3', '开关右侧「文件」「终端」「审查」画布'],
-    ['Cmd/Ctrl + 4', '开关当前焦点窗格向上「会话监控」抽屉'],
-    ['Cmd/Ctrl + 5 … 9', '直达设置：5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 扩展·MCP · 9 扩展·技能'],
-  ]],
-  ['对话与输入', [
-    ['Enter / Cmd/Ctrl + Enter', '空闲态发送消息；运行中互为默认发送方式与临时切换（默认排队 / 并入，可在「记忆与会话」中调整）；Shift + Enter 换行'],
-    ['Cmd/Ctrl + Z', '撤销输入'],
-    ['↑（输入框为空）', '召回最近发送或入队的消息'],
-    ['/ 或 @', '打开斜杠命令面板 / 引用文件与其他会话'],
-    ['Cmd/Ctrl + F', '会话内检索（当前窗格）'],
-    ['Cmd/Ctrl + ↑ / ↓', '切换上/下一个会话（当前窗格）'],
-    ['Esc', '严格单层退场（输入法组字态绝不误关浮层）；生成中单击停止'],
-  ]],
-];
-
+// r390: 快捷键速查（只读，目录数据在 utils/shortcutCatalog.js）；全局截图行读取当前热键配置。
 function ShortcutsTab() {
+  const isMac = isMacPlatform();
+  const [query, setQuery] = useState('');
+  const [screenshotAccel, setScreenshotAccel] = useState(DEFAULT_SCREENSHOT_ACCELERATOR);
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/prefs/hotkey')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!alive) return;
+        const accel = typeof d?.accelerator === 'string' ? d.accelerator.trim() : '';
+        if (accel) setScreenshotAccel(accel);
+      })
+      .catch(() => { /* 读取失败保留默认值，不阻塞页面 */ });
+    return () => { alive = false; };
+  }, []);
+  const groups = useMemo(
+    () => buildShortcutGroups({ isMac, screenshotAccelerator: screenshotAccel }),
+    [isMac, screenshotAccel],
+  );
+  const visibleGroups = useMemo(() => filterShortcutGroups(groups, query), [groups, query]);
+  const visibleCount = visibleGroups.reduce((n, group) => n + group.items.length, 0);
   return (
     <div id="set-shortcuts" className="space-y-4">
-      {SHORTCUT_GROUPS_DATA.map(([group, items]) => (
-        <div key={group} className="settings-group-card space-y-2.5">
-          <div className="cgui-set-section-title uppercase tracking-wider">{group}</div>
+      <div className="relative">
+        <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
+        <input
+          type="search"
+          data-testid="shortcuts-search-input"
+          aria-label="搜索快捷键"
+          placeholder="搜索快捷键（动作、分组或按键，如 cmd+k）"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          className="w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 pr-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body"
+        />
+      </div>
+      {visibleCount === 0 && (
+        <div data-testid="shortcuts-empty" className="settings-group-card text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
+          没有找到匹配的快捷键，请尝试其它关键词。
+        </div>
+      )}
+      {visibleGroups.map((group) => (
+        <div key={group.id} className="settings-group-card space-y-2.5">
+          <div data-testid="shortcut-group-title" className="cgui-set-section-title uppercase tracking-wider">{group.title}</div>
           <div className="divide-y divide-canvas-deep/50">
-            {items.map(([keys, desc]) => (
-              <div key={keys} className="flex items-center justify-between gap-3 py-2">
-                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body">{desc}</span>
-                <kbd className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink whitespace-nowrap">
-                  {keys}
-                </kbd>
+            {group.items.map((item) => (
+              <div key={item.id} data-testid="shortcut-row" className="flex items-center justify-between gap-3 py-2">
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body">
+                  <span>{item.name}</span>
+                  {item.note && <span className="text-ink-faint">：{item.note}</span>}
+                </span>
+                <span className="shrink-0 flex flex-col items-end gap-0.5">
+                  <kbd className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink whitespace-nowrap">
+                    {item.keysText}
+                  </kbd>
+                  {item.rawAccelerator && (
+                    <span className="text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint whitespace-nowrap">
+                      {item.rawAccelerator}
+                    </span>
+                  )}
+                </span>
               </div>
             ))}
           </div>
