@@ -22,6 +22,16 @@ let ws;
 
 const WEBKIT_NAV_ABORT_NOISE = /due to access control checks/i;
 
+/** r389: 支线控制条选项收进「更多」菜单——打开「更多」菜单并返回菜单定位器。 */
+async function openBranchMore(page) {
+  const btn = page.locator('[data-testid="side-branch-more-btn"]').first();
+  await expect(btn, '支线控制条应有「更多」按钮').toBeVisible({ timeout: 8_000 });
+  await btn.click();
+  const menu = page.locator('[data-testid="side-branch-more-menu"]').first();
+  await expect(menu, '「更多」菜单应弹出').toBeVisible({ timeout: 5_000 });
+  return menu;
+}
+
 const test = base.extend({
   page: async ({ page }, use) => {
     const errors = [];
@@ -168,8 +178,9 @@ test('T20 [B20] 「总结带回主输入框」零写盘生成摘要填入主输�
   await bootApp(page, { baseURL: srv.base });
   await openBranchRow(page, 'T20摘要主会话', 'T20有效摘要支线');
 
-  const sumBtn = page.locator('[data-testid="side-branch-summarize-to-parent"]').first();
-  await expect(sumBtn, '支线顶部控制条须提供 [data-testid="side-branch-summarize-to-parent"]').toBeVisible();
+  const sumMenu = await openBranchMore(page);
+  const sumBtn = sumMenu.locator('[data-testid="side-branch-summarize-to-parent"]').first();
+  await expect(sumBtn, '支线「更多」菜单须提供 [data-testid="side-branch-summarize-to-parent"]').toBeVisible();
   await sumBtn.click();
 
   await expect(page.locator('[data-testid="side-branch-bar"]'), '摘要成功后须聚焦/切回主会话').toHaveCount(0, { timeout: 15_000 });
@@ -198,11 +209,11 @@ test('T20 [B20] 「总结带回主输入框」零写盘生成摘要填入主输�
     }
   });
 
-  await page.locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
+  await (await openBranchMore(page)).locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
   await expect(page.getByText(/超时|引用|重试/).first(), '504 超时须给出非阻塞提示与降级/重试选项').toBeVisible({ timeout: 8_000 });
 
   mode504 = false;
-  await page.locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
+  await (await openBranchMore(page)).locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
   await expect(page.getByText(/繁忙|稍后|引用|重试/).first(), '429 并发忙须给出非阻塞提示与降级选项').toBeVisible({ timeout: 8_000 });
   await page.unroute(`**/api/side-branches/${bSid}/summarize`);
 });
@@ -231,7 +242,7 @@ test('T21 [B21] 原主会话已归档或后台刚被删尚未同步前抢点带�
 
   // 在归档父场景下点击「总结带回主输入框」-> 不发无意义摘要模型调用，弹提示并提供「复制到剪贴板」降级动作
   srv.clearCliLogs();
-  await page.locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
+  await (await openBranchMore(page)).locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
   await expect(page.getByText(/已归档|不可用/).first(), '原主会话已归档时须给出清晰不可用提示').toBeVisible({ timeout: 8_000 });
   await expect(page.getByRole('button', { name: /复制.*剪贴板|复制/ }).first(), '须提供「复制到剪贴板」降级动作').toBeVisible({ timeout: 8_000 });
   expect(srv.readCliLogs().filter((l) => l.kind === 'oneshot'), '前端抢点总结带回对已归档父绝不得触发模型摘要调用').toEqual([]);
@@ -253,7 +264,7 @@ test('T21 [B21] 原主会话已归档或后台刚被删尚未同步前抢点带�
   fs.unlinkSync(pDel.file);
   srv.clearCliLogs();
 
-  await page.locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
+  await (await openBranchMore(page)).locator('[data-testid="side-branch-summarize-to-parent"]').first().click();
   await expect(page.getByText(/已删除|不存在|不可用/).first(), '原主会话已删除须给出清晰提示').toBeVisible({ timeout: 8_000 });
   await expect(page.getByRole('button', { name: /复制.*剪贴板|复制/ }).first(), '须提供「复制到剪贴板」降级动作').toBeVisible({ timeout: 8_000 });
   expect(srv.readCliLogs().filter((l) => l.kind === 'oneshot'), '原主会话已删时绝不得发起无意义摘要模型调用').toEqual([]);
