@@ -22,6 +22,18 @@ import {
 let srv;
 let ws;
 
+/** r389: 支线控制条选项收进「更多」菜单——打开指定窗格(或整页首个)的「更多」菜单并返回菜单定位器。 */
+async function openBranchMore(page, paneIndex = null) {
+  const btn = paneIndex == null
+    ? page.locator('[data-testid="side-branch-more-btn"]').first()
+    : page.locator('[data-testid="pane"]').nth(paneIndex).locator('[data-testid="side-branch-more-btn"]').first();
+  await expect(btn, '支线控制条应有「更多」按钮').toBeVisible({ timeout: 8_000 });
+  await btn.click();
+  const menu = page.locator('[data-testid="side-branch-more-menu"]').first();
+  await expect(menu, '「更多」菜单应弹出').toBeVisible({ timeout: 5_000 });
+  return menu;
+}
+
 const WEBKIT_NAV_ABORT_NOISE = /due to access control checks/i;
 
 const test = base.extend({
@@ -232,9 +244,11 @@ test('R365-T14 草稿预切开关发首句原子创建，创建失败时保留�
 
   const draftPane = page.locator('[data-testid="pane"]').nth(1);
   // 预切换「仅对话（零工具）」开关
-  const toolsToggle = draftPane.locator('[data-testid="side-branch-tools-toggle"], button:has-text("仅对话"), button:has-text("零工具")').first();
-  await expect(toolsToggle, '草稿支线顶栏须展示工具模式开关').toBeVisible({ timeout: 8_000 });
+  const draftMenu = await openBranchMore(page, 1);
+  const toolsToggle = draftMenu.locator('[data-testid="side-branch-tools-toggle"]').first();
+  await expect(toolsToggle, '草稿支线「更多」菜单须展示工具模式开关').toBeVisible({ timeout: 8_000 });
   await toolsToggle.click();
+  await expect(page.locator('[data-testid="side-branch-more-menu"]')).toHaveCount(0, { timeout: 5_000 });
 
   // 1) 先模拟创建失败 -> 弹错误提示、保留草稿视图与用户输入、磁盘零孤儿
   let failOnce = true;
@@ -457,9 +471,11 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
     await composerInput(page).press('Enter');
     await expect(page.locator('[data-testid="pane"]')).toHaveCount(2, { timeout: 10_000 });
     const draftPane = page.locator('[data-testid="pane"]').nth(1);
-    const toolsToggle = draftPane.locator('[data-testid="side-branch-tools-toggle"], button:has-text("仅对话"), button:has-text("零工具")').first();
-    await expect(toolsToggle, 'standard 模式下草稿须默认启用并锁定零工具按钮').toBeVisible({ timeout: 8_000 });
+    const stdMenu = await openBranchMore(page, 1);
+    const toolsToggle = stdMenu.locator('[data-testid="side-branch-tools-toggle"]').first();
+    await expect(toolsToggle, 'standard 模式下草稿「更多」菜单须展示并锁定零工具开关').toBeVisible({ timeout: 8_000 });
     await expect(toolsToggle, 'standard 模式下零工具开关须处于禁用锁定态').toBeDisabled();
+    await page.keyboard.press('Escape');
   } finally {
     await page.unroute('**/api/auth-status*').catch(() => {});
     await page.unroute('**/api/health').catch(() => {});
@@ -546,19 +562,21 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
     const roBar = page.locator('[data-testid="side-branch-bar"]').first();
     await expect(roBar, '打开已有正式支线须展示控制条').toBeVisible({ timeout: 10_000 });
 
+    const roMoreMenu = await openBranchMore(page);
     for (const testId of [
       'side-branch-tools-toggle',
       'side-branch-notify-toggle',
       'side-branch-summarize-to-parent',
     ]) {
-      const ctrl = roBar.locator(`[data-testid="${testId}"]`).first();
+      const ctrl = roMoreMenu.locator(`[data-testid="${testId}"]`).first();
       await expect(ctrl, `readonly-approve 下 ${testId} 须存在且禁用（不可写）`).toBeVisible({ timeout: 6_000 });
       await expect(ctrl, `readonly-approve 下 ${testId} 须处于禁用态`).toBeDisabled();
     }
     await expect(
-      page.locator('[data-testid="side-branch-promote"]'),
+      roMoreMenu.locator('[data-testid="side-branch-promote"]'),
       'readonly-approve 下升格按钮（side-branch-promote）须隐藏',
     ).toHaveCount(0);
+    await page.keyboard.press('Escape');
   } finally {
     await page.unroute('**/api/auth-status*').catch(() => {});
     await page.unroute('**/api/health').catch(() => {});
@@ -588,10 +606,12 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
     await sbRow.click();
     await expect(panes.nth(i).locator('[data-cgui="composer"]').first(), `pane ${i} 须已加载 T16忙支线${i}`).toBeVisible({ timeout: 8_000 });
     if (i === 1) {
+      const p1Menu = await openBranchMore(page, i);
       await expect(
-        panes.nth(i).locator('[data-testid="side-branch-promote"]').first(),
-        '本机正常态正式支线控制条须展示升格按钮（side-branch-promote）',
+        p1Menu.locator('[data-testid="side-branch-promote"]').first(),
+        '本机正常态正式支线「更多」菜单须展示升格按钮（side-branch-promote）',
       ).toBeVisible({ timeout: 6_000 });
+      await page.keyboard.press('Escape');
     }
   }
 

@@ -22,6 +22,18 @@ const PERM_FAKE_CLAUDE = path.join(SUITE_DIR, 'helpers', 'fake-claude-perm.mjs')
 let srv;
 let ws;
 
+/** r389: 支线控制条选项收进「更多」菜单——打开指定窗格(或整页首个)的「更多」菜单并返回菜单定位器。 */
+async function openBranchMore(page, paneIndex = null) {
+  const btn = paneIndex == null
+    ? page.locator('[data-testid="side-branch-more-btn"]').first()
+    : page.locator('[data-testid="pane"]').nth(paneIndex).locator('[data-testid="side-branch-more-btn"]').first();
+  await expect(btn, '支线控制条应有「更多」按钮').toBeVisible({ timeout: 8_000 });
+  await btn.click();
+  const menu = page.locator('[data-testid="side-branch-more-menu"]').first();
+  await expect(menu, '「更多」菜单应弹出').toBeVisible({ timeout: 5_000 });
+  return menu;
+}
+
 const WEBKIT_NAV_ABORT_NOISE = /due to access control checks/i;
 
 const test = base.extend({
@@ -68,14 +80,16 @@ test('R365-T17 超长支线默认折叠与跨页总继承轮数显示（含多�
 
   await expect(page.locator('[data-testid="side-branch-bar"]').first()).toBeVisible({ timeout: 10_000 });
   // 顶部单行来源锚点条应准确显示跨页总继承轮数（16 轮）且默认折叠
-  const anchorBanner = page.getByText(/继承.*16.*轮|16.*轮.*继承|展开继承历史/).first();
-  await expect(anchorBanner, '超长支线顶部来源锚点条须显示跨页总继承轮数并默认折叠').toBeVisible({ timeout: 10_000 });
-  await expect(page.getByRole('button', { name: /展开继承历史/ }).first(), '默认折叠态须提供「展开继承历史」按钮').toBeVisible();
+  const anchorBanner = page.locator('[data-testid="side-branch-inherit-bar"]').first();
+  await expect(anchorBanner, '超长支线顶部来源锚点条须显示跨页总继承轮数并默认折叠').toContainText(/继承自「T17超长工具主会话」前 16 轮对话/, { timeout: 10_000 });
+  await expect(page.locator('[data-testid="side-branch-toggle-inherited"]'), 'r389 已删除「展开继承历史」按钮').toHaveCount(0);
+  await expect(page.getByRole('button', { name: /展开继承历史|收起继承历史/ }), '页面不应再出现展开/收起继承历史按钮').toHaveCount(0);
+  await expect(page.locator('[data-testid="side-branch-inherit-boundary"]'), '不再有继承历史分界线').toHaveCount(0);
   // 默认折叠时不应直接渲染更早的继承问题正文
   await expect(page.getByText('T17超长工具主会话_Q1'), '折叠态不得直接展现更早的继承消息').toBeHidden();
 });
 
-test('R365-T18 点击「展开继承历史」补拉含分界页与收起恢复单行锚点条', async ({ page }) => {
+test('R365-T18 [r389] 继承历史恒折叠：无展开按钮、无分界线、继承消息不渲染，支线自身新对话正常', async ({ page }) => {
   const parent = srv.seedLongToolSession(ws, { title: 'T18展开主会话', turnCount: 14 });
   const cRes = await srv.api('POST', '/api/side-branches', {
     parentSessionId: parent.sid,
@@ -94,16 +108,13 @@ test('R365-T18 点击「展开继承历史」补拉含分界页与收起恢复�
   await sbGroup.locator('[data-testid="sidebar-side-branch-row"]').filter({ hasText: 'T18可展开支线' }).first().click();
 
   await expect(page.getByText('T18支线自身新提问').first()).toBeVisible({ timeout: 10_000 });
-  const expandBtn = page.getByRole('button', { name: /展开继承历史/ }).first();
-  await expect(expandBtn, '含继承历史支线须展示「展开继承历史」按钮').toBeVisible({ timeout: 10_000 });
-
-  await expandBtn.click();
-  await expect(page.getByRole('button', { name: /收起继承历史/ }).first(), '展开后须切换为「收起继承历史」按钮').toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText(/T18展开主会话_Q14|T18展开主会话_A14/).first(), '展开后须可见分界附近的继承消息').toBeVisible({ timeout: 10_000 });
-
-  await page.getByRole('button', { name: /收起继承历史/ }).first().click();
-  await expect(page.getByRole('button', { name: /展开继承历史/ }).first(), '收起后须恢复单行锚点条').toBeVisible({ timeout: 8_000 });
-  await expect(page.getByText('T18支线自身新提问').first(), '收起不得影响支线自身新对话').toBeVisible();
+  await expect(page.locator('[data-testid="side-branch-inherit-bar"]').first()).toContainText(/继承自「T18展开主会话」/);
+  await expect(page.locator('[data-testid="side-branch-toggle-inherited"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /展开继承历史|收起继承历史/ })).toHaveCount(0);
+  await expect(page.locator('[data-testid="side-branch-inherit-boundary"]')).toHaveCount(0);
+  const body = await page.locator('body').innerText();
+  expect(body, '继承历史消息不得渲染').not.toContain('T18展开主会话_A14');
+  expect(body, '继承历史消息不得渲染').not.toContain('T18展开主会话_Q14');
 });
 
 test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿定位与历史老支线（无 forkedAtUuid）回推', async ({ page }) => {
@@ -137,8 +148,9 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
   await sbRow.locator('[data-testid="side-branch-open-split"]').first().click();
   await expect(page.locator('[data-testid="pane"]')).toHaveCount(2, { timeout: 10_000 });
 
-  const locateBtn = page.locator('[data-testid="pane"]').nth(1).locator('[data-testid="side-branch-bar"], [data-cgui="messages"], main').first().getByRole('button', { name: /定位来源/ }).first();
-  await expect(locateBtn, '支线顶部锚点条须提供「定位来源」按钮').toBeVisible({ timeout: 8_000 });
+  const locateMenu = await openBranchMore(page, 1);
+  const locateBtn = locateMenu.locator('[data-testid="side-branch-locate-source"]').first();
+  await expect(locateBtn, '支线「更多」菜单须提供「定位来源」').toBeVisible({ timeout: 8_000 });
   await locateBtn.click();
   await expect(page.locator('[data-testid="pane"]').first().getByText('T19_SOURCE_TURN_1').first(), '双屏点击定位来源后母会话须定位至第 1 轮').toBeVisible({ timeout: 8_000 });
   await expect(
@@ -147,8 +159,8 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
   ).toBeVisible({ timeout: 5_000 });
 
   // 2) 草稿定位：关闭支线分屏后，从第 1 轮回复底栏「从此开支线」打开草稿，点击「定位来源」
-  const closeBtn = page.locator('[data-testid="pane"]').nth(1).getByRole('button', { name: /关闭分屏|一键关闭|关闭/ }).first();
-  await closeBtn.click();
+  const closeMenu = await openBranchMore(page, 1);
+  await closeMenu.locator('[data-testid="side-branch-close-split"]').first().click();
   await expect(page.locator('[data-testid="pane"]')).toHaveCount(1, { timeout: 8_000 });
 
   const pane0 = page.locator('[data-testid="pane"]').first();
@@ -158,8 +170,9 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
   await turnFork1.click();
   await expect(page.locator('[data-testid="pane"]')).toHaveCount(2, { timeout: 10_000 });
 
-  const draftLocateBtn = page.locator('[data-testid="pane"]').nth(1).getByRole('button', { name: /定位来源/ }).first();
-  await expect(draftLocateBtn, '草稿支线须提供「定位来源」按钮').toBeVisible({ timeout: 8_000 });
+  const draftLocateMenu = await openBranchMore(page, 1);
+  const draftLocateBtn = draftLocateMenu.locator('[data-testid="side-branch-locate-source"]').first();
+  await expect(draftLocateBtn, '草稿支线「更多」菜单须提供「定位来源」').toBeVisible({ timeout: 8_000 });
   await draftLocateBtn.click();
   await expect(pane0.getByText('T19_SOURCE_TURN_1').first(), '草稿点击定位来源须定位至对应来源轮次').toBeVisible({ timeout: 8_000 });
   await expect(pane0.getByText('T19_SOURCE_TURN_1').first(), '草稿定位来源后第 1 轮须滚入视口').toBeInViewport({ timeout: 4_000 });
@@ -175,8 +188,9 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
   const singleSbGroup = await expandSideBranchesInSidebar(page, singleParentRow);
   await singleSbGroup.locator('[data-testid="sidebar-side-branch-row"]').filter({ hasText: 'T19定点分叉支线' }).first().click();
   await expect(page.locator('[data-testid="side-branch-bar"]').first()).toBeVisible({ timeout: 10_000 });
-  const singleLocateBtn = page.locator('[data-testid="pane"]').first().getByRole('button', { name: /定位来源/ }).first();
-  await expect(singleLocateBtn, '单屏正式支线须提供「定位来源」按钮').toBeVisible({ timeout: 8_000 });
+  const singleLocateMenu = await openBranchMore(page, 0);
+  const singleLocateBtn = singleLocateMenu.locator('[data-testid="side-branch-locate-source"]').first();
+  await expect(singleLocateBtn, '单屏正式支线「更多」菜单须提供「定位来源」').toBeVisible({ timeout: 8_000 });
   await singleLocateBtn.click();
   await expect(page.locator('[data-testid="side-branch-bar"]'), '单屏定位来源后须切回母会话（撤除支线控制条）').toHaveCount(0, { timeout: 8_000 });
   await expect(page.locator('[data-testid="pane"]').first().getByText('T19_SOURCE_TURN_1').first(), '单屏定位来源切回母会话后须可见第 1 轮').toBeVisible({ timeout: 8_000 });
@@ -208,8 +222,9 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
     await legacySbRow.locator('[data-testid="side-branch-open-split"]').first().click();
     await expect(page.locator('[data-testid="pane"]')).toHaveCount(2, { timeout: 10_000 });
 
-    const legacyLocateBtn = page.locator('[data-testid="pane"]').nth(1).getByRole('button', { name: /定位来源/ }).first();
-    await expect(legacyLocateBtn, '历史老支线（forkedAtUuid: null）仍须展示「定位来源」').toBeVisible({ timeout: 8_000 });
+    const legacyLocateMenu = await openBranchMore(page, 1);
+    const legacyLocateBtn = legacyLocateMenu.locator('[data-testid="side-branch-locate-source"]').first();
+    await expect(legacyLocateBtn, '历史老支线（forkedAtUuid: null）仍须在「更多」菜单展示「定位来源」').toBeVisible({ timeout: 8_000 });
     await legacyLocateBtn.click();
     await expect(page.locator('[data-testid="pane"]').first().getByText('T19_SOURCE_TURN_1').first(), '历史老支线须通过继承消息 forkedFromUuid 回推并定位第 1 轮').toBeVisible({ timeout: 8_000 });
     await expect(
@@ -342,7 +357,7 @@ test('R365-T20 分屏默认比例 62/38 vs 常规 50/50、手动拖拽记忆 20%
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForTimeout(250);
-  await panes.nth(1).locator('[data-testid="side-branch-bar"]').first().getByRole('button', { name: /关闭分屏|一键关闭/ }).first().click();
+  await (await openBranchMore(page, 1)).locator('[data-testid="side-branch-close-split"]').first().click();
   await expect(panes).toHaveCount(1, { timeout: 8_000 });
   await sbRow.hover();
   await sbRow.locator('[data-testid="side-branch-open-split"]').first().click();
@@ -406,8 +421,9 @@ test('R365-T21 支线控制条「一键关闭分屏」：无待决授权直关�
   await composerInput(branchPane).press('Enter');
   expect(await waitFor(() => srv.hasCtl(startFlag), 15_000), '支线须已进入流式运行态').toBeTruthy();
 
-  const closeSplitBtn = branchPane.locator('[data-testid="side-branch-bar"]').first().getByRole('button', { name: /关闭分屏|一键关闭/ }).first();
-  await expect(closeSplitBtn, '支线分屏控制条须提供「一键关闭分屏」按钮').toBeVisible({ timeout: 8_000 });
+  const closeSplitMenu = await openBranchMore(page, 1);
+  const closeSplitBtn = closeSplitMenu.locator('[data-testid="side-branch-close-split"]').first();
+  await expect(closeSplitBtn, '支线分屏「更多」菜单须提供「一键关闭分屏」').toBeVisible({ timeout: 8_000 });
   await closeSplitBtn.click();
 
   await expect(page.locator('[data-testid="pane"]'), '无待决授权须免确认直关分屏').toHaveCount(1, { timeout: 8_000 });
@@ -449,8 +465,8 @@ test('R365-T21 支线控制条「一键关闭分屏」：无待决授权直关�
   await expect(permCard, '支线须真实弹出待决授权卡').toBeVisible({ timeout: 15_000 });
   await expect(permBranchPane.getByRole('button', { name: /允许/ }).first(), '待决授权卡须含允许按钮').toBeVisible({ timeout: 6_000 });
 
-  const permCloseBtn = permBranchPane.locator('[data-testid="side-branch-bar"]').first().getByRole('button', { name: /关闭分屏|一键关闭/ }).first();
-  await permCloseBtn.click();
+  const permCloseMenu = await openBranchMore(page, 1);
+  await permCloseMenu.locator('[data-testid="side-branch-close-split"]').first().click();
 
   const permConfirmDlg = page.getByRole('dialog').filter({ hasText: /授权|待决|关闭|确认/ }).first();
   await expect(permConfirmDlg, '支线存在待决授权卡时一键关闭分屏须弹出二次确认弹窗').toBeVisible({ timeout: 6_000 });
@@ -461,7 +477,7 @@ test('R365-T21 支线控制条「一键关闭分屏」：无待决授权直关�
   await expect(permCard, '取消后待决授权卡须仍在').toBeVisible();
 
   // 再次点击并确认 -> 关闭分屏回到母会话
-  await permCloseBtn.click();
+  await (await openBranchMore(page, 1)).locator('[data-testid="side-branch-close-split"]').first().click();
   await expect(permConfirmDlg).toBeVisible({ timeout: 6_000 });
   await permConfirmDlg.getByRole('button', { name: /确认|关闭|仍要关闭/ }).last().click();
   await expect(page.locator('[data-testid="pane"]'), '确认二次确认后须关闭支线分屏').toHaveCount(1, { timeout: 8_000 });
@@ -497,8 +513,9 @@ test('R365-T22 支线控制条「升格为独立主会话」闭环：二次确�
 
     const barA = pageA.locator('[data-testid="side-branch-bar"]').first();
     await expect(barA).toBeVisible({ timeout: 10_000 });
-    const promoteBtn = barA.getByRole('button', { name: /升格为独立主会话|升格/ }).first();
-    await expect(promoteBtn, '本机模式支线控制条须可见「升格为独立主会话」按钮').toBeVisible({ timeout: 8_000 });
+    const promoteMenu = await openBranchMore(pageA, 0);
+    const promoteBtn = promoteMenu.locator('[data-testid="side-branch-promote"]').first();
+    await expect(promoteBtn, '本机模式支线「更多」菜单须可见「升格为独立主会话」').toBeVisible({ timeout: 8_000 });
 
     await promoteBtn.click();
     const dlg = pageA.getByRole('dialog').filter({ hasText: /升格/ }).first();
