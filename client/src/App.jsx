@@ -7229,8 +7229,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 每次真正进入发送/reattach 起流前同步递增。旧 finally 的异步轮询只认自己的 token，
   // 不再等 /api/chat 返回 pid 才判断新回合是否已经开始。
   const streamTurnTokenRef = useRef(0);
-  // r391:等待观察窗确认的空回复提示定时器(非终态 idlePaused done 之后);有新流开始(含自动重接待复活进程)立即作废。
+  // r391:等待观察窗确认的空回复提示定时器(非终态 idlePaused done 之后);有新流开始(含自动重接待复活进程)、落盘回复或回滚立即作废。
   const pendingEmptyNoticeTimerRef = useRef(null);
+  const clearPendingEmptyNoticeTimer = useCallback(() => {
+    if (pendingEmptyNoticeTimerRef.current) {
+      clearTimeout(pendingEmptyNoticeTimerRef.current);
+      pendingEmptyNoticeTimerRef.current = null;
+    }
+  }, []);
   // r177:本窗格切会话的次数(切会话清理处递增,草稿升级成真会话不算)。发送开始时记下,
   // POST 返回后对比 —— 变过就说明发起之后离开过这个会话,最初那次发送让位(见 shouldYieldOrphanSend)。
   const paneSwitchCountRef = useRef(0);
@@ -7284,10 +7290,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 此前只在新流开始处清:切走后旧流的 isCurrentTurn() 仍为真(token 未变),卸载后组件已拆除,
     // 定时器到点会向已离开窗格的 chatMessages 写入提示,或对已卸载组件 setState。
     // 只放在 detachStream 内:草稿升级(isPromotion)与 /clear 换绑不走这里,正在观察的提示不受影响。
-    if (pendingEmptyNoticeTimerRef.current) {
-      clearTimeout(pendingEmptyNoticeTimerRef.current);
-      pendingEmptyNoticeTimerRef.current = null;
-    }
+    clearPendingEmptyNoticeTimer();
     activeProcRef.current = null;
     // r119:丢掉挂起的流式提交(卸载/切会话)。收尾路径(broken 流的 finally)也会再 cancel
     // 一次,幂等;此处保证"组件已经拆了"这一刻不再有任何排队中的帧回调。
@@ -7520,11 +7523,22 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const prevCount = prevList.length;
       const prevLast = prevCount > 0 ? prevList[prevCount - 1] : null;
       const prevLastId = prevLast ? (prevLast.uuid || prevLast.id || prevLast.timestamp || null) : null;
+      const prevTurns = prevList.filter((m) => m.type === 'turn');
+      const prevTurnLast = prevTurns[prevTurns.length - 1];
+      const prevTurnLastId = prevTurnLast ? (prevTurnLast.uuid || prevTurnLast.id || prevTurnLast.timestamp || null) : null;
       const fetchedOk = await fetchMessagesForTab(
         selectedSession.sessionId,
         selectedSession.projectHash,
         { silent: true },
       );
+      if (fetchedOk === true && pendingEmptyNoticeTimerRef.current) {
+        const refreshedTurns = (getLocalMessages() || []).filter((m) => m.type === 'turn');
+        const nextTurnLast = refreshedTurns[refreshedTurns.length - 1];
+        const nextTurnLastId = nextTurnLast ? (nextTurnLast.uuid || nextTurnLast.id || nextTurnLast.timestamp || null) : null;
+        if (refreshedTurns.length > prevTurns.length || (nextTurnLastId && nextTurnLastId !== prevTurnLastId)) {
+          clearPendingEmptyNoticeTimer();
+        }
+      }
       if (!isInternalChange && hadOwnedBaseline && fetchedOk === true) {
         const iAfter = paneIndexNow();
         const stAfter = useStore.getState();
@@ -9834,10 +9848,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 本次真正起流的 generation。必须在任何 await、updateStreaming(true) 和用户消息写入前
     // 同步抢占；否则旧回合 finally 的落盘轮询会在本回合尚未拿到 pid 时误判为“没有新回合”。
     // r391:任何新流开始(新回合 / 自动重接)都作废上一流待定的空回复提示确认 —— 重接到同一 pid 的活流程即说明上次收尾不是终态。
-    if (pendingEmptyNoticeTimerRef.current) {
-      clearTimeout(pendingEmptyNoticeTimerRef.current);
-      pendingEmptyNoticeTimerRef.current = null;
-    }
+    clearPendingEmptyNoticeTimer();
     const streamTurnToken = ++streamTurnTokenRef.current;
     const isCurrentTurn = () => isCurrentStreamTurn(streamTurnTokenRef.current, streamTurnToken);
     const paneSwitchCountAtSend = paneSwitchCountRef.current; // r177:POST 返回后的让位判据用
@@ -10099,7 +10110,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // text-based check match a PRIOR round's turn and clear the new reply early.
     // r208:按发送开头那份快照数(originMessagesAtStart,见 handleSend 开头),不在上面剥思考块的等待之后现读窗格。
     let turnsBefore = 0;
-    try { turnsBefore = (originMessagesAtStart || []).filter((m) => m.type === 'turn').length; } catch {}
+    let lastTurnIdBefore = null;
+    try {
+      const prevTurns = (originMessagesAtStart || []).filter((m) => m.type === 'turn');
+      turnsBefore = prevTurns.length;
+      const lt = prevTurns[prevTurns.length - 1];
+      lastTurnIdBefore = lt ? (lt.uuid || lt.id || lt.timestamp || null) : null;
+    } catch {}
     // 提升到 try 外:用户中途按停止(AbortError)时,catch 需要读到已流式累积的内容
     // 才能把它保留成气泡,而不是连同用户消息一起丢弃(#6)。
     let accumulatedText = '';
@@ -11303,7 +11320,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 模型输出之前补发);顶层 result 带 origin.kind:"peer"、不是子代理回传、不是 GUI 自己投递的
           // (senderTaskId / hostInjected)= 经 CLI 原生通道从别的会话来的。本回合的回复在流结束时才进
           // chatMessages,所以追加在末尾就是"该回合之前";按 uuid 去重(重放 / reattach 不画两遍)。
-          if (event.type === 'xs_message' || event.type === 'result') {
+          if (event.type === 'xs_message' || (event.type === 'result' && !event.parent_tool_use_id)) {
             // r151c 先修 4:原生气泡带上本回合的起流时刻(按来源名对账时历史条目不得早于它,见 utils/xsession.js peerLanded)
             const peer = event.type === 'xs_message' ? peerFromXsEvent(event) : peerFromResultEvent(event, turnStreamStart);
             if (peer) setChatMessages((prev) => (prev.some((m) => m.uuid === peer.uuid) ? prev : [...prev, { ...peer, ownerKey: streamOwnerSid() }]));
@@ -12837,7 +12854,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // "provider returned nothing" — warning there is a false positive (the
         // ⚠️ that intermittently appeared at the end of a good reply).
         const appendEmptyReplyNotice = () => {
-          if (!isCurrentTurn()) return; // r391:只由当前回合落提示,旧流/已被接替的流不得再追加
+          if (!isCurrentTurn() || !paneStillOn(sessionQueueKey, streamSid)) return; // r391/r393:只由当前回合且窗格仍在该会话时落提示
+          const persistedTurnsNow = (getLocalMessages() || []).filter((m) => m.type === 'turn');
+          const ltNow = persistedTurnsNow[persistedTurnsNow.length - 1];
+          const lastTurnIdNow = ltNow ? (ltNow.uuid || ltNow.id || ltNow.timestamp || null) : null;
+          if (persistedTurnsNow.length > turnsBefore || (lastTurnIdNow && lastTurnIdNow !== lastTurnIdBefore)) return;
           const msg = 'provider 没有返回任何内容。常见原因：① 会话上下文已满（看顶部 token 占比，接近/超过上限时上游会拒绝整个请求 → 用 /compact 压缩或新建会话）；② 认证失败 401 或模型不存在（检查 key 与模型，或切换其它 provider）。';
           setChatMessages((prev) => [...prev, {
             uuid: 'chat-empty-' + Date.now(),
@@ -12859,6 +12880,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 重接流抢占 streamTurnToken 使本流 isCurrentTurn() 变假 → 不落提示;窗口过后仍由本流独占当前回合,
         // 才按终态空回复提示(真正终态空回复的提示只推迟观察窗)。
         if (sawIdlePausedDone && streamProcExited !== true) {
+          clearPendingEmptyNoticeTimer();
           pendingEmptyNoticeTimerRef.current = setTimeout(() => {
             pendingEmptyNoticeTimerRef.current = null;
             if (!isCurrentTurn()) return;
@@ -14187,6 +14209,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // r217(接口 3.2、3.4):停回合请求另带 withdrawUuids(目标及其后本页面发出、还没写进记录的气泡编号)与 cancelQueued
   // (预览的目标已写进记录时为 true);调用方在预览通过之后、窗格仍是该会话时才调这里。
   const stopTurnForRollback = useCallback(async ({ pid, ownerKey, sessionId, withdrawUuids = null, cancelQueued = false }) => {
+    clearPendingEmptyNoticeTimer();
     const owner = pid ? resolveStopOwner({
       pid,
       recordedPid: activeProcOwnerRef.current?.pid,
@@ -14230,6 +14253,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 输入框草稿(草稿为空时),回到 A 能看到、自己决定发不发。
     let rbKey = queueKeyFor(sel);
     const stillHere = () => paneStillOn(rbKey);
+    if (stillHere()) clearPendingEmptyNoticeTimer();
     // r146b:磁盘侧(还原文件 → 裁剪)只动本会话自己的文件与会话记录、与窗格无关,一旦开始就做完,
     // 中途切走也不停在"文件已回退、历史没裁"的半截;只在做完之后才判断窗格动作做不做。
     // 开始那一刻本会话在跑的进程记下来(窗格级 ref 切走后就属于别的会话了),切走时按它停。
@@ -14933,6 +14957,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const trimAnchor = trimAnchorForCheckpoint(entry);
     const trimByUuid = !!trimAnchor?.uuid;
     const rbKey = queueKeyFor({ sessionId, projectHash });
+    if (paneStillOn(rbKey)) clearPendingEmptyNoticeTimer();
     // 本窗格此刻显示的不是该会话时,窗格 ref 里的回合属于别的会话:不提示、不停。
     const runningPidHere = () => (paneStillOn(rbKey) ? (activeProcRef.current || backgroundPidRef.current) : null);
     if (!projectHash || !trimByUuid) {
