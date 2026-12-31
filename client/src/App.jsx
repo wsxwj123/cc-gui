@@ -21909,6 +21909,8 @@ export default function App() {
   // Auth gate: external clients with a password set must log in first. Loopback
   // (Mac) always reports authed, so this is a no-op locally.
   const [authLocked, setAuthLocked] = useState(false);
+  const authLockedRef = useRef(false);
+  authLockedRef.current = authLocked;
   const [authNotice, setAuthNotice] = useState('');
   const appRemoteAuth = useStore((s) => s.remoteAuth);
   const appProjects = useStore((s) => s.projects);
@@ -22129,63 +22131,78 @@ export default function App() {
   //    （r390：设置面板打开期间按既有门控不触发；.xterm 终端内放行）
   useEffect(() => {
     const isEditable = isEditableTarget; // 口径统一在 utils/escAction.js
+    let sidebarSearchFocusTimer = 0;
+    const cancelSidebarSearchFocus = () => {
+      if (sidebarSearchFocusTimer) {
+        window.clearTimeout(sidebarSearchFocusTimer);
+        sidebarSearchFocusTimer = 0;
+      }
+    };
+    const isMacHost = typeof navigator !== 'undefined' && /Mac/i.test(String(navigator.platform || navigator.userAgent || ''));
     const onKey = (e) => {
-      const meta = e.metaKey || e.ctrlKey;
+      if (authLockedRef.current || isImeKeydown(e)) return;
+      const meta = isMacHost ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
       const keyLower = String(e.key || '').toLowerCase();
       if (meta && !e.altKey && (
         (e.shiftKey && keyLower === 'h')
         || (!e.shiftKey && (keyLower === 'b' || keyLower === 'k'))
       )) {
         if (e.target?.closest?.('.xterm') || document.activeElement?.closest?.('.xterm')) return;
-        e.preventDefault();
         if (e.repeat || settingsModalOpenRef.current) return;
+        e.preventDefault();
         if (e.shiftKey) {
           window.dispatchEvent(new CustomEvent('cgui:focus-composer'));
           return;
         }
         const st = useStore.getState();
         if (keyLower === 'b') {
+          cancelSidebarSearchFocus();
           st.toggleSidebar();
           return;
         }
-        // ⌘K：侧栏收起时先展开；React 提交后侧栏才挂载，逐次等搜索框实例就绪再派发聚焦事件。
+        // ⌘K：侧栏收起时先展开；受控取消重试句柄防随后 ⌘B 收起后抢回焦点。
         if (st.sidebarCollapsed) st.toggleSidebar();
+        cancelSidebarSearchFocus();
         let attempts = 0;
         const focusSidebarSearch = () => {
+          sidebarSearchFocusTimer = 0;
           window.dispatchEvent(new CustomEvent('cgui:focus-sidebar-search'));
           const active = document.activeElement;
           if (active?.getAttribute?.('data-cgui') === 'sidebar-search') return;
-          if (attempts++ < 40) window.setTimeout(focusSidebarSearch, 16);
+          if (attempts++ < 40) sidebarSearchFocusTimer = window.setTimeout(focusSidebarSearch, 16);
         };
         focusSidebarSearch();
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === ',') {
+        if (e.repeat) return;
         e.preventDefault();
         openSettingsCenter(null, { toggle: true });
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === '/') {
+        if (e.repeat) return;
         e.preventDefault();
         openSettingsCenter('shortcuts', { toggle: true });
         return;
       }
       if (meta && e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'c') {
         if (e.target?.closest?.('.xterm') || document.activeElement?.closest?.('.xterm')) return;
+        if (e.repeat) return;
         e.preventDefault();
         const st = useStore.getState();
         st.setChatMode(!st.chatMode);
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'j') {
+        if (e.repeat || settingsModalOpenRef.current) return;
         e.preventDefault();
-        if (settingsModalOpenRef.current) return;
         setRightPanel((cur) => (cur ? null : (lastCanvasPanelRef.current || 'files')));
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === '\\') {
+        if (e.repeat || settingsModalOpenRef.current) return;
         e.preventDefault();
-        if (settingsModalOpenRef.current) return;
         const st = useStore.getState();
         st.setPaneCount((st.paneCount || 1) > 1 ? 1 : 2);
         return;
@@ -22220,7 +22237,10 @@ export default function App() {
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      cancelSidebarSearchFocus();
+      window.removeEventListener('keydown', onKey);
+    };
   }, [openSettingsCenter, setRightPanel]);
 
   // 面板页(设置/MCP/技能…)开着时 Esc 先关面板,不穿透到会话级「生成中单击即停」。
