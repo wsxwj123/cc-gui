@@ -1059,7 +1059,7 @@ function leafNameOfPath(rawPath) {
 
 /**
  * 聚合全部未归档待处理会话（支持未展开工作区与纯 WS requires_action 兜底）。
- * 优先级严格为 requires_action(待审批) > running(运行中) > unread(未读完成)。
+ * 仅收拢需要用户介入的 requires_action(待审批) 与 unread(未读完成)，不重复展示运行中会话。
  */
 export function computePendingSessions({
   projects = [],
@@ -1169,35 +1169,23 @@ export function computePendingSessions({
     });
   }
 
-  // 2. SDK 实时会话状态推送（覆盖未展开工作区的纯 WS requires_action / running）
+  // 2. SDK 实时会话状态推送（覆盖未展开工作区的纯 WS requires_action）
   for (const [sid, info] of Object.entries(sdkStateMap)) {
     if (!info || typeof info !== 'object') continue;
     if (info.state === 'requires_action') {
       upsert(sid, 'requires_action', { projectHash: info.projectHash || null });
-    } else if (info.state === 'running') {
-      upsert(sid, 'running', { projectHash: info.projectHash || null });
     }
   }
 
-  // 3. 活跃进程列表兜底（排除已显式转 idle 的会话）
+  // 3. 活跃进程列表兜底（仅采集 requires_action，不再将普通运行中会话重复放入待处理条）
   for (const proc of Array.isArray(activeProcesses) ? activeProcesses : []) {
     if (!proc || proc.kind !== 'chat-process' || proc.stoppable !== true || !proc.sessionId) continue;
     if (proc.sdkSessionState === 'requires_action') {
       upsert(proc.sessionId, 'requires_action', { projectHash: proc.projectHash || null, cwd: proc.cwd || null });
-    } else if (proc.sdkSessionState === 'running') {
-      upsert(proc.sessionId, 'running', { projectHash: proc.projectHash || null, cwd: proc.cwd || null });
-    } else if (proc.status !== 'idle' && proc.sdkSessionState !== 'idle' && !isExplicitlyIdle(proc.sessionId)) {
-      upsert(proc.sessionId, 'running', { projectHash: proc.projectHash || null, cwd: proc.cwd || null });
     }
   }
 
-  // 4. runningSessionIds 兜底（同样排除已由 SDK 显式声明为 idle 的会话，防轮询复活）
-  for (const sid of toSet(runningSessionIds)) {
-    if (!sid || isExplicitlyIdle(sid)) continue;
-    upsert(sid, 'running');
-  }
-
-  // 5. 未读完成会话
+  // 4. 未读完成会话
   for (const entry of Array.isArray(unreadEntries) ? unreadEntries : []) {
     if (!entry?.sessionId) continue;
     upsert(entry.sessionId, 'unread', { projectHash: entry.projectHash || null });
