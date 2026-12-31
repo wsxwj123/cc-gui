@@ -33,6 +33,24 @@ import { shouldShowBottomCopy } from '../utils/scroll.js';
 
 // r387: 同一事件回合内（如松手时 cgui:resize-end 逐气泡同步）共享同一次滚动容器高度读取，
 // 避免多个气泡各自重复读 scroller.clientHeight 触发同步布局；微任务结束即失效，不缓存跨帧几何。
+// r388: 从 ResizeObserver entries 取滚动容器高度（border-box 优先），供底部复制按钮缓存复用。
+function bindCopyResizeEnd(ctl, scroller, measure) {
+  const onEnd = () => { ctl.vh = readScrollerViewH(scroller); cancelAnimationFrame(ctl.rafId); measure(); };
+  addEventListener('cgui:resize-end', onEnd);
+  return onEnd;
+}
+function makeCopyObs(scroller, ctl, measure) {
+  return (entries) => {
+    if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+    for (const e of entries || []) {
+      if (e?.target !== scroller) continue;
+      const v = e.borderBoxSize?.[0]?.blockSize ?? e.contentRect?.height;
+      if (Number.isFinite(v)) ctl.vh = v;
+    }
+    if (!ctl.rafId) ctl.rafId = requestAnimationFrame(measure);
+  };
+}
+const COPY_RESIZE_EVENT = 'cgui:resize-end';
 const _scrollerViewHCOfTask = new Map();
 let _scrollerViewHClearQueued = false;
 function readScrollerViewH(scroller) {
@@ -1140,37 +1158,25 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, forkDisabled = fa
   // 已经滚出视野。判据只比高度不追滚动位置(shouldShowBottomCopy 单测)。
   // 一个 ResizeObserver 同时盯气泡和容器:容器那份把分屏切换/窗口缩放一并覆盖,
   // 不用另挂 window.resize + 防抖。状态是本气泡的叶子 state,不外传、不引发全列表重渲。
-  const bubbleRef = useRef(null);
   const footerScopeRef = useRef(null);
   useTurnFooterSubpixelGuard(footerScopeRef);
   const [showBottomCopy, setShowBottomCopy] = useState(false);
+  const bubbleRef = useRef(null);
   useEffect(() => {
     const el = bubbleRef.current;
-    // ponytail: 找不到滚动容器(非聊天流宿主)就不判、不显示 —— 拿 window 高度当容器
-    // 高度在分屏下必然判错,宁可少一个按钮。
     const scroller = el?.closest?.('[data-chat-scroll]');
     if (!el || !scroller || typeof ResizeObserver === 'undefined') return undefined;
-    let rafId = 0;
+    const ctl = { rafId: 0, vh: readScrollerViewH(scroller) };
     const measure = () => {
-      rafId = 0;
-      const next = shouldShowBottomCopy({ bubbleH: el.offsetHeight, viewH: readScrollerViewH(scroller) });
+      ctl.rafId = 0;
+      const next = shouldShowBottomCopy({ bubbleH: el.offsetHeight, viewH: ctl.vh });
       setShowBottomCopy((prev) => (prev === next ? prev : next));
     };
-    const onObs = () => {
-      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      if (rafId) return;
-      rafId = window.requestAnimationFrame(measure);
-    };
-    const ro = new ResizeObserver(onObs);
-    ro.observe(el);
-    ro.observe(scroller);
-    window.addEventListener('cgui:resize-end', measure);
+    const ro = new ResizeObserver(makeCopyObs(scroller, ctl, measure));
+    ro.observe(el); ro.observe(scroller);
+    const onEnd = bindCopyResizeEnd(ctl, scroller, measure);
     measure();
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      ro.disconnect();
-      window.removeEventListener('cgui:resize-end', measure);
-    };
+    return () => { if (ctl.rafId) cancelAnimationFrame(ctl.rafId); ro.disconnect(); removeEventListener('cgui:resize-end', onEnd); };
   }, []);
   // 聊天模式:未展开时把思考/工具/子代理/skill 折叠成一行"思考并执行了 N 步操作"(r158 起不带箭头,靠淡色区分),
   // 点开还原完整过程;展开后给一行"收起过程"。两条在有序 blocks 与 legacy 路径共用。

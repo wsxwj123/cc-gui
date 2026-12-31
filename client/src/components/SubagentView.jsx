@@ -49,7 +49,10 @@ function subagentLiveLabel(agent, blocks) {
 // r244:消息区与主会话页面是同一个 MessageList(头像、时间、复制、用量行、续派消息、聊天模式折叠都与主会话一致),
 // 不传重做 / 回滚 / 分叉回调,对应按钮不画。数据 = 读过的转写消息(historyMessages)+ 流式块现拼的一个回合
 // (utils/agentView.js 的 agentDisplayMessages);底部另有它自己的待办条。
-export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, parentTitle, parentSessionId = null, useTopbarPortal = false, onAutoContinue = null, onBack }) {
+export function SubagentView({ agentId, paneId, tabIndex = 0, active = null, parentTitle, parentSessionId = null, useTopbarPortal = false, onAutoContinue = null, onBack }) {
+  // r388: 未显式传 active 时自行订阅焦点窗格，宿主 SessionDetail 不再因切换聚焦整棵重渲。
+  const focusedByStore = useStore((s) => (active === null ? (s.activeTabIndex || 0) === tabIndex : false));
+  const isActive = active === null ? focusedByStore : active;
   const topbarSlotEl = useContext(TopbarSessionSlotContext);
   // 与 TaskCard 同一归属判定:activeAgents 按 tool_use.id 全局唯一,分支(fork)会话
   // 复制出的卡片撞源会话的 id —— 不校验就会在分支窗格里渲染【源会话正在流的实时内容】,
@@ -240,7 +243,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   }, []);
 
   useEffect(() => {
-    if (!active) return undefined;
+    if (!isActive) return undefined;
     const onReadingKey = (event) => {
       const target = event.target;
       if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
@@ -248,7 +251,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
     };
     window.addEventListener('keydown', onReadingKey);
     return () => window.removeEventListener('keydown', onReadingKey);
-  }, [active, markReading]);
+  }, [isActive, markReading]);
 
   if (!agent) {
     const fallbackPortalHeader = Boolean(useTopbarPortal && topbarSlotEl);

@@ -531,9 +531,48 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const atProjectHash = useStore((s) => (((s.paneSessions || []).find((x) => x?.sessionId && x.sessionId === sessionId) || s.selectedSession)?.projectHash || s.selectedProject?.hash || ''));
   // P2.4:data-tour 锚点只挂在【活跃窗格】—— composer per-pane 渲染后锚点会出现多份,
   // GuideTour querySelector 取首个可能圈错窗格;cgui:open-provider 也按此门控单实例响应。
-  const paneIsActive = useStore((s) => (s.paneCount || 1) === 1 || (s.activeTabIndex || 0) === (tabIndex ?? 0));
+  // r388: 聚焦态不再作为整块输入区的 store 订阅（切换聚焦不重渲两格输入区）：
+  // 事件处理现查 store；导览锚点 data-tour 由下方订阅 effect 原地维护。
+  const isPaneActiveNow = () => {
+    const s = useStore.getState();
+    return (s.paneCount || 1) === 1 || (s.activeTabIndex || 0) === (tabIndex ?? 0);
+  };
+  // 渲染期快照值（不订阅 store）：切换聚焦时由下方订阅 effect 原地更新 data-tour 锚点，不重渲整块输入区。
+  const paneIsActive = isPaneActiveNow();
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
+  const attachBtnRef = useRef(null);
+  const asideBtnRef = useRef(null);
+
+  // r388: 导览锚点 data-tour 只挂当前聚焦窗格（GuideTour querySelector 取首个）；
+  // 由 store 订阅原地维护属性，切换聚焦不再重渲整块输入区。
+  useEffect(() => {
+    const col = composerColRef.current;
+    const modelEl = col?.querySelector('[data-cgui="model-selector"]') || null;
+    const modeEl = col?.querySelector('[data-cgui="mode-selector"]') || null;
+    const setAttr = (el, name, active) => {
+      if (!el) return;
+      if (active) el.setAttribute('data-tour', name);
+      else el.removeAttribute('data-tour');
+    };
+    const applyTourAnchors = (active) => {
+      setAttr(col, 'section-composer', active);
+      setAttr(textareaRef.current, 'composer', active);
+      setAttr(attachBtnRef.current, 'attach', active);
+      setAttr(asideBtnRef.current, 'aside', active);
+      setAttr(modelEl?.isConnected ? modelEl : col?.querySelector('[data-cgui="model-selector"]'), 'model-selector', active);
+      setAttr(modeEl?.isConnected ? modeEl : col?.querySelector('[data-cgui="mode-selector"]'), 'mode-selector', active);
+    };
+    const readActive = (s) => (s.paneCount || 1) === 1 || (s.activeTabIndex || 0) === (tabIndex ?? 0);
+    let prev = readActive(useStore.getState());
+    applyTourAnchors(prev);
+    return useStore.subscribe((s) => {
+      const active = readActive(s);
+      if (active === prev) return;
+      prev = active;
+      applyTourAnchors(active);
+    });
+  }, [tabIndex]);
 
   // r349 M3: Cmd/Ctrl+4 路由开关当前焦点窗格的向上会话监控抽屉
   useEffect(() => {
@@ -541,27 +580,28 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       const targetTab = e?.detail?.tabIndex;
       if (targetTab !== undefined && targetTab !== null) {
         if (targetTab !== (tabIndex ?? 0)) return;
-      } else if (!paneIsActive) {
+      } else if (!isPaneActiveNow()) {
         return;
       }
       setMonitorOpen((v) => !v);
     };
     window.addEventListener('cgui:toggle-session-monitor', onToggleMonitor);
     return () => window.removeEventListener('cgui:toggle-session-monitor', onToggleMonitor);
-  }, [paneIsActive, tabIndex]);
+  }, [tabIndex]);
 
   // r349 M3: 会话监控向上抽屉打开时 Esc 单层退场（先过 IME 与高层弹窗/确认框/弹层/居中设置让行）
   useEffect(() => {
-    if (!monitorOpen || !paneIsActive) return undefined;
+    if (!monitorOpen) return undefined;
     const onDrawerEsc = (e) => {
       if (e.key !== 'Escape' || e.repeat || isImeKeydown(e)) return;
+      if (!isPaneActiveNow()) return;
       if (document.querySelector('[data-cgui-settings-modal="1"], [data-cgui-confirm], [data-cgui-submodal="1"], [data-cgui-popover-open="1"], [data-cgui-modelpick], [data-cgui-skin-dialog]')) return;
       e.stopPropagation();
       setMonitorOpen(false);
     };
     document.addEventListener('keydown', onDrawerEsc, true);
     return () => document.removeEventListener('keydown', onDrawerEsc, true);
-  }, [monitorOpen, paneIsActive]);
+  }, [monitorOpen, tabIndex]);
   // @ 引用选择器(Tutti 式上下文引用):光标前出现 `@xxx` 时弹出,文件 tab 插入
   // `@相对路径`(CLI 原生 @ 语法读文件),会话 tab 把该会话导出为精简 md 后插入 `@绝对路径`。
   // 状态机在 hooks/useAtRef.js,与首页输入框共用。
@@ -1227,13 +1267,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
     const onFocusComposer = (e) => {
       const targetKey = e?.detail?.key || e?.detail?.targetKey;
       if (targetKey && targetKey !== attKey && targetKey !== permKey) return;
-      if (!targetKey && !paneIsActive) return;
+      if (!targetKey && !isPaneActiveNow()) return;
       textareaRef.current?.focus();
     };
     const onSendComposer = (e) => {
       const targetKey = e?.detail?.key || e?.detail?.targetKey;
       if (targetKey && targetKey !== attKey && targetKey !== permKey) return;
-      if (!targetKey && !paneIsActive) return;
+      if (!targetKey && !isPaneActiveNow()) return;
       void handleSendRef.current?.();
     };
     window.addEventListener('cgui:focus-composer', onFocusComposer);
@@ -1242,7 +1282,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       window.removeEventListener('cgui:focus-composer', onFocusComposer);
       window.removeEventListener('cgui:send-composer', onSendComposer);
     };
-  }, [attKey, permKey, paneIsActive]);
+  }, [attKey, permKey, tabIndex]);
 
   const claimQueueItem = async (item) => {
     if (!item?.queueId || item.steerState !== 'needs-review' || !paneId || !permKey) return;
@@ -1957,6 +1997,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
             <PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />
             <button
               type="button"
+              ref={attachBtnRef}
               data-cgui="attach-btn"
               data-tour={paneIsActive ? 'attach' : undefined}
               onClick={() => fileInputRef.current?.click()}
@@ -1969,6 +2010,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
             {onBtwOpen && (
               <button
                 type="button"
+                ref={asideBtnRef}
                 data-cgui="aside-btn"
                 data-tour={paneIsActive ? 'aside' : undefined}
                 onClick={onBtwOpen}

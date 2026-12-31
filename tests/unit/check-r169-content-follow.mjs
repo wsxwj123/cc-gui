@@ -26,11 +26,11 @@ const app = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
 const fStart = app.indexOf('const followLayoutChange = useCallback((node) => {');
 assert.ok(fStart > 0, '必须有按真实几何重算跟随 / 按钮的 followLayoutChange');
 const follow = app.slice(fStart, app.indexOf('}, [writeProgrammaticScroll]);', fStart));
-assert.ok(/if \(!node\?\.isConnected \|\| !\(node\.clientHeight > 0\)\) return;/.test(follow),
+assert.ok(/if \(!node\?\.isConnected\) return;/.test(follow) && /const clientHeight = node\.clientHeight;\s*if \(!\(clientHeight > 0\)\) return;/.test(follow),
   '脱离文档 / 隐藏窗格(高度 0)量不到几何,必须跳过');
-assert.ok(/if \(!userScrolledAwayRef\.current\) \{[\s\S]{0,200}writeProgrammaticScroll\(node, target, 'follow'\)/.test(follow),
+assert.ok(/if \(!userScrolledAwayRef\.current\) \{[\s\S]{0,700}writeProgrammaticScroll\(node, [A-Za-z_$][\w$]*, 'follow'\)/.test(follow),
   '只在不看历史时吸底,且必须走程序滚动 transaction(否则被 handleScroll 当成用户手势)');
-assert.ok(/Math\.abs\(target - node\.scrollTop\) >= 1/.test(follow), '已在底部就不写,免得无谓的滚动事件');
+assert.ok(/Math\.abs\([A-Za-z_$][\w$]* - (?:node\.scrollTop|scrollTop)\) >= 1/.test(follow), '已在底部就不写,免得无谓的滚动事件');
 assert.ok(/setAutoScroll\(!shouldShowReturnToBottom\(\{[\s\S]{0,80}reading: userScrolledAwayRef\.current/.test(follow),
   '按钮显隐必须按「在看历史且离底 ≥ 120」重算');
 assert.ok(!/el\.scrollTop\s*=/.test(follow) && !/node\.scrollTop\s*=[^=]/.test(follow), '不得绕过 transaction 直接写 scrollTop');
