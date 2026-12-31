@@ -1799,12 +1799,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-expanded={monitorOpen}
                 title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionSideBranchCount} 条支线会话）`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
                   monitorOpen
-                    ? 'border-[var(--cgui-brand)] bg-[var(--cgui-brand-soft)] text-[var(--cgui-brand)] font-medium'
+                    ? 'border border-[var(--cgui-brand)] bg-[var(--cgui-brand-soft)] text-[var(--cgui-brand)] font-medium'
                     : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0)
-                      ? 'border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
-                      : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+                      ? 'border border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
+                      : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Activity size={14} className="shrink-0" />
@@ -1823,8 +1823,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!goalFolded}
                 title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !goalFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !goalFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Target size={14} className="shrink-0" />
@@ -1839,8 +1839,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!todoFolded}
                 title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !todoFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <FileText size={14} className="shrink-0" />
@@ -1855,8 +1855,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!todoFolded}
                 title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !todoFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <ClipboardList size={14} className="shrink-0" />
@@ -1869,8 +1869,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 onClick={() => setXsFolded((v) => !v)}
                 aria-pressed={!xsFolded}
                 title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !xsFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <CornerLeftUp size={14} className="shrink-0" />
@@ -1885,8 +1885,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!queueFolded}
                 title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !queueFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Clock size={14} className="shrink-0" />
@@ -1899,8 +1899,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 onClick={() => setPermFolded((v) => !v)}
                 aria-pressed={!permFolded}
                 title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !permFolded ? 'border border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
                 }`}
               >
                 <Shield size={14} className="shrink-0" />

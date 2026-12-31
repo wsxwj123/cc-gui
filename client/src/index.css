@@ -4961,6 +4961,12 @@ html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
   backdrop-filter: none !important;
   opacity: 1 !important;
 }
+/* r385 F1: 抽屉里的极细「显示任务清单/计划」小条不是内容面板，不套实底与投影，与背景融为一体 */
+.cgui-upward-drawer-scroll > [data-cgui="drawer-bare"] {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
 .cgui-todo-strike {
   position: relative;
   display: inline-block;
