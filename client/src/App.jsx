@@ -7183,6 +7183,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     releasePaneStreamReg();
     if (abortRef.current) { try { abortRef.current.abort(); } catch {} abortRef.current = null; }
     if (attachRetryTimerRef.current) { clearTimeout(attachRetryTimerRef.current); attachRetryTimerRef.current = null; }
+    // r391:断开本端 SSE 的这一刻(切会话真正离开 / 卸载 / 关窗格),挂起等待观察窗的空回复提示一并作废。
+    // 此前只在新流开始处清:切走后旧流的 isCurrentTurn() 仍为真(token 未变),卸载后组件已拆除,
+    // 定时器到点会向已离开窗格的 chatMessages 写入提示,或对已卸载组件 setState。
+    // 只放在 detachStream 内:草稿升级(isPromotion)与 /clear 换绑不走这里,正在观察的提示不受影响。
+    if (pendingEmptyNoticeTimerRef.current) {
+      clearTimeout(pendingEmptyNoticeTimerRef.current);
+      pendingEmptyNoticeTimerRef.current = null;
+    }
     activeProcRef.current = null;
     // r119:丢掉挂起的流式提交(卸载/切会话)。收尾路径(broken 流的 finally)也会再 cancel
     // 一次,幂等;此处保证"组件已经拆了"这一刻不再有任何排队中的帧回调。

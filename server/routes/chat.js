@@ -7117,7 +7117,9 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         if (
           m.type === 'assistant'
           || m.type === 'stream_event'
-          || m.type === 'result'
+          // r391:只有顶层 result 才代表主回合结束;带 parent_tool_use_id 的子代理/内部 result
+          // 不得提前清零 api_retry 等待保护窗(与本次顶层 result 判据 !parent_tool_use_id 对齐)。
+          || (m.type === 'result' && !m.parent_tool_use_id)
           || (m.type === 'tool_progress' && m.heartbeat !== true)
         ) {
           slot.retryWaitUntil = 0;
