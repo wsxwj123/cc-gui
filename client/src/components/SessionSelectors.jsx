@@ -1,14 +1,16 @@
 // P2.0 组件抽离:ModelSelector / ProviderSwitcher / RemoteControlButton 从 App.jsx
 // 迁出为独立文件 —— ChatInput(composer 工具行)与 App 都要用它们,而 App import
 // ChatInput,留在 App.jsx 会形成循环 import。逻辑原样搬运,不改行为。
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { ChevronDown, ChevronRight, Check, X, Settings, Server, Loader2, Smartphone, Pencil, Cpu } from './Icon.jsx';
+import React, { useState, useRef, useEffect, useCallback, useMemo, useContext } from 'react';
+import { ChevronDown, ChevronRight, Check, X, Settings, Server, Loader2, Smartphone, Pencil, Cpu, AlertTriangle } from './Icon.jsx';
 import { AnchoredPopover, fixedCalibration } from './AnchoredPopover.jsx';
+import { ComposerProviderContext, ProviderSourceBadge, bindingCacheKeyOf, isLocalSessionProviderAllowed, putSessionProviderBinding } from './SessionProviderSelector.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { ModelBadge, ProviderMark } from './ModelBadge.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
-import { mergeProviderLists, rowIsCurrent, SOURCE_BADGE } from '../utils/providerList.js';
+import { mergeProviderLists, rowIsCurrent } from '../utils/providerList.js';
 import { resolveSelectorModel } from '../utils/routing.js';
+import { HOME_DRAFT_KEY, queueKeyFor } from '../utils/steerQueue.js';
 import { isSafePropertyKey, resolveEffectiveModelContextFromBinding, resolveProviderOperationTarget, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
 import { nativeContextWindow } from '../utils/contextWindow.js';
 import { notifyOauthMissing } from '../utils/officialAuth.js';
@@ -38,18 +40,25 @@ export function resolveCurrentProvider(d) {
   return null;
 }
 
-// 修正批#6:来源徽章(切换卡片/管理页/手机页共用)。官方不打徽章(它是基准项,
-// 恒置顶);合并了同名 cc-switch 导入项的自定义条目加提示。
-export function ProviderSourceBadge({ p }) {
-  if (p.source === 'official') return null;
-  const merged = (p.dupOf || []).some((d) => d.source === 'ccswitch' || d.source === 'openai');
-  return (
-    <span
-      className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-warm border border-canvas-deep text-ink-faint rounded font-body shrink-0"
-      title={merged ? '同名的 cc-switch 导入项已合并进此条(以可编辑的自定义项为准)' : undefined}>
-      {SOURCE_BADGE[p.source] || p.source}{merged ? '·含导入' : ''}
-    </span>
-  );
+// r381: ProviderSourceBadge 移至零循环依赖的 SessionProviderSelector.jsx，此处原样 re-export 保持兼容性。
+export { ProviderSourceBadge };
+
+function findSessionByPermKey(s, permKey) {
+  if (!s || !permKey || permKey === HOME_DRAFT_KEY) return null;
+  const panes = Array.isArray(s.paneSessions) ? s.paneSessions : EMPTY_ARRAY;
+  for (const item of panes) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.sessionId && !item.draft && item.sessionId === permKey) return item;
+    if (item.draft && item.draftId && queueKeyFor(item) === permKey) return item;
+    if (permKey.startsWith('sb-draft:') && item.draft && item.draftId === permKey.slice('sb-draft:'.length)) return item;
+  }
+  const sel = s.selectedSession;
+  if (sel && typeof sel === 'object') {
+    if (sel.sessionId && !sel.draft && sel.sessionId === permKey) return sel;
+    if (sel.draft && sel.draftId && queueKeyFor(sel) === permKey) return sel;
+    if (permKey.startsWith('sb-draft:') && sel.draft && sel.draftId === permKey.slice('sb-draft:'.length)) return sel;
+  }
+  return null;
 }
 
 // r370: AnchoredPopover 与 fixedCalibration 已抽离至零业务、零 store 依赖的 ./AnchoredPopover.jsx，
@@ -672,12 +681,23 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
   );
 }
 
-// r349 M3: 单卡片原地下钻互斥模型与思考强度选择器（彻底废除双层 SideSubmenuPortal）。
-// 每次打开复位至 view='root' 并清空搜索词；model-submenu 与 effort-submenu 严格互斥；
-// 选中模型/提交自定义 ID 同步触发思考回落并自动退回 root；选中思考强度直接关闭整卡。
+// r349 M3 / r381: 单卡片原地下钻互斥服务商/模型/思考强度选择器（彻底废除双层 SideSubmenuPortal）。
+// 每次打开复位至 view='root' 并清空搜索词；provider-submenu / model-submenu / effort-submenu 严格互斥；
+// 选中服务商后自动切入 model 子页展示变化后的候选模型；选中模型/提交自定义 ID 同步触发思考回落并自动退回 root；选中思考强度直接关闭整卡。
 export function ModelSelector({ compact = false, permKey = null, effortPermKey = undefined, tourAnchor = false, drop = 'down', variant = 'default' }) {
   // 严格区分显式 null 与未传 undefined：首页传 permKey={HOME_DRAFT_KEY} effortPermKey={null} 维持写全局默认语义。
   const effectiveEffortKey = effortPermKey === undefined ? permKey : effortPermKey;
+  const composerCtx = useContext(ComposerProviderContext);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const storeSession = useStore((s) => findSessionByPermKey(s, permKey));
+  const targetSession = composerCtx?.session || storeSession;
+  const isLocalAllowed = isLocalSessionProviderAllowed(remoteAuth, Boolean(composerCtx?.isRestricted));
+  const isStreaming = Boolean(composerCtx?.isStreaming);
+  const isDraftSession = Boolean(targetSession?.draft && !targetSession?.sessionId);
+  const targetId = isDraftSession ? (targetSession?.draftId || null) : (targetSession?.sessionId || null);
+  const bindingCacheKey = bindingCacheKeyOf(targetSession);
+  const bindingEntry = useStore((s) => (bindingCacheKey ? s.sessionProviderByKey?.[bindingCacheKey] || null : null));
+
   const globalAvailableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
   const globalCurrentProvider = useStore((s) => s.currentProvider);
@@ -782,22 +802,52 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   }, [effectiveEffortKey, providerHint]);
 
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState('root'); // 'root' | 'model' | 'effort'
+  const [view, setView] = useState('root'); // 'root' | 'provider' | 'model' | 'effort'
   const [customInput, setCustomInput] = useState('');
   const [fetchNote, setFetchNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [query, setQuery] = useState('');
+  const [busyProvider, setBusyProvider] = useState(false);
+  const [providerCatalogErr, setProviderCatalogErr] = useState('');
+  const [fetchedCatalogRaw, setFetchedCatalogRaw] = useState(() => getCachedProviderList());
 
   const wrapRef = useRef(null);
   const triggerBtnRef = useRef(null);
   const hubPopoverRef = useRef(null);
+  const providerRowRef = useRef(null);
   const modelRowRef = useRef(null);
   const effortRowRef = useRef(null);
   const backBtnRef = useRef(null);
   const searchInputRef = useRef(null);
+  const providerMenuRef = useRef(null);
   const effortMenuRef = useRef(null);
   const effortLockedRef = useRef(null);
   const prevOpenRef = useRef(false);
+
+  const effectiveCatalogRaw = providerCatalogRaw || fetchedCatalogRaw;
+  const providerCatalog = useMemo(
+    () => (effectiveCatalogRaw ? mergeProviderLists(effectiveCatalogRaw) : EMPTY_ARRAY),
+    [effectiveCatalogRaw],
+  );
+  const globalProvLabel = catalog.provider || globalProviderName || '';
+  const boundProviderLabel = isSessionBound
+    ? (effectiveCtx.providerName || sessionProviderBinding?.effective?.name || sessionProviderBinding?.binding?.providerId || '独立服务商')
+    : '';
+  const providerRowValue = isSessionBound
+    ? (bindingUnavailable ? `${boundProviderLabel} · 失效` : boundProviderLabel)
+    : (globalProvLabel ? `跟随全局（${globalProvLabel}）` : '跟随全局');
+  const providerRowDisabled = !isLocalAllowed || busyProvider || isStreaming || !targetId;
+  const providerRowTitle = !targetId
+    ? '发送开启会话后可单独指定'
+    : !isLocalAllowed
+      ? '仅限本机访问时切换单会话服务商'
+      : isStreaming
+        ? '当前会话正在生成中，结束后可切换服务商'
+        : bindingUnavailable
+          ? (bindingEntry?.effective?.unavailableReason || '当前会话绑定的服务商已失效，点击重新确认或恢复跟随全局')
+          : isSessionBound
+            ? `本会话独立使用：${boundProviderLabel}（不影响全局设置）`
+            : '当前会话跟随全局默认服务商 · 点击可为本会话单独指定服务商';
 
   const fetchedCacheKey = isSessionBound
     ? (effectiveCtx.bindingUnavailable ? '' : (curProv?.id ? `id:${curProv.id}` : (effectiveCtx.providerId ? `id:${effectiveCtx.providerId}` : '')))
@@ -823,7 +873,11 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const closeSubmenu = useCallback(({ restoreRowFocus = true } = {}) => {
     setView((prev) => {
       if (restoreRowFocus && prev !== 'root') {
-        const targetRef = prev === 'effort' ? effortRowRef : modelRowRef;
+        const targetRef = prev === 'effort'
+          ? effortRowRef
+          : prev === 'provider'
+            ? (providerRowRef.current && !providerRowRef.current.disabled ? providerRowRef : modelRowRef)
+            : modelRowRef;
         requestAnimationFrame(() => {
           targetRef.current?.focus();
         });
@@ -836,6 +890,10 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     requestAnimationFrame(() => {
       if (kind === 'model') {
         searchInputRef.current?.focus();
+      } else if (kind === 'provider') {
+        const target = providerMenuRef.current?.querySelector('[aria-checked="true"]')
+          || providerMenuRef.current?.querySelector('[role="menuitemradio"]');
+        target?.focus();
       } else if (kind === 'effort') {
         if (locked) {
           effortLockedRef.current?.focus();
@@ -852,6 +910,54 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     setView(kind);
     focusSubmenuTarget(kind);
   }, [focusSubmenuTarget]);
+
+  const loadProviderCatalog = useCallback(() => {
+    if (!isLocalAllowed) return;
+    fetchProviderList().then((d) => {
+      if (d) {
+        setFetchedCatalogRaw(d);
+        if (useStore.getState().providerCatalogRaw !== d) {
+          useStore.setState({ providerCatalogRaw: d });
+        }
+      }
+      setProviderCatalogErr('');
+    }).catch((err) => {
+      setProviderCatalogErr(err?.message || '服务商列表加载失败');
+    });
+  }, [isLocalAllowed]);
+
+  useEffect(() => {
+    if (!open || view !== 'provider' || !isLocalAllowed) return;
+    loadProviderCatalog();
+  }, [open, view, isLocalAllowed, loadProviderCatalog]);
+
+  useEffect(() => {
+    if (!isLocalAllowed && view === 'provider') setView('root');
+  }, [isLocalAllowed, view]);
+
+  const selectProvider = async (nextProviderId) => {
+    if (providerRowDisabled || !bindingCacheKey || !targetId) return;
+    setBusyProvider(true);
+    try {
+      const res = await putSessionProviderBinding({
+        session: targetSession,
+        targetId,
+        isDraft: isDraftSession,
+        cacheKey: bindingCacheKey,
+        permKey,
+        nextProviderId,
+      });
+      if (res?.ok) {
+        setQuery('');
+        setFetchNote('');
+        enterSubmenu('model');
+      } else if (res?.alert) {
+        closeAll({ restoreFocus: true });
+      }
+    } finally {
+      setBusyProvider(false);
+    }
+  };
 
   // 每次打开自动复位至 root 并清空搜索词，焦点落至「模型」触发行
   useEffect(() => {
@@ -969,6 +1075,40 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     selectModel(id);
   };
 
+  const onRootRowKeyDown = (e, rowEl, kind) => {
+    if (isImeReactKeydown(e)) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const rows = [providerRowRef.current, modelRowRef.current, effortRowRef.current]
+        .filter((el) => el && !el.disabled);
+      if (!rows.length) return;
+      e.preventDefault();
+      const idx = rows.indexOf(rowEl);
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      const nextIdx = idx >= 0 ? (idx + step + rows.length) % rows.length : 0;
+      rows[nextIdx]?.focus();
+    } else if (e.key === 'ArrowRight' || e.key === 'Enter' || e.key === ' ') {
+      if (kind === 'provider' && providerRowDisabled) return;
+      e.preventDefault();
+      enterSubmenu(kind);
+    }
+  };
+
+  const onProviderMenuKeyDown = (e) => {
+    if (isImeReactKeydown(e)) return;
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
+    const items = [...(providerMenuRef.current?.querySelectorAll('[role="menuitemradio"]') || [])]
+      .filter((el) => !el.disabled);
+    if (!items.length) return;
+    e.preventDefault();
+    const idx = items.indexOf(document.activeElement);
+    let nextIdx = 0;
+    if (e.key === 'ArrowDown') nextIdx = idx >= 0 ? (idx + 1) % items.length : 0;
+    else if (e.key === 'ArrowUp') nextIdx = idx >= 0 ? (idx - 1 + items.length) % items.length : items.length - 1;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = items.length - 1;
+    items[nextIdx]?.focus();
+  };
+
   const onEffortMenuKeyDown = (e) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
     const items = [...(effortMenuRef.current?.querySelectorAll('[role="menuitemradio"]') || [])];
@@ -1031,6 +1171,16 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           : `模型: ${currentModel || '未选择模型'}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''} · 思考强度: ${locked ? '不支持' : displayEffort.label}`}
       >
         <Cpu size={14} className={`${isComposer ? 'cgui-model-icon ' : ''}${bindingUnavailable ? 'text-error' : 'text-ink-muted'} shrink-0`} />
+        {isSessionBound && (
+          <span
+            data-testid="composer-session-provider-badge"
+            className={`ctrl-label cgui-session-provider-badge text-[length:var(--fs-meta)] leading-[1.2] font-body px-1 py-px rounded shrink-0 max-w-[96px] truncate ${
+              bindingUnavailable ? 'bg-error/10 text-error font-medium' : 'bg-accent/10 text-accent'
+            }`}
+          >
+            {boundProviderLabel}{bindingUnavailable ? '·失效' : ''}
+          </span>
+        )}
         {isComposer ? (
           <>
             <span className={`ctrl-label cgui-model-label text-[length:var(--fs-ui)] leading-[1.2] font-body whitespace-nowrap min-w-0 truncate max-w-[184px] ${bindingUnavailable ? 'text-error font-medium' : 'text-ink-soft'}`}>
@@ -1081,22 +1231,41 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
         className={hubPopoverClassName}
       >
         {view === 'root' && (
-          <div role="menu" aria-label="模型与思考强度" className="flex flex-col gap-0.5">
+          <div role="menu" aria-label="服务商、模型与思考强度" className="flex flex-col gap-0.5">
+            <button
+              ref={providerRowRef}
+              type="button"
+              role="menuitem"
+              data-testid="model-provider-row"
+              disabled={providerRowDisabled}
+              aria-disabled={providerRowDisabled ? 'true' : undefined}
+              title={providerRowTitle}
+              onClick={() => {
+                if (providerRowDisabled) return;
+                enterSubmenu('provider');
+              }}
+              onKeyDown={(e) => onRootRowKeyDown(e, providerRowRef.current, 'provider')}
+              className="cgui-cds-soft w-full flex items-center gap-2 px-2.5 py-2 rounded-[8px] text-left disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body shrink-0">服务商</span>
+              <span className={`flex-1 min-w-0 text-right text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate ${
+                bindingUnavailable ? 'text-error font-medium' : isSessionBound ? 'text-accent' : 'text-ink-muted'
+              }`}>
+                {providerRowValue}
+              </span>
+              {busyProvider ? (
+                <Loader2 size={14} className="text-ink-faint shrink-0 animate-spin" />
+              ) : (
+                <ChevronRight size={14} className="text-ink-faint shrink-0" />
+              )}
+            </button>
             <button
               ref={modelRowRef}
               type="button"
               role="menuitem"
               data-testid="model-picker-row"
               onClick={() => enterSubmenu('model')}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  effortRowRef.current?.focus();
-                } else if (e.key === 'ArrowRight' || e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  enterSubmenu('model');
-                }
-              }}
+              onKeyDown={(e) => onRootRowKeyDown(e, modelRowRef.current, 'model')}
               className="cgui-cds-soft w-full flex items-center gap-2 px-2.5 py-2 rounded-[8px] text-left"
             >
               <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body shrink-0">模型</span>
@@ -1114,15 +1283,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 data-testid="model-effort-row"
                 aria-disabled={locked ? 'true' : undefined}
                 onClick={() => enterSubmenu('effort')}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    modelRowRef.current?.focus();
-                  } else if (e.key === 'ArrowRight' || e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    enterSubmenu('effort');
-                  }
-                }}
+                onKeyDown={(e) => onRootRowKeyDown(e, effortRowRef.current, 'effort')}
                 className={`cgui-cds-soft w-full flex items-center gap-2 px-2.5 py-2 rounded-[8px] text-left ${locked ? 'opacity-60' : ''}`}
               >
                 <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body shrink-0 ${locked ? 'text-ink-muted' : 'text-ink'}`}>思考强度</span>
@@ -1131,6 +1292,87 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 </span>
                 <ChevronRight size={14} className="text-ink-faint shrink-0" />
               </button>
+            </div>
+          </div>
+        )}
+
+        {view === 'provider' && (
+          <div
+            data-testid="provider-submenu"
+            onKeyDown={onProviderMenuKeyDown}
+            className="w-full flex-1 min-h-0 flex flex-col overflow-hidden"
+          >
+            <div className="shrink-0 flex items-center gap-2 px-2 py-1.5 border-b border-canvas-deep bg-canvas">
+              <button
+                ref={backBtnRef}
+                type="button"
+                data-testid="model-hub-back"
+                onClick={() => closeSubmenu({ restoreRowFocus: true })}
+                className="inline-flex items-center gap-0.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-[var(--cgui-brand)] hover:opacity-80 font-body shrink-0 px-1 py-0.5 rounded"
+              >
+                ‹ 返回
+              </button>
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body truncate flex-1 min-w-0">
+                服务商 · 仅作用于当前会话
+              </span>
+            </div>
+            {bindingUnavailable && bindingEntry?.effective?.unavailableReason && (
+              <div className="mx-2 mt-1.5 px-2 py-1 rounded bg-error/10 border border-error/30 text-[length:var(--fs-meta)] leading-[1.3] text-error flex items-start gap-1.5">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span className="min-w-0 break-words">{bindingEntry.effective.unavailableReason}</span>
+              </div>
+            )}
+            <div
+              ref={providerMenuRef}
+              role="menu"
+              aria-label="单会话服务商"
+              className="flex-1 min-h-0 overflow-y-auto py-1"
+            >
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={!isSessionBound}
+                data-active={!isSessionBound ? 'true' : undefined}
+                data-testid="provider-option-global"
+                disabled={busyProvider}
+                onClick={() => void selectProvider(null)}
+                className={`cgui-cds-soft w-full text-left px-3 py-1.5 flex items-center gap-2 disabled:opacity-50 ${
+                  !isSessionBound ? 'text-ink font-medium' : 'text-ink-soft'
+                }`}
+              >
+                <Server size={14} className="shrink-0 text-ink-faint" />
+                <span className="flex-1 min-w-0 truncate text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
+                  {globalProvLabel ? `跟随全局（${globalProvLabel}）` : '跟随全局'}
+                </span>
+                {!isSessionBound && <Check size={14} className="text-[var(--cgui-brand)] shrink-0" />}
+              </button>
+              {providerCatalogErr && (
+                <div className="px-3 py-1.5 text-[length:var(--fs-meta)] leading-[1.3] text-error font-body">
+                  {providerCatalogErr}
+                </div>
+              )}
+              {providerCatalog.map((p) => {
+                const selected = isSessionBound && bindingEntry?.binding?.providerId === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    data-active={selected ? 'true' : undefined}
+                    data-testid={`provider-option-${p.id}`}
+                    disabled={busyProvider}
+                    onClick={() => void selectProvider(p.id)}
+                    className={`cgui-cds-soft w-full text-left px-3 py-1.5 flex items-center gap-1.5 disabled:opacity-50 ${
+                      selected ? 'text-ink font-medium' : 'text-ink-soft'
+                    }`}
+                  >
+                    <span className="flex-1 min-w-0 truncate text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">{p.name}</span>
+                    <ProviderSourceBadge p={p} />
+                    {selected && <Check size={14} className="text-[var(--cgui-brand)] shrink-0" />}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1183,7 +1425,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
             <div className="shrink-0 px-2.5 py-2 border-b border-canvas-deep/70 bg-canvas space-y-1.5">
               {bindingUnavailable && (
                 <div className="text-[length:var(--fs-ui)] text-error font-body leading-snug">
-                  当前会话绑定的服务商不可用，请在单会话服务商选择器重新确认或切回「跟随全局」。
+                  当前会话绑定的服务商不可用，请在上一级「服务商」菜单重新确认或切回「跟随全局」。
                 </div>
               )}
               {currentForeign && (
@@ -1293,7 +1535,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                     type="button"
                     key={`f-${m.id}`}
                     data-active={isSelected ? 'true' : undefined}
-                    onClick={() => { useStore.getState().addCustomModel(m.id); selectModel(m.id); }}
+                    onClick={() => { if (!isSessionBound) useStore.getState().addCustomModel(m.id); selectModel(m.id); }}
                     className={`cgui-cds-soft w-full text-left px-2.5 py-1.5 flex items-center gap-2 ${
                       isSelected ? 'text-ink font-medium' : 'text-ink-soft'
                     }`}

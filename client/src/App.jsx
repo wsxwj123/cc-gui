@@ -213,9 +213,9 @@ import { AtRefPanel } from './components/AtRefPanel.jsx';
 import { ModelBadge, ProviderAvatar, ProviderMark } from './components/ModelBadge.jsx';
 import {
   RemoteControlButton, ProviderSwitcher, ModelSelector, ProviderSourceBadge, AnchoredPopover,
-  useModelCatalog, fetchProviderModelCandidates, savePickedProviderModels,
+  useModelCatalog, loadModelCatalog, fetchProviderModelCandidates, savePickedProviderModels,
 } from './components/SessionSelectors.jsx';
-import { SessionProviderSelector } from './components/SessionProviderSelector.jsx';
+import { SessionProviderBindingSync } from './components/SessionProviderSelector.jsx';
 import { SessionProviderHealthBanner } from './components/SessionProviderHealthBanner.jsx';
 import { mergeProviderLists, rowIsCurrent, parseAvatar, searchMarks } from './utils/providerList.js';
 import { UsagePanel } from './components/UsagePanel.jsx';
@@ -16862,12 +16862,6 @@ ${statsScopeLabel}`;
 
   const sessionActionsCluster = (
     <div className="flex items-center gap-1 shrink-0">
-      <SessionProviderSelector
-        session={selectedSession}
-        isStreaming={liveVisible && isStreaming}
-        isRestricted={isPaneRestricted}
-        compact={paneCount > 1}
-      />
       <WorktreeSessionPopover
         cwd={parentPath}
         branchHint={selectedSession?.worktreeBranch || null}
@@ -17085,6 +17079,11 @@ ${statsScopeLabel}`;
   return (
     <ChatWorkspaceProvider workspaceRoot={paneChatWorkspaceValue.workspaceRoot} baseDir={paneChatWorkspaceValue.baseDir}>
     <MediaSessionIdContext.Provider value={isUuidString(selectedSession?.sessionId) ? selectedSession.sessionId : null}>
+    <SessionProviderBindingSync
+      session={selectedSession}
+      isRestricted={isPaneRestricted}
+      onNeedCatalog={loadModelCatalog}
+    />
     {splitPaneHeader}
     <div
       ref={setMergedPaneShellRef}
@@ -17215,12 +17214,6 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               projectHash={selectedSession?.projectHash || null}
               tabIndex={tabIndex}
               isStreaming={liveVisible && isStreaming}
-              compact
-            />
-            <SessionProviderSelector
-              session={selectedSession}
-              isStreaming={liveVisible && isStreaming}
-              isRestricted={isPaneRestricted}
               compact
             />
             <WorktreeSessionPopover
@@ -19492,7 +19485,7 @@ function MobileModelPage({ permKey }) {
       {fetchedRows.map((m) => {
         const active = currentModel === m.id || currentModel === `${m.id}[1m]`;
         return (
-          <button key={`f-${m.id}`} onClick={() => { useStore.getState().addCustomModel(m.id); pick(m.id); }}
+          <button key={`f-${m.id}`} onClick={() => { if (!isSessionBound) useStore.getState().addCustomModel(m.id); pick(m.id); }}
             className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-canvas-warm transition-colors">
             <div className="flex-1 min-w-0">
               <div className="text-[0.875rem] font-body text-ink truncate">{m.name}</div>

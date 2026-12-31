@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText, AlertTriangle, GitBranch, FolderOpen } from './Icon.jsx';
 import { basenameFromPath } from '../utils/worktreePrefs.js';
 import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
@@ -24,6 +24,7 @@ import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { buildArchivedSessionIdSet, countActiveSideBranchesForFamily } from '../utils/sessionMonitorState.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
+import { ComposerProviderContext } from './SessionProviderSelector.jsx';
 import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp, HOME_DRAFT_KEY, isLocalOnlyCommand, resolveBusyEnterAction } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
@@ -320,6 +321,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const [commands, setCommands] = useState([]);
   const [provider, setProvider] = useState('Anthropic');
   const [isAnthropic, setIsAnthropic] = useState(true);
+  const composerProviderCtx = useMemo(() => ({ isStreaming: Boolean(isStreaming) }), [isStreaming]);
   // Pending attachments: { kind, path, preview?, name, bytes, status, id, file? }
   // r247:附件按会话键存在状态库(draftAttachments),切会话、分屏换会话、刷新后随文字草稿恢复,分屏各格按各自的键取;
   // 「取回编辑」期间显示与编辑的是取回条目自己的附件(claimAttachments),不碰会话键下的那份。
@@ -1941,9 +1943,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
             style={Number.isFinite(userTaHeight) ? { height: `${userTaHeight}px` } : undefined}
             className="w-full bg-transparent text-[0.875rem] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[38px] max-h-[220px]"
           />
-          {/* r251/r277/r325:工具行从左到右 [复合模型+思考强度][权限模式][附件][旁问] */}
+          {/* r251/r277/r325/r381:工具行从左到右 [复合服务商+模型+思考强度][权限模式][附件][旁问] */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
+            <ComposerProviderContext.Provider value={composerProviderCtx}>
             <ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />
+            </ComposerProviderContext.Provider>
             <PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />
             <button
               type="button"
