@@ -7053,12 +7053,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 改变,靠它按比例把位置搬回去(见下方 setContainerRef 里的 ResizeObserver)。
   // 在 handleScroll 里顺手刷新,零额外开销。
   const scrollMaxRef = useRef(0);
+  // r388: 最近程序化跟底写入 { el, target, at }（≤8 条；400ms 内有效），用于识别延迟到达的跟底 scroll 事件。
+  const followWritesRef = useRef([]);
   const scrollOwnerKey = selectedSession?.sessionId ? `${paneId}:${selectedSession.sessionId}` : null;
   useLayoutEffect(() => {
     scrollTransactionRef.current = null;
     lastScrollTopRef.current = 0;
     scrollMaxRef.current = 0;
-    followTargetHistoryRef.current = [];
+    followWritesRef.current = [];
     userScrolledAwayRef.current = false;
     setAutoScroll(true);
   }, [scrollOwnerKey]);
@@ -7967,7 +7969,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const el = containerRef.current;
       if (!el) return;
       const t = e.target;
-      if (t === el || (t && t.nodeType === 1 && el.contains(t))) lastUserScrollInputAtRef.current = performance.now();
+      const inside = t === el || (t && t.nodeType === 1 && el.contains(t));
+      if (!inside) return;
+      if (e.type === 'pointerdown' || e.type === 'pointermove') {
+        // 仅滚动条一侧（事件目标即滚动容器本身）的指针操作算滚动意图；点正文里的按钮/链接不算
+        if (t !== el || (e.type === 'pointermove' && !e.buttons)) return;
+      }
+      lastUserScrollInputAtRef.current = performance.now();
     };
     const onMove = (e) => { if (e.buttons) markUserInput(e); };
     const onKey = (e) => {
@@ -7991,6 +7999,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     };
   }, []);
   const writeProgrammaticScroll = useCallback((el, target, kind = 'follow') => {
+    // r388: 记录最近程序化跟底写入（元素+目标+时刻），仅用于识别延迟到达的跟底 scroll 事件（短时窗、跟随态内）。
+    if (kind === 'follow' && el) {
+      const writes = followWritesRef.current;
+      writes.push({ el, target, at: performance.now() });
+      if (writes.length > 8) writes.splice(0, writes.length - 8);
+    }
     const transaction = beginScrollTransaction(kind, target);
     scrollTransactionRef.current = transaction;
     el.scrollTop = target;
@@ -8706,49 +8720,31 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r387: 拖动面板/输入框边界期间内容逐帧重排可能触发浏览器滚动锚定 scroll 事件；拖动期跳过读几何，
     // 避免每帧同步布局（松手后的布局补偿由各 resize-end 同步点处理）。
     if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-    // r388: 自家「跟随滚动」写入触发的 scroll 事件复用该帧已量好的几何，避免再次读 scrollHeight/clientHeight。
-    const followGeom = followGeomRef.current;
-    const txNow = scrollTransactionRef.current;
-    const ownFollow = Boolean(followGeom && followGeom.el === el
-      && ((txNow && txNow.active && txNow.kind === 'follow')
-        || Math.abs(el.scrollTop - (followGeom.target || 0)) <= 1));
-    let scrollTop;
-    let scrollHeight;
-    let clientHeight;
-    if (ownFollow) {
-      scrollTop = el.scrollTop;
-      scrollHeight = followGeom.scrollHeight;
-      clientHeight = followGeom.clientHeight;
-    } else {
-      // r388: 同帧几何缓存 —— 跟底 rAF 量过的几何本帧内复用，scroll 事件与跟底合计每帧只读一次。
-      const cached = geomCacheRef.current;
-      if (cached && cached.el === el && followFrameRef.current !== 0 && cached.frame === followFrameRef.current) {
-        scrollTop = el.scrollTop;
-        scrollHeight = cached.scrollHeight;
-        clientHeight = cached.clientHeight;
-      } else {
-        ({ scrollTop, scrollHeight, clientHeight } = el);
+    // r388: 程序化跟底 scroll 事件识别收窄为：跟随态（非看历史）+ 同一滚动容器 + 400ms 内真实写入过的跟底目标。
+    // 看历史态一律不早退，保证用户拖到底 / End / PageDown / 快速滚停能走下方解锁逻辑恢复跟随；
+    // 滚到顶补挂载也必须先跑，不能被早退吞掉。
+    let programmaticFollowEvent = false;
+    if (!userScrolledAwayRef.current) {
+      const now = performance.now();
+      const writes = followWritesRef.current;
+      for (let wi = writes.length - 1; wi >= 0; wi -= 1) {
+        const w = writes[wi];
+        if (now - w.at > 400) break;
+        if (w.el === el && Math.abs(el.scrollTop - w.target) <= 1) { programmaticFollowEvent = true; break; }
       }
     }
-    // 容器隐藏（display:none 致 clientHeight === 0）触发的归零滚动事件一律忽略，保护记忆位置。
-    if (clientHeight <= 0) return;
-    // r388: 程序化跟底（含 WebKit 延迟多帧到达的旧目标 scroll 事件）一律不算用户上翻。
-    let followTargetHit = false;
-    if (followGeom && followGeom.el === el) {
-      if (Math.abs(scrollTop - followGeom.target) <= 1 || Math.abs(scrollTop - (followGeom.prevTarget ?? -1)) <= 1) followTargetHit = true;
-      else {
-        const hist = followTargetHistoryRef.current;
-        for (let hi = hist.length - 1; hi >= 0; hi -= 1) {
-          if (Math.abs(scrollTop - hist[hi]) <= 1) { followTargetHit = true; break; }
-        }
-      }
-    }
-    if (followTargetHit) {
-      lastScrollTopRef.current = scrollTop;
-      scrollMaxRef.current = Math.max(0, scrollHeight - clientHeight);
+    // 渐进挂载是否可能触发：可能时程序化跟底事件也走完整路径（先补挂载，再早退），不跳过 needsExtend。
+    const pagingMayExtend = !freezeOlderPagingForFold && mountWindowEnabled && mountFromResolved > 0;
+    if (programmaticFollowEvent && !pagingMayExtend) {
+      lastScrollTopRef.current = el.scrollTop;
       persistScrollState(el);
+      setAutoScroll(true);
       return;
     }
+    // 任何跨帧/非程序化事件都重新量取几何（不缓存跨帧布局值）。
+    const { scrollTop, scrollHeight, clientHeight } = el;
+    // 容器隐藏（display:none 致 clientHeight === 0）触发的归零滚动事件一律忽略，保护记忆位置。
+    if (clientHeight <= 0) return;
     // 渐进挂载:滚到顶(留一屏余量)就补齐一批更早的行。判据不依赖滚动事件去抖 ——
     // 补齐是幂等的,重复触发只会把批次合并。放在最前面:后面的程序滚动早退分支会吞掉事件。
     // r365: 活跃支线折叠态且已触及继承分界线时冻结向上补挂，避免越界展露继承项。
@@ -8756,6 +8752,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       && needsExtend({ scrollTop, padPx: clientHeight })) {
       captureMountBefore();
       setMountFrom(extendUp(mountFromResolved, MOUNT_WINDOW_K, displayFinalizedMessages.length));
+    }
+    if (programmaticFollowEvent) {
+      // 滚到顶补挂载已处理；程序化跟底事件不参与用户上翻判定，补记上限快照与持久化后早退。
+      lastScrollTopRef.current = scrollTop;
+      scrollMaxRef.current = Math.max(0, scrollHeight - clientHeight);
+      persistScrollState(el);
+      setAutoScroll(true);
+      return;
     }
     // r169:往上挪但挪完仍贴着底(≤2px)是浏览器钳位 / 锚定补偿,不是用户上翻 —— 离底距离一并交给判据。
     const distFromBottom = scrollHeight - scrollTop - clientHeight;
@@ -9044,19 +9048,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const clientHeight = node.clientHeight;
     if (!(clientHeight > 0)) return;
     const scrollHeight = node.scrollHeight;
-    geomCacheRef.current = { el: node, frame: followFrameRef.current, clientHeight, scrollHeight };
     scrollMaxRef.current = Math.max(0, scrollHeight - clientHeight);
     const scrollTop = node.scrollTop;
     let nextTop = scrollTop;
     if (!userScrolledAwayRef.current) {
       nextTop = Math.max(0, scrollHeight - clientHeight);
-      const prevG = followGeomRef.current;
-      followGeomRef.current = { el: node, clientHeight, scrollHeight, target: nextTop, prevTarget: prevG && prevG.el === node ? prevG.target : -1 };
-      const hist = followTargetHistoryRef.current;
-      if (!hist.length || Math.abs(hist[hist.length - 1] - nextTop) > 1) {
-        hist.push(nextTop);
-        if (hist.length > 24) hist.splice(0, hist.length - 24);
-      }
       if (Math.abs(nextTop - scrollTop) >= 1) {
         writeProgrammaticScroll(node, nextTop, 'follow');
       }
@@ -9091,12 +9087,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const scrollRoRef = useRef(null);
   const scrollContentObsRef = useRef(null);   // r169:内容盒观察的拆除函数(随容器重挂载重接)
   const followScheduleRef = useRef(null);      // r388: 流式跟底与 RO 回访共用同一单帧调度（每帧最多一次布局读取）
-  const followGeomRef = useRef(null);          // r388: 最近一次跟底写入量得的几何，供 handleScroll 自家滚动事件复用
-  const followFrameRef = useRef(0);            // r388: 最近一次跟底 rAF 的时间戳（同帧几何缓存键）
-  const followTargetHistoryRef = useRef([]);   // r388: 最近写入的跟底 scrollTop 目标（识别延迟到达的程序滚动事件）
-  const geomCacheRef = useRef(null);           // r388: 同帧几何缓存 { el, frame, clientHeight, scrollHeight }
   const setContainerRef = useCallback((node) => {
     containerRef.current = node;
+    followWritesRef.current = [];
     if (scrollRoRef.current) { scrollRoRef.current.disconnect(); scrollRoRef.current = null; }
     if (scrollContentObsRef.current) { scrollContentObsRef.current(); scrollContentObsRef.current = null; }
     if (!node || typeof ResizeObserver === 'undefined') return;
@@ -9110,9 +9103,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let followRaf = 0;
     const scheduleFollowLayout = () => {
       if (followRaf) return;
-      followRaf = requestAnimationFrame((ts) => {
+      followRaf = requestAnimationFrame(() => {
         followRaf = 0;
-        if (typeof ts === 'number') followFrameRef.current = ts;
         if (!document.documentElement?.hasAttribute('data-cgui-resizing')) {
           followLayoutChange(node);
         }
@@ -16174,6 +16166,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => buildTurnUserAttachmentsMap([...peerPlacement.list, ...renderChat], sessionWorkspaceRoot).latestActivePaths,
     [peerPlacement.list, renderChat, sessionWorkspaceRoot],
   );
+  // r388: historyScope 按依赖缓存（稳定引用，流式逐帧重渲时 TurnScrubberMemo 不失效）。
+  const historyScopeRef = useRef({ prev: null, value: null });
   // r388: 稳定化传给记忆化子树（TurnScrubber/BtwWindow）的 props，流式逐帧重渲时跳过它们。
   // 必须位于 hook 区（下方有早 return）。
   const visibleBtwThread = useMemo(
@@ -17103,16 +17097,30 @@ ${statsScopeLabel}`;
   // r151l 判官修正:窗内检索与回合进度条只能覆盖**已加载**的消息/回合。范围必须可见,
   // 且范围提示里可一键补加载更早消息(加载后检索自动重跑、进度条自动扩到更早回合)。
   jumpToTurnRef.current = jumpToTurn;
-  const historyScope = {
-    loaded: historyLoadedCount,
-    total: historyTotalCount,
-    hasMore: canLoadOlder,
-    capped: historyCapped,
-    loading: loadingOlder,
-    hasFullTurnIndex: Boolean(turnIndexForHere),
-    turnIndexTruncated: Boolean(turnIndexForHere?.turnIndexTruncated),
-    onLoadOlder: handleLoadOlder,
-  };
+  const historyScopePrev = historyScopeRef.current.prev;
+  if (!historyScopePrev
+    || historyScopePrev[0] !== historyLoadedCount
+    || historyScopePrev[1] !== historyTotalCount
+    || historyScopePrev[2] !== canLoadOlder
+    || historyScopePrev[3] !== historyCapped
+    || historyScopePrev[4] !== loadingOlder
+    || historyScopePrev[5] !== turnIndexForHere
+    || historyScopePrev[6] !== handleLoadOlder) {
+    historyScopeRef.current = {
+      prev: [historyLoadedCount, historyTotalCount, canLoadOlder, historyCapped, loadingOlder, turnIndexForHere, handleLoadOlder],
+      value: {
+        loaded: historyLoadedCount,
+        total: historyTotalCount,
+        hasMore: canLoadOlder,
+        capped: historyCapped,
+        loading: loadingOlder,
+        hasFullTurnIndex: Boolean(turnIndexForHere),
+        turnIndexTruncated: Boolean(turnIndexForHere?.turnIndexTruncated),
+        onLoadOlder: handleLoadOlder,
+      },
+    };
+  }
+  const historyScope = historyScopeRef.current.value;
 
   const useTopbarPortal = paneCount === 1 && !mobileChrome && !showAgentView && Boolean(topbarSlotEl);
   const parentPath = selectedSession?.projectPath || selectedProject?.path || '';

@@ -292,15 +292,16 @@ export default function TurnScrubber({
     };
   }, [containerRef, syncFocusFromScroll, firstUuid, lastUuid]);
 
-  // r349 M6: 切换纯聊天模式或空间呼吸密度后下一帧重算刻度轨道与视口焦点，消除位置漂移
+  // r349 M6: 切换纯聊天模式或空间呼吸密度后下一帧重算刻度轨道与视口焦点，消除位置漂移。
+  // r388: 流式期间暂停测量；流式收尾(liveStreaming true→false)后补一次重测与当前回合焦点同步。
   useEffect(() => {
-    if (!hasMultipleTurns) return undefined;
+    if (!hasMultipleTurns || liveStreaming) return undefined;
     const raf = requestAnimationFrame(() => {
       measure();
       syncFocusFromScroll();
     });
     return () => cancelAnimationFrame(raf);
-  }, [chatMode, uiDensity, hasMultipleTurns, measure, syncFocusFromScroll]);
+  }, [chatMode, uiDensity, hasMultipleTurns, liveStreaming, measure, syncFocusFromScroll]);
 
   // 卸载统一清理所有在途定时器、rAF 与锁。
   useEffect(() => () => clearTransientState(), [clearTransientState]);

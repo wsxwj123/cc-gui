@@ -549,7 +549,10 @@ const markdownComponents = {
 // 含有跨块语义的数学块($$)或链接引用定义时回退到整段解析。流式结束(isStreaming=false)仍走整段解析。
 export function splitStableStreamBlocks(text) {
   if (!text) return { blocks: [], tail: '' };
-  if (text.includes('$$') || /^ {0,3}\[[^\]\n]+\]:/m.test(text)) return { blocks: [], tail: text };
+  // HTML 块类型 1–5（<pre>/<script>/<style>/<textarea>、<!-- -->、<? ?>、<!>、<![CDATA[]]>）可跨空行；
+  // 行首出现这些标记时保守回退整段解析，避免把同一 HTML 块从空行处切开。
+  const htmlBlockStart = /^ {0,3}(?:<(?:pre|script|style|textarea)(?:[\s>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/im;
+  if (text.includes('$$') || /^ {0,3}\[[^\]\n]+\]:/m.test(text) || htmlBlockStart.test(text)) return { blocks: [], tail: text };
   const blocks = [];
   let fenceChar = '';
   let fenceLen = 0;
@@ -732,14 +735,20 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   if (isStreaming && text && !normalizedHeadingPrefix) {
     const split = splitStableStreamBlocks(text);
     let cache = streamCacheRef.current;
+    // turnTouchedFiles 每帧可能是内容相同的新数组（随 turn 对象重建），按内容签名比较；workspaceIndex 是稳定快照引用。
+    const touchedSig = Array.isArray(turnTouchedFiles)
+      ? turnTouchedFiles.map((f) => `${f?.key || f?.relPath || ''}:${f?.kind || ''}`).join('\u0001')
+      : '';
     const sameSig = Boolean(cache)
       && cache.basePath === basePath
       && cache.dockKeyPrefix === dockKeyPrefix
       && cache.normalizedHeadingPrefix === normalizedHeadingPrefix
       && cache.workspaceRoot === workspaceRoot
+      && cache.workspaceIndex === workspaceIndex
+      && cache.touchedSig === touchedSig
       && cache.isRestricted === isRestricted;
     if (!sameSig) {
-      cache = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, blocks: [], elems: [] };
+      cache = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, touchedSig, isRestricted, blocks: [], elems: [] };
       streamCacheRef.current = cache;
     }
     let reusable = split.blocks.length >= cache.blocks.length;

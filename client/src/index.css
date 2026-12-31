@@ -2751,18 +2751,18 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   position: relative;
   border-radius: var(--radius-md);
 }
-/* r388: 侧栏行切换聚焦/悬停不再跑背景过渡（特异性压过 .cgui-cds-soft 的 transition），避免 320ms 内持续重绘拖慢主线程 */
-.sidebar-item.sidebar-item,
-.sidebar-item.sidebar-item *,
-.sidebar-item.sidebar-item::before,
-.sidebar-item.sidebar-item *::before { transition: none !important; }
-/* r388: 分屏切换聚焦时选中态瞬间切换，不跑背景/左侧条过渡（过渡会让 320ms 窗内持续重绘拖慢主线程） */
+/* r388: 过渡只声明在 :hover（悬停进入时淡入）；离开悬停/切换选中态时 after-change 样式为 transition:none → 瞬时完成，
+   避免 320ms 窗内持续重绘拖慢主线程；特异性压过 .cgui-cds-soft 的 transition */
+.sidebar-item.sidebar-item { transition: none; }
+.sidebar-item.sidebar-item:hover { transition: background 0.18s ease, color 0.12s ease; }
+/* 离开悬停时行内时间与操作组也瞬时恢复（悬停进入仍保留原有 transition-opacity 过渡） */
+.sidebar-item.sidebar-item:not(:hover) [data-testid="session-row-time"],
+.sidebar-item.sidebar-item:not(:hover) [data-cgui="session-actions"] { transition: none !important; }
+/* 分屏切换聚焦导致选中态翻转的那两行：即使正被悬停也瞬时切换 */
 .sidebar-item.cgui-focus-instant,
-.sidebar-item.cgui-focus-instant *,
 .sidebar-item.cgui-focus-instant::before,
-.sidebar-item.cgui-focus-instant *::before {
-  transition: none !important;
-}
+.sidebar-item.cgui-focus-instant [data-testid="session-row-time"],
+.sidebar-item.cgui-focus-instant [data-cgui="session-actions"] { transition: none !important; }
 .sidebar-item::before {
   content: '';
   position: absolute;
@@ -2771,8 +2771,9 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   background: var(--color-accent);
   border-radius: 2px;
   opacity: 0; transform: scaleY(0.4);
-  transition: none !important;
+  transition: none;
 }
+.sidebar-item.sidebar-item:hover::before { transition: opacity 0.22s ease, transform 0.22s var(--cg-ease-out); }
 
 .sidebar-item:hover { background: var(--color-canvas-warm); }
 .sidebar-item.active { background: var(--color-accent-subtle); }
