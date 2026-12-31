@@ -3276,15 +3276,6 @@ export function UnifiedSidebar() {
                               />
                             );
                           })}
-                          {!sidebarFilters.archivedOnly && archivedCount > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => toggleArchivedView(hash)}
-                              className="w-full text-left px-3 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-ink font-body transition-colors"
-                            >
-                              {showArchived ? '返回活跃会话' : `已归档 (${archivedCount})`}
-                            </button>
-                          )}
                         </div>
                       )}
                     </div>
@@ -3583,15 +3574,6 @@ export function UnifiedSidebar() {
                       />
                     );
                   })}
-                  {!sidebarFilters.archivedOnly && archivedCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => toggleArchivedView(hash)}
-                      className="w-full text-left px-3 py-1 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body transition-colors"
-                    >
-                      {showArchived ? '返回活跃会话' : `已归档 (${archivedCount})`}
-                    </button>
-                  )}
                 </div>
               )}
             </div>
