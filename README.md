@@ -296,6 +296,19 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.517">v0.2.517</a></b>(2026-12-31)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>修复 macOS 公开版 CI 打包校验失败</summary>
+
+无签名公开版 CI 构建跳过外层 `CC-GUI.app` 的 `codesign --verify` 检查（保留嵌套 `CuaDriver.app` 原签名与 entitlements 校验、内置运行时与 `node-pty` 烟测），接续发布 `0.2.516`（及 `r382`/`r383`）全部功能与修复。
+
+</details>
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.516">v0.2.516</a></b>(2026-12-31)· 新增 1 条 · 优化 2 条 · 修复 2 条</summary>
 
 **新增**
