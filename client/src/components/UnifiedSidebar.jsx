@@ -76,10 +76,25 @@ import {
 } from '../utils/sessionDelete.js';
 
 const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange }) {
+  const inputRef = useRef(null);
+  // r390: ⌘K「聚焦侧栏搜索」由 App 顶层按键派发事件；侧栏收起后重新展开时由 App 重试派发。
+  // 不可见实例（如手机抽屉未展开时残留挂载）不抢焦点。
+  useEffect(() => {
+    const onFocusSidebarSearch = () => {
+      const el = inputRef.current;
+      if (!el) return;
+      if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return;
+      el.focus();
+      try { el.select(); } catch { /* ignore */ }
+    };
+    window.addEventListener('cgui:focus-sidebar-search', onFocusSidebarSearch);
+    return () => window.removeEventListener('cgui:focus-sidebar-search', onFocusSidebarSearch);
+  }, []);
   return (
     <div className="relative">
       <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
       <input
+        ref={inputRef}
         type="search"
         placeholder="搜索工作区 / 会话 / 消息…"
         value={value}

@@ -140,7 +140,7 @@ import { GenuiActionProvider, useGenuiActionCapability } from './genui/host/acti
 import { TurnBubble, StripRoundContext, LiveHostContext, WorkTimelineItems } from './components/TurnBubble.jsx';
 import {
   SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchControlBar, SideBranchNoticeBanner,
-  SideBranchInheritAnchorBar, SideBranchBoundaryDivider,
+  SideBranchInheritAnchorBar,
 } from './components/SideBranchUi.jsx';
 import {
   SubsessionProposalActionsContext,
@@ -2053,6 +2053,10 @@ function useIsMobile() {
 
 function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, activeSettingsTab = null, activeSettingsSection = null, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
   const sidebarRef = useRef(null);
+  // r390: 收起左侧栏后保留 DOM（display:none），让 [data-cgui="sidebar"] 仍在文档中可测宽；
+  // 初始就处于收起态时不提前挂载，保持原有启动行为。
+  const sidebarHasMountedRef = useRef(false);
+  if (!sidebarCollapsed) sidebarHasMountedRef.current = true;
   const rightShellRef = useRef(null);
   const isMacPlatform = useMemo(() => (
     typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
@@ -2321,13 +2325,13 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
   return (
     <PanelScopeProvider rightPanel={rightPanel}>
       <div className="flex-1 flex flex-row min-w-0 min-h-0 gap-0 p-0 overflow-hidden">
-        {!sidebarCollapsed && (
-          <>
+        {sidebarHasMountedRef.current && (
             <aside
               ref={sidebarRef}
               data-cgui="sidebar"
               data-tour="section-sidebar"
-              style={{ width: sidebarWidth }}
+              aria-hidden={sidebarCollapsed ? true : undefined}
+              style={sidebarCollapsed ? { width: sidebarWidth, display: 'none' } : { width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
               {/* r325b: 左栏通顶 44px 顶区（与右侧融合顶栏等高零台阶，macOS 非全屏承载 78px 红黄绿灯安全区） */}
@@ -2388,6 +2392,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                 renderFooterUpdateSlot={renderFooterUpdateSlot}
               />
             </aside>
+        )}
+        {!sidebarCollapsed && (
             <Splitter
               testId="sidebar-resizer"
               ariaLabel="调节左侧栏宽度"
@@ -2396,7 +2402,6 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
               title="拖动调节左侧栏宽度（双击恢复默认）"
               axis="x"
             />
-          </>
         )}
 
         {/* 右纵列：主区独立通顶（融合顶栏 + 跨会话暂停条 + 总控推送公告/安全更新条 + 主舞台/右面板 + ArtifactDock） */}
@@ -8096,23 +8101,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   ));
   const isActiveSideBranch = Boolean(!isDraftSideBranch && currentSideBranch);
   const canFoldInherited = Boolean(isActiveSideBranch && activeInheritanceSummary);
-  const [inheritedExpandedBySid, setInheritedExpandedBySid] = useState({});
-  const inheritedExpanded = Boolean(
-    selectedSession?.sessionId && inheritedExpandedBySid[selectedSession.sessionId] === true,
-  );
-  const [expandingInherited, setExpandingInherited] = useState(false);
   const [locatingSource, setLocatingSource] = useState(false);
-  const expandInheritLockRef = useRef({ active: false, gen: 0, sid: null });
   const locateSourceLockRef = useRef({ active: false, gen: 0, sid: null });
   const pendingDraftBranchSendRef = useRef(null);
   const [pendingDraftSendTick, setPendingDraftSendTick] = useState(0);
-
-  useEffect(() => {
-    expandInheritLockRef.current.gen += 1;
-    expandInheritLockRef.current.active = false;
-    expandInheritLockRef.current.sid = selectedSession?.sessionId || null;
-    setExpandingInherited(false);
-  }, [selectedSession?.sessionId, paneId]);
 
   useEffect(() => {
     locateSourceLockRef.current.gen += 1;
@@ -8125,7 +8117,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => finalizedMessages.some((m) => m?.inherited === true),
     [finalizedMessages],
   );
-  const isInheritFoldActive = Boolean(canFoldInherited && !inheritedExpanded);
+  const isInheritFoldActive = Boolean(canFoldInherited);
   const reachedInheritBoundary = hasLoadedInherited || !canLoadOlder;
   const freezeOlderPagingForFold = Boolean(isInheritFoldActive && reachedInheritBoundary);
   const displayFinalizedMessages = useMemo(
@@ -15585,105 +15577,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     stNow.setActiveTabIndex(idxNow);
   }, [effectiveSideBranchParentId, effectiveSideBranchProjectHash, selectedSession?.projectPath, selectedProject?.path, paneIndexNow]);
 
-  // r365: 展开 / 收起继承历史（窗格独立锁、切会话中止、最多 8 页自动补拉触界并定位分界线）
-  const handleToggleInherited = useCallback(async () => {
-    const sel = getLocalSession();
-    const sid = sel?.sessionId;
-    const ph = sel?.projectHash;
-    if (!sid || !ph || !canFoldInherited) return;
-    if (inheritedExpanded) {
-      setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: false }));
-      return;
-    }
-    if (expandInheritLockRef.current.active && expandInheritLockRef.current.sid === sid) return;
-    const gen = ++expandInheritLockRef.current.gen;
-    expandInheritLockRef.current.active = true;
-    expandInheritLockRef.current.sid = sid;
-
-    const scrollToBoundaryOrTop = (toTop = false) => {
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          const el = containerRef.current;
-          if (!el || expandInheritLockRef.current.gen !== gen) return;
-          if (toTop) {
-            userScrolledAwayRef.current = true;
-            writeProgrammaticScroll(el, 0, 'jump');
-            setAutoScroll(false);
-            return;
-          }
-          const boundaryEl = el.querySelector('[data-testid="side-branch-inherit-boundary"]');
-          if (boundaryEl) {
-            userScrolledAwayRef.current = true;
-            const targetTop = Math.max(0, relativeOffsetTop(boundaryEl, el) - 24);
-            writeProgrammaticScroll(el, targetTop, 'jump');
-            setAutoScroll(false);
-            return;
-          }
-          const firstInherited = el.querySelector('[data-inherited-msg="1"]');
-          if (firstInherited) {
-            userScrolledAwayRef.current = true;
-            const targetTop = Math.max(0, relativeOffsetTop(firstInherited, el) - 24);
-            writeProgrammaticScroll(el, targetTop, 'jump');
-            setAutoScroll(false);
-          }
-        });
-      });
-    };
-
-    try {
-      const tabNow = paneIndexNow();
-      if (tabNow < 0) return;
-      const stInit = useStore.getState();
-      const curMsgs = stInit.paneMessagesSid?.[tabNow] === sid ? (stInit.paneMessages?.[tabNow] || []) : [];
-      const curPaging = stInit.historyPagingByTab?.[tabNow] || null;
-      let foundInherited = curMsgs.some((m) => m?.inherited === true);
-      let hasMoreNow = Boolean(curPaging?.sessionId === sid && curPaging.hasMore && !curPaging.capped);
-
-      if (!foundInherited && hasMoreNow) {
-        setExpandingInherited(true);
-        const MAX_PULL_PAGES = 8;
-        let pulled = 0;
-        while (pulled < MAX_PULL_PAGES && !foundInherited && hasMoreNow) {
-          if (expandInheritLockRef.current.gen !== gen) return;
-          const curIdx = paneIndexNow();
-          if (curIdx < 0 || useStore.getState().paneSessions?.[curIdx]?.sessionId !== sid) return;
-          const ok = await useStore.getState().loadOlderMessages(sid, ph, { tab: curIdx });
-          if (expandInheritLockRef.current.gen !== gen) return;
-          const stStep = useStore.getState();
-          if (stStep.paneSessions?.[curIdx]?.sessionId !== sid) return;
-          pulled += 1;
-          const msgsAfter = stStep.paneMessagesSid?.[curIdx] === sid ? (stStep.paneMessages?.[curIdx] || []) : [];
-          const pagingAfter = stStep.historyPagingByTab?.[curIdx] || null;
-          foundInherited = msgsAfter.some((m) => m?.inherited === true);
-          hasMoreNow = Boolean(pagingAfter?.sessionId === sid && pagingAfter.hasMore && !pagingAfter.capped);
-          if (!ok) break;
-        }
-        if (expandInheritLockRef.current.gen !== gen) return;
-        setMountFrom(0);
-        setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: true }));
-        if (!foundInherited && hasMoreNow) {
-          scrollToBoundaryOrTop(true);
-          useStore.getState().showSideBranchNotice({
-            tone: 'info',
-            text: '已连续加载 8 页仍未触及继承分界线，可继续点击顶部「加载更早的消息」手动向前查看',
-          });
-        } else {
-          scrollToBoundaryOrTop(false);
-        }
-        return;
-      }
-
-      setMountFrom(0);
-      setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: true }));
-      scrollToBoundaryOrTop(false);
-    } finally {
-      if (expandInheritLockRef.current.gen === gen) {
-        expandInheritLockRef.current.active = false;
-        setExpandingInherited(false);
-      }
-    }
-  }, [canFoldInherited, inheritedExpanded, getLocalSession, paneIndexNow, relativeOffsetTop, writeProgrammaticScroll]);
-
   // r365: 母会话窗格内执行定位高亮（支持多步工具回合 coveredUuids、跨页向前最多 8 页拉取、防重入与切会话中止）
   const executeLocateMessageInThisPane = useCallback(async (targetUuid) => {
     const sel = getLocalSession();
@@ -17432,17 +17325,14 @@ ${statsScopeLabel}`;
           onQuoteLastReply={quoteToParent}
           onCloseSplit={handleCloseSideBranchSplit}
           onCancelDraftCreate={handleCancelDraftCreate}
+          locating={locatingSource}
+          onLocateSource={handleLocateSource}
           anchorSlot={(isDraftSideBranch || canFoldInherited) ? (
             <SideBranchInheritAnchorBar
               isDraft={isDraftSideBranch}
               parentTitle={sideBranchParentTitle}
               upToUuid={isDraftSideBranch ? selectedSession?.upToUuid : null}
               summary={activeInheritanceSummary}
-              expanded={inheritedExpanded}
-              expanding={expandingInherited}
-              locating={locatingSource}
-              onToggleExpand={canFoldInherited ? handleToggleInherited : null}
-              onLocateSource={handleLocateSource}
             />
           ) : null}
         />
@@ -17784,7 +17674,6 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
                     已折叠来自主会话的 {activeInheritanceSummary?.inheritedTurnCount > 0 ? `${activeInheritanceSummary.inheritedTurnCount} 轮` : `${activeInheritanceSummary?.inheritedItemCount || 0} 条`}继承历史
                   </span>
-                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-ui)] text-ink-faint">在下方发送消息开始支线对话，或点击上方「展开继承历史」查看上下文</span>
                 </div>
               ) : selectedSession?.draft ? '开始你的第一条消息 ↓'
                 : (historyLoad?.failed === 'forbidden' && historyLoad.sessionId === selectedSession?.sessionId) ? (
@@ -17841,57 +17730,6 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 const canOpenBranch = canCreateSideBranchByAuth(paneRemoteAuth);
                 const msgListOpenBranch = canOpenBranch ? openSideBranchAtTurn : null;
                 const forkDisabledByAuth = !canForkByAuth(paneRemoteAuth);
-                if (canFoldInherited && inheritedExpanded) {
-                  let lastInhIdx = -1;
-                  for (let k = peerPlacement.list.length - 1; k >= 0; k -= 1) {
-                    if (peerPlacement.list[k]?.inherited === true) { lastInhIdx = k; break; }
-                  }
-                  if (lastInhIdx >= 0) {
-                    const inhSlice = peerPlacement.list.slice(0, lastInhIdx + 1);
-                    const ownSlice = peerPlacement.list.slice(lastInhIdx + 1);
-                    return (
-                      <>
-                        <div data-testid="side-branch-inherited-messages" data-inherited-msg="1">
-                          <MessageList
-                            messages={inhSlice}
-                            onRetryTurn={stableRetryTurn}
-                            onRetryTool={stableRetryTool}
-                            onRollback={stableRollback}
-                            onFork={forkCurrentSession}
-                            forkDisabled={forkDisabledByAuth}
-                            onOpenSideBranch={msgListOpenBranch}
-                            onQuoteToParent={currentSideBranch ? quoteToParent : null}
-                            retryActiveUuid={retryActiveUuid}
-                            hiddenSendIds={sendNoticeSeen.perTurn}
-                            liveHostUuid={reattachHostUuid}
-                            liveHostValue={reattachHostValue}
-                            liveActiveUuid={reattachActiveUuid}
-                            isReadOnly={isSessionReadOnly}
-                          />
-                        </div>
-                        <SideBranchBoundaryDivider />
-                        {ownSlice.length > 0 && (
-                          <MessageList
-                            messages={ownSlice}
-                            onRetryTurn={stableRetryTurn}
-                            onRetryTool={stableRetryTool}
-                            onRollback={stableRollback}
-                            onFork={forkCurrentSession}
-                            forkDisabled={forkDisabledByAuth}
-                            onOpenSideBranch={msgListOpenBranch}
-                            onQuoteToParent={currentSideBranch ? quoteToParent : null}
-                            retryActiveUuid={retryActiveUuid}
-                            hiddenSendIds={sendNoticeSeen.perTurn}
-                            liveHostUuid={reattachHostUuid}
-                            liveHostValue={reattachHostValue}
-                            liveActiveUuid={reattachActiveUuid}
-                            isReadOnly={isSessionReadOnly}
-                          />
-                        )}
-                      </>
-                    );
-                  }
-                }
                 return (
                   <MessageList
                     messages={peerPlacement.list}
@@ -22114,10 +21952,41 @@ export default function App() {
   //  · Cmd/Ctrl+Shift+C 一键切换纯聊天模式（焦点在 .xterm 内置终端内一律放行给终端复制）
   //  · Ctrl+Tab         分屏窗格轮换(仅 paneCount>1)
   //  · Cmd/Ctrl+↑/↓     当前项目会话列表内切上/下一条
+  //  · Cmd/Ctrl+Shift+H 聚焦当前窗格输入框；Cmd/Ctrl+B 开关左侧栏；Cmd/Ctrl+K 聚焦侧栏搜索
+  //    （r390：设置面板打开期间按既有门控不触发；.xterm 终端内放行）
   useEffect(() => {
     const isEditable = isEditableTarget; // 口径统一在 utils/escAction.js
     const onKey = (e) => {
       const meta = e.metaKey || e.ctrlKey;
+      const keyLower = String(e.key || '').toLowerCase();
+      if (meta && !e.altKey && (
+        (e.shiftKey && keyLower === 'h')
+        || (!e.shiftKey && (keyLower === 'b' || keyLower === 'k'))
+      )) {
+        if (e.target?.closest?.('.xterm') || document.activeElement?.closest?.('.xterm')) return;
+        e.preventDefault();
+        if (e.repeat || settingsModalOpenRef.current) return;
+        if (e.shiftKey) {
+          window.dispatchEvent(new CustomEvent('cgui:focus-composer'));
+          return;
+        }
+        const st = useStore.getState();
+        if (keyLower === 'b') {
+          st.toggleSidebar();
+          return;
+        }
+        // ⌘K：侧栏收起时先展开；React 提交后侧栏才挂载，逐次等搜索框实例就绪再派发聚焦事件。
+        if (st.sidebarCollapsed) st.toggleSidebar();
+        let attempts = 0;
+        const focusSidebarSearch = () => {
+          window.dispatchEvent(new CustomEvent('cgui:focus-sidebar-search'));
+          const active = document.activeElement;
+          if (active?.getAttribute?.('data-cgui') === 'sidebar-search') return;
+          if (attempts++ < 40) window.setTimeout(focusSidebarSearch, 16);
+        };
+        focusSidebarSearch();
+        return;
+      }
       if (meta && !e.shiftKey && !e.altKey && e.key === ',') {
         e.preventDefault();
         openSettingsCenter(null, { toggle: true });
