@@ -2657,6 +2657,24 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
   const weightsRef = useRef(weights);
   weightsRef.current = weights;
   const activeSplitDragCleanupRef = useRef(null);
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!root || typeof MutationObserver !== 'function') return undefined;
+    const downgradeSplitFlex = () => {
+      if (root.hasAttribute('data-cgui-skin')) return;
+      const children = rowRef.current ? Array.from(rowRef.current.children) : [];
+      for (const el of children) {
+        if (el.getAttribute?.('data-testid') !== 'pane') continue;
+        if (el.style.getPropertyPriority('flex-grow') === 'important') {
+          const val = el.style.getPropertyValue('flex-grow');
+          if (val) el.style.setProperty('flex-grow', val);
+        }
+      }
+    };
+    const mo = new MutationObserver(downgradeSplitFlex);
+    mo.observe(root, { attributes: true, attributeFilter: ['data-cgui-skin'] });
+    return () => mo.disconnect();
+  }, []);
   const [rowWidth, setRowWidth] = useState(0);
 
   useLayoutEffect(() => {
@@ -3001,8 +3019,9 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
       } else {
         saved = saveWeightsFor(paneCount, latestWeights);
       }
-      if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]));
-      if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]));
+      const commitPrio = document.documentElement?.hasAttribute('data-cgui-skin') ? 'important' : '';
+      if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]), commitPrio);
+      if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]), commitPrio);
       if (isOverflowDrag) {
         restoreProp(leftNode, 'min-width', prevLeftMinW, prevLeftMinWPrio);
         restoreProp(rightNode, 'min-width', prevRightMinW, prevRightMinWPrio);

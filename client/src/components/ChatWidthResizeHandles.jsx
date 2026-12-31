@@ -15,6 +15,7 @@ import {
   restoreScopedChatContentWidth,
   computeResizedChatWidth,
   getEffectiveMaxChatWidth,
+  readChatContentWidth,
   writeChatContentWidth,
 } from '../utils/chatWidth.js';
 
@@ -51,9 +52,31 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       }
       clearChatContentWidth();
       applyChatContentWidth(null);
+      clearScopedChatContentWidth(overlayRef.current?.closest?.('[data-cgui-single-chat="1"]'));
     };
     window.addEventListener('cgui:layout-dims-reset', onResetAll);
     return () => window.removeEventListener('cgui:layout-dims-reset', onResetAll);
+  }, [paneScoped]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!root || typeof MutationObserver !== 'function') return undefined;
+    const syncSkinPriority = () => {
+      if (hasActiveCustomSkin()) return;
+      if (paneScoped) {
+        const scopeEl = overlayRef.current?.closest?.('[data-cgui-chat-pane-scope="1"]');
+        const val = scopeEl?.style.getPropertyValue('--content-max');
+        if (val && scopeEl?.style.getPropertyPriority('--content-max') === 'important') {
+          restoreScopedChatContentWidth(scopeEl, val, '');
+        }
+        return;
+      }
+      clearScopedChatContentWidth(overlayRef.current?.closest?.('[data-cgui-single-chat="1"]'));
+      applyChatContentWidth(readChatContentWidth());
+    };
+    const mo = new MutationObserver(syncSkinPriority);
+    mo.observe(root, { attributes: true, attributeFilter: ['data-cgui-skin'] });
+    return () => mo.disconnect();
   }, [paneScoped]);
 
   useEffect(() => {
@@ -191,7 +214,8 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     const badgeEl = badgeRef.current;
     // r387: 自定义皮肤下拖动改为目标节点内联 !important（压过皮肤样式表 important），
     // 不再逐帧改写全局 CSSOM 槽位；松手后恢复原内联状态交还皮肤层叠规则。
-    const useCustomSkin = !paneScoped && hasActiveCustomSkin();
+    const useCustomSkin = hasActiveCustomSkin();
+    const writePriority = useCustomSkin ? 'important' : '';
     const prevSingleMax = singleChatEl ? singleChatEl.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
     const prevSingleMaxPrio = singleChatEl ? singleChatEl.style.getPropertyPriority(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
     const prevContentMax = singleChatEl ? singleChatEl.style.getPropertyValue(CSS_VAR_CONTENT_MAX) : '';
@@ -239,9 +263,9 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     const flushFrame = () => {
       rafId = 0;
       if (paneScoped) {
-        applyScopedChatContentWidth(paneScopeEl, latestW);
+        applyScopedChatContentWidth(paneScopeEl, latestW, writePriority);
       } else if (useCustomSkin) {
-        if (singleChatEl) singleChatEl.style.setProperty(CSS_VAR_CONTENT_MAX, `${latestW}px`, 'important');
+        if (singleChatEl) applyScopedChatContentWidth(singleChatEl, latestW, 'important');
       } else if (singleChatEl) {
         singleChatEl.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, `${latestW}px`);
       }
@@ -298,23 +322,20 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
 
       if (!isDragging) return;
 
-      if (!restore && commit && latestW !== Math.round(startW)) {
+      const committed = !restore && commit && latestW !== Math.round(startW);
+      if (committed) {
         if (paneScoped) {
-          applyScopedChatContentWidth(paneScopeEl, latestW);
+          applyScopedChatContentWidth(paneScopeEl, latestW, writePriority);
         } else {
-          applyChatContentWidth(latestW);
+          applyChatContentWidth(latestW, undefined, writePriority);
+          if (useCustomSkin && singleChatEl) applyScopedChatContentWidth(singleChatEl, latestW, 'important');
           writeChatContentWidth(latestW);
           setLayoutDim('proseW', latestW);
         }
-      }
-
-      if (paneScoped) {
-        if (restore || !commit || latestW === Math.round(startW)) restoreScopeInline();
+      } else if (paneScoped) {
+        restoreScopeInline();
       } else if (useCustomSkin) {
-        if (singleChatEl) {
-          if (prevContentMax) singleChatEl.style.setProperty(CSS_VAR_CONTENT_MAX, prevContentMax, prevContentMaxPrio);
-          else singleChatEl.style.removeProperty(CSS_VAR_CONTENT_MAX);
-        }
+        if (singleChatEl) restoreScopedChatContentWidth(singleChatEl, prevContentMax, prevContentMaxPrio);
       } else {
         restoreSingleChatInline();
       }
