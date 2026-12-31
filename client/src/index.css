@@ -4261,11 +4261,6 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 [data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools .cgui-action-label {
   display: none;
 }
-[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-testid="composer-busy-primary-btn"],
-[data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-testid="composer-busy-secondary-btn"] {
-  padding-inline: 0.5rem;
-  gap: 0;
-}
 [data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-cgui="send-btn"],
 [data-cgui="composer"][data-composer-narrow="1"] .cgui-composer-tools [data-cgui="stop-btn"] {
   width: 32px;

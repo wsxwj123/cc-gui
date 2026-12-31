@@ -1978,60 +1978,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
               </button>
             )}
             <div className="cgui-composer-spacer flex-1 min-w-[8px]" />
-            {isStreaming && (() => {
-              const primaryAction = busySendMode === 'steer' ? 'steer' : 'queue';
-              const secondaryAction = primaryAction === 'steer' ? 'queue' : 'steer';
-              const baseBlocked = disabled || rcLocked || sendingContext || !!attachmentBlockReason(attachments) || !canSendNow;
-              const steerDisabled = baseBlocked || !canSteer;
-              const steerTitle = !canSteer
-                ? '当前回合尚未就绪（正在建立连接或已结束），无法并入；按 Enter 会自动加入排队'
-                : (primaryAction === 'steer'
-                  ? '并入当前回合（Enter），不打断当前生成'
-                  : '临时并入当前回合（Cmd/Ctrl + Enter），不打断当前生成');
-              const queueTitle = primaryAction === 'queue'
-                ? '入队（Enter），当前回复结束后自动发出'
-                : '临时入队（Cmd/Ctrl + Enter），当前回复结束后自动发出';
-              return (
-                <>
-                  <button
-                    type="button"
-                    data-testid="composer-busy-secondary-btn"
-                    data-busy-action={secondaryAction}
-                    onClick={() => handleSend({ steer: secondaryAction === 'steer' })}
-                    disabled={secondaryAction === 'steer' ? steerDisabled : baseBlocked}
-                    className="shrink-0 h-8 px-2.5 max-md:px-2 rounded-full bg-canvas-warm border border-canvas-deep hover:bg-canvas-deep/60 text-ink-soft flex items-center justify-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap"
-                    title={secondaryAction === 'steer' ? steerTitle : queueTitle}
-                    aria-label={secondaryAction === 'steer' ? '临时并入当前回合（Cmd/Ctrl + Enter）' : '临时入队（Cmd/Ctrl + Enter）'}
-                  >
-                    {secondaryAction === 'steer' ? <Zap size={14} className="shrink-0" /> : <Send size={14} className="shrink-0" />}
-                    <span className="cgui-action-label max-md:hidden">{secondaryAction === 'steer' ? '并入' : '入队'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-cgui="queue-btn"
-                    data-testid="composer-busy-primary-btn"
-                    data-busy-action={primaryAction}
-                    onClick={() => handleSend({ steer: primaryAction === 'steer' })}
-                    disabled={primaryAction === 'steer' ? steerDisabled : baseBlocked}
-                    className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap"
-                    title={primaryAction === 'steer' ? steerTitle : queueTitle}
-                    aria-label={primaryAction === 'steer' ? '并入当前回合（Enter）' : '入队（Enter）'}
-                  >
-                    {primaryAction === 'steer' ? <Zap size={14} className="shrink-0" /> : <Send size={14} className="shrink-0" />}
-                    <span className="cgui-action-label max-md:hidden">{primaryAction === 'steer' ? '并入' : '入队'}</span>
-                  </button>
-                  {onBackground && (
-                    <button
-                      onClick={onBackground}
-                      className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
-                      title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
-                    >
-                      <ArrowDownToLine size={14} />
-                    </button>
-                  )}
-                </>
-              );
-            })()}
+            {isStreaming && onBackground && (
+              <button
+                onClick={onBackground}
+                className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
+                title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
+              >
+                <ArrowDownToLine size={14} />
+              </button>
+            )}
             {!working && bgSubagentCount > 0 && onStopBackground && (
               <button
                 data-cgui="stop-background-btn"
