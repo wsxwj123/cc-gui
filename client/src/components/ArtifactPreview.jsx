@@ -42,6 +42,7 @@ import { useVisualAnnotationSession } from '../hooks/useVisualAnnotationSession.
 import { VisualAnnotationCanvas } from './VisualAnnotationCanvas.jsx';
 import { FloatingAnnotationToolbar } from './FloatingAnnotationToolbar.jsx';
 import { resolveCanvasEscAction } from '../utils/contextChips.js';
+import { BUILTIN_BROWSER_UI_ENABLED } from '../utils/layoutBudget.js';
 
 // BH-1b: 桌面端把"全屏"升级成右侧 dock,移动端无横向空间仍走全屏遮罩。
 function isMobileViewport() {
@@ -1702,7 +1703,7 @@ export function ArtifactPreview({
     filePath: resolvedDisplayFilePath,
     displayName: resolvedDisplayName,
   }), [effectiveCommentScope, resolvedCommentTargetId, resolvedDisplayFilePath, resolvedDisplayName]);
-  const canOpenLocalInBrowser = Boolean(isHtml && filePath && /\.html?$/i.test(filePath));
+  const canOpenLocalInBrowser = Boolean(BUILTIN_BROWSER_UI_ENABLED && isHtml && filePath && /\.html?$/i.test(filePath));
   const handleOpenLocalInBrowser = useCallback(async () => {
     if (!canOpenLocalInBrowser || openingBrowser) return;
     setOpeningBrowser(true);
@@ -2076,7 +2077,7 @@ export function ArtifactDock() {
     filePath: dockFilePath ? normalizeDisplayPath(dockFilePath, dockRootPath) : '',
     displayName: artifactDock?.commentDisplayName || (dockFilePath ? dockFilePath.split(/[/\\]+/).filter(Boolean).pop() : '') || 'HTML 预览',
   }), [dockCommentScope, artifactDock?.commentTargetId, artifactDock?.artifactId, artifactDock?.commentDisplayName, dockFilePath, dockRootPath]);
-  const canOpenDockInBrowser = Boolean(isHtml && dockFilePath && /\.html?$/i.test(dockFilePath));
+  const canOpenDockInBrowser = Boolean(BUILTIN_BROWSER_UI_ENABLED && isHtml && dockFilePath && /\.html?$/i.test(dockFilePath));
   const handleOpenDockInBrowser = useCallback(async () => {
     if (!canOpenDockInBrowser || openingBrowser) return;
     setOpeningBrowser(true);

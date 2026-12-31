@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import {
+  BUILTIN_BROWSER_UI_ENABLED,
   PANEL_MAP_ORDER,
   TOOL_PANEL_IDS,
   DEFAULT_PINNED_PANELS,
@@ -121,11 +122,14 @@ async function loadFrontendBundle() {
 }
 
 // 1. 面板顺序与 r352 12 项(3+9)分流：automations 属默认 3 项并在右侧并排画布打开
-await check('1. 17 面板顺序：extensions → automations → artifacts → browser → settings，默认 3 项含 automations 且属右侧画布', () => {
+await check('1. 17 面板顺序：extensions → automations → artifacts → browser → settings，默认常驻含 automations 且属右侧画布', () => {
   assert.equal(PANEL_MAP_ORDER.length, 17);
-  assert.equal(TOOL_PANEL_IDS.length, 12);
+  assert.equal(TOOL_PANEL_IDS.length, BUILTIN_BROWSER_UI_ENABLED ? 12 : 11);
   assert.equal(MAX_PINNED_PANELS, 12);
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'automations', 'browser']);
+  assert.deepEqual(
+    [...DEFAULT_PINNED_PANELS],
+    BUILTIN_BROWSER_UI_ENABLED ? ['files', 'automations', 'browser'] : ['files', 'automations'],
+  );
 
   const first9 = PANEL_MAP_ORDER.slice(0, 9);
   assert.deepEqual(first9, ['files', 'term', 'changes', 'monitor', 'agents', 'usage', 'processes', 'mcp', 'skills']);
@@ -464,7 +468,7 @@ if (!bundle) {
       const noop = () => {};
       // 手动取消固定 automations 时：常驻区无 quick-panel-automations，「更多」有红点
       const htmlUnpinned = renderExpandedQuickPanels({
-        pinned: ['files', 'browser'],
+        pinned: BUILTIN_BROWSER_UI_ENABLED ? ['files', 'browser'] : ['files'],
         onPin: noop,
         onUnpin: noop,
         rightPanel: null,

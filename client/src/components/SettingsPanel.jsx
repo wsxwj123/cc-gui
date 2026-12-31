@@ -8,6 +8,7 @@ import {
 } from './Icon.jsx';
 import { ChatWebLinkModePicker } from './ChatWebLinkModePicker.jsx';
 import { BrowserSettingsTab } from './BrowserSettingsTab.jsx';
+import { BUILTIN_BROWSER_UI_ENABLED } from '../utils/layoutBudget.js';
 import { UiSelect } from './UiSelect.jsx';
 import { buildEnvSelectOptions } from '../utils/uiSelect.js';
 import { isTauri } from '../utils/pickDirectory.js';
@@ -75,7 +76,7 @@ function EffectBadge({ level }) {
   );
 }
 
-// r362: 6 大分组 · 18 项设置中心（「集成」组新增独立「浏览器」选项卡）
+// r362 / r379: 6 大分组设置中心（内置浏览器 UI 关闭时 17 项，开启时 18 项）
 export const SETTINGS_GROUPS = Object.freeze([
   {
     id: 'prefs',
@@ -102,7 +103,7 @@ export const SETTINGS_GROUPS = Object.freeze([
     label: '集成',
     items: [
       { id: 'extensions', label: '扩展', icon: Wrench },
-      { id: 'browser', label: '浏览器', icon: Globe },
+      ...(BUILTIN_BROWSER_UI_ENABLED ? [{ id: 'browser', label: '浏览器', icon: Globe }] : []),
       { id: 'computer', label: '电脑操控', icon: Monitor },
       { id: 'automations', label: '自动化与远程', icon: Clock },
     ],
@@ -237,7 +238,7 @@ const SETTINGS_INDEX = [
   { id: 'set-json', tab: 'data', title: '原始配置 settings.json', keys: 'json 原始 配置 settings' },
   { id: 'set-projects', tab: 'projects', title: '项目配置与工作区信任态', keys: '项目 工作区 路径 信任 trust git worktree projects' },
   { id: 'set-about', tab: 'about', title: '关于、项目文档、版本矩阵与脱敏诊断包导出', keys: '关于 about github 文档 readme releases issues 架构 版本 sdk cli 通道 目录 诊断包 导出 bundle 指引 更新' },
-];
+].filter((it) => BUILTIN_BROWSER_UI_ENABLED || (it.tab !== 'browser' && it.id !== 'set-chat-web-link-mode'));
 export const tabOf = (section) => normalizeSettingsTab(SETTINGS_INDEX.find((it) => it.id === section)?.tab);
 
 const SHORTCUT_GROUPS_DATA = [
@@ -807,7 +808,9 @@ export function SettingsPanel({
   // 首次加载或后台静默刷新 /api/settings 时均不阻塞主区交互，非阻塞页签统一传 settings ?? EMPTY_SETTINGS。
   const SETTINGS_INDEPENDENT_TABS = new Set([
     'provider', 'appearance', 'notifications', 'shortcuts', 'usage',
-    'agents', 'extensions', 'browser', 'computer', 'automations', 'projects', 'about',
+    'agents', 'extensions',
+    ...(BUILTIN_BROWSER_UI_ENABLED ? ['browser'] : []),
+    'computer', 'automations', 'projects', 'about',
     'data', 'runtime',
   ]);
   const safeSettings = settings ?? EMPTY_SETTINGS;
@@ -933,7 +936,17 @@ export function SettingsPanel({
           />
         );
       case 'browser':
-        return <BrowserSettingsTab />;
+        return BUILTIN_BROWSER_UI_ENABLED ? (
+          <BrowserSettingsTab />
+        ) : (
+          <RestrictedWriteFieldset
+            restricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
+            notice="公网受限模式下仅支持只读浏览常规配置，服务端写入与偏好修改已禁用。"
+          >
+            <GeneralTab settings={safeSettings} />
+          </RestrictedWriteFieldset>
+        );
       case 'computer':
         return <ComputerControlTab isLocal={isLocal} authPending={authPending} isRestricted={isWriteRestricted} />;
       case 'automations':
@@ -1105,7 +1118,7 @@ export function SettingsPanel({
                   jumpFirstSearchHit();
                 }
               }}
-              placeholder="搜索 18 项设置…"
+              placeholder={`搜索 ${SETTINGS_GROUPS.reduce((n, g) => n + g.items.length, 0)} 项设置…`}
               className="w-full bg-canvas border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
             />
           </div>
@@ -3585,7 +3598,9 @@ function GeneralTab({ settings }) {
       <section className="space-y-2.5">
         <SettingsGroupHeading>个人与窗口</SettingsGroupHeading>
         <div id="set-display-name"><DisplayNameInput /></div>
-        <div id="set-chat-web-link-mode"><ChatWebLinkModePicker /></div>
+        {BUILTIN_BROWSER_UI_ENABLED && (
+          <div id="set-chat-web-link-mode"><ChatWebLinkModePicker /></div>
+        )}
         <div id="set-close-behavior"><CloseBehaviorPicker /></div>
       </section>
 

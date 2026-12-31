@@ -42,11 +42,15 @@ export const PANEL_MAP_ORDER = Object.freeze([
   'settings',
 ]);
 
-// r352 M4: 7 项边聊边看并排画布（右侧打开）+ 5 项管理配置快捷入口（居中设置中心直达）= 完整 12 项
+// r379: 内置浏览器 UI 总开关（单一真源）；设为 false 时隐藏全部前端内置浏览器入口，
+// 完整保留底层面板、设置页与后端路由实现，改为 true 可一键恢复。
+export const BUILTIN_BROWSER_UI_ENABLED = false;
+
+// r352 M4 / r379: 边聊边看并排画布（右侧打开）+ 5 项管理配置快捷入口（居中设置中心直达）
 export const CANVAS_PANEL_IDS = Object.freeze([
   'files',
   'automations',
-  'browser',
+  ...(BUILTIN_BROWSER_UI_ENABLED ? ['browser'] : []),
   'term',
   'changes',
   'artifacts',
@@ -78,11 +82,20 @@ export const TOOL_PANEL_IDS = Object.freeze([
   ...SETTINGS_SHORTCUT_IDS,
 ]);
 
-// 默认常驻 3 项：文件 / 自动化 / 浏览器
-export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'automations', 'browser']);
+// 默认常驻项：启用内置浏览器时 3 项（文件 / 自动化 / 浏览器），隐藏时 2 项（文件 / 自动化）
+export const DEFAULT_PINNED_PANELS = Object.freeze(
+  BUILTIN_BROWSER_UI_ENABLED
+    ? ['files', 'automations', 'browser']
+    : ['files', 'automations'],
+);
 export const DEFAULT_PINNED_CANVASES = DEFAULT_PINNED_PANELS;
 
-export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts', 'browser']);
+export const EXPANDABLE_PANEL_IDS = Object.freeze([
+  'term',
+  'changes',
+  'artifacts',
+  ...(BUILTIN_BROWSER_UI_ENABLED ? ['browser'] : []),
+]);
 
 export const PANEL_META = Object.freeze({
   files: Object.freeze({

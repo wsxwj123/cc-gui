@@ -21,6 +21,7 @@ import {
   applyFontScaleToDocument,
 } from '../../client/src/utils/fontScale.js';
 import {
+  BUILTIN_BROWSER_UI_ENABLED,
   DEFAULT_PINNED_PANELS,
   TOOL_PANEL_IDS,
   PANEL_META,
@@ -356,9 +357,12 @@ check('M6-2 全部 26 套家族精确排序、5 套深色经典亮强调色与 5
 });
 
 // ── 3. 模块 2：左栏 12 项(7画布+5设置)直列导航元数据、无状态过滤与老用户迁移 ──
-check('M2-1 默认 3 项与 12 项工具简洁 navLabel 合规（含 extensions/automations）', () => {
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'automations', 'browser']);
-  assert.equal(TOOL_PANEL_IDS.length, 12);
+check('M2-1 默认常驻项与工具简洁 navLabel 合规（含 extensions/automations）', () => {
+  assert.deepEqual(
+    [...DEFAULT_PINNED_PANELS],
+    BUILTIN_BROWSER_UI_ENABLED ? ['files', 'automations', 'browser'] : ['files', 'automations'],
+  );
+  assert.equal(TOOL_PANEL_IDS.length, BUILTIN_BROWSER_UI_ENABLED ? 12 : 11);
   for (const id of TOOL_PANEL_IDS) {
     const meta = PANEL_META[id];
     assert.ok(meta && typeof meta.navLabel === 'string' && meta.navLabel.trim().length >= 2, `${id} 缺少合法 navLabel`);
@@ -378,7 +382,7 @@ check('M2-2 老用户偏好去重迁移、非法/重复/旧项自动清洗与 0.
   assert.deepEqual(readPinnedPanels(mixed), ['term', 'changes', 'usage'], '有效 12 项应全部保留');
 
   const allInvalid = makeStorage({ [STORAGE_KEY_PINNED_PANELS]: JSON.stringify(['monitor', 'settings', 'unknown-id']) });
-  assert.deepEqual(readPinnedPanels(allInvalid), ['files', 'automations', 'browser'], '全无效项应回落默认 3 项');
+  assert.deepEqual(readPinnedPanels(allInvalid), [...DEFAULT_PINNED_PANELS], '全无效项应回落默认常驻项');
 
   const dirty = makeStorage({
     [STORAGE_KEY_PINNED_PANELS]: JSON.stringify(['files', 'settings', 'files', 'unknown-id', 'artifacts']),

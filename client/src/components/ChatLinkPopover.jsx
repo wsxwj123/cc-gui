@@ -7,6 +7,7 @@ import { createPortal } from 'react-dom';
 import { AlertCircle, ExternalLink, Globe, X } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { openExternalUrl } from '../utils/openExternal.js';
+import { BUILTIN_BROWSER_UI_ENABLED } from '../utils/layoutBudget.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { officeMediaKind } from '../utils/officeMedia.js';
 import {
@@ -117,6 +118,7 @@ let popoverSubscriber = null;
 let noticeSubscriber = null;
 
 export function openChatLinkPopover({ url, anchorEl }) {
+  if (!BUILTIN_BROWSER_UI_ENABLED) return;
   if (typeof popoverSubscriber === 'function') {
     popoverSubscriber({ url, anchorEl });
   }
@@ -392,6 +394,10 @@ export function MarkdownLink({
           data-link-kind="web"
           onClick={(e) => {
             e.preventDefault();
+            if (!BUILTIN_BROWSER_UI_ENABLED) {
+              openExternalUrl(classified.url);
+              return;
+            }
             const mode = getChatWebLinkMode();
             if (mode === 'builtin') {
               dispatchOpenInBrowser(classified.url, { focus: true, source: 'chat-link' });
