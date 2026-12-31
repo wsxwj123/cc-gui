@@ -64,14 +64,23 @@ test('T11 [B13] 会话行 hover 快捷归档/删除（未悬停 pointerEvents:no
   await expect(targetRow, '点击快捷归档后会话应从活跃列表移入归档').toBeHidden({ timeout: 8_000 });
   await expect(page.locator('[data-testid="session-breadcrumb"]').first(), '点击快捷归档不得冒泡切换当前主会话').toContainText('R325B_MAIN_SESSION');
 
-  // 展开已归档区并取消归档恢复
-  const archivedToggle = page.locator('[data-cgui="sidebar"]').getByRole('button', { name: /已归档/ }).first();
-  await expect(archivedToggle, '归档后侧栏应可见「已归档」入口').toBeVisible({ timeout: 8_000 });
-  await archivedToggle.click();
+  // 展开已归档视图并取消归档恢复（r384：项目分组下的「已归档 (N)」按钮已移除，改走侧栏顶栏视图菜单「仅看已归档」）
+  const viewMenuBtn = page.locator('[data-testid="sidebar-view-menu-btn"]').first();
+  const viewMenu = page.locator('[data-testid="sidebar-view-menu-popover"]');
+  const onlyArchivedBtn = viewMenu.getByRole('button', { name: '仅看已归档', exact: true });
+  await expect(viewMenuBtn, '侧栏顶栏应有视图菜单入口').toBeVisible({ timeout: 8_000 });
+  await viewMenuBtn.click();
+  await expect(onlyArchivedBtn, '视图菜单应有「仅看已归档」').toBeVisible({ timeout: 8_000 });
+  await onlyArchivedBtn.click();
+  await page.keyboard.press('Escape');
   const archivedRow = page.locator('[data-cgui="session-row"]').filter({ hasText: 'R325B_ARCHIVE_TARGET' }).first();
-  await expect(archivedRow, '已归档区应出现目标会话').toBeVisible({ timeout: 8_000 });
+  await expect(archivedRow, '已归档视图应出现目标会话').toBeVisible({ timeout: 8_000 });
   await archivedRow.hover();
   await archivedRow.locator('[data-testid="session-quick-archive-btn"]').click();
+  await viewMenuBtn.click();
+  await expect(onlyArchivedBtn, '再次打开视图菜单应能切换「仅看已归档」').toBeVisible({ timeout: 8_000 });
+  await onlyArchivedBtn.click();
+  await page.keyboard.press('Escape');
   await expect(page.locator('[data-cgui="session-row"]').filter({ hasText: 'R325B_ARCHIVE_TARGET' }).first(), '取消归档后目标会话应恢复到常规列表').toBeVisible({ timeout: 8_000 });
 
   // 5) 点击快捷删除：不冒泡、弹应用内确认框、确认后进入 5s 撤销倒计时，点击「撤销」无损恢复
