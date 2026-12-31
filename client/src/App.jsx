@@ -17142,6 +17142,7 @@ ${statsScopeLabel}`;
       ref={setMergedPaneShellRef}
       data-cgui-pane-shell=""
       data-cgui-single-chat={paneCount === 1 && !mobileChrome && !showAgentView ? '1' : undefined}
+      data-cgui-chat-pane-scope={paneCount > 1 && !mobileChrome && !showAgentView ? '1' : undefined}
       data-has-scrubber={paneCount === 1 && !mobileChrome && !showAgentView && userTurns.length >= 2 ? '1' : undefined}
       className="flex-1 flex flex-col min-h-0 glass-base relative"
     >
@@ -17530,8 +17531,12 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       <GenuiActionProvider value={genuiAction}>
       <SubsessionProposalActionsContext.Provider value={proposalActionsValue}>
       <div ref={setScrollShellEl} className="flex-1 min-h-0 relative">
-      {paneCount === 1 && !mobileChrome && !showAgentView && (
-        <ChatWidthResizeHandles scrollContainerRef={containerRef} hasTurnScrubber={userTurns.length >= 2} />
+      {!mobileChrome && !showAgentView && (
+        <ChatWidthResizeHandles
+          scrollContainerRef={containerRef}
+          hasTurnScrubber={userTurns.length >= 2}
+          paneScoped={paneCount > 1}
+        />
       )}
       {/* data-chat-scroll:气泡用 closest() 找到"自己所在窗格的滚动容器"(分屏时每个窗格
           一个,不能拿 window),据其可视高度决定长回复要不要补底部复制按钮。 */}

@@ -9,7 +9,10 @@ import {
   DEFAULT_PANE_PAD_PX,
   TURN_SCRUBBER_SAFE_PX,
   applyChatContentWidth,
+  applyScopedChatContentWidth,
   clearChatContentWidth,
+  clearScopedChatContentWidth,
+  restoreScopedChatContentWidth,
   computeResizedChatWidth,
   getEffectiveMaxChatWidth,
   writeChatContentWidth,
@@ -22,7 +25,10 @@ import {
 //    并避让右侧 TurnScrubber（约 24px）与顶栏/底部输入框；
 // 3) 拖拽采用 Pointer Events + 3px 激活阈值 + data-cgui-resizing="1"（防 GenUI iframe 吞事件）
 //    + rAF 零重渲染写独立 CSS 变量 --cgui-single-pane-content-max + Escape/pointercancel 取消恢复。
-const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scrollContainerRef, hasTurnScrubber = false }) {
+// r385 E1: 除单窗格外的分屏窗格也渲染本组件（paneScoped=true）：
+// 宽度写入所属窗格壳元素的 --content-max 内联变量，仅影响该窗格正文列，不读写全局宽度存储；
+// 退出分屏时清理内联变量，恢复单窗格全局变量语义。
+const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scrollContainerRef, hasTurnScrubber = false, paneScoped = false }) {
   const overlayRef = useRef(null);
   const colRef = useRef(null);
   const leftHandleRef = useRef(null);
@@ -36,12 +42,24 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
 
   useEffect(() => {
     const onResetAll = () => {
+      if (paneScoped) {
+        overlayRef.current?.closest?.('[data-cgui-chat-pane-scope="1"]')?.style.removeProperty('--content-max');
+        return;
+      }
       clearChatContentWidth();
       applyChatContentWidth(null);
     };
     window.addEventListener('cgui:layout-dims-reset', onResetAll);
     return () => window.removeEventListener('cgui:layout-dims-reset', onResetAll);
-  }, []);
+  }, [paneScoped]);
+
+  useEffect(() => {
+    if (!paneScoped) return undefined;
+    const scopeEl = overlayRef.current?.closest?.('[data-cgui-chat-pane-scope="1"]');
+    return () => {
+      scopeEl?.style.removeProperty('--content-max');
+    };
+  }, [paneScoped]);
 
   // 动态补偿滚动条宽 + 在极端窄屏满宽且存在 TurnScrubber 时避让其占用的最右 24px 区域。
   useEffect(() => {
@@ -166,10 +184,13 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
 
     const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
     const singleChatEl = overlayEl?.closest?.('[data-cgui-single-chat="1"]') || null;
+    const paneScopeEl = paneScoped ? (overlayEl?.closest?.('[data-cgui-chat-pane-scope="1"]') || null) : null;
     const badgeEl = badgeRef.current;
-    const useLiveSheet = hasActiveCustomSkin();
+    const useLiveSheet = !paneScoped && hasActiveCustomSkin();
     const prevSingleMax = singleChatEl ? singleChatEl.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
     const prevSingleMaxPrio = singleChatEl ? singleChatEl.style.getPropertyPriority(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
+    const prevScopeMax = paneScopeEl ? paneScopeEl.style.getPropertyValue('--content-max') : '';
+    const prevScopeMaxPrio = paneScopeEl ? paneScopeEl.style.getPropertyPriority('--content-max') : '';
     const pointerId = e.pointerId;
     try { handleEl?.setPointerCapture?.(pointerId); } catch {}
     const startX = e.clientX;
@@ -197,7 +218,10 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
 
     const flushFrame = () => {
       rafId = 0;
-      if (useLiveSheet) {
+      if (paneScoped) {
+        applyScopedChatContentWidth(paneScopeEl, latestW);
+        if (badgeEl) badgeEl.textContent = `${latestW}px`;
+      } else if (useLiveSheet) {
         if (!resizeSession) return;
         resizeSession.setLiveRule(RESIZE_SLOTS.SINGLE_CHAT_MAX, '--content-max', `${latestW}px`);
         resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', `"${latestW}px"`);
@@ -235,6 +259,11 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       else singleChatEl.style.removeProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX);
     };
 
+    const restoreScopeInline = () => {
+      if (!paneScopeEl) return;
+      restoreScopedChatContentWidth(paneScopeEl, prevScopeMax, prevScopeMaxPrio);
+    };
+
     const cleanup = ({ restore = false, commit = false } = {}) => {
       if (rafId) {
         cancelAnimationFrame(rafId);
@@ -253,12 +282,22 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       if (!isDragging) return;
 
       if (!restore && commit && latestW !== Math.round(startW)) {
-        applyChatContentWidth(latestW);
-        writeChatContentWidth(latestW);
-        setLayoutDim('proseW', latestW);
+        if (paneScoped) {
+          applyScopedChatContentWidth(paneScopeEl, latestW);
+        } else {
+          applyChatContentWidth(latestW);
+          writeChatContentWidth(latestW);
+          setLayoutDim('proseW', latestW);
+        }
       }
 
-      if (!useLiveSheet) {
+      if (paneScoped) {
+        if (restore || !commit || latestW === Math.round(startW)) restoreScopeInline();
+        if (badgeEl) {
+          badgeEl.classList.remove('visible');
+          badgeEl.textContent = '';
+        }
+      } else if (!useLiveSheet) {
         restoreSingleChatInline();
         if (badgeEl) {
           badgeEl.classList.remove('visible');
@@ -327,6 +366,13 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     e.preventDefault();
     e.stopPropagation();
     activeCleanupRef.current?.();
+    if (paneScoped) {
+      overlayRef.current?.closest?.('[data-cgui-chat-pane-scope="1"]')?.style.removeProperty('--content-max');
+      try {
+        window.dispatchEvent(new Event('cgui:resize-end'));
+      } catch {}
+      return;
+    }
     clearChatContentWidth();
     applyChatContentWidth(null);
     setLayoutDim('proseW', null);
