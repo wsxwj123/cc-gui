@@ -1799,12 +1799,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-expanded={monitorOpen}
                 title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionSideBranchCount} 条支线会话）`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
                   monitorOpen
-                    ? 'border-[var(--cgui-brand)] bg-[var(--cgui-brand-soft)] text-[var(--cgui-brand)] font-medium'
+                    ? 'border border-[var(--cgui-brand)] bg-[var(--cgui-brand-soft)] text-[var(--cgui-brand)] font-medium'
                     : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0)
-                      ? 'border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
-                      : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+                      ? 'border border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
+                      : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Activity size={14} className="shrink-0" />
@@ -1823,8 +1823,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!goalFolded}
                 title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !goalFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !goalFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Target size={14} className="shrink-0" />
@@ -1839,8 +1839,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!todoFolded}
                 title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !todoFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <FileText size={14} className="shrink-0" />
@@ -1855,8 +1855,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!todoFolded}
                 title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !todoFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <ClipboardList size={14} className="shrink-0" />
@@ -1869,8 +1869,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 onClick={() => setXsFolded((v) => !v)}
                 aria-pressed={!xsFolded}
                 title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !xsFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-[var(--cg-warn-ink)] hover:bg-canvas-warm/60'
                 }`}
               >
                 <CornerLeftUp size={14} className="shrink-0" />
@@ -1885,8 +1885,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 }}
                 aria-pressed={!queueFolded}
                 title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !queueFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Clock size={14} className="shrink-0" />
@@ -1899,8 +1899,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 onClick={() => setPermFolded((v) => !v)}
                 aria-pressed={!permFolded}
                 title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
-                  !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
+                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !permFolded ? 'border border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
                 }`}
               >
                 <Shield size={14} className="shrink-0" />
@@ -1978,60 +1978,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
               </button>
             )}
             <div className="cgui-composer-spacer flex-1 min-w-[8px]" />
-            {isStreaming && (() => {
-              const primaryAction = busySendMode === 'steer' ? 'steer' : 'queue';
-              const secondaryAction = primaryAction === 'steer' ? 'queue' : 'steer';
-              const baseBlocked = disabled || rcLocked || sendingContext || !!attachmentBlockReason(attachments) || !canSendNow;
-              const steerDisabled = baseBlocked || !canSteer;
-              const steerTitle = !canSteer
-                ? '当前回合尚未就绪（正在建立连接或已结束），无法并入；按 Enter 会自动加入排队'
-                : (primaryAction === 'steer'
-                  ? '并入当前回合（Enter），不打断当前生成'
-                  : '临时并入当前回合（Cmd/Ctrl + Enter），不打断当前生成');
-              const queueTitle = primaryAction === 'queue'
-                ? '入队（Enter），当前回复结束后自动发出'
-                : '临时入队（Cmd/Ctrl + Enter），当前回复结束后自动发出';
-              return (
-                <>
-                  <button
-                    type="button"
-                    data-testid="composer-busy-secondary-btn"
-                    data-busy-action={secondaryAction}
-                    onClick={() => handleSend({ steer: secondaryAction === 'steer' })}
-                    disabled={secondaryAction === 'steer' ? steerDisabled : baseBlocked}
-                    className="shrink-0 h-8 px-2.5 max-md:px-2 rounded-full bg-canvas-warm border border-canvas-deep hover:bg-canvas-deep/60 text-ink-soft flex items-center justify-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap"
-                    title={secondaryAction === 'steer' ? steerTitle : queueTitle}
-                    aria-label={secondaryAction === 'steer' ? '临时并入当前回合（Cmd/Ctrl + Enter）' : '临时入队（Cmd/Ctrl + Enter）'}
-                  >
-                    {secondaryAction === 'steer' ? <Zap size={14} className="shrink-0" /> : <Send size={14} className="shrink-0" />}
-                    <span className="cgui-action-label max-md:hidden">{secondaryAction === 'steer' ? '并入' : '入队'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-cgui="queue-btn"
-                    data-testid="composer-busy-primary-btn"
-                    data-busy-action={primaryAction}
-                    onClick={() => handleSend({ steer: primaryAction === 'steer' })}
-                    disabled={primaryAction === 'steer' ? steerDisabled : baseBlocked}
-                    className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap"
-                    title={primaryAction === 'steer' ? steerTitle : queueTitle}
-                    aria-label={primaryAction === 'steer' ? '并入当前回合（Enter）' : '入队（Enter）'}
-                  >
-                    {primaryAction === 'steer' ? <Zap size={14} className="shrink-0" /> : <Send size={14} className="shrink-0" />}
-                    <span className="cgui-action-label max-md:hidden">{primaryAction === 'steer' ? '并入' : '入队'}</span>
-                  </button>
-                  {onBackground && (
-                    <button
-                      onClick={onBackground}
-                      className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
-                      title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
-                    >
-                      <ArrowDownToLine size={14} />
-                    </button>
-                  )}
-                </>
-              );
-            })()}
+            {isStreaming && onBackground && (
+              <button
+                onClick={onBackground}
+                className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
+                title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
+              >
+                <ArrowDownToLine size={14} />
+              </button>
+            )}
             {!working && bgSubagentCount > 0 && onStopBackground && (
               <button
                 data-cgui="stop-background-btn"

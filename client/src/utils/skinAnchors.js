@@ -38,7 +38,6 @@ export const SKIN_ANCHORS = [
   { id: 'composer-input', desc: '消息输入框(textarea)' },
   { id: 'send-btn', desc: '发送按钮' },
   { id: 'stop-btn', desc: '停止生成按钮' },
-  { id: 'queue-btn', desc: '流式中入队按钮' },
   { id: 'stop-background-btn', desc: '停止后台子代理按钮' },
   { id: 'attach-btn', desc: '附件按钮' },
   { id: 'aside-btn', desc: '旁问按钮' },

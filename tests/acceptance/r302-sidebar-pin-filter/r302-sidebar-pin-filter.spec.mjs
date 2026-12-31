@@ -1140,8 +1140,9 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
     await page.getByText('仅看已归档').first().click();
     await page.keyboard.press('Escape');
 
-    // 视图按钮显示激活计数 3，顶部出现「重置筛选」
-    await expect(viewMenuBtn(page), '激活 3 项临时筛选时视图按钮应体现激活计数 3').toContainText('3', { timeout: 5_000 });
+    // r385 H1：视图菜单按钮不再显示筛选数量角标（数字遮挡图标），改由下方筛选条与「重置筛选」体现激活了 3 项
+    await expect(viewMenuBtn(page).locator('[data-testid="sidebar-filter-count"]'), '视图菜单按钮不再显示筛选数量角标').toHaveCount(0, { timeout: 5_000 });
+    await expect(viewMenuBtn(page), '视图菜单按钮不再显示筛选数量数字 3').not.toContainText('3', { timeout: 5_000 });
     const resetBtn = sidebar(page).getByRole('button', { name: /重置筛选/ }).first();
     await expect(resetBtn).toBeVisible({ timeout: 5_000 });
 

@@ -118,14 +118,12 @@ export function trackChatRequests(page) {
   return { count: () => n };
 }
 
-/** 在输入框填入文字并点「入队」按钮(回复进行中才有这个按钮)。 */
+/** 在输入框填入文字并按 Enter 入队(运行中默认发送方式为排队;r385 起「入队」按钮已移除)。 */
 export async function enqueueText(page, text) {
   const box = composerBox(page).last();
   await expect(box).toBeVisible({ timeout: 15_000 });
   await box.fill(text);
-  const btn = page.locator('[data-cgui="queue-btn"]');
-  await expect(btn.first(), `填入「${text}」后应出现入队按钮`).toBeVisible({ timeout: 10_000 });
-  await btn.first().click();
+  await box.press('Enter');
 }
 
 /** 读页面上所有排队项([data-testid="queue-item"])自上而下的文字。 */

@@ -131,6 +131,35 @@ export function applyChatContentWidth(px, root = defaultRoot()) {
   return clamped;
 }
 
+// r385 E1: 分屏窗格按窗格作用域覆写 --content-max（写在所属窗格壳元素上，只影响该窗格子树），
+// 不触碰全局 --cgui-single-pane-content-max 与本地存储。
+export const CSS_VAR_PANE_SCOPED_CONTENT_MAX = '--content-max';
+
+export function applyScopedChatContentWidth(el, px) {
+  if (!el || !el.style) return null;
+  const clamped = clampChatContentWidth(px);
+  if (clamped === null) return null;
+  try {
+    el.style.setProperty(CSS_VAR_PANE_SCOPED_CONTENT_MAX, `${clamped}px`);
+  } catch {}
+  return clamped;
+}
+
+export function restoreScopedChatContentWidth(el, value, priority = '') {
+  if (!el || !el.style) return;
+  try {
+    if (value) el.style.setProperty(CSS_VAR_PANE_SCOPED_CONTENT_MAX, value, priority);
+    else el.style.removeProperty(CSS_VAR_PANE_SCOPED_CONTENT_MAX);
+  } catch {}
+}
+
+export function clearScopedChatContentWidth(el) {
+  if (!el || !el.style) return;
+  try {
+    el.style.removeProperty(CSS_VAR_PANE_SCOPED_CONTENT_MAX);
+  } catch {}
+}
+
 export function computeResizedChatWidth({
   side,
   startWidth,

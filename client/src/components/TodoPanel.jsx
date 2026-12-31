@@ -42,6 +42,7 @@ function ShowBar({ label, onClick }) {
   return (
     <button
       onClick={onClick}
+      data-drawer-bare="1"
       className="mb-2 w-full flex items-center gap-1.5 px-3 py-1 text-[0.75rem] text-ink-faint hover:text-ink-muted transition-colors"
     >
       <ChevronRight size={11} className="shrink-0" />

@@ -298,14 +298,6 @@ function SidebarViewMenu() {
         }`}
       >
         <SlidersHorizontal size={14} className="shrink-0" />
-        {activeCount > 0 && (
-          <span
-            data-testid="sidebar-filter-count"
-            className="absolute -top-0.5 -right-0.5 min-w-[18px] min-h-[18px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[length:var(--fs-meta)] font-mono leading-[1.2] tabular-nums inline-flex items-center justify-center pointer-events-none"
-          >
-            {activeCount}
-          </span>
-        )}
       </button>
       <AnchoredPopover
         anchorRef={btnRef}
