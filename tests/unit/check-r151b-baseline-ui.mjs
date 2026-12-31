@@ -218,8 +218,10 @@ const EXPECTED = {
   // r361a 同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
   //   P0-QUEUE-01: ChatInput 运行中工具行新增主次双操作按钮（composer-busy-primary-btn / composer-busy-secondary-btn），
   //   支持默认「排队/并入」一键切换；其余 6 场景（turn-text/turn-tool/tool-group/input-idle/sidebar/sidebar-collapsed）零字节变动。
-  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5227, sha: '8ed1e551e7d27c67' },
-  'input-streaming': { testids: ['composer-busy-primary-btn', 'composer-busy-secondary-btn', 'composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 7010, sha: 'e841e5dc94b31041' },
+  // r385 重录：F1 收起态胶囊按钮去掉边框/底色类名（input-idle 5227→5186，sha 7205dcd11f07887e 重录）；
+  //   B3 去掉运行中「并入/入队」按钮 → input-streaming 不再有 composer-busy-primary-btn/secondary-btn 与 queue-btn（7010→5050，sha 5e3068cb6f3bd6b9 重录）；其余场景零变动。
+  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5186, sha: '7205dcd11f07887e' },
+  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'stop-btn'], len: 5050, sha: '5e3068cb6f3bd6b9' },
   sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14606, sha: 'f43b7532cef66011' },
   'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8209, sha: '5124257735b1dcc6' },
 };
