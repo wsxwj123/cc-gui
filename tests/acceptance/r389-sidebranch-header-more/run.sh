@@ -86,7 +86,7 @@ if [ "$LIST_ONLY" -eq 1 ]; then
       }
       for (const l of lines) console.log(l);
       console.log(`__API_COUNT__=${lines.length}`);
-    ' "$FILTER_PATTERN" "${API_FILES[@]}")"
+    ' "$FILTER_PATTERN" ${API_FILES[@]+"${API_FILES[@]}"})"
     API_COUNT="$(printf '%s\n' "$API_OUT" | sed -n 's/^__API_COUNT__=//p')"
     printf '%s\n' "$API_OUT" | sed '/^__API_COUNT__=/d'
   fi
@@ -204,7 +204,7 @@ MATCHED_ANY=0
 
 if [ "$RUN_API" -eq 1 ]; then
   MATCHED_API_FILES=()
-  for f in "${API_FILES[@]}"; do
+  for f in ${API_FILES[@]+"${API_FILES[@]}"}; do
     if [ -z "$FILTER_PATTERN" ] || matches_file "$FILTER_PATTERN" "$f"; then
       MATCHED_API_FILES+=("$f")
     fi
