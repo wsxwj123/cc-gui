@@ -236,9 +236,15 @@ test.describe('r385 四项小修：自动化选目录崩溃、胶囊边框、并
       const leftHandle = paneA.locator('[data-testid="chat-width-handle-left"]').first();
       await expect(leftHandle, '分屏窗格内应显示正文左边界拖动手柄').toBeVisible({ timeout: 8_000 });
       await expect(rightHandle, '分屏窗格内应显示正文右边界拖动手柄').toBeVisible({ timeout: 8_000 });
+      const paneB = panes.filter({ hasText: 'R385B' }).first();
+      await expect(paneB, '应能定位到含会话B的第二窗格').toBeVisible({ timeout: 10_000 });
+      await expect(paneB.locator('[data-testid="chat-width-handle-left"]').first(), '第二窗格内也应显示正文左边界拖动手柄').toBeVisible({ timeout: 8_000 });
+      await expect(paneB.locator('[data-testid="chat-width-handle-right"]').first(), '第二窗格内也应显示正文右边界拖动手柄').toBeVisible({ timeout: 8_000 });
 
       const md = paneA.locator('.markdown-content').first();
+      const mdB = paneB.locator('.markdown-content').first();
       const w0 = (await md.boundingBox()).width;
+      const b0 = (await mdB.boundingBox()).width;
       const hb = await rightHandle.boundingBox();
       await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
       await page.mouse.down();
@@ -247,6 +253,8 @@ test.describe('r385 四项小修：自动化选目录崩溃、胶囊边框、并
       await page.waitForTimeout(200);
       const w1 = (await md.boundingBox()).width;
       expect(Math.abs(w1 - w0), `拖动分屏窗格内的正文右边界手柄后正文列宽应变化（${Math.round(w0)} → ${Math.round(w1)}）`).toBeGreaterThanOrEqual(20);
+      const b1 = (await mdB.boundingBox()).width;
+      expect(Math.abs(b1 - b0), `拖动窗格A的正文手柄不应改变窗格B的正文列宽（${Math.round(b0)} → ${Math.round(b1)}）`).toBeLessThanOrEqual(1);
     } finally {
       await srv.cleanup();
     }

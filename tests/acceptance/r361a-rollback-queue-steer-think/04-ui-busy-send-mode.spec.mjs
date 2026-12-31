@@ -154,7 +154,7 @@ test('T08 [B08] 切换立即生效持久化、跨窗口 WS 实时同步、弱网
   }
 });
 
-test('T09 [B09] 默认「排队」态运行中（含前台回复与转后台运行中）：Enter/主按钮「入队」排队，Cmd/Ctrl+Enter/次按钮「并入」并入', async ({ page }) => {
+test('T09 [B09] 默认「排队」态运行中（含前台回复与转后台运行中）：Enter 入队排队，Cmd/Ctrl+Enter 并入（r385：并入/入队按钮已移除）', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
   await srv.api('PUT', '/api/prefs/busy-send-mode', { value: 'queue' });
 
@@ -168,15 +168,10 @@ test('T09 [B09] 默认「排队」态运行中（含前台回复与转后台运�
   await sendIdleMessage(page, 'B09_MAIN_FOREGROUND');
   await waitFor(() => srv.hasFlag(ws.name, 'tool-holding'), 15_000);
 
-  const primaryBtn = page.getByTestId('composer-busy-primary-btn').first();
-  const secondaryBtn = page.getByTestId('composer-busy-secondary-btn').first();
-  await expect(primaryBtn, '默认排队态主按钮须存在').toBeVisible({ timeout: 8_000 });
-  await expect(primaryBtn).toHaveAttribute('data-cgui', 'queue-btn');
-  await expect(primaryBtn).toHaveAttribute('data-busy-action', 'queue');
-  await expect(primaryBtn).toContainText('入队');
-  await expect(secondaryBtn, '默认排队态次按钮须存在').toBeVisible({ timeout: 8_000 });
-  await expect(secondaryBtn).toHaveAttribute('data-busy-action', 'steer');
-  await expect(secondaryBtn).toContainText('并入');
+  // r385 B3：运行中「并入/入队」按钮已移除，发送方式只由设置项与键盘快捷键决定
+  await expect(page.getByTestId('composer-busy-primary-btn'), '运行中不应再出现并入/入队主按钮').toHaveCount(0);
+  await expect(page.getByTestId('composer-busy-secondary-btn'), '运行中不应再出现并入/入队次按钮').toHaveCount(0);
+  await expect(page.locator('[data-cgui="stop-btn"]').first(), '运行中应显示停止按钮').toBeVisible({ timeout: 8_000 });
 
   const reqTypes = [];
   await page.route((u) => /\/api\/chat\/(queue|steer)(?:\?|$)/.test(u.toString()), async (route) => {
@@ -185,24 +180,16 @@ test('T09 [B09] 默认「排队」态运行中（含前台回复与转后台运�
     await route.continue();
   });
 
-  // Enter -> 排队；点主按钮 -> 排队
+  // Enter -> 排队
   const box = composerBox(page);
   await box.fill('B09_ENTER_QUEUE');
   await box.press('Enter');
   await expect.poll(() => reqTypes.some((r) => r.path === '/api/chat/queue' && r.body.content === 'B09_ENTER_QUEUE'), { timeout: 10_000 }).toBe(true);
 
-  await box.fill('B09_BTN_QUEUE');
-  await primaryBtn.click();
-  await expect.poll(() => reqTypes.some((r) => r.path === '/api/chat/queue' && r.body.content === 'B09_BTN_QUEUE'), { timeout: 10_000 }).toBe(true);
-
-  // Cmd/Ctrl+Enter -> 并入；点次按钮 -> 并入
+  // Cmd/Ctrl+Enter -> 并入
   await box.fill('B09_MOD_ENTER_STEER');
   await box.press('ControlOrMeta+Enter');
   await expect.poll(() => reqTypes.some((r) => r.path === '/api/chat/steer' && r.body.content === 'B09_MOD_ENTER_STEER'), { timeout: 10_000 }).toBe(true);
-
-  await box.fill('B09_BTN_STEER');
-  await secondaryBtn.click();
-  await expect.poll(() => reqTypes.some((r) => r.path === '/api/chat/steer' && r.body.content === 'B09_BTN_STEER'), { timeout: 10_000 }).toBe(true);
 
   srv.abortWs(ws.name);
   await srv.stopAllChats();
@@ -221,7 +208,7 @@ test('T09 [B09] 默认「排队」态运行中（含前台回复与转后台运�
     await moveBgBtn.click();
     await waitFor(() => srv.hasFlag(wsBg.name, 'bg-running'), 10_000);
   }
-  await expect(page.getByTestId('composer-busy-primary-btn').first()).toHaveAttribute('data-busy-action', 'queue');
+  await expect(page.getByTestId('composer-busy-primary-btn'), '转后台运行中同样不显示并入/入队按钮').toHaveCount(0);
   const boxBg = composerBox(page);
   await boxBg.fill('B09_BG_ENTER_QUEUE');
   await boxBg.press('Enter');
@@ -233,7 +220,7 @@ test('T09 [B09] 默认「排队」态运行中（含前台回复与转后台运�
   srv.touchGate(wsBg.name, 'finish');
 });
 
-test('T10 [B10] 默认「并入」态运行中（含前台、转后台与携带图片附件）：Enter/主按钮「并入」立即并入带附件，Cmd/Ctrl+Enter/次按钮「入队」排队', async ({ page }) => {
+test('T10 [B10] 默认「并入」态运行中（含前台、转后台与携带图片附件）：Enter 立即并入带附件，Cmd/Ctrl+Enter 排队（r385：并入/入队按钮已移除）', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
   await srv.api('PUT', '/api/prefs/busy-send-mode', { value: 'steer' });
 
@@ -248,12 +235,10 @@ test('T10 [B10] 默认「并入」态运行中（含前台、转后台与携带�
   await sendIdleMessage(page, 'B10_MAIN_TURN');
   await waitFor(() => srv.hasFlag(ws.name, 'tool-holding'), 15_000);
 
-  const primaryBtn = page.getByTestId('composer-busy-primary-btn').first();
-  const secondaryBtn = page.getByTestId('composer-busy-secondary-btn').first();
-  await expect(primaryBtn).toHaveAttribute('data-busy-action', 'steer');
-  await expect(primaryBtn).toContainText('并入');
-  await expect(secondaryBtn).toHaveAttribute('data-busy-action', 'queue');
-  await expect(secondaryBtn).toContainText('入队');
+  // r385 B3：运行中「并入/入队」按钮已移除，发送方式只由设置项与键盘快捷键决定
+  await expect(page.getByTestId('composer-busy-primary-btn'), '运行中不应再出现并入/入队主按钮').toHaveCount(0);
+  await expect(page.getByTestId('composer-busy-secondary-btn'), '运行中不应再出现并入/入队次按钮').toHaveCount(0);
+  await expect(page.locator('[data-cgui="stop-btn"]').first(), '运行中应显示停止按钮').toBeVisible({ timeout: 8_000 });
 
   const steerPosts = [];
   const queuePosts = [];
@@ -287,19 +272,10 @@ test('T10 [B10] 默认「并入」态运行中（含前台、转后台与携带�
     timeout: 10_000,
   }).toEqual({ found: true, hasImage: true });
 
-  // 点击主按钮 -> 立即并入
-  await box.fill('B10_PRIMARY_BTN_STEER');
-  await primaryBtn.click();
-  await expect.poll(() => steerPosts.some((b) => b.content === 'B10_PRIMARY_BTN_STEER'), { timeout: 10_000 }).toBe(true);
-
-  // Cmd/Ctrl+Enter 与点击次按钮 -> 临时排队
+  // Cmd/Ctrl+Enter -> 临时排队
   await box.fill('B10_MOD_ENTER_QUEUE');
   await box.press('ControlOrMeta+Enter');
   await expect.poll(() => queuePosts.some((b) => b.content === 'B10_MOD_ENTER_QUEUE'), { timeout: 10_000 }).toBe(true);
-
-  await box.fill('B10_SECONDARY_BTN_QUEUE');
-  await secondaryBtn.click();
-  await expect.poll(() => queuePosts.some((b) => b.content === 'B10_SECONDARY_BTN_QUEUE'), { timeout: 10_000 }).toBe(true);
 
   srv.abortWs(ws.name);
   await srv.stopAllChats();
@@ -344,11 +320,6 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
   await sendIdleMessage(page, 'B11_PENDING_INIT');
   await waitFor(() => srv.hasFlag(ws.name, 'holding-before-init'), 15_000);
 
-  const primaryBtn = page.getByTestId('composer-busy-primary-btn').first();
-  await expect(primaryBtn, '未形成可并入活跃回合前，主按钮「并入」须处于禁用态').toBeDisabled({ timeout: 8_000 });
-  const disabledHint = `${(await primaryBtn.getAttribute('title')) || ''} ${(await primaryBtn.getAttribute('aria-label')) || ''}`;
-  expect(disabledHint.trim().length, '禁用态「并入」按钮须带悬停/辅助说明').toBeGreaterThan(2);
-
   const box = composerBox(page);
   await box.fill('B11_FALLBACK_TO_QUEUE_TEXT');
   await box.press('Enter');
@@ -360,9 +331,9 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
   srv.touchGate(ws.name, 'init');
   await waitFor(() => srv.hasFlag(ws.name, 'tool-holding'), 15_000);
   await expect(box, '回落排队后输入框须已清空').toHaveValue('');
-  await expect(primaryBtn, '空输入框时「并入」按钮须保持禁用以防发空消息').toBeDisabled();
   await box.fill('B11_STEER_READY_CHECK');
-  await expect(primaryBtn, '建立活跃回合且填入非空文本后「并入」按钮恢复可用').toBeEnabled({ timeout: 10_000 });
+  await expect(box, '建立活跃回合后输入框可正常填写').toHaveValue('B11_STEER_READY_CHECK');
+  await expect(page.getByTestId('composer-busy-primary-btn'), '运行中不显示并入/入队按钮').toHaveCount(0);
 
   // ── ② 输入法组字期间 Enter 与 Alt+Enter 绝不触发发送或并入 ──
   await box.fill('B11_IME_KEEP');
@@ -415,7 +386,6 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
 
   const mainComposer = page.locator('[data-cgui="composer"]').first();
   const mainBox = mainComposer.locator('textarea').first();
-  const mainPrimaryBtn = mainComposer.getByTestId('composer-busy-primary-btn').first();
 
   const collapseQueueDrawerIfOpen = async () => {
     const qItem = page.locator('[data-testid="queue-item"]').first();
@@ -502,7 +472,7 @@ test('T11 [B11 / B12-UI] 并入默认态安全边界（6类本地命令/编辑�
         await page.keyboard.press('Escape').catch(() => {});
         await mainBox.press('Enter');
       } else {
-        await mainPrimaryBtn.click();
+        await mainBox.press('ControlOrMeta+Enter');
       }
       if (pendingRespP) await pendingRespP;
       await page.waitForTimeout(250);

@@ -353,27 +353,19 @@ test('T22 [B22] 跨平台快捷键修饰键、桌面小分屏与移动端双按�
   await sendIdleMessage(page, 'B22 跨视口与键盘展开');
   await waitFor(() => srv.hasFlag(ws.name, 'b18-think-only-ready'), 15_000);
 
-  // ① 宽屏（1440px）下主次双按钮可见且含完整文字与 aria-label
-  const primary = page.getByTestId('composer-busy-primary-btn').first();
-  const secondary = page.getByTestId('composer-busy-secondary-btn').first();
-  await expect(primary).toBeVisible({ timeout: 8_000 });
-  await expect(secondary).toBeVisible({ timeout: 8_000 });
+  // ① 宽屏（1440px）运行中：并入/入队按钮已移除（r385 B3），停止按钮可见
+  await expect(page.getByTestId('composer-busy-primary-btn'), '运行中不应再出现并入/入队主按钮').toHaveCount(0, { timeout: 8_000 });
+  await expect(page.getByTestId('composer-busy-secondary-btn'), '运行中不应再出现并入/入队次按钮').toHaveCount(0);
+  const stopBtn = page.locator('[data-cgui="stop-btn"]').first();
+  await expect(stopBtn, '运行中应显示停止按钮').toBeVisible({ timeout: 8_000 });
 
-  // ② 桌面小分屏（440px）与移动端（390px）：主次双按钮自动折叠文字、具备完整 aria-label 且零横向溢出
+  // ② 桌面小分屏（440px）与移动端（390px）：停止按钮不超出视口右边界、输入区与整页零横向溢出
   for (const vp of [{ width: 440, height: 820, name: '桌面小分屏 440px' }, { width: 390, height: 844, name: '移动端 390px' }]) {
     await page.setViewportSize({ width: vp.width, height: vp.height });
     await page.waitForTimeout(200);
-    await expect(primary, `${vp.name} 主按钮须保持可见`).toBeVisible();
-    await expect(secondary, `${vp.name} 次按钮须保持可见`).toBeVisible();
-    const pAria = ((await primary.getAttribute('aria-label')) || (await primary.getAttribute('title')) || '').trim();
-    const sAria = ((await secondary.getAttribute('aria-label')) || (await secondary.getAttribute('title')) || '').trim();
-    expect(pAria.length, `${vp.name} 主按钮须带完整 aria-label/title`).toBeGreaterThan(0);
-    expect(sAria.length, `${vp.name} 次按钮须带完整 aria-label/title`).toBeGreaterThan(0);
-
-    const pBox = await measureBox(primary, `${vp.name} 主按钮`);
-    const sBox = await measureBox(secondary, `${vp.name} 次按钮`);
-    expect(pBox.x + pBox.width, `${vp.name} 主按钮不得超出视口右边界`).toBeLessThanOrEqual(vp.width + 2);
-    expect(sBox.x + sBox.width, `${vp.name} 次按钮不得超出视口右边界`).toBeLessThanOrEqual(vp.width + 2);
+    await expect(stopBtn, `${vp.name} 停止按钮须保持可见`).toBeVisible();
+    const stopBox = await measureBox(stopBtn, `${vp.name} 停止按钮`);
+    expect(stopBox.x + stopBox.width, `${vp.name} 停止按钮不得超出视口右边界`).toBeLessThanOrEqual(vp.width + 2);
 
     const overflow = await page.evaluate(() => {
       const comp = document.querySelector('[data-cgui="composer"]');
