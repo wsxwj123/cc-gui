@@ -23,10 +23,13 @@ const src = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx
 }
 
 // t2 isSelected 恒真加固:先判 sessionId 非空再比对(封死 undefined===undefined 路径)
+// r388 起会话行统一经 FocusedSessionItem 自订阅聚焦会话 id（原四处 isSelected 表达式收拢为这一处选择器）；
+// 非空守卫等价保留在 selector 内：mineSid 来自 session?.sessionId || null，为空直接 false。
 {
-  const n = (src.match(/isSelected=\{!!session\.sessionId && focusSession\?\.sessionId === session\.sessionId\}/g) || []).length;
-  assert.equal(n, 4, 't2: 四处 isSelected 都带非空守卫(分组+平铺+置顶会话+置顶工作区子会话)');
+  const m = src.match(/const mineSid = session\?\.sessionId \|\| null;\s*\n\s*\/\/[^\n]*\n\s*const isSelected = useStore\(\(s\) => \{\s*\n\s*if \(!mineSid\) return false;\s*\n\s*return \(\(s\.paneSessions\?\.\[s\.activeTabIndex \|\| 0\]\?\.sessionId\) \|\| null\) === mineSid;\s*\n\s*\}\);/);
+  assert.ok(m, 't2: FocusedSessionItem 自订阅选中选择器带非空守卫(mineSid 为空返回 false)');
   assert.doesNotMatch(src, /isSelected=\{focusSession\?\.sessionId/, 't2: 裸等式清零');
+  assert.doesNotMatch(src, /isSelected=\{!!session\.sessionId && focusSession/, 't2: 内联四处旧写法已收拢(FocusedSessionItem 统一自订阅)');
 }
 
 console.log('check-r27-sidebar-boot: all passed');

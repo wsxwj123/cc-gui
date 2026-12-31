@@ -78,7 +78,7 @@ export const SHORTCUT_GROUPS = Object.freeze([
       { id: 'lightbox-prev', name: '图片灯箱：上一张', combos: ['ArrowLeft'] },
       { id: 'lightbox-next', name: '图片灯箱：下一张', combos: ['ArrowRight'] },
       { id: 'lightbox-close', name: '图片灯箱：关闭', combos: ['Escape'] },
-      { id: 'artifact-fullscreen-exit', name: '制品全屏预览：退出全屏', combos: ['Escape'] },
+      { id: 'artifact-fullscreen-exit', name: '产物全屏预览：退出全屏', combos: ['Escape'] },
       { id: 'permission-approve', name: '权限 / 计划确认卡：同意', combos: ['Enter'] },
       { id: 'permission-deny', name: '权限 / 计划确认卡：拒绝', combos: ['Escape'] },
       { id: 'plan-feedback-submit', name: '计划确认卡：提交修改意见', combos: ['Mod+Enter'] },
