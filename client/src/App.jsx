@@ -418,7 +418,7 @@ import { XsInboundSelect, XsInboundNotice, XsPausedBanner } from './components/X
 import { UiSelect } from './components/UiSelect.jsx';
 import ApiErrorActions from './components/ApiErrorActions.jsx';
 import { deriveApiErrorUi, deriveHistoryApiErrorUi, shouldSkipLocalErrorBlock } from './utils/apiErrorActions.js';
-import { isLocalOnlyEntry, dropLocalNoticesOf, isInterruptMarker, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices } from './utils/localNotice.js';
+import { isLocalOnlyEntry, dropLocalNoticesOf, isInterruptMarker, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices, anchorTurnDenials, placeAnchoredDenials, shouldRenderTrailingLiveEntry, pruneRewoundDenials } from './utils/localNotice.js';
 import { modelFallbackNoticeOf } from './utils/modelFallback.js';
 import { ModelFallbackNotice } from './components/ModelFallbackNotice.jsx';
 import { isChatStartTimeoutResponse, isChatStartTimeoutEvent, makeChatStartTimeoutNotice, appendChatStartTimeoutNotice } from './utils/chatStartTimeout.js';
@@ -7637,6 +7637,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         if (lastUser && known.has(lastUser)) return prev.filter((m) => isLocalOnlyEntry(m) || keepLivePeer(m, persisted) || (m.interrupted && !known.has(m)));
         return prev.filter((m) => !known.has(m) || keepLivePeer(m, persisted));
       });
+      const ownerKeys = [selectedSession.sessionId, sessionQueueKey].filter(Boolean);
+      setChatMessages((prev) => pruneRewoundDenials(
+        anchorTurnDenials(prev, persisted, null, { fallbackToLatestTurn: false, ownerKeys }),
+        persisted,
+        { isPagingTruncated: false, ownerKeys },
+      ));
     };
     // WS 重连成功 → 断线期间本会话的 file-change 可能已丢,合成一个命中自己 sid 的
     // 事件走同一条 refetch+去重链(streamingRef 守卫原样生效,不打断流式)。per-pane
@@ -7671,6 +7677,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const next = prev.filter((m) => !known.has(m) || keepLivePeer(m, messages));
       return next.length === prev.length ? prev : next;
     });
+    const ownerKeys = [selectedSession?.sessionId, sessionQueueKey].filter(Boolean);
+    const isPagingTruncated = Boolean(canLoadOlder || historyCapped);
+    setChatMessages((prev) => pruneRewoundDenials(
+      anchorTurnDenials(prev, messages, null, { fallbackToLatestTurn: false, ownerKeys }),
+      messages,
+      { isPagingTruncated, ownerKeys },
+    ));
   }, [messages, sessionQueueKey]);
 
   // r118:切回本会话后,把切走时暂存的用户气泡补回来;历史里已经有的,撤掉本地副本(不画两遍)。
@@ -9894,6 +9907,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 画气泡的发送在 pushBubble 里与气泡同一次更新撤。reattach 是接着同一回合,不撤。
     // r246:切走时暂存的上一轮提示一并撤掉,切回时不再补回。
     if (!reattachPid && hiddenUserMessage) dropStashedLocalNotices(noticeOwnerKeys);
+    if (!reattachPid && hiddenUserMessage) setChatMessages((prev) => anchorTurnDenials(prev, getLocalMessages(), null, { fallbackToLatestTurn: true, dropOrphanIfNoTurn: true, ownerKeys: noticeOwnerKeys }));
     if (!reattachPid && hiddenUserMessage) setChatMessages((prev) => dropLocalNoticesOf(prev, noticeOwnerKeys));
 
     // 本次真正起流的 generation。必须在任何 await、updateStreaming(true) 和用户消息写入前
@@ -10082,6 +10096,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (!paneStillOn(bubbleOwnerKey)) { stashUserBubbles(bubbleOwnerKey, [bubble]); return; }
       // r178:新一轮开始 → 撤掉本会话上一轮留下的本地提示(报错块 / 空回复提示 / 花费上限),
       // 否则新回合存盘后旧提示排到新回合后面,连续报错时两块叠在一起。
+      setChatMessages((prev) => anchorTurnDenials(prev, getLocalMessages(), null, { fallbackToLatestTurn: true, dropOrphanIfNoTurn: true, ownerKeys: noticeOwnerKeys }));
       setChatMessages((prev) => [...dropLocalNoticesOf(prev, noticeOwnerKeys), bubble]);
     };
     pushBubble();
@@ -11382,6 +11397,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               uuid: dUuid,
               type: 'denial',
               ownerKey: streamOwnerSid(),
+              toolUseId: event.tool_use_id || null,
               timestamp: new Date().toISOString(),
               toolName: event.tool_name || '',
               reasonType: event.decision_reason_type || '',
@@ -13330,7 +13346,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               return prev.some(localOnly) ? prev.filter(localOnly) : [];
             });
             // r151b:留下来的本回合来源气泡记下锚点(历史里本回合第一条回复),渲染时插回它之前
-            setChatMessages((prev) => (isCurrentTurn() ? anchorLivePeers(prev, getLocalMessages(), turnStreamStart) : prev));
+            // r395:本回合拒绝与熔断提示按 toolUseId 或 turnStreamStart 锚定到所属历史回合末尾
+            setChatMessages((prev) => {
+              if (!isCurrentTurn()) return prev;
+              const localHist = getLocalMessages();
+              const withPeers = anchorLivePeers(prev, localHist, turnStreamStart);
+              return anchorTurnDenials(withPeers, localHist, turnStreamStart, {
+                fallbackToLatestTurn: false,
+                ownerKeys: [finalizeSid, streamSid, sessionQueueKey].filter(Boolean),
+              });
+            });
             break;
           }
           if (i < 11) await new Promise((r) => setTimeout(r, 200));
@@ -16260,6 +16285,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return '';
   }, [renderChat, peerPlacement]);
 
+  const denialPlacement = useMemo(
+    () => placeAnchoredDenials(peerPlacement.list, chatMessages),
+    [peerPlacement.list, chatMessages],
+  );
+  const combinedPlacedSet = useMemo(() => {
+    if (!denialPlacement.placed.size) return peerPlacement.placed;
+    if (!peerPlacement.placed.size) return denialPlacement.placed;
+    return new Set([...peerPlacement.placed, ...denialPlacement.placed]);
+  }, [peerPlacement.placed, denialPlacement.placed]);
+
   // r119 流式气泡元素记忆化。**必须挂在 hook 区**(下面有早 return,放后面会被判"条件调用 hook")。
   // 理由:停止反馈之类的状态变化与正文无关,若每次都重建 <TurnBubble> 元素,React 会把整份
   // 累积正文重新渲染一遍(整份 markdown 重解析 = 实测 1.4MB 约 320ms 解析 + 等量 React 协调),
@@ -16374,11 +16409,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, [liveVisible, isStreaming, reattachStream, streamingToolCalls, streamToolResultIds]);
   const reattachEntries = useMemo(() => {
     if (!(liveVisible && isStreaming && reattachStream)) return null;
-    const shownLocal = renderChat.filter((m) => m.type !== 'btw' && !peerPlacement.placed.has(m.uuid) && !peerMerge.taken?.has(m.uuid));
+    const shownLocal = renderChat.filter((m) => shouldRenderTrailingLiveEntry(m, { placedSet: combinedPlacedSet, mergedSet: peerMerge.taken }));
     const shownSteer = liveTurnVisible ? [] : renderLiveSteerItems.map((item) => ({ type: 'user', uuid: item.steerId }));
     const shownTail = reattachTailShown ? [{ type: REATTACH_TAIL_ENTRY_TYPE, uuid: 'reattach-tail' }] : [];
-    return [...peerPlacement.list, ...shownLocal, ...shownSteer, ...shownTail];
-  }, [liveVisible, isStreaming, reattachStream, renderChat, peerPlacement, peerMerge, liveTurnVisible, renderLiveSteerItems, reattachTailShown]);
+    return [...denialPlacement.list, ...shownLocal, ...shownSteer, ...shownTail];
+  }, [liveVisible, isStreaming, reattachStream, renderChat, denialPlacement, combinedPlacedSet, peerMerge, liveTurnVisible, renderLiveSteerItems, reattachTailShown]);
   const reattachHostUuid = useMemo(() => (
     reattachEntries
       ? pickReattachHostTurn(reattachEntries, {
@@ -18083,7 +18118,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 const forkDisabledByAuth = !canForkByAuth(paneRemoteAuth);
                 return (
                   <MessageList
-                    messages={peerPlacement.list}
+                    messages={denialPlacement.list}
                     onRetryTurn={stableRetryTurn}
                     onRetryTool={stableRetryTool}
                     onRollback={stableRollback}
@@ -18106,7 +18141,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 </div>
               )}
               {/* btw 旁问不再进主流内联渲染 —— 改由右下角 BtwWindow 浮窗聚合成连续线程。 */}
-              {renderChat.filter((msg) => msg.type !== 'btw' && !peerPlacement.placed.has(msg.uuid) && !peerMerge.taken?.has(msg.uuid)).map((msg, i) => (
+              {renderChat.filter((msg) => shouldRenderTrailingLiveEntry(msg, { placedSet: combinedPlacedSet, mergedSet: peerMerge.taken })).map((msg, i) => (
                 <div key={msg.uuid || i} data-turn-uuid={msg.uuid} data-turn-role={msg.type}>
                   {msg.type === 'compact'
                     ? <CompactDivider />

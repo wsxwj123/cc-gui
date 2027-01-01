@@ -105,3 +105,156 @@ export function restorableLocalNotices(stashed, messages, present = []) {
     return Number.isFinite(t) && (latestPromptTs === null || latestPromptTs <= t);
   });
 }
+
+// ── r395: 自动挡拒绝与连续拒绝熔断提示按所属历史回合锚定归位 ──────────────────────────────────
+const denialIdentityKey = (entry) => entry?.uuid || entry?.id || '';
+
+function normalizeOwnerKeys(ownerKeys) {
+  if (!ownerKeys) return null;
+  const arr = (Array.isArray(ownerKeys) ? ownerKeys : [ownerKeys]).filter(Boolean);
+  return arr.length ? arr : null;
+}
+
+export function isTurnScopedDenialEntry(entry) {
+  return !!entry && (entry.type === 'denial' || entry.type === 'denial-circuit-open');
+}
+
+export function anchorTurnDenials(chatList, persistedMessages, sinceMs = null, options = {}) {
+  if (!Array.isArray(chatList) || !chatList.length) return chatList;
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const {
+    fallbackToLatestTurn = false,
+    dropOrphanIfNoTurn = false,
+    ownerKeys = null,
+  } = safeOpts;
+  const keys = normalizeOwnerKeys(ownerKeys);
+  const history = Array.isArray(persistedMessages) ? persistedMessages : [];
+  const sinceNum = sinceMs !== null && sinceMs !== undefined && Number.isFinite(Number(sinceMs))
+    ? Number(sinceMs)
+    : null;
+
+  let latestTurnUuid = '';
+  let latestSinceUuid = '';
+  for (const h of history) {
+    if (h?.type !== 'turn' || !h.uuid) continue;
+    latestTurnUuid = h.uuid;
+    if (sinceNum !== null) {
+      const t = Date.parse(h.timestamp);
+      if (Number.isFinite(t) && t >= sinceNum) {
+        latestSinceUuid = h.uuid;
+      }
+    }
+  }
+
+  const findAnchorByToolUseId = (toolUseId) => {
+    if (!toolUseId) return '';
+    for (let i = 0; i < history.length; i += 1) {
+      const h = history[i];
+      if (h?.type !== 'turn' || !Array.isArray(h.toolCalls)) continue;
+      const matched = h.toolCalls.some((tc) => tc?.id === toolUseId || tc?.toolUseId === toolUseId);
+      if (!matched) continue;
+      let lastUuid = h.uuid || '';
+      for (let j = i + 1; j < history.length && history[j]?.type === 'turn'; j += 1) {
+        if (history[j].uuid) lastUuid = history[j].uuid;
+      }
+      if (lastUuid) return lastUuid;
+    }
+    return '';
+  };
+
+  let changed = false;
+  const next = [];
+  for (const entry of chatList) {
+    if (!isTurnScopedDenialEntry(entry) || (typeof entry.anchorUuid === 'string' && entry.anchorUuid.length > 0)) {
+      next.push(entry);
+      continue;
+    }
+    if (keys && entry.ownerKey && !keys.includes(entry.ownerKey)) {
+      next.push(entry);
+      continue;
+    }
+    const rawKey = String(denialIdentityKey(entry));
+    const toolUseId = (typeof entry.toolUseId === 'string' && entry.toolUseId)
+      ? entry.toolUseId
+      : (rawKey.startsWith('denied-') ? rawKey.slice('denied-'.length) : '');
+
+    let anchor = findAnchorByToolUseId(toolUseId);
+    if (!anchor && sinceNum !== null) {
+      anchor = latestSinceUuid;
+    }
+    if (!anchor && fallbackToLatestTurn) {
+      anchor = latestTurnUuid;
+    }
+    if (anchor) {
+      changed = true;
+      next.push({ ...entry, anchorUuid: anchor });
+    } else if (fallbackToLatestTurn && dropOrphanIfNoTurn) {
+      changed = true;
+    } else {
+      next.push(entry);
+    }
+  }
+  return changed ? next : chatList;
+}
+
+export function placeAnchoredDenials(historyList, chatList) {
+  const placed = new Set();
+  if (!Array.isArray(historyList) || !Array.isArray(chatList) || !chatList.length) {
+    return { list: historyList, placed };
+  }
+  const byAnchor = new Map();
+  for (const entry of chatList) {
+    if (!isTurnScopedDenialEntry(entry) || typeof entry.anchorUuid !== 'string' || !entry.anchorUuid) continue;
+    let bucket = byAnchor.get(entry.anchorUuid);
+    if (!bucket) {
+      bucket = [];
+      byAnchor.set(entry.anchorUuid, bucket);
+    }
+    bucket.push(entry);
+  }
+  if (!byAnchor.size) return { list: historyList, placed };
+
+  let inserted = false;
+  const list = [];
+  for (const h of historyList) {
+    list.push(h);
+    const bucket = h?.uuid ? byAnchor.get(h.uuid) : null;
+    if (!bucket) continue;
+    inserted = true;
+    for (const d of bucket) {
+      list.push(d);
+      const key = denialIdentityKey(d);
+      if (key) placed.add(key);
+    }
+  }
+  return inserted ? { list, placed } : { list: historyList, placed };
+}
+
+export function shouldRenderTrailingLiveEntry(entry, { placedSet = null, mergedSet = null } = {}) {
+  if (!entry) return false;
+  if (entry.type === 'btw') return false;
+  const key = denialIdentityKey(entry);
+  if (key && placedSet && placedSet.has(key)) return false;
+  if (key && mergedSet && mergedSet.has(key)) return false;
+  if (isTurnScopedDenialEntry(entry) && typeof entry.anchorUuid === 'string' && entry.anchorUuid.length > 0) return false;
+  return true;
+}
+
+export function pruneRewoundDenials(chatList, persistedMessages, { isPagingTruncated = false, ownerKeys = null } = {}) {
+  if (!Array.isArray(chatList) || !chatList.length || isPagingTruncated === true) return chatList;
+  const keys = normalizeOwnerKeys(ownerKeys);
+  const validUuids = new Set();
+  for (const h of (Array.isArray(persistedMessages) ? persistedMessages : [])) {
+    if (h?.uuid) validUuids.add(h.uuid);
+  }
+  let changed = false;
+  const next = chatList.filter((entry) => {
+    if (!isTurnScopedDenialEntry(entry) || typeof entry.anchorUuid !== 'string' || !entry.anchorUuid) return true;
+    if (keys && entry.ownerKey && !keys.includes(entry.ownerKey)) return true;
+    if (validUuids.has(entry.anchorUuid)) return true;
+    changed = true;
+    return false;
+  });
+  return changed ? next : chatList;
+}
+
