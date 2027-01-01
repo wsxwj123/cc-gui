@@ -119,6 +119,35 @@ export function isExternalSessionWrite({
   return false;
 }
 
+/**
+ * r394: 多端同开与外部并发写入冲突横幅显隐判定：
+ * - 无会话或草稿会话 -> { show: false, reason: null }
+ * - 真实外部并发写入 -> { show: true, reason: peerCount >= 2 ? 'peer_and_external_write' : 'external_write' }
+ * - 多端同开且本端有草稿或待发队列（未忽略） -> { show: true, reason: 'peer_composing' }
+ * - 其余（含多端纯只读同看或已忽略且无外部写入） -> { show: false, reason: null }
+ */
+export function shouldShowSessionConflictNotice({
+  hasSession = false,
+  isDraft = false,
+  peerCount = 1,
+  peerConflictDismissed = false,
+  externalWriteDetected = false,
+  hasLocalComposerDraft = false,
+  hasQueuedMessages = false,
+} = {}) {
+  if (!hasSession || isDraft) {
+    return { show: false, reason: null };
+  }
+  const peers = Number(peerCount) || 1;
+  if (externalWriteDetected === true) {
+    return { show: true, reason: peers >= 2 ? 'peer_and_external_write' : 'external_write' };
+  }
+  if (peers >= 2 && !peerConflictDismissed && (hasLocalComposerDraft || hasQueuedMessages)) {
+    return { show: true, reason: 'peer_composing' };
+  }
+  return { show: false, reason: null };
+}
+
 function getStorage(storage) {
   if (storage && typeof storage.getItem === 'function' && typeof storage.setItem === 'function') {
     return storage;

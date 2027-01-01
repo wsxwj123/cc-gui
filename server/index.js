@@ -9,7 +9,8 @@ import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import fileRewindRoutes from './routes/file-rewind.js';
-import chatRoutes, { queueShutdownDeps, getActiveChatProcesses, abortAllChatSlotsForShutdown } from './routes/chat.js';
+import chatRoutes, { queueShutdownDeps, getActiveChatProcesses, abortAllChatSlotsForShutdown, isSessionTurnRunning } from './routes/chat.js';
+import { isGuiManagedSessionFileChange } from './utils/gui-session-writes.js';
 import sessionProvidersRoutes, { sessionProvidersBodyErrorHandler } from './routes/session-providers.js';
 import { setMainServerRef, shutdownAllProxiesAndRoutes } from './services/proxy-route-registry.js';
 import { handleProviderConfigChanged, sweepOrphanTmpSettings } from './services/session-providers.js';
@@ -1928,7 +1929,10 @@ if (process.env.CGUI_DISABLE_FILE_WATCHER !== '1') {
       if (normPath.endsWith('/.claude/settings.json')) {
         broadcastProviderChange(normPath);
       }
-      broadcast({ type: 'file-change', eventType, path: normPath });
+      const guiManaged = normPath.endsWith('.jsonl')
+        ? isGuiManagedSessionFileChange(normPath, { isTurnRunning: isSessionTurnRunning })
+        : false;
+      broadcast({ type: 'file-change', eventType, path: normPath, guiManaged });
     });
   } catch {
     console.warn('File watcher failed to start (chokidar)');

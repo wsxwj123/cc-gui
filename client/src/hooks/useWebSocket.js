@@ -595,7 +595,9 @@ export function useWebSocket() {
                 // r364: 任何会话文件（含 subagents/<agent>.jsonl）落盘变动同步将前端内存缓存对应会话与母会话标脏（跨平台按 [/\\] 切段）
                 if (changedSid) stWs.markSessionHistoryDirty?.(changedSid);
                 if (parentSid) stWs.markSessionHistoryDirty?.(parentSid);
-                window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: data.path } }));
+                window.dispatchEvent(new CustomEvent('cgui:sessions-changed', {
+                  detail: { path: data.path, internal: data.guiManaged === true },
+                }));
               }
               break;
             case 'session-updated':

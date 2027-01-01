@@ -76,8 +76,13 @@ export function broadcastFiltered(builder) {
 // watcher 在 Windows 发反斜杠命中不了(既有缺陷),合成广播不复刻它。
 // r185:本体从 routes/sessions.js 原样搬来(那边原样转出,老调用方不变)。chat.js 也要用它,
 // 而 sessions.js 本身 import 了 chat.js,从 sessions.js 引会成环;放在这个无反向依赖的模块里就没有环。
+import { extractSessionIdFromJsonlPath, markGuiManagedSessionWrite } from './utils/gui-session-writes.js';
+
 export function broadcastSessionFileChange(file, eventType = 'change') {
   try {
-    broadcast({ type: 'file-change', eventType, path: String(file).replace(/\\/g, '/') });
+    const normPath = String(file).replace(/\\/g, '/');
+    const sid = extractSessionIdFromJsonlPath(normPath);
+    if (sid) markGuiManagedSessionWrite(sid);
+    broadcast({ type: 'file-change', eventType, path: normPath, guiManaged: true });
   } catch {}
 }

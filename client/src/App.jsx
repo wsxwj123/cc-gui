@@ -129,6 +129,7 @@ import { useWebSocket, sendSessionFocus, getSessionPeerCount } from './hooks/use
 import {
   detectProviderMismatch,
   isExternalSessionWrite,
+  shouldShowSessionConflictNotice,
   readSessionProviderRecord,
   writeSessionProviderRecord,
   readDismissedProviderFp,
@@ -6687,6 +6688,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const [sessionPeerCount, setSessionPeerCount] = useState(1);
   const [peerConflictDismissed, setPeerConflictDismissed] = useState(false);
   const [externalWriteDetected, setExternalWriteDetected] = useState(false);
+  const [composerHasDraft, setComposerHasDraft] = useState(false);
+  const handleComposerDirtyChange = useCallback((hasContent) => {
+    setComposerHasDraft(Boolean(hasContent));
+  }, []);
   const [providerNoticeTick, setProviderNoticeTick] = useState(0);
   const markSelfWrite = useCallback((explicitSid = null) => {
     const sid = (typeof explicitSid === 'string' && explicitSid) || getLocalSession()?.sessionId || null;
@@ -6768,6 +6773,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setSessionPeerCount(sid && !selectedSession?.draft ? getSessionPeerCount(sid) : 1);
     setPeerConflictDismissed(false);
     setExternalWriteDetected(false);
+    setComposerHasDraft(false);
     if (!sid || selectedSession?.draft) return undefined;
     const onPeers = (e) => {
       const detail = e?.detail;
@@ -17621,40 +17627,52 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         </div>
       )}
 
-      {/* r319: 多宿主同开 / 外部并发写入温和提醒条（peerCount <= 1 时多端冲突自动收起） */}
-      {!!selectedSession?.sessionId && !selectedSession?.draft && ((sessionPeerCount >= 2 && !peerConflictDismissed) || externalWriteDetected) && (
-        <div
-          data-testid="session-conflict-notice"
-          className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-sky-500/10 border-sky-500/30 text-ink flex flex-wrap items-start gap-2 animate-fade-up"
-        >
-          <span className="text-[length:var(--fs-ui)] font-body leading-snug flex-1 min-w-0 break-words text-ink">
-            {sessionPeerCount >= 2 && externalWriteDetected
-              ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，且检测到外部进程更新了会话记录，继续并行发送可能产生冲突。`
-              : sessionPeerCount >= 2
-                ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，并行发送可能产生覆盖或上下文交错。`
-                : '检测到外部窗口或终端进程更新了当前会话记录，建议先刷新确认最新内容。'}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              setExternalWriteDetected(false);
-              if (selectedSession?.sessionId && selectedSession?.projectHash) {
-                void fetchMessagesForTab(selectedSession.sessionId, selectedSession.projectHash, { silent: true });
-              }
-            }}
-            className="shrink-0 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink border border-sky-500/40 hover:bg-sky-500/15"
-          >刷新</button>
-          <button
-            type="button"
-            onClick={() => {
-              setExternalWriteDetected(false);
-              if (sessionPeerCount >= 2) setPeerConflictDismissed(true);
-            }}
-            className="text-ink-muted hover:text-ink text-[0.875rem] leading-[1.2] px-1"
-            title="关闭"
-          >×</button>
-        </div>
-      )}
+      {/* r319/r394: 多宿主同开 / 外部并发写入温和提醒条（多端纯查看零误报，peerCount <= 1 时多端冲突自动收起） */}
+      {(() => {
+        const conflictNotice = shouldShowSessionConflictNotice({
+          hasSession: Boolean(selectedSession?.sessionId),
+          isDraft: Boolean(selectedSession?.draft),
+          peerCount: sessionPeerCount,
+          peerConflictDismissed,
+          externalWriteDetected,
+          hasLocalComposerDraft: composerHasDraft,
+          hasQueuedMessages: messageQueue.length > 0,
+        });
+        if (!conflictNotice.show) return null;
+        return (
+          <div
+            data-testid="session-conflict-notice"
+            className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-sky-500/10 border-sky-500/30 text-ink flex flex-wrap items-start gap-2 animate-fade-up"
+          >
+            <span className="text-[length:var(--fs-ui)] font-body leading-snug flex-1 min-w-0 break-words text-ink">
+              {conflictNotice.reason === 'peer_and_external_write'
+                ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，且检测到外部进程更新了会话记录，继续并行发送可能产生冲突。`
+                : conflictNotice.reason === 'peer_composing'
+                  ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，并行发送可能产生覆盖或上下文交错。`
+                  : '检测到外部窗口或终端进程更新了当前会话记录，建议先刷新确认最新内容。'}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setExternalWriteDetected(false);
+                if (selectedSession?.sessionId && selectedSession?.projectHash) {
+                  void fetchMessagesForTab(selectedSession.sessionId, selectedSession.projectHash, { silent: true });
+                }
+              }}
+              className="shrink-0 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink border border-sky-500/40 hover:bg-sky-500/15"
+            >刷新</button>
+            <button
+              type="button"
+              onClick={() => {
+                setExternalWriteDetected(false);
+                if (sessionPeerCount >= 2) setPeerConflictDismissed(true);
+              }}
+              className="text-ink-muted hover:text-ink text-[0.875rem] leading-[1.2] px-1"
+              title="关闭"
+            >×</button>
+          </div>
+        );
+      })()}
 
       {/* r319: 跨 Provider / 账号续接旧会话温和提醒条 */}
       {!!selectedSession?.sessionId && !selectedSession?.draft && providerMismatch.mismatch && (
@@ -18160,6 +18178,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         />
       )}
       <ChatInput
+        onComposerDirtyChange={handleComposerDirtyChange}
         onSend={handleSend}
         onBeforeSend={isDraftSideBranch
           ? async ({ rawText } = {}) => {
