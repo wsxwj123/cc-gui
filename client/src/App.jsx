@@ -16339,8 +16339,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, [renderChat, peerPlacement]);
 
   const denialPlacement = useMemo(
-    () => placeAnchoredDenials(peerPlacement.list, chatMessages),
-    [peerPlacement.list, chatMessages],
+    () => placeAnchoredDenials(peerPlacement.list, visibleChat),
+    [peerPlacement.list, visibleChat],
   );
   const combinedPlacedSet = useMemo(() => {
     if (!denialPlacement.placed.size) return peerPlacement.placed;

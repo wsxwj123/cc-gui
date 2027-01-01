@@ -127,7 +127,8 @@ export function anchorTurnDenials(chatList, persistedMessages, sinceMs = null, o
     dropOrphanIfNoTurn = false,
     ownerKeys = null,
   } = safeOpts;
-  const keys = normalizeOwnerKeys(ownerKeys);
+  const hasOwnerFilter = safeOpts.ownerKeys !== undefined && safeOpts.ownerKeys !== null;
+  const keys = hasOwnerFilter ? normalizeOwnerKeys(ownerKeys) : null;
   const history = Array.isArray(persistedMessages) ? persistedMessages : [];
   const sinceNum = sinceMs !== null && sinceMs !== undefined && Number.isFinite(Number(sinceMs))
     ? Number(sinceMs)
@@ -169,7 +170,7 @@ export function anchorTurnDenials(chatList, persistedMessages, sinceMs = null, o
       next.push(entry);
       continue;
     }
-    if (keys && entry.ownerKey && !keys.includes(entry.ownerKey)) {
+    if (hasOwnerFilter && (!keys || typeof entry.ownerKey !== 'string' || !entry.ownerKey || !keys.includes(entry.ownerKey))) {
       next.push(entry);
       continue;
     }
@@ -197,14 +198,22 @@ export function anchorTurnDenials(chatList, persistedMessages, sinceMs = null, o
   return changed ? next : chatList;
 }
 
-export function placeAnchoredDenials(historyList, chatList) {
+export function placeAnchoredDenials(historyList, chatList, options = {}) {
   const placed = new Set();
   if (!Array.isArray(historyList) || !Array.isArray(chatList) || !chatList.length) {
     return { list: historyList, placed };
   }
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const hasOwnerFilter = safeOpts.ownerKeys !== undefined && safeOpts.ownerKeys !== null;
+  const keys = hasOwnerFilter ? normalizeOwnerKeys(safeOpts.ownerKeys) : null;
+  if (hasOwnerFilter && !keys) return { list: historyList, placed };
+
   const byAnchor = new Map();
   for (const entry of chatList) {
     if (!isTurnScopedDenialEntry(entry) || typeof entry.anchorUuid !== 'string' || !entry.anchorUuid) continue;
+    if (hasOwnerFilter && (typeof entry.ownerKey !== 'string' || !entry.ownerKey || !keys.includes(entry.ownerKey))) {
+      continue;
+    }
     let bucket = byAnchor.get(entry.anchorUuid);
     if (!bucket) {
       bucket = [];
@@ -242,7 +251,8 @@ export function shouldRenderTrailingLiveEntry(entry, { placedSet = null, mergedS
 
 export function pruneRewoundDenials(chatList, persistedMessages, { isPagingTruncated = false, ownerKeys = null } = {}) {
   if (!Array.isArray(chatList) || !chatList.length || isPagingTruncated === true) return chatList;
-  const keys = normalizeOwnerKeys(ownerKeys);
+  const hasOwnerFilter = ownerKeys !== null && ownerKeys !== undefined;
+  const keys = hasOwnerFilter ? normalizeOwnerKeys(ownerKeys) : null;
   const validUuids = new Set();
   for (const h of (Array.isArray(persistedMessages) ? persistedMessages : [])) {
     if (h?.uuid) validUuids.add(h.uuid);
@@ -250,7 +260,7 @@ export function pruneRewoundDenials(chatList, persistedMessages, { isPagingTrunc
   let changed = false;
   const next = chatList.filter((entry) => {
     if (!isTurnScopedDenialEntry(entry) || typeof entry.anchorUuid !== 'string' || !entry.anchorUuid) return true;
-    if (keys && entry.ownerKey && !keys.includes(entry.ownerKey)) return true;
+    if (hasOwnerFilter && (!keys || typeof entry.ownerKey !== 'string' || !entry.ownerKey || !keys.includes(entry.ownerKey))) return true;
     if (validUuids.has(entry.anchorUuid)) return true;
     changed = true;
     return false;
