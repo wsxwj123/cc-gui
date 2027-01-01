@@ -16340,7 +16340,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
   const denialPlacement = useMemo(
     () => placeAnchoredDenials(peerPlacement.list, visibleChat),
-    [peerPlacement.list, visibleChat],
+    [peerPlacement.list, visibleChat]
   );
   const combinedPlacedSet = useMemo(() => {
     if (!denialPlacement.placed.size) return peerPlacement.placed;

@@ -160,7 +160,7 @@ const BODY = 'R151C 实点 正文';
   assert.ok(/if \(!cut \|\| streamOwnerKey !== sessionQueueKey\) return messages;/.test(app), 'visibleMessages 的截断条件仍是同一口径(peerMerge 与它互为反面)');
   assert.ok(app.indexOf('const peerMerge = useMemo(') > app.indexOf('const mountedMessages = useMemo('), 'peerMerge 定义在 mountedMessages 之后');
   assert.ok(/const peerPlacement = useMemo\(\(\) => placeAnchoredPeers\(peerMerge\.list, visibleChat\), \[peerMerge, visibleChat\]\);/.test(app), '锚点插回基于合并后的历史');
-  const denial = app.match(/const denialPlacement = useMemo\(\s*\(\) => placeAnchoredDenials\(peerPlacement\.list, visibleChat\),\s*\[peerPlacement\.list, visibleChat\],\s*\);/);
+  const denial = app.match(/const denialPlacement = useMemo\(\s*\(\) => placeAnchoredDenials\(peerPlacement\.list, visibleChat\),\s*\[peerPlacement\.list, visibleChat\],?\s*\);/);
   assert.ok(denial, '拒绝提示锚定接在合并后的历史上(peerPlacement.list + visibleChat → denialPlacement)');
   assert.ok(app.includes('return new Set([...peerPlacement.placed, ...denialPlacement.placed]);'), '已放置集合同时包含直播锚点与拒绝锚点');
   assert.ok(/<MessageList\s+messages=\{denialPlacement\.list\}/.test(app), '历史列表画的是合并与拒绝锚定后的那份');
