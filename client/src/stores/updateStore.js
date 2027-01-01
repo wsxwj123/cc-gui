@@ -98,6 +98,16 @@ let _ccCheckSeq = 0;
 let _ccInstallsSeq = 0;
 let _ccChannelSeq = 0;
 let _channelAlignSeq = 0;
+let _managedEventSource = null;
+let _managedJobId = null;
+
+function closeManagedEventSource() {
+  if (_managedEventSource) {
+    try { _managedEventSource.close(); } catch { /* ignore */ }
+    _managedEventSource = null;
+  }
+  _managedJobId = null;
+}
 
 function dispatchRecheckUpdates() {
   try {
@@ -777,6 +787,111 @@ export const useUpdateStore = create((set, get) => {
     startCcUpdate: async () => {
       if (get().ccRunning || _ccStreamInFlight) return;
       const state = get().ccInfo || {};
+      // r395: 托管版（~/.claude-gui/cli）走内置免代理托管安装器闭环，严守 official-native 渠道隔离。
+      if (state.method === 'managed') {
+        let installSource = 'auto';
+        try {
+          const sr = await _adapters.fetch('/api/cli-installer/status');
+          if (sr && (!('ok' in sr) || sr.ok)) {
+            const sd = await sr.json().catch(() => null);
+            const curSource = sd?.managed?.source || sd?.current?.source || null;
+            if (curSource === 'official-native') installSource = 'official-native';
+          }
+        } catch { /* 读取状态失败时回落 auto（仅在国内 npm 镜像范围内自动选择） */ }
+        const sourceTip = installSource === 'official-native'
+          ? '保持官方原生来源'
+          : '免代理国内镜像优先';
+        if (!(await _adapters.confirmDialog(`将通过应用内置托管安装器（${sourceTip}）更新托管版 Claude Code 到 v${state.latestVersion || '最新'}，进度实时显示在下方。\n更新期间请勿在 GUI 内发消息（Windows 会锁住 claude.exe 导致覆盖失败）。确定继续?`))) return;
+        if (get().ccRunning || _ccStreamInFlight) return;
+        _ccStreamInFlight = true;
+        set({
+          ccBusy: true,
+          ccRunning: true,
+          ccResult: null,
+          ccLogLines: [`[managed] 正在启动托管版更新 (source=${installSource})…`],
+          cornerDismissed: false,
+        });
+        const finishManaged = (result, refresh = false) => {
+          closeManagedEventSource();
+          _ccStreamInFlight = false;
+          set({ ccRunning: false, ccBusy: false, ccResult: result, cornerDismissed: false });
+          if (refresh) {
+            void get().loadCcInstalls();
+            void get().checkCcUpdate();
+            dispatchRecheckUpdates();
+          }
+        };
+        try {
+          const r = await _adapters.fetch('/api/cli-installer/install', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              source: installSource,
+              activate: true,
+              autoFallback: installSource !== 'official-native',
+            }),
+          });
+          const d = await r?.json?.().catch(() => ({})) || {};
+          if (!r || ('ok' in r && !r.ok) || d?.ok === false || !d?.jobId) {
+            finishManaged({ ok: false, error: d?.error || `HTTP ${r?.status || 'ERR'}` });
+            return;
+          }
+          const jobId = d.jobId;
+          if (typeof EventSource === 'undefined') {
+            finishManaged({ ok: false, error: '当前环境不支持进度流（EventSource）' });
+            return;
+          }
+          closeManagedEventSource();
+          const es = new EventSource(`/api/cli-installer/stream?jobId=${encodeURIComponent(jobId)}`);
+          _managedEventSource = es;
+          _managedJobId = jobId;
+          const parseEv = (e) => { try { return JSON.parse(e.data); } catch { return null; } };
+          const appendLine = (line) => {
+            if (!line) return;
+            set((s) => ({ ccLogLines: [...s.ccLogLines.slice(-200), line] }));
+          };
+          es.addEventListener('stage', (e) => {
+            const p = parseEv(e);
+            if (!p) return;
+            const src = p.sourceLabel || p.resolvedSource || '';
+            appendLine(`[${p.stage || 'stage'}]${src ? ` ${src}` : ''}${p.version ? ` v${p.version}` : ''}`);
+          });
+          es.addEventListener('progress', (e) => {
+            const p = parseEv(e);
+            if (!p) return;
+            if (typeof p.percent === 'number' && p.percent % 20 === 0) {
+              appendLine(`[download] ${p.percent}%`);
+            }
+          });
+          es.addEventListener('fallback', (e) => {
+            const p = parseEv(e);
+            if (!p) return;
+            appendLine(`[fallback] ${p.from || ''} → ${p.to || ''} ${p.reason || ''}`.trim());
+          });
+          es.addEventListener('done', (e) => {
+            const p = parseEv(e);
+            appendLine(`✓ 托管版更新完成${p?.version ? ` (v${p.version})` : ''}`);
+            finishManaged({ ok: true, done: true }, true);
+          });
+          es.addEventListener('cancelled', () => {
+            appendLine('已取消托管版更新');
+            finishManaged({ ok: false, error: '已取消更新' });
+          });
+          es.addEventListener('error', (e) => {
+            if (e && typeof e.data === 'string' && e.data) {
+              const p = parseEv(e);
+              finishManaged({ ok: false, error: p?.error || '托管版更新失败' });
+              return;
+            }
+            if (_managedEventSource === es && (typeof EventSource === 'undefined' || es.readyState === EventSource.CLOSED)) {
+              finishManaged({ ok: false, error: '更新进度流连接已断开，请重新检查更新状态' });
+            }
+          });
+        } catch (e) {
+          finishManaged({ ok: false, error: e?.message || '托管版更新启动失败' });
+        }
+        return;
+      }
       // r26-C1:跨渠道(显式 npm 渠道 × 非 npm 安装)先明示再确认 —— 裸跑会把更新
       // 写进 npm 前缀的另一份安装,PATH 里先生效的仍是当前安装(假成功)。
       if (state.crossChannel) {
@@ -794,6 +909,24 @@ export const useUpdateStore = create((set, get) => {
 
     cancelCcUpdate: async () => {
       if (!(await _adapters.confirmDialog('终止正在进行的更新?\n下载/解压到一半被终止可能留下半成品安装(claude 暂时不可用),重新运行一次更新即可补齐。', { danger: true }))) return;
+      if (_managedJobId) {
+        const jobId = _managedJobId;
+        try {
+          await _adapters.fetch('/api/cli-installer/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jobId }),
+          });
+        } catch (e) {
+          set({ ccResult: { ok: false, error: e.message || '终止请求失败' } });
+          return;
+        } finally {
+          closeManagedEventSource();
+          _ccStreamInFlight = false;
+          set({ ccRunning: false, ccBusy: false });
+        }
+        return;
+      }
       try {
         const d = await (await _adapters.fetch('/api/claude-update/cancel', { method: 'POST' })).json();
         if (!d?.cancelled) {
@@ -876,6 +1009,7 @@ export const useUpdateStore = create((set, get) => {
     },
 
     resetForTests: () => {
+      closeManagedEventSource();
       _ccStreamInFlight = false;
       _ccStartPending = false;
       _restartInFlight = false;

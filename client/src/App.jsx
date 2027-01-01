@@ -6,6 +6,11 @@ import { useStreamProgressStore } from './stores/streamProgressStore.js';
 import { sanitizeProgressText, formatTaskProgressUsage } from './utils/streamProgress.js';
 import { isRecentlyDeleted } from './utils/sessionDelete.js';
 import { resolveHomeBranchLabel } from './utils/homeBranchLabel.js';
+import {
+  readMacOverlaySidebarSplitFromDom,
+  computeSessionHeaderTier,
+  formatCompactContextLabel,
+} from './utils/sessionHeaderLayout.js';
 
 // Stable empty array reference for zustand selectors — prevents React error
 // #185 (Maximum update depth exceeded) caused by returning fresh `[]` on
@@ -378,7 +383,7 @@ import {
   ArchiveBoxDown, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Cpu, Circle, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, MoreVertical, Star, Puzzle, Package, LogOut,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe, AlertTriangle, RotateCcw, SlidersHorizontal, User,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe, AlertTriangle, RotateCcw, SlidersHorizontal, User, Info,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -413,7 +418,7 @@ import { XsInboundSelect, XsInboundNotice, XsPausedBanner } from './components/X
 import { UiSelect } from './components/UiSelect.jsx';
 import ApiErrorActions from './components/ApiErrorActions.jsx';
 import { deriveApiErrorUi, deriveHistoryApiErrorUi, shouldSkipLocalErrorBlock } from './utils/apiErrorActions.js';
-import { isLocalOnlyEntry, dropLocalNoticesOf, isInterruptMarker, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices } from './utils/localNotice.js';
+import { isLocalOnlyEntry, dropLocalNoticesOf, isInterruptMarker, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices, anchorTurnDenials, placeAnchoredDenials, shouldRenderTrailingLiveEntry, pruneRewoundDenials } from './utils/localNotice.js';
 import { modelFallbackNoticeOf } from './utils/modelFallback.js';
 import { ModelFallbackNotice } from './components/ModelFallbackNotice.jsx';
 import { isChatStartTimeoutResponse, isChatStartTimeoutEvent, makeChatStartTimeoutNotice, appendChatStartTimeoutNotice } from './utils/chatStartTimeout.js';
@@ -485,7 +490,7 @@ function EditableSessionTitle({ session }) {
   }
   return (
     <div className="group/title flex items-center gap-1.5 min-w-0">
-      <span className="text-[0.875rem] text-ink font-display font-semibold truncate min-w-[80px]" title={display}>{display}</span>
+      <span className="text-[0.875rem] text-ink font-display font-semibold truncate min-w-0" title={display}>{display}</span>
       <button
         onClick={start}
         disabled={!sid}
@@ -2060,6 +2065,25 @@ function useIsMobile() {
 
 function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, activeSettingsTab = null, activeSettingsSection = null, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
   const sidebarRef = useRef(null);
+  const sidebarHeaderRef = useRef(null);
+  const [isSplitMacSidebarHeader, setIsSplitMacSidebarHeader] = useState(() => (
+    typeof document !== 'undefined' && readMacOverlaySidebarSplitFromDom(document)
+  ));
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const syncSplit = () => {
+      setIsSplitMacSidebarHeader(readMacOverlaySidebarSplitFromDom(document));
+    };
+    syncSplit();
+    if (typeof MutationObserver === 'undefined') return undefined;
+    const mo = new MutationObserver(syncSplit);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-cgui-mac-overlay'] });
+    const headerEl = sidebarHeaderRef.current;
+    if (headerEl) {
+      mo.observe(headerEl, { attributes: true, attributeFilter: ['data-cgui-topbar-displaced'] });
+    }
+    return () => mo.disconnect();
+  }, [sidebarCollapsed, isMobile]);
   // r390: 收起左侧栏后保留 DOM（display:none），让 [data-cgui="sidebar"] 仍在文档中可测宽；
   // 初始就处于收起态时不提前挂载，保持原有启动行为。
   const sidebarHasMountedRef = useRef(false);
@@ -2341,13 +2365,32 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
               style={sidebarCollapsed ? { width: sidebarWidth, display: 'none' } : { width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
-              {/* r325b: 左栏通顶 44px 顶区（与右侧融合顶栏等高零台阶，macOS 非全屏承载 78px 红黄绿灯安全区） */}
+              {/* r325b/r395: 仅 macOS 非全屏红黄绿灯 Overlay 且顶栏未位移时保持两行式避让 78px 安全区；其余平台合并为单行消除空白顶栏 */}
               <div
+                ref={sidebarHeaderRef}
                 data-cgui="sidebar-header"
                 data-testid="sidebar-header"
-                className="h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-3 flex items-center justify-between gap-1 shrink-0 select-none"
+                className="h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-2.5 flex items-center justify-between gap-1 shrink-0 select-none"
               >
-                <div data-tauri-drag-region="" className="flex-1 min-w-4 self-stretch" />
+                {isSplitMacSidebarHeader ? (
+                  <div data-tauri-drag-region="" className="flex-1 min-w-4 self-stretch" />
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      data-cgui="sidebar-new-chat"
+                      data-testid="sidebar-new-session"
+                      data-tour="sidebar-new-session"
+                      onClick={() => onNewChat?.()}
+                      title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
+                      className="flex-1 min-w-0 h-[min(32px,calc(var(--cgui-topbar-h,44px)-8px))] px-2.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body flex items-center gap-2 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                    >
+                      <Plus size={15} className="shrink-0 text-ink-soft" />
+                      <span className="truncate">新建对话</span>
+                    </button>
+                    <div data-tauri-drag-region="" className="w-1 self-stretch shrink-0" />
+                  </>
+                )}
                 <button
                   type="button"
                   data-tour="sidebar-toggle"
@@ -2361,20 +2404,22 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   <SidebarToggleIcon open={true} />
                 </button>
               </div>
-              <div className="shrink-0 px-[10px] pt-1 pb-[6px]">
-                <button
-                  type="button"
-                  data-cgui="sidebar-new-chat"
-                  data-testid="sidebar-new-session"
-                  data-tour="sidebar-new-session"
-                  onClick={() => onNewChat?.()}
-                  title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
-                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
-                >
-                  <Plus size={16} className="shrink-0 text-ink-soft" />
-                  <span className="truncate">新建对话</span>
-                </button>
-              </div>
+              {isSplitMacSidebarHeader && (
+                <div className="shrink-0 px-[10px] pt-1 pb-[6px]">
+                  <button
+                    type="button"
+                    data-cgui="sidebar-new-chat"
+                    data-testid="sidebar-new-session"
+                    data-tour="sidebar-new-session"
+                    onClick={() => onNewChat?.()}
+                    title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
+                    className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                  >
+                    <Plus size={16} className="shrink-0 text-ink-soft" />
+                    <span className="truncate">新建对话</span>
+                  </button>
+                </div>
+              )}
               <SidebarQuickPanelsExpanded
                 pinned={pinnedPanels}
                 onPin={pinPanel}
@@ -6248,11 +6293,11 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       title={coreCount > 0 ? `会话产物（${coreCount} 项核心产物）` : '打开会话产物抽屉（Artifacts）'}
       aria-label={coreCount > 0 ? `会话产物，共 ${coreCount} 项核心产物` : '会话产物'}
       className={compact
-        ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'
+        ? 'inline-flex items-center gap-1 h-7 px-1.5 rounded-control text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'
         : 'inline-flex items-center gap-1 h-7 px-2 rounded-control text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'}
     >
       <Layers size={14} className="shrink-0" />
-      <span>产物</span>
+      {!compact && <span>产物</span>}
       {badgeText && (
         <span className="min-w-[16px] min-h-[18px] px-1 rounded-full bg-accent-subtle text-accent text-[length:var(--fs-meta)] font-mono font-medium leading-[1.2] inline-flex items-center justify-center tabular-nums">
           {badgeText}
@@ -7592,6 +7637,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         if (lastUser && known.has(lastUser)) return prev.filter((m) => isLocalOnlyEntry(m) || keepLivePeer(m, persisted) || (m.interrupted && !known.has(m)));
         return prev.filter((m) => !known.has(m) || keepLivePeer(m, persisted));
       });
+      const ownerKeys = [selectedSession.sessionId, sessionQueueKey].filter(Boolean);
+      setChatMessages((prev) => {
+        const persistedNow = getLocalMessages();
+        return pruneRewoundDenials(
+          anchorTurnDenials(prev, persistedNow, null, { fallbackToLatestTurn: false, ownerKeys }),
+          persistedNow,
+          { isPagingTruncated: false, ownerKeys },
+        );
+      });
     };
     // WS 重连成功 → 断线期间本会话的 file-change 可能已丢,合成一个命中自己 sid 的
     // 事件走同一条 refetch+去重链(streamingRef 守卫原样生效,不打断流式)。per-pane
@@ -7626,6 +7680,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const next = prev.filter((m) => !known.has(m) || keepLivePeer(m, messages));
       return next.length === prev.length ? prev : next;
     });
+    const ownerKeys = [selectedSession?.sessionId, sessionQueueKey].filter(Boolean);
+    const isPagingTruncated = Boolean(canLoadOlder || historyCapped);
+    setChatMessages((prev) => pruneRewoundDenials(
+      anchorTurnDenials(prev, messages, null, { fallbackToLatestTurn: false, ownerKeys }),
+      messages,
+      { isPagingTruncated, ownerKeys },
+    ));
   }, [messages, sessionQueueKey]);
 
   // r118:切回本会话后,把切走时暂存的用户气泡补回来;历史里已经有的,撤掉本地副本(不画两遍)。
@@ -9849,6 +9910,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 画气泡的发送在 pushBubble 里与气泡同一次更新撤。reattach 是接着同一回合,不撤。
     // r246:切走时暂存的上一轮提示一并撤掉,切回时不再补回。
     if (!reattachPid && hiddenUserMessage) dropStashedLocalNotices(noticeOwnerKeys);
+    if (!reattachPid && hiddenUserMessage) setChatMessages((prev) => anchorTurnDenials(prev, getLocalMessages(), null, { fallbackToLatestTurn: true, dropOrphanIfNoTurn: true, ownerKeys: noticeOwnerKeys }));
     if (!reattachPid && hiddenUserMessage) setChatMessages((prev) => dropLocalNoticesOf(prev, noticeOwnerKeys));
 
     // 本次真正起流的 generation。必须在任何 await、updateStreaming(true) 和用户消息写入前
@@ -10037,6 +10099,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (!paneStillOn(bubbleOwnerKey)) { stashUserBubbles(bubbleOwnerKey, [bubble]); return; }
       // r178:新一轮开始 → 撤掉本会话上一轮留下的本地提示(报错块 / 空回复提示 / 花费上限),
       // 否则新回合存盘后旧提示排到新回合后面,连续报错时两块叠在一起。
+      setChatMessages((prev) => anchorTurnDenials(prev, getLocalMessages(), null, { fallbackToLatestTurn: true, dropOrphanIfNoTurn: true, ownerKeys: noticeOwnerKeys }));
       setChatMessages((prev) => [...dropLocalNoticesOf(prev, noticeOwnerKeys), bubble]);
     };
     pushBubble();
@@ -11337,6 +11400,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               uuid: dUuid,
               type: 'denial',
               ownerKey: streamOwnerSid(),
+              toolUseId: event.tool_use_id || null,
               timestamp: new Date().toISOString(),
               toolName: event.tool_name || '',
               reasonType: event.decision_reason_type || '',
@@ -13285,7 +13349,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               return prev.some(localOnly) ? prev.filter(localOnly) : [];
             });
             // r151b:留下来的本回合来源气泡记下锚点(历史里本回合第一条回复),渲染时插回它之前
-            setChatMessages((prev) => (isCurrentTurn() ? anchorLivePeers(prev, getLocalMessages(), turnStreamStart) : prev));
+            // r395:本回合拒绝与熔断提示按 toolUseId 或 turnStreamStart 锚定到所属历史回合末尾
+            setChatMessages((prev) => {
+              if (!isCurrentTurn()) return prev;
+              const localHist = getLocalMessages();
+              const withPeers = anchorLivePeers(prev, localHist, turnStreamStart);
+              return anchorTurnDenials(withPeers, localHist, turnStreamStart, {
+                fallbackToLatestTurn: false,
+                ownerKeys: [finalizeSid, streamSid, sessionQueueKey].filter(Boolean),
+              });
+            });
             break;
           }
           if (i < 11) await new Promise((r) => setTimeout(r, 200));
@@ -16215,6 +16288,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return '';
   }, [renderChat, peerPlacement]);
 
+  const denialPlacement = useMemo(
+    () => placeAnchoredDenials(peerPlacement.list, chatMessages),
+    [peerPlacement.list, chatMessages],
+  );
+  const combinedPlacedSet = useMemo(() => {
+    if (!denialPlacement.placed.size) return peerPlacement.placed;
+    if (!peerPlacement.placed.size) return denialPlacement.placed;
+    return new Set([...peerPlacement.placed, ...denialPlacement.placed]);
+  }, [peerPlacement.placed, denialPlacement.placed]);
+
   // r119 流式气泡元素记忆化。**必须挂在 hook 区**(下面有早 return,放后面会被判"条件调用 hook")。
   // 理由:停止反馈之类的状态变化与正文无关,若每次都重建 <TurnBubble> 元素,React 会把整份
   // 累积正文重新渲染一遍(整份 markdown 重解析 = 实测 1.4MB 约 320ms 解析 + 等量 React 协调),
@@ -16329,11 +16412,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, [liveVisible, isStreaming, reattachStream, streamingToolCalls, streamToolResultIds]);
   const reattachEntries = useMemo(() => {
     if (!(liveVisible && isStreaming && reattachStream)) return null;
-    const shownLocal = renderChat.filter((m) => m.type !== 'btw' && !peerPlacement.placed.has(m.uuid) && !peerMerge.taken?.has(m.uuid));
+    const shownLocal = renderChat.filter((m) => shouldRenderTrailingLiveEntry(m, { placedSet: combinedPlacedSet, mergedSet: peerMerge.taken }));
     const shownSteer = liveTurnVisible ? [] : renderLiveSteerItems.map((item) => ({ type: 'user', uuid: item.steerId }));
     const shownTail = reattachTailShown ? [{ type: REATTACH_TAIL_ENTRY_TYPE, uuid: 'reattach-tail' }] : [];
-    return [...peerPlacement.list, ...shownLocal, ...shownSteer, ...shownTail];
-  }, [liveVisible, isStreaming, reattachStream, renderChat, peerPlacement, peerMerge, liveTurnVisible, renderLiveSteerItems, reattachTailShown]);
+    return [...denialPlacement.list, ...shownLocal, ...shownSteer, ...shownTail];
+  }, [liveVisible, isStreaming, reattachStream, renderChat, denialPlacement, combinedPlacedSet, peerMerge, liveTurnVisible, renderLiveSteerItems, reattachTailShown]);
   const reattachHostUuid = useMemo(() => (
     reattachEntries
       ? pickReattachHostTurn(reattachEntries, {
@@ -16921,18 +17004,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     };
   }, []);
 
-  // In split mode, tab 0's `loading` would otherwise blank out tab 1 too.
-  // We only let the loading screen short-circuit the primary tab — tab 1
-  // fetches with silent:true so it never sets the global flag, and tab 0
-  // remains the one that owns the spinner.
-  // r11-②:无选中会话时按 homeView 判定 —— 有项目进 Home(新建会话形态),
-  // 零项目保留既有 EmptyState(「添加一个项目开始」)。
-  if (!selectedSession) {
-    return homeView({ hasSession: false, projectCount }) === 'home'
-      ? <HomeState tabIndex={tabIndex} mobileChrome={mobileChrome} />
-      : <EmptyState tabIndex={tabIndex} />;
-  }
-
   // C1:流式缓冲(chatMessages)只在它归属当前查看的会话时才计入统计/渲染 —— liveVisible
   // 与 visibleChat 已上移到 currentTodos 之前(串扰窗口2,hook 区),这里直接使用。
   // BF-1:展示口径统一走 finalizedMessages(=visibleMessages 再补历史中断态,活跃流
@@ -17148,7 +17219,7 @@ ${statsScopeLabel}`;
   // 与徽章分子同源),不能用整轮累加的 result.usage —— 那会把 cache_read 加 N 遍。
   const turnCache = readCacheUsage(effectiveUsage);
   const badgeInfo = {
-    sessionId: selectedSession.sessionId || null,
+    sessionId: selectedSession?.sessionId || null,
     messageCount: historyTotalCount + chatMessages.filter((m) => m.type !== 'btw').length,
     historyLoadedCount,
     historyTotalCount,
@@ -17197,8 +17268,131 @@ ${statsScopeLabel}`;
   const parentPath = selectedSession?.projectPath || selectedProject?.path || '';
   const parentName = parentPath ? formatPathShort(parentPath) : '';
 
+  const [headerTier, setHeaderTier] = useState('full');
+  const headerTierRef = useRef('full');
+  headerTierRef.current = headerTier;
+  const sessionHeaderRootRef = useRef(null);
+  const paneHeaderRef = useRef(null);
+  const headerMeasureSigRef = useRef('');
+  const headerWidthsRef = useRef({
+    parentWidth: 0,
+    titleNaturalWidth: 0,
+    badgesFullWidth: 0,
+    badgesCompactWidth: 0,
+  });
+  const headerCompact = headerTier !== 'full';
+
+  const headerParentLabel = isSubagentSession
+    ? subagentParentTitle
+    : ((currentSideBranch || isDraftSideBranch) ? sideBranchParentTitle : parentName);
+  const headerBranchSig = `${branchSummary?.branch || selectedSession?.worktreeBranch || ''}:${branchSummary?.dirtyFileCount || 0}`;
+  const headerCtxSig = `${contextTokens > 0 ? fmtTok(contextTokens) : ''}:${winLabel || ''}:${turnCache?.hitPct ?? sessionCache?.hitPct ?? ''}`;
+  const headerMeasureSig = `${useTopbarPortal ? 'p' : 's'}|${headerParentLabel || ''}|${sessionTitle || ''}|${headerCtxSig}|${headerBranchSig}`;
+
+  useLayoutEffect(() => {
+    const observeEl = useTopbarPortal ? topbarSlotEl : paneHeaderRef.current;
+    const rootEl = sessionHeaderRootRef.current;
+    if (!observeEl || !rootEl) return undefined;
+
+    const measureWidths = () => {
+      const parentEl = rootEl.querySelector('.cgui-breadcrumb-parent');
+      const sepEl = rootEl.querySelector('.cgui-breadcrumb-sep');
+      const titleEl = rootEl.querySelector('.group\\/title > span');
+      const ctxEl = rootEl.querySelector('[data-cgui="badge-context"]');
+      const actionsEl = rootEl.querySelector('[data-sh-cluster="session-actions"]');
+
+      const cur = headerWidthsRef.current;
+      const parentW = parentEl && parentEl.offsetParent !== null
+        ? Math.ceil(parentEl.offsetWidth + (sepEl ? sepEl.offsetWidth : 0) + 8)
+        : cur.parentWidth;
+      const titleW = titleEl ? Math.ceil(Math.max(titleEl.scrollWidth, titleEl.offsetWidth)) : cur.titleNaturalWidth;
+      const badgesW = Math.ceil(
+        (ctxEl ? ctxEl.offsetWidth : 0)
+        + (actionsEl ? actionsEl.offsetWidth : 0),
+      );
+      if (headerTierRef.current === 'full') {
+        headerWidthsRef.current = {
+          parentWidth: parentW,
+          titleNaturalWidth: titleW,
+          badgesFullWidth: badgesW,
+          badgesCompactWidth: cur.badgesCompactWidth > 0 ? Math.min(cur.badgesCompactWidth, badgesW) : Math.max(96, Math.round(badgesW * 0.45)),
+        };
+      } else {
+        headerWidthsRef.current = {
+          parentWidth: parentW,
+          titleNaturalWidth: titleW,
+          badgesFullWidth: Math.max(cur.badgesFullWidth, badgesW),
+          badgesCompactWidth: badgesW,
+        };
+      }
+    };
+
+    const evaluateTier = () => {
+      const containerWidth = observeEl.clientWidth || 0;
+      const w = headerWidthsRef.current;
+      const next = computeSessionHeaderTier({
+        containerWidth,
+        parentWidth: w.parentWidth,
+        titleNaturalWidth: w.titleNaturalWidth,
+        badgesFullWidth: w.badgesFullWidth,
+        badgesCompactWidth: w.badgesCompactWidth,
+        minTitleComfortPx: 180,
+        minTitleTightPx: 112,
+        gapPx: 20,
+        hysteresisPx: 12,
+        prevTier: headerTierRef.current,
+      });
+      if (next !== headerTierRef.current) {
+        headerTierRef.current = next;
+        setHeaderTier(next);
+      }
+    };
+
+    if (headerMeasureSigRef.current !== headerMeasureSig) {
+      headerMeasureSigRef.current = headerMeasureSig;
+      measureWidths();
+    } else if (headerTierRef.current !== 'full') {
+      // 进入 compact/tight 后记录一次紧凑胶囊实测宽度
+      const ctxEl = rootEl.querySelector('[data-cgui="badge-context"]');
+      const actionsEl = rootEl.querySelector('[data-sh-cluster="session-actions"]');
+      const badgesW = Math.ceil((ctxEl ? ctxEl.offsetWidth : 0) + (actionsEl ? actionsEl.offsetWidth : 0));
+      if (badgesW > 0) headerWidthsRef.current.badgesCompactWidth = badgesW;
+    }
+    evaluateTier();
+
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    let rafId = 0;
+    const ro = new ResizeObserver(() => {
+      if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        evaluateTier();
+      });
+    });
+    ro.observe(observeEl);
+    return () => {
+      ro.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [useTopbarPortal, topbarSlotEl, headerMeasureSig, headerTier]);
+
+  // In split mode, tab 0's `loading` would otherwise blank out tab 1 too.
+  // We only let the loading screen short-circuit the primary tab — tab 1
+  // fetches with silent:true so it never sets the global flag, and tab 0
+  // remains the one that owns the spinner.
+  // r11-②:无选中会话时按 homeView 判定 —— 有项目进 Home(新建会话形态),
+  // 零项目保留既有 EmptyState(「添加一个项目开始」)。
+  // 注意：必须放在本组件全部 hook（含顶栏测量 useLayoutEffect）之后，
+  // 否则切会话时 hook 数量变化会触发 React 报错。
+  if (!selectedSession) {
+    return homeView({ hasSession: false, projectCount }) === 'home'
+      ? <HomeState tabIndex={tabIndex} mobileChrome={mobileChrome} />
+      : <EmptyState tabIndex={tabIndex} />;
+  }
+
   const sessionActionsCluster = (
-    <div className="flex items-center gap-1 shrink-0">
+    <div data-sh-cluster="session-actions" className="flex items-center gap-1 shrink-0">
       <WorktreeSessionPopover
         cwd={parentPath}
         branchHint={selectedSession?.worktreeBranch || null}
@@ -17207,6 +17401,7 @@ ${statsScopeLabel}`;
         sessionId={selectedSession?.sessionId || null}
         projectHash={selectedSession?.projectHash || null}
         isRestricted={isPaneRestricted}
+        compact={headerCompact}
         onSummaryChange={setBranchSummary}
         onCleaned={(info) => {
           const st = useStore.getState();
@@ -17226,6 +17421,7 @@ ${statsScopeLabel}`;
         projectHash={selectedSession?.projectHash || null}
         tabIndex={tabIndex}
         isStreaming={liveVisible && isStreaming}
+        compact={headerCompact}
       />
       <SessionHeaderMore forceOpenSignal={rewindSignal}>
         <ExportSessionButton
@@ -17266,8 +17462,8 @@ ${statsScopeLabel}`;
   );
 
   const portalSessionHeader = (
-    <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-      <div data-testid="session-breadcrumb" className="min-w-0 flex items-center gap-1.5 overflow-hidden">
+    <div ref={sessionHeaderRootRef} data-sh-tier={headerTier} className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+      <div data-testid="session-breadcrumb" className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">
         {isSubagentSession ? (
           <>
             <button
@@ -17319,7 +17515,7 @@ ${statsScopeLabel}`;
             </span>
           </>
         ) : null}
-        <div className="min-w-[64px] flex-1">
+        <div className="min-w-0 flex-1">
           <EditableSessionTitle session={selectedSession} />
         </div>
       </div>
@@ -17335,6 +17531,7 @@ ${statsScopeLabel}`;
           cwd={selectedSession.projectPath}
           model={currentModel}
           info={badgeInfo}
+          compact={headerCompact}
         />
       </span>
       {serverUsageTotals?.codes?.length > 0 && (
@@ -17355,7 +17552,9 @@ ${statsScopeLabel}`;
 
   const splitPaneHeader = (!mobileChrome && !showAgentView && paneCount > 1) ? (
     <div
+      ref={(el) => { paneHeaderRef.current = el; sessionHeaderRootRef.current = el; }}
       data-testid="pane-header"
+      data-sh-tier={headerTier}
       className="h-[35px] min-h-[35px] rounded-none shrink-0 px-2.5 bg-canvas-warm/70 border-b border-canvas-deep relative z-30 flex items-center justify-between gap-1.5 min-w-0"
     >
       <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">
@@ -17390,7 +17589,7 @@ ${statsScopeLabel}`;
               <span className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
             </>
           ) : null}
-          <div className="min-w-[48px] flex-1">
+          <div className="min-w-0 flex-1">
             <EditableSessionTitle session={selectedSession} />
           </div>
         </div>
@@ -17406,6 +17605,7 @@ ${statsScopeLabel}`;
             cwd={selectedSession.projectPath}
             model={currentModel}
             info={badgeInfo}
+            compact={headerCompact}
           />
         </span>
       </div>
@@ -17923,7 +18123,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 const forkDisabledByAuth = !canForkByAuth(paneRemoteAuth);
                 return (
                   <MessageList
-                    messages={peerPlacement.list}
+                    messages={denialPlacement.list}
                     onRetryTurn={stableRetryTurn}
                     onRetryTool={stableRetryTool}
                     onRollback={stableRollback}
@@ -17946,7 +18146,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 </div>
               )}
               {/* btw 旁问不再进主流内联渲染 —— 改由右下角 BtwWindow 浮窗聚合成连续线程。 */}
-              {renderChat.filter((msg) => msg.type !== 'btw' && !peerPlacement.placed.has(msg.uuid) && !peerMerge.taken?.has(msg.uuid)).map((msg, i) => (
+              {renderChat.filter((msg) => shouldRenderTrailingLiveEntry(msg, { placedSet: combinedPlacedSet, mergedSet: peerMerge.taken })).map((msg, i) => (
                 <div key={msg.uuid || i} data-turn-uuid={msg.uuid} data-turn-role={msg.type}>
                   {msg.type === 'compact'
                     ? <CompactDivider />
@@ -19014,7 +19214,7 @@ const CTX_COLORS = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#8b5
 // P1.2:徽章升级为「会话信息徽章」。info(可选)= 被收纳的会话头信息(模型/曾用/provider
 // hint/工具调用数/token/费用/缓存统计),进弹层顶部分区;零态壳(contextTokens=0,新会话/
 // 首回合前)按钮显 ModelBadge+provider hint,占用数据到达后切回 xx k/窗口 xx% 显示。
-function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtTok, winLabel, sessionId, projectHash, cwd, model, info = null }) {
+function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtTok, winLabel, sessionId, projectHash, cwd, model, info = null, compact = false }) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState(null);
   const [data, setData] = useState(null);
@@ -19465,29 +19665,38 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
     ? Math.round(info.turnCacheHitPct)
     : ((info?.sessionCacheTotal > 0 && Number.isFinite(info?.cacheHitPct)) ? Math.round(info.cacheHitPct) : null);
   const hitTitleLine = hitPctValue !== null ? `缓存命中率 ${hitPctValue}% · 上下文 ${fmtTok(contextTokens)}/${winLabel} (${contextPct}%)\n` : '';
+  const compactCtxLabel = compact ? formatCompactContextLabel({ contextTokens, fmtTok }) : '';
+  const btnTitle = hitTitleLine + (contextPct > 100
+    ? `当前模型上下文窗口为 ${winLabel}，该会话已使用约 ${fmtTok(contextTokens)} —— 下一条消息发送将超出窗口，可能触发压缩或被上游拒绝。可切换更大窗口的模型，或手动 /compact 压缩。\n`
+    : '') + (info?.bareAliasWindowUnknown
+    ? `${winLabel} 分母为本地估算：第三方中转下发的是裸别名，实际窗口以服务商为准。\n`
+    : '') + (info ? '点击查看会话信息与上下文分项明细（/context）' : '点击查看上下文分项明细（/context）');
   return (
     <span ref={wrapRef} className="inline-flex shrink-0">
       <button
         onClick={toggle}
-        className={`md:h-7 max-md:py-0.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono tabular-nums whitespace-nowrap px-2.5 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-ink-soft hover:text-ink transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
-        title={hitTitleLine + (contextPct > 100
-          ? `当前模型上下文窗口为 ${winLabel}，该会话已使用约 ${fmtTok(contextTokens)} —— 下一条消息发送将超出窗口，可能触发压缩或被上游拒绝。可切换更大窗口的模型，或手动 /compact 压缩。\n`
-          : '') + (info?.bareAliasWindowUnknown
-          ? `${winLabel} 分母为本地估算：第三方中转下发的是裸别名，实际窗口以服务商为准。\n`
-          : '') + (info ? '点击查看会话信息与上下文分项明细（/context）' : '点击查看上下文分项明细（/context）')}
-      >
-        {zero
-          ? (info?.headerModel
-            ? (<span className="truncate max-w-[140px]">{shortModelLabel(info.headerModel)}{info.providerHintLabel ? ` · ${info.providerHintLabel}` : ''}</span>)
-            : '会话信息')
+        aria-label={zero
+          ? '会话信息'
           : (hitPctValue !== null
-            ? (
-              <span>
-                <span className="cgui-ctx-hit-prefix">命中 {hitPctValue}% ·&nbsp;</span>
-                <span>{fmtTok(contextTokens)}/{winLabel}</span>
-              </span>
-            )
-            : `${fmtTok(contextTokens)}/${winLabel}`)}
+            ? `缓存命中率 ${hitPctValue}%，上下文 ${fmtTok(contextTokens)}/${winLabel}`
+            : `上下文 ${fmtTok(contextTokens)}/${winLabel}`)}
+        className={`md:h-7 max-md:py-0.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono tabular-nums whitespace-nowrap ${compact ? 'px-2' : 'px-2.5'} rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-ink-soft hover:text-ink transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
+        title={btnTitle}
+      >
+        {compact
+          ? (compactCtxLabel ? compactCtxLabel : <Info size={14} className="shrink-0" />)
+          : (zero
+            ? (info?.headerModel
+              ? (<span className="truncate max-w-[140px]">{shortModelLabel(info.headerModel)}{info.providerHintLabel ? ` · ${info.providerHintLabel}` : ''}</span>)
+              : '会话信息')
+            : (hitPctValue !== null
+              ? (
+                <span>
+                  <span className="cgui-ctx-hit-prefix">命中 {hitPctValue}% ·&nbsp;</span>
+                  <span>{fmtTok(contextTokens)}/{winLabel}</span>
+                </span>
+              )
+              : `${fmtTok(contextTokens)}/${winLabel}`))}
       </button>
       {createPortal(menu, document.body)}
     </span>
