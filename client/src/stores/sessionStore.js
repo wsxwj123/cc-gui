@@ -4895,7 +4895,8 @@ export const useStore = create((set, get) => ({
     }
     const nextLiveBgIds = new Map();
     for (const a of list) {
-      const sidLow = String(a.sessionId).toLowerCase();
+      if (typeof a.sessionId !== 'string' || !a.sessionId) continue;
+      const sidLow = a.sessionId.toLowerCase();
       if (!sidLow) continue;
       let idSet = nextLiveBgIds.get(sidLow);
       for (const taskList of [a.liveBgTasks, a.movedTasks]) {

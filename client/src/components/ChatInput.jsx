@@ -1644,6 +1644,72 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const filePickRef = useRef(null);
   filePickRef.current = handleFilePick;
 
+  const PRIO_PERM_LABELS = { default: '默认权限', acceptEdits: '接受编辑', plan: '计划', auto: '自动', bypassPermissions: '放任' };
+  const pillsPrioRes = useMemo(() => buildStatusPillsPriorityAttrs({
+    containerWidth: pendingPermCount > 0 && pillsWidth > 68 ? pillsWidth - 68 : pillsWidth,
+    hasQueue: visibleQueueCount > 0,
+    queueLabel: `排队 ${visibleQueueCount}`,
+    hasXs: !chatMode && xsCount > 0,
+    xsLabel: `跨会话 ${xsCount}`,
+    hasMonitor: !chatMode,
+    monitorLabel: '会话监控',
+    hasTodo: !chatMode && todoTotal > 0,
+    todoLabel: `待办 ${todoDone}/${todoTotal}`,
+    hasPlan: !chatMode && visiblePlanCount > 0,
+    planLabel: visiblePlanCount > 1 ? `计划 ${visiblePlanCount}` : '计划',
+    hasGoal: Boolean((!chatMode && goal) || (chatMode && isActiveGoal)),
+    goalLabel: '目标',
+    prevCollapsedIds: pillsPrioCollapsedRef.current,
+  }), [
+    pendingPermCount,
+    pillsWidth,
+    visibleQueueCount,
+    chatMode,
+    xsCount,
+    todoTotal,
+    todoDone,
+    visiblePlanCount,
+    goal,
+    isActiveGoal,
+  ]);
+  useEffect(() => {
+    pillsPrioCollapsedRef.current = pillsPrioRes.collapsedIds;
+  }, [pillsPrioRes]);
+
+  const prioEffortLabel = EFFORT_LEVELS.find((e) => e.id === prioEffort)?.label || '';
+  const prioPermLabel = Object.prototype.hasOwnProperty.call(PRIO_PERM_LABELS, prioPerm)
+    ? PRIO_PERM_LABELS[prioPerm]
+    : String(prioPerm || '');
+  const prioProviderLabel = prioProviderCtx.isSessionBound
+    ? (prioProviderCtx.bindingUnavailable ? '失效' : (prioProviderCtx.providerName || ''))
+    : '';
+  const prioProviderUnavailable = Boolean(prioProviderCtx.isSessionBound && prioProviderCtx.bindingUnavailable);
+  const sessionPrioRes = useMemo(() => buildSessionComposerPriorityAttrs({
+    containerWidth: composerToolsWidth,
+    modelLabel: String(prioModel).replace(/\[1m\]/gi, '').trim() || '模型',
+    has1m: /\[1m\]/i.test(prioModel),
+    effortLabel: prioEffort ? prioEffortLabel : '',
+    permLabel: prioPermLabel,
+    providerLabel: prioProviderLabel,
+    providerUnavailable: prioProviderUnavailable,
+    sendLabel: working ? '停止' : '发送',
+    extraFixedWidth: onBtwOpen ? 68 : 34,
+    prevCollapsedIds: sessionPrioCollapsedRef.current,
+  }), [
+    composerToolsWidth,
+    prioModel,
+    prioEffort,
+    prioEffortLabel,
+    prioPermLabel,
+    prioProviderLabel,
+    prioProviderUnavailable,
+    working,
+    onBtwOpen,
+  ]);
+  useEffect(() => {
+    sessionPrioCollapsedRef.current = sessionPrioRes.collapsedIds;
+  }, [sessionPrioRes]);
+
   return (
     <div className="shrink-0">
       {editingResend && (
@@ -1914,26 +1980,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
             ref={pillsRef}
             data-cgui="composer-status-pills"
             data-cgui-group="composer-pills"
-            {...(() => {
-              const res = buildStatusPillsPriorityAttrs({
-                containerWidth: pillsWidth,
-                hasQueue: visibleQueueCount > 0,
-                queueLabel: `排队 ${visibleQueueCount}`,
-                hasXs: xsEnabled && xsCount > 0,
-                xsLabel: `跨会话 ${xsCount}`,
-                hasMonitor: !chatMode,
-                monitorLabel: '会话监控',
-                hasTodo: !chatMode && todos.length > 0,
-                todoLabel: `待办 ${todos.length}`,
-                hasPlan: !chatMode && Boolean(plan),
-                planLabel: '计划',
-                hasGoal: Boolean((!chatMode && goal) || (chatMode && isActiveGoal)),
-                goalLabel: '目标',
-                prevCollapsedIds: pillsPrioCollapsedRef.current,
-              });
-              pillsPrioCollapsedRef.current = res.collapsedIds;
-              return res.attrs;
-            })()}
+            {...pillsPrioRes.attrs}
             className="cgui-composer-pills-scroll gap-1.5 mb-2"
           >
             {!chatMode && (
@@ -1978,13 +2025,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                   setGoalFolded((v) => !v);
                 }}
                 aria-pressed={!goalFolded}
+                aria-label={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
                 title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn cgui-pill-goal md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !goalFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Target size={14} className="shrink-0" />
-                <span className="whitespace-nowrap">目标</span>
+                <span className="cgui-pill-label-goal whitespace-nowrap">目标</span>
               </button>
             )}
             {!chatMode && visiblePlanCount > 0 && (
@@ -1994,13 +2042,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                   setTodoFolded((v) => !v);
                 }}
                 aria-pressed={!todoFolded}
+                aria-label={`已批准计划 (${visiblePlanCount})`}
                 title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn cgui-pill-plan md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !todoFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <FileText size={14} className="shrink-0" />
-                <span className="whitespace-nowrap">计划{visiblePlanCount > 1 ? ` ${visiblePlanCount}` : ''}</span>
+                <span className="cgui-pill-label-plan whitespace-nowrap">计划{visiblePlanCount > 1 ? ` ${visiblePlanCount}` : ''}</span>
               </button>
             )}
             {!chatMode && todoTotal > 0 && (
@@ -2010,13 +2059,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                   setTodoFolded((v) => !v);
                 }}
                 aria-pressed={!todoFolded}
+                aria-label={`待办任务 ${todoDone}/${todoTotal}`}
                 title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn cgui-pill-todo md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !todoFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <ClipboardList size={14} className="shrink-0" />
-                <span className="whitespace-nowrap">待办 <span className="font-mono tabular-nums">{todoDone}/{todoTotal}</span></span>
+                <span className="cgui-pill-label-todo whitespace-nowrap">待办 <span className="font-mono tabular-nums">{todoDone}/{todoTotal}</span></span>
               </button>
             )}
             {!chatMode && xsCount > 0 && (
@@ -2024,13 +2074,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 type="button"
                 onClick={() => setXsFolded((v) => !v)}
                 aria-pressed={!xsFolded}
+                aria-label={`跨会话待处理消息 (${xsCount})`}
                 title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn cgui-pill-xs md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !xsFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-[var(--cg-warn-ink)] hover:bg-canvas-warm/60'
                 }`}
               >
                 <CornerLeftUp size={14} className="shrink-0" />
-                <span className="whitespace-nowrap">跨会话 <span className="font-mono tabular-nums">{xsCount}</span></span>
+                <span className="cgui-pill-label-xs whitespace-nowrap">跨会话 <span className="font-mono tabular-nums">{xsCount}</span></span>
               </button>
             )}
             {visibleQueueCount > 0 && (
@@ -2040,13 +2091,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                   setQueueFolded((v) => !v);
                 }}
                 aria-pressed={!queueFolded}
+                aria-label={`排队消息 (${visibleQueueCount})`}
                 title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn cgui-pill-queue md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !queueFolded ? 'border border-accent/40 bg-accent/10 text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Clock size={14} className="shrink-0" />
-                <span className="whitespace-nowrap">排队 <span className="font-mono tabular-nums">{visibleQueueCount}</span></span>
+                <span className="cgui-pill-label-queue whitespace-nowrap">排队 <span className="font-mono tabular-nums">{visibleQueueCount}</span></span>
               </button>
             )}
             {pendingPermCount > 0 && (
@@ -2102,27 +2154,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
           {/* r251/r277/r325/r381:工具行从左到右 [复合服务商+模型+思考强度][权限模式][附件][旁问] */}
           <div
             ref={sessionToolsRef}
-            {...(() => {
-              const prioEffortLabel = EFFORT_LEVELS.find((e) => e.id === prioEffort)?.label || '';
-              const prioPermLabel = ({ default: '默认权限', acceptEdits: '接受编辑', plan: '计划', auto: '自动', bypassPermissions: '放任' }[prioPerm] || prioPerm);
-              const prioProviderLabel = prioProviderCtx.isSessionBound
-                ? (prioProviderCtx.bindingUnavailable ? '失效' : (prioProviderCtx.providerName || ''))
-                : '';
-              const res = buildSessionComposerPriorityAttrs({
-                containerWidth: composerToolsWidth,
-                modelLabel: String(prioModel).replace(/\[1m\]/gi, '').trim() || '模型',
-                has1m: /\[1m\]/i.test(prioModel),
-                effortLabel: prioEffort ? prioEffortLabel : '',
-                permLabel: prioPermLabel,
-                providerLabel: prioProviderLabel,
-                providerUnavailable: Boolean(prioProviderCtx.isSessionBound && prioProviderCtx.bindingUnavailable),
-                sendLabel: working ? '停止' : '发送',
-                extraFixedWidth: onBtwOpen ? 68 : 34,
-                prevCollapsedIds: sessionPrioCollapsedRef.current,
-              });
-              sessionPrioCollapsedRef.current = res.collapsedIds;
-              return res.attrs;
-            })()}
+            {...sessionPrioRes.attrs}
             className="cgui-composer-tools flex items-center gap-0.5 mt-1"
           >
             <ComposerProviderContext.Provider value={composerProviderCtx}>

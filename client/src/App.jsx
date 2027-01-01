@@ -4951,6 +4951,36 @@ function HomeState({ tabIndex = 0 }) {
     <span key={i}>{p.text}</span>
   ));
 
+  const HOME_PRIO_EFFORT_LABELS = { low: '低', medium: '中', high: '高', xhigh: '极高', max: '极限' };
+  const HOME_PRIO_PERM_LABELS = { default: '默认权限', acceptEdits: '接受编辑', plan: '计划', auto: '自动', bypassPermissions: '放任' };
+  const homePrioRes = useMemo(() => buildHomeComposerPriorityAttrs({
+    containerWidth: homeToolsWidth,
+    projectLabel: project ? formatPathShort(project.path) : '选择工作区',
+    modelLabel: String(homePrioModel).replace(/\[1m\]/gi, '').trim() || '模型',
+    has1m: /\[1m\]/i.test(homePrioModel),
+    effortLabel: Object.prototype.hasOwnProperty.call(HOME_PRIO_EFFORT_LABELS, homePrioEffort) ? HOME_PRIO_EFFORT_LABELS[homePrioEffort] : '',
+    permLabel: Object.prototype.hasOwnProperty.call(HOME_PRIO_PERM_LABELS, homePrioPerm) ? HOME_PRIO_PERM_LABELS[homePrioPerm] : String(homePrioPerm || ''),
+    branchLabel: homeBranchDisplay?.label || '',
+    hasBranch: Boolean(project && !isHomeNotGit),
+    sendLabel: wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送'),
+    isSplit: paneCount > 1,
+    prevCollapsedIds: homePrioCollapsedRef.current,
+  }), [
+    homeToolsWidth,
+    project,
+    homePrioModel,
+    homePrioEffort,
+    homePrioPerm,
+    homeBranchDisplay,
+    isHomeNotGit,
+    wtCreating,
+    homeSendingCtx,
+    paneCount,
+  ]);
+  useEffect(() => {
+    homePrioCollapsedRef.current = homePrioRes.collapsedIds;
+  }, [homePrioRes]);
+
   return (
     <div
       ref={homeShellRef}
@@ -5117,23 +5147,7 @@ function HomeState({ tabIndex = 0 }) {
           />
           <div
             ref={homeToolsRef}
-            {...(() => {
-              const res = buildHomeComposerPriorityAttrs({
-                containerWidth: homeToolsWidth,
-                projectLabel: project ? formatPathShort(project.path) : '选择工作区',
-                modelLabel: String(homePrioModel).replace(/\[1m\]/gi, '').trim() || '模型',
-                has1m: /\[1m\]/i.test(homePrioModel),
-                effortLabel: ({ low: '低', medium: '中', high: '高', xhigh: '极高', max: '极限' }[homePrioEffort] || ''),
-                permLabel: ({ default: '默认权限', acceptEdits: '接受编辑', plan: '计划', auto: '自动', bypassPermissions: '放任' }[homePrioPerm] || homePrioPerm),
-                branchLabel: homeBranchDisplay?.label || '',
-                hasBranch: Boolean(project && !isHomeNotGit),
-                sendLabel: wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送'),
-                isSplit: paneCount > 1,
-                prevCollapsedIds: homePrioCollapsedRef.current,
-              });
-              homePrioCollapsedRef.current = res.collapsedIds;
-              return res.attrs;
-            })()}
+            {...homePrioRes.attrs}
             className="cgui-composer-tools flex items-center gap-1 px-2 pb-2 pt-1"
           >
             <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />

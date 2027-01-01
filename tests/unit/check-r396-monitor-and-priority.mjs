@@ -196,11 +196,37 @@ check('8. 静态接线与 CSS 顺序检查', () => {
   assert.match(chatSrc, /buildSessionComposerPriorityAttrs/);
   assert.match(chatSrc, /buildStatusPillsPriorityAttrs/);
   assert.match(chatSrc, /data-testid="session-monitor-badge"/);
+  for (const cls of [
+    'cgui-pill-label-goal',
+    'cgui-pill-label-plan',
+    'cgui-pill-label-todo',
+    'cgui-pill-label-xs',
+    'cgui-pill-label-queue',
+    'cgui-pill-goal',
+    'cgui-pill-plan',
+    'cgui-pill-todo',
+    'cgui-pill-xs',
+    'cgui-pill-queue',
+  ]) {
+    assert.equal(chatSrc.includes(cls), true, `ChatInput.jsx 缺少胶囊类名: ${cls}`);
+  }
+  assert.match(chatSrc, /todoTotal\s*>\s*0/);
+  assert.match(chatSrc, /visiblePlanCount\s*>\s*0/);
+  assert.equal(/hasTodo:\s*!chatMode\s*&&\s*todos\.length\s*>\s*0/.test(chatSrc), false, '不应直接读取未判空的 todos.length');
   const drawerSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/SessionMonitorDrawer.jsx'), 'utf8');
   assert.match(drawerSrc, /session-monitor-subagents-finished-toggle/);
   assert.match(drawerSrc, /session-monitor-bgtasks-finished-toggle/);
   assert.equal(drawerSrc.includes('side-branches-finished-toggle'), false);
   const cssSrc = fs.readFileSync(path.join(ROOT, 'client/src/index.css'), 'utf8');
+  for (const sel of [
+    '[data-prio-icon-goal="1"] .cgui-pill-goal',
+    '[data-prio-icon-plan="1"] .cgui-pill-plan',
+    '[data-prio-icon-todo="1"] .cgui-pill-todo',
+    '[data-prio-icon-xs="1"] .cgui-pill-xs',
+    '[data-prio-icon-queue="1"] .cgui-pill-queue',
+  ]) {
+    assert.equal(cssSrc.includes(sel), true, `index.css 缺少纯图标 28px 选择器: ${sel}`);
+  }
   const prioIdx = cssSrc.indexOf('[data-prio-hide-caret="1"]');
   const r383Idx = cssSrc.indexOf('[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"])');
   assert.equal(prioIdx > 0 && r383Idx > prioIdx, true, 'data-prio-* 规则必须位于 r383 分屏规则之前');
