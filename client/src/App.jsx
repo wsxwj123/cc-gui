@@ -6,6 +6,7 @@ import { useStreamProgressStore } from './stores/streamProgressStore.js';
 import { sanitizeProgressText, formatTaskProgressUsage } from './utils/streamProgress.js';
 import { isRecentlyDeleted } from './utils/sessionDelete.js';
 import { resolveHomeBranchLabel } from './utils/homeBranchLabel.js';
+import { readMacOverlaySidebarSplitFromDom } from './utils/sessionHeaderLayout.js';
 
 // Stable empty array reference for zustand selectors — prevents React error
 // #185 (Maximum update depth exceeded) caused by returning fresh `[]` on
@@ -2060,6 +2061,25 @@ function useIsMobile() {
 
 function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, activeSettingsTab = null, activeSettingsSection = null, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
   const sidebarRef = useRef(null);
+  const sidebarHeaderRef = useRef(null);
+  const [isSplitMacSidebarHeader, setIsSplitMacSidebarHeader] = useState(() => (
+    typeof document !== 'undefined' && readMacOverlaySidebarSplitFromDom(document)
+  ));
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const syncSplit = () => {
+      setIsSplitMacSidebarHeader(readMacOverlaySidebarSplitFromDom(document));
+    };
+    syncSplit();
+    if (typeof MutationObserver === 'undefined') return undefined;
+    const mo = new MutationObserver(syncSplit);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-cgui-mac-overlay'] });
+    const headerEl = sidebarHeaderRef.current;
+    if (headerEl) {
+      mo.observe(headerEl, { attributes: true, attributeFilter: ['data-cgui-topbar-displaced'] });
+    }
+    return () => mo.disconnect();
+  }, [sidebarCollapsed, isMobile]);
   // r390: 收起左侧栏后保留 DOM（display:none），让 [data-cgui="sidebar"] 仍在文档中可测宽；
   // 初始就处于收起态时不提前挂载，保持原有启动行为。
   const sidebarHasMountedRef = useRef(false);
@@ -2341,13 +2361,32 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
               style={sidebarCollapsed ? { width: sidebarWidth, display: 'none' } : { width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
-              {/* r325b: 左栏通顶 44px 顶区（与右侧融合顶栏等高零台阶，macOS 非全屏承载 78px 红黄绿灯安全区） */}
+              {/* r325b/r395: 仅 macOS 非全屏红黄绿灯 Overlay 且顶栏未位移时保持两行式避让 78px 安全区；其余平台合并为单行消除空白顶栏 */}
               <div
+                ref={sidebarHeaderRef}
                 data-cgui="sidebar-header"
                 data-testid="sidebar-header"
-                className="h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-3 flex items-center justify-between gap-1 shrink-0 select-none"
+                className="h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-2.5 flex items-center justify-between gap-1 shrink-0 select-none"
               >
-                <div data-tauri-drag-region="" className="flex-1 min-w-4 self-stretch" />
+                {isSplitMacSidebarHeader ? (
+                  <div data-tauri-drag-region="" className="flex-1 min-w-4 self-stretch" />
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      data-cgui="sidebar-new-chat"
+                      data-testid="sidebar-new-session"
+                      data-tour="sidebar-new-session"
+                      onClick={() => onNewChat?.()}
+                      title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
+                      className="flex-1 min-w-0 h-[min(32px,calc(var(--cgui-topbar-h,44px)-8px))] px-2.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body flex items-center gap-2 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                    >
+                      <Plus size={15} className="shrink-0 text-ink-soft" />
+                      <span className="truncate">新建对话</span>
+                    </button>
+                    <div data-tauri-drag-region="" className="w-1 self-stretch shrink-0" />
+                  </>
+                )}
                 <button
                   type="button"
                   data-tour="sidebar-toggle"
@@ -2361,20 +2400,22 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   <SidebarToggleIcon open={true} />
                 </button>
               </div>
-              <div className="shrink-0 px-[10px] pt-1 pb-[6px]">
-                <button
-                  type="button"
-                  data-cgui="sidebar-new-chat"
-                  data-testid="sidebar-new-session"
-                  data-tour="sidebar-new-session"
-                  onClick={() => onNewChat?.()}
-                  title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
-                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
-                >
-                  <Plus size={16} className="shrink-0 text-ink-soft" />
-                  <span className="truncate">新建对话</span>
-                </button>
-              </div>
+              {isSplitMacSidebarHeader && (
+                <div className="shrink-0 px-[10px] pt-1 pb-[6px]">
+                  <button
+                    type="button"
+                    data-cgui="sidebar-new-chat"
+                    data-testid="sidebar-new-session"
+                    data-tour="sidebar-new-session"
+                    onClick={() => onNewChat?.()}
+                    title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
+                    className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                  >
+                    <Plus size={16} className="shrink-0 text-ink-soft" />
+                    <span className="truncate">新建对话</span>
+                  </button>
+                </div>
+              )}
               <SidebarQuickPanelsExpanded
                 pinned={pinnedPanels}
                 onPin={pinPanel}
