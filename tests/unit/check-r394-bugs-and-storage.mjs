@@ -264,7 +264,16 @@ withTmp('r394-wb-bg-', (tmp) => {
   if (process.platform !== 'darwin') {
     assert.match(res.stdout, /跳过/);
   }
+  const rogueDir = path.join(dir, 'fake-node_modules');
+  fs.mkdirSync(rogueDir, { recursive: true });
+  fs.writeFileSync(path.join(rogueDir, 'npm-rogue.txt'), 'rogue');
+  const rogueRes = spawnSync(
+    process.execPath,
+    [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', dir],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(rogueRes.status, 0, 'fake-node_modules/npm-rogue.txt must be rejected by --verify-only');
 });
-ok('prepare-bundled-runtime: cross-OS verify-only & smoke skip');
+ok('prepare-bundled-runtime: cross-OS verify-only, smoke skip & boundary check for node_modules/npm');
 
 console.log(`\nALL ${passed} WHITEBOX CHECKS PASSED`);

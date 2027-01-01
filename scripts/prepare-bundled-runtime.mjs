@@ -1696,7 +1696,12 @@ function verifyOnly(opts) {
     for (const entry of fs.readdirSync(dir)) {
       const rel = relBase ? `${relBase}/${entry}` : entry;
       if (rel === 'manifest.json') continue;
-      if (rel.includes('node_modules/npm')) continue;
+      if (
+        rel === 'node_modules/npm'
+        || rel.startsWith('node_modules/npm/')
+        || rel.endsWith('/node_modules/npm')
+        || rel.includes('/node_modules/npm/')
+      ) continue;
       const full = path.join(dir, entry);
       const st = fs.lstatSync(full);
       if (st.isDirectory()) {
