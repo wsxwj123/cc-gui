@@ -296,7 +296,7 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.523">v0.2.523</a></b>(2027-01-01)· 新增 2 条 · 优化 3 条 · 修复 5 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.524">v0.2.524</a></b>(2027-01-01)· 新增 2 条 · 优化 3 条 · 修复 6 条</summary>
 
 **新增**
 
@@ -333,6 +333,12 @@ Markdown 增量块解析与跨切片全文偏移、CommonMark 围栏与松散列
 </details>
 
 **修复**
+
+<details><summary>发布流水线运行时校验修复</summary>
+
+Windows 随包运行时只拷贝受管 Node 运行文件（`node.exe`/`npm.cmd`/`npx.cmd` 与 `node_modules/npm`），不再带入 `CHANGELOG.md`/`README.md`/`corepack` 等发行附件；离线 `--verify-only` 对 PortableGit 整树放行同时仍拒绝其它未登记文件；macOS CI 的 `node-pty` 冒烟改为绝对路径加载。
+
+</details>
 
 <details><summary>支线会话提前弹「provider 没有返回任何内容」提示（r391 / r393 / r394）</summary>
 
