@@ -367,13 +367,20 @@ export async function installSkinPackage(zipPath, { source = 'user', skinsDir = 
         else resolve();
       });
       let bombed = false;
+      let measuring = false;
       const meter = setInterval(async () => {
-        if (bombed) return;
-        if (await dirBytes(tmp) > limits.maxUnpackedBytes) {
-          bombed = true;
-          try { child.kill('SIGKILL'); } catch {}
+        if (bombed || measuring) return;
+        measuring = true;
+        try {
+          if (await dirBytes(tmp) > limits.maxUnpackedBytes) {
+            bombed = true;
+            try { child.kill('SIGKILL'); } catch {}
+          }
+        } finally {
+          measuring = false;
         }
       }, 120);
+      meter.unref?.();
     });
     // 解压完成后终检(短包在首个轮询前就结束,必须补一次)
     if (await dirBytes(tmp) > limits.maxUnpackedBytes) throw failCode('zip_bomb_suspected');

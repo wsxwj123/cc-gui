@@ -9791,6 +9791,7 @@ router.get('/chat/:pid/stream', (req, res) => {
     keepAlive = setInterval(() => {
       if (!safeWrite(': keep-alive\n\n')) { clearInterval(keepAlive); keepAlive = null; }
     }, 10000);
+    keepAlive.unref?.();
     slot.listeners.add(onLine);
     // 接管时要能主动 end 掉老响应,故把 onLine 与它的 end 成对登记。
     slot.attachments.add({ onLine, end: safeEnd });

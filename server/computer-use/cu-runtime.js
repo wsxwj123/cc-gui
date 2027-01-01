@@ -1175,10 +1175,12 @@ export class CuRuntimeManager {
       child.once('exit', onExit);
       if (state && state.exited) { finish(true); return; }
       timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+      timer.unref?.();
       poll = setInterval(() => {
         if (state && state.exited) finish(true);
         else if (pid && !this.isAlive(pid)) finish(true);
       }, Math.max(1, this.exitPollMs));
+      poll.unref?.();
     });
   }
 
