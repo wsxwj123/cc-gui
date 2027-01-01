@@ -19,7 +19,7 @@ import {
 } from '../utils/safe-path.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { isWindowsReservedPathSegment } from '../utils/win-reserved.js';
-import { isSessionIdShape } from './session-reader.js';
+import { isSessionIdShape } from '../utils/session-id-shape.js';
 
 export const ARTIFACT_PROJECT_HASH_RE = /^[A-Za-z0-9-]+$/;
 
@@ -1460,7 +1460,9 @@ export async function runLazyExpiredMediaCleanup({
   batchLimit = CLEANUP_BATCH_LIMIT,
   throttleMs = CLEANUP_THROTTLE_MS,
   force = false,
+  fsOps = null,
 } = {}) {
+  const unlinkFile = typeof fsOps?.unlinkFile === 'function' ? fsOps.unlinkFile : unlink;
   const state = getQuotaState(home);
   if (!force && state.lastCleanupAt > 0 && nowMs - state.lastCleanupAt < throttleMs) {
     return { ran: false, scanned: 0, cleanedSessions: 0, deletedFiles: 0, freedBytes: 0 };
@@ -1585,26 +1587,44 @@ export async function runLazyExpiredMediaCleanup({
 
         let sDeleted = 0;
         let sFreed = 0;
+        const removedNames = new Set();
+        const failedNames = new Set();
         for (const t of mediaTargets) {
           try {
-            await unlink(t.full);
+            await unlinkFile(t.full);
+            removedNames.add(t.fname);
             sDeleted += 1;
             sFreed += t.size;
             state.globalMediaBytes = Math.max(0, state.globalMediaBytes - t.size);
             state.mutationEpoch += 1;
-          } catch { /* ignore */ }
+          } catch (err) {
+            if (err && err.code === 'ENOENT') {
+              removedNames.add(t.fname);
+            } else {
+              failedNames.add(t.fname);
+            }
+          }
         }
         for (const t of tmpTargets) {
           if (t.mtimeMs <= cutoffMs) {
             try {
-              await unlink(t.full);
+              await unlinkFile(t.full);
               sFreed += t.size;
             } catch { /* ignore */ }
           }
         }
 
-        if (sDeleted > 0) {
-          const nextManifest = { schemaVersion: 1, updatedAt: nowMs, files: {} };
+        if (sDeleted > 0 || removedNames.size > 0) {
+          let nextFiles = {};
+          if (failedNames.size > 0 && manifestDoc && isPlainObjectNoProto(manifestDoc.files)) {
+            nextFiles = {};
+            for (const [k, v] of Object.entries(manifestDoc.files)) {
+              if (!removedNames.has(k)) {
+                nextFiles[k] = v;
+              }
+            }
+          }
+          const nextManifest = { schemaVersion: 1, updatedAt: nowMs, files: nextFiles };
           await atomicWriteArtifactFile(check.sessDir, 'manifest.json', JSON.stringify(nextManifest)).catch(() => {});
         }
         return { cleaned: sDeleted > 0, deletedFiles: sDeleted, freedBytes: sFreed };

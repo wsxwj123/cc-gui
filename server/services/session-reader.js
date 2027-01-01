@@ -13,7 +13,9 @@ import {
   planSignature,
 } from '../utils/plan.js';
 
-export { isApprovedPlanToolCall };
+import { SESSION_ID_SHAPE, isSessionIdShape } from '../utils/session-id-shape.js';
+
+export { isApprovedPlanToolCall, SESSION_ID_SHAPE, isSessionIdShape };
 import { parseJsonl, readJsonlEdges, scanJsonlRange, leadingRecordType } from '../utils/jsonl-parser.js';
 // r207:子代理用量搬到 subagent-usage.js(逐转写缓存);readSubagentUsageForToolUse 原名从这里转出,已有调用方不改 import。
 import { readSessionSubagentUsage, attachSubagentUsage, readAgentToolUseId, realModelName, listSubagentTranscripts } from './subagent-usage.js';
@@ -680,16 +682,6 @@ export async function readSessionTitles(filePath) {
   const acc = { customTitle: '', aiTitle: '' };
   try { await readJsonlEdges(filePath, 0, (raw) => takeTitleLine(raw, acc)); } catch {}
   return acc;
-}
-
-/**
- * 会话 id 的形状白名单 —— 所有"把外部字符串拼进文件路径"的地方共用这一份判据。
- * 只放行 36 位 uuid 字符(0-9a-fA-F 与连字符):`../`、路径分隔符、绝对路径、`\0` 一律过不了,
- * 拼接结果永远落在项目目录内的 `<sid>.jsonl` 一个普通文件名上。
- */
-export const SESSION_ID_SHAPE = /^[0-9a-fA-F-]{36}$/;
-export function isSessionIdShape(value) {
-  return SESSION_ID_SHAPE.test(String(value ?? ''));
 }
 
 async function resolveSessionFileInProject(dirName, sessionId, { rejectSymlink = false, projectsRealRoot = null } = {}) {
