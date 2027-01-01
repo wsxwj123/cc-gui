@@ -33,6 +33,7 @@ export default function WorktreeSessionPopover({
   onOpenChanges = null,
   onSummaryChange = null,
   onCleaned = null,
+  compact = false,
 }) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -394,14 +395,17 @@ export default function WorktreeSessionPopover({
           if (next) fetchSummary();
         }}
         title={isWorktree ? `独立分支：${displayBranch}` : `当前 Git 分支：${displayBranch}`}
-        className={`inline-flex items-center gap-1 h-7 px-2 rounded-control border text-[length:var(--fs-meta)] font-mono transition-colors shrink-0 max-w-[140px] min-w-0 ${
+        aria-label={isWorktree ? `独立分支：${displayBranch}${dirtyCount > 0 ? `，${dirtyCount} 个未提交改动` : ''}` : `当前 Git 分支：${displayBranch}`}
+        className={`inline-flex items-center gap-1 h-7 rounded-control border text-[length:var(--fs-meta)] font-mono transition-colors shrink-0 min-w-0 ${
+          compact ? 'px-1.5' : 'px-2 max-w-[140px]'
+        } ${
           isWorktree
             ? 'border-accent/45 bg-accent/10 text-accent hover:bg-accent/15'
             : 'border-canvas-deep bg-canvas-warm/70 hover:bg-canvas-warm text-ink-soft hover:text-ink'
         }`}
       >
         <GitBranch size={14} className={isWorktree ? 'text-accent shrink-0' : 'text-ink-muted shrink-0'} />
-        <span className="truncate min-w-0 flex-1">{displayBranch}</span>
+        {!compact && <span className="truncate min-w-0 flex-1">{displayBranch}</span>}
         {isWorktree && dirtyCount > 0 && (
           <span className="text-[length:var(--fs-meta)] text-[var(--cg-warn-ink)] shrink-0 tabular-nums" title={`${dirtyCount} 个未提交改动`}>
             *{dirtyCount}

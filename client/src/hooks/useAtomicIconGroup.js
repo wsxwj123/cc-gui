@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
+import { TOPBAR_SESSION_SLOT_BUDGET_PX } from '../utils/sessionHeaderLayout.js';
 
 /**
  * 组级原子退化 Hook（Layout C 核心自适应引擎）。
@@ -250,9 +251,9 @@ function measureHeaderLayoutMetrics(header, groupElSet) {
     // 非组直系可见子节点：区分单窗格融合会话槽、弹性拖动空白区与固定占位控件
     if (typeof child.getAttribute === 'function' && child.getAttribute('data-testid') === 'topbar-session-slot') {
       if (child.childElementCount > 0) {
-        // 为单窗格融合面包屑/徽章/动作簇预留合理占位预算（上限 320px，防止超长标题误触发宽屏提前退化，
-        // 同时确保 1024px 视口或大字号下右侧组先退化，不挤压裁切会话槽）
-        const slotBudget = Math.min(Math.ceil(Math.max(child.offsetWidth || 0, child.scrollWidth || 0)), 320);
+        // r395: 单向固定预算 TOPBAR_SESSION_SLOT_BUDGET_PX (480)，使窗口变窄时主顶栏右侧全局按钮优先退化让位，
+        // 且不读受内部退化影响的实时宽度，消除与 SessionDetail 之间的双 ResizeObserver 震荡环。
+        const slotBudget = TOPBAR_SESSION_SLOT_BUDGET_PX;
         if (slotBudget > 0) {
           visibleChildCount += 1;
           nonGroupWidth += slotBudget;
