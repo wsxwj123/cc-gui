@@ -178,7 +178,17 @@ check('7. computePriorityLayout 迟滞防抖与原型污染免疫', () => {
 
 check('8. 静态接线与 CSS 顺序检查', () => {
   const storeSrc = fs.readFileSync(path.join(ROOT, 'client/src/stores/sessionStore.js'), 'utf8');
-  assert.match(storeSrc, /liveBgTaskIdsBySession\s*:\s*\{\}/);
+  assert.match(storeSrc, /liveBgTaskIdsBySession\s*:\s*Object\.create\(null\)/);
+  assert.match(storeSrc, /const nextLiveBgIds = new Map\(\);/);
+  assert.match(storeSrc, /const finalizedLiveBgMap = Object\.create\(null\);/);
+  for (const protoKey of ['toString', '__proto__', 'constructor']) {
+    const ids = collectLiveBgTaskIds(
+      [{ kind: 'chat-process', sessionId: protoKey, liveBgTasks: [{ toolUseId: `tu-${protoKey}` }] }],
+      protoKey,
+    );
+    assert.deepEqual([...ids], [`tu-${protoKey}`]);
+  }
+  assert.equal(({}).polluted, undefined);
   const appSrc = fs.readFileSync(path.join(ROOT, 'client/src/App.jsx'), 'utf8');
   assert.match(appSrc, /buildHomeComposerPriorityAttrs/);
   assert.match(appSrc, /data-testid="project-selector"[\s\S]{0,600}className="inline-flex max-w-full/);

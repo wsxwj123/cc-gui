@@ -4807,7 +4807,7 @@ export const useStore = create((set, get) => ({
   // (reconcileLiveTurns,切走再切回、刷新、事件丢了之后以它为准)。
   fgTasks: {},
   // r396 FEAT-02: 每会话服务端权威存活后台任务 ID 列表（小写 sessionId -> 排序去重 string[]）
-  liveBgTaskIdsBySession: {},
+  liveBgTaskIdsBySession: Object.create(null),
   markFgTask: (toolUseId, { sessionId = null, taskId = null } = {}) => {
     if (!toolUseId) return;
     set((s) => ({ fgTasks: { ...s.fgTasks, [toolUseId]: { sessionId, taskId, at: Date.now() } } }));
@@ -4893,40 +4893,40 @@ export const useStore = create((set, get) => ({
         };
       }
     }
-    const nextLiveBgIds = {};
+    const nextLiveBgIds = new Map();
     for (const a of list) {
       const sidLow = String(a.sessionId).toLowerCase();
       if (!sidLow) continue;
-      let idSet = nextLiveBgIds[sidLow];
+      let idSet = nextLiveBgIds.get(sidLow);
       for (const taskList of [a.liveBgTasks, a.movedTasks]) {
         if (!Array.isArray(taskList)) continue;
         for (const t of taskList) {
           if (!t) continue;
           if (typeof t === 'string' && t) {
-            if (!idSet) { idSet = new Set(); nextLiveBgIds[sidLow] = idSet; }
+            if (!idSet) { idSet = new Set(); nextLiveBgIds.set(sidLow, idSet); }
             idSet.add(t);
             continue;
           }
           if (typeof t.toolUseId === 'string' && t.toolUseId) {
-            if (!idSet) { idSet = new Set(); nextLiveBgIds[sidLow] = idSet; }
+            if (!idSet) { idSet = new Set(); nextLiveBgIds.set(sidLow, idSet); }
             idSet.add(t.toolUseId);
           }
           if (typeof t.taskId === 'string' && t.taskId) {
-            if (!idSet) { idSet = new Set(); nextLiveBgIds[sidLow] = idSet; }
+            if (!idSet) { idSet = new Set(); nextLiveBgIds.set(sidLow, idSet); }
             idSet.add(t.taskId);
           }
         }
       }
     }
-    const prevLiveBgMap = st.liveBgTaskIdsBySession || {};
+    const prevLiveBgMap = st.liveBgTaskIdsBySession || Object.create(null);
     const prevKeys = Object.keys(prevLiveBgMap);
-    const nextKeys = Object.keys(nextLiveBgIds);
+    const nextKeys = [...nextLiveBgIds.keys()];
     let liveBgChanged = prevKeys.length !== nextKeys.length;
-    const finalizedLiveBgMap = {};
+    const finalizedLiveBgMap = Object.create(null);
     for (const k of nextKeys) {
-      const sorted = [...nextLiveBgIds[k]].sort();
-      const prevArr = prevLiveBgMap[k];
-      if (!liveBgChanged && Array.isArray(prevArr) && prevArr.length === sorted.length && prevArr.every((v, i) => v === sorted[i])) {
+      const sorted = [...nextLiveBgIds.get(k)].sort();
+      const prevArr = Object.prototype.hasOwnProperty.call(prevLiveBgMap, k) ? prevLiveBgMap[k] : undefined;
+      if (Array.isArray(prevArr) && prevArr.length === sorted.length && prevArr.every((v, i) => v === sorted[i])) {
         finalizedLiveBgMap[k] = prevArr;
       } else {
         liveBgChanged = true;

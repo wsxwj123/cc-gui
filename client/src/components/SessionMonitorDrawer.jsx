@@ -273,7 +273,11 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
 }) {
   const activeAgents = useStore((s) => s.activeAgents);
   const bgTasks = useStore((s) => s.bgTasks);
-  const liveBgIdsArr = useStore((s) => (sessionId ? s.liveBgTaskIdsBySession?.[String(sessionId).toLowerCase()] : null));
+  const liveBgIdsArr = useStore((s) => {
+    const sidLow = sessionId ? String(sessionId).toLowerCase() : '';
+    const map = s.liveBgTaskIdsBySession;
+    return sidLow && map && Object.prototype.hasOwnProperty.call(map, sidLow) ? map[sidLow] : null;
+  });
   const pendingPermissions = useStore((s) => s.pendingPermissions);
   const sessions = useStore((s) => s.sessions);
   const sessionsByProject = useStore((s) => s.sessionsByProject);

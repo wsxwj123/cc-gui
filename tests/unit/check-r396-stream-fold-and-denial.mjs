@@ -85,6 +85,27 @@ const textOf = (m) => (Array.isArray(m?.text) ? m.text.join('') : (m?.text || ''
     dropSettledControlUserBubbles(list, [], { ownerKeys: 'a', textOf, settledByNewTurn: true }),
     [other, norm],
   );
+  // M1 fail-closed: 显式传入 ownerKeys: [] 时绝不删除且返回原引用
+  assert.equal(
+    dropSettledControlUserBubbles(list, [{ type: 'compact', timestamp: iso(11_000) }], {
+      ownerKeys: [],
+      textOf,
+      settledByNewTurn: true,
+    }),
+    list,
+  );
+  // M1 fail-closed: 显式传入 ownerKeys: ['pane-a'] + settledByNewTurn 时，缺失/空 ownerKey 控制气泡不被误删
+  const noOwnerCompact = { type: 'user', text: '/compact', timestamp: iso(10_000) };
+  const emptyOwnerCompact = { type: 'user', text: '/compact', timestamp: iso(10_000), ownerKey: '' };
+  const paneACompact = { type: 'user', text: '/compact', timestamp: iso(10_000), ownerKey: 'pane-a' };
+  assert.deepEqual(
+    dropSettledControlUserBubbles([noOwnerCompact, emptyOwnerCompact, paneACompact], [], {
+      ownerKeys: ['pane-a'],
+      textOf,
+      settledByNewTurn: true,
+    }),
+    [noOwnerCompact, emptyOwnerCompact],
+  );
 
   // dropStaleUserEchoes 接入控制命令结清
   assert.deepEqual(dropStaleUserEchoes([c1, norm], [{ type: 'compact', timestamp: iso(10_000) }], textOf), [norm]);

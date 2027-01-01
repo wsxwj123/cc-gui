@@ -56,13 +56,14 @@ export function isControlUserBubbleSettled(entry, historyMessages, textOf) {
 export function dropSettledControlUserBubbles(
   localEntries,
   historyMessages,
-  { ownerKeys = null, textOf = null, settledByNewTurn = false } = {},
+  { ownerKeys = undefined, textOf = null, settledByNewTurn = false } = {},
 ) {
   if (!Array.isArray(localEntries) || !localEntries.length) return localEntries;
   const getText = typeof textOf === 'function' ? textOf : defaultTextOf;
-  const ownerArr = ownerKeys == null
-    ? null
-    : (Array.isArray(ownerKeys) ? ownerKeys : [ownerKeys]).filter(Boolean);
+  const hasOwnerFilter = ownerKeys !== undefined && ownerKeys !== null;
+  const ownerArr = hasOwnerFilter
+    ? (Array.isArray(ownerKeys) ? ownerKeys : [ownerKeys]).filter((k) => typeof k === 'string' && k)
+    : null;
   const ownerSet = ownerArr && ownerArr.length ? new Set(ownerArr) : null;
 
   let changed = false;
@@ -70,7 +71,9 @@ export function dropSettledControlUserBubbles(
     if (entry?.type !== 'user') return true;
     const text = normalize(getText(entry));
     if (!isControlCommandText(text)) return true;
-    if (ownerSet && entry.ownerKey && !ownerSet.has(entry.ownerKey)) return true;
+    if (hasOwnerFilter && (!ownerSet || typeof entry.ownerKey !== 'string' || !entry.ownerKey || !ownerSet.has(entry.ownerKey))) {
+      return true;
+    }
     const settled = settledByNewTurn === true
       || isControlUserBubbleSettled(entry, historyMessages, getText);
     if (settled) {

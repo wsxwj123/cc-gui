@@ -444,7 +444,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const pendingPermCount = useStore((s) => (
     sessionId ? (s.pendingPermissions || []).filter((p) => p?.sessionId === sessionId).length : 0
   ));
-  const liveBgIdsArr = useStore((s) => (sessionId ? s.liveBgTaskIdsBySession?.[String(sessionId).toLowerCase()] : null));
+  const liveBgIdsArr = useStore((s) => {
+    const sidLow = sessionId ? String(sessionId).toLowerCase() : '';
+    const map = s.liveBgTaskIdsBySession;
+    return sidLow && map && Object.prototype.hasOwnProperty.call(map, sidLow) ? map[sidLow] : null;
+  });
   const liveBgIdsSet = useMemo(() => (Array.isArray(liveBgIdsArr) && liveBgIdsArr.length > 0 ? new Set(liveBgIdsArr) : null), [liveBgIdsArr]);
   const sessionActiveAgentsCount = useStore((s) => {
     if (!sessionId) return 0;
@@ -455,9 +459,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   });
   const sessionActiveBgCount = useStore((s) => {
     if (!sessionId) return 0;
-    const rawIds = s.liveBgTaskIdsBySession?.[String(sessionId).toLowerCase()];
+    const sidLow = String(sessionId).toLowerCase();
+    const map = s.liveBgTaskIdsBySession;
+    const rawIds = sidLow && map && Object.prototype.hasOwnProperty.call(map, sidLow) ? map[sidLow] : null;
     const idSet = Array.isArray(rawIds) && rawIds.length > 0 ? new Set(rawIds) : null;
-    return Object.values(s.bgTasks || {}).filter((t) => isBgTaskActive(t, idSet, sessionId)).length;
+    return Object.values(s.bgTasks || {}).filter((t) => Boolean(t?.sessionId) && isBgTaskActive(t, idSet, sessionId)).length;
   });
   const sessionSideBranchCount = useStore((s) => {
     if (!sessionId) return 0;
@@ -740,7 +746,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   // livePhase 由 App 根的全局活性轮询维护('running'/'idle');'idle'=输出30s无增长≈
   // 不再工作(自然结束无退出码事件,这是唯一可得信号)。无 livePhase(刚起跑)按工作中。
   const bgWorking = useStore((s) => (sessionId
-    ? Object.values(s.bgTasks || {}).some((t) => isBgTaskActive(t, liveBgIdsSet, sessionId))
+    ? Object.values(s.bgTasks || {}).some((t) => Boolean(t?.sessionId) && isBgTaskActive(t, liveBgIdsSet, sessionId))
     : false));
   // 停止按钮「工作中」判据 = 主会话流在进行 || 本会话有待处理授权卡。服务端已修「子代理后主 agent
   // 续跑过早关流」(chat.js idle 复活守卫),isStreaming 现在能准确反映主流是否在进行(含等前台
