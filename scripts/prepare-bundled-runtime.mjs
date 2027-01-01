@@ -188,6 +188,8 @@ function parseCliArgs(argv) {
   const opts = {
     platform: process.platform,
     arch: process.arch,
+    explicitPlatform: false,
+    explicitArch: false,
     targetTriple: null,
     only: null,
     mirrorFirst: false,
@@ -208,8 +210,10 @@ function parseCliArgs(argv) {
     };
     if (arg === '--platform') {
       opts.platform = nextVal();
+      opts.explicitPlatform = true;
     } else if (arg === '--arch') {
       opts.arch = nextVal();
+      opts.explicitArch = true;
     } else if (arg === '--target-triple') {
       opts.targetTriple = nextVal();
     } else if (arg === '--only') {
@@ -247,16 +251,28 @@ function parseCliArgs(argv) {
     if (!mapped) throw new FatalContractError(`不支持的 --target-triple: ${opts.targetTriple}`);
     opts.platform = mapped.platform;
     opts.arch = mapped.arch;
+    opts.explicitPlatform = true;
+    opts.explicitArch = true;
   }
-  if (!['darwin', 'win32'].includes(opts.platform)) {
-    throw new FatalContractError(`不支持的 --platform: ${opts.platform}`);
-  }
-  if (!['arm64', 'x64'].includes(opts.arch)) {
-    throw new FatalContractError(`不支持的 --arch: ${opts.arch}`);
-  }
-  opts.target = `${opts.platform}-${opts.arch}`;
-  if (!SAFE_IDENT_RE.test(opts.target)) {
-    throw new FatalContractError(`非法目标标识: ${opts.target}`);
+  if (!opts.verifyOnly) {
+    if (!['darwin', 'win32'].includes(opts.platform)) {
+      throw new FatalContractError(`不支持的 --platform: ${opts.platform}`);
+    }
+    if (!['arm64', 'x64'].includes(opts.arch)) {
+      throw new FatalContractError(`不支持的 --arch: ${opts.arch}`);
+    }
+    opts.target = `${opts.platform}-${opts.arch}`;
+    if (!SAFE_IDENT_RE.test(opts.target)) {
+      throw new FatalContractError(`非法目标标识: ${opts.target}`);
+    }
+  } else {
+    if (opts.explicitPlatform && !['darwin', 'win32'].includes(opts.platform)) {
+      throw new FatalContractError(`不支持的 --platform: ${opts.platform}`);
+    }
+    if (opts.explicitArch && !['arm64', 'x64'].includes(opts.arch)) {
+      throw new FatalContractError(`不支持的 --arch: ${opts.arch}`);
+    }
+    opts.target = null;
   }
   return opts;
 }
@@ -1574,7 +1590,21 @@ function verifyOnly(opts) {
     throw new FatalContractError(`清单 files 数组缺失或为空`);
   }
 
-  const targetPlatform = manifest.target.startsWith('win32-') ? 'win32' : 'darwin';
+  const targetParts = manifest.target.split('-');
+  if (
+    targetParts.length !== 2
+    || !['darwin', 'win32'].includes(targetParts[0])
+    || !['arm64', 'x64'].includes(targetParts[1])
+  ) {
+    throw new FatalContractError(`清单 target 非法或不受支持: ${manifest.target}`);
+  }
+  const [targetPlatform, targetArch] = targetParts;
+  if (opts.explicitPlatform && opts.platform !== targetPlatform) {
+    throw new FatalContractError(`显式 --platform (${opts.platform}) 与清单 target (${manifest.target}) 不一致`);
+  }
+  if (opts.explicitArch && opts.arch !== targetArch) {
+    throw new FatalContractError(`显式 --arch (${opts.arch}) 与清单 target (${manifest.target}) 不一致`);
+  }
   if (targetPlatform !== 'win32') {
     const corepackPath = path.join(outReal, 'bin', 'corepack');
     let hasCorepack = false;
@@ -1617,6 +1647,7 @@ function verifyOnly(opts) {
     }
   }
 
+  const managedPaths = new Set();
   for (const f of manifest.files) {
     if (!f || typeof f !== 'object' || Array.isArray(f)) {
       throw new FatalContractError('清单 files 条目必须是对象');
@@ -1630,6 +1661,7 @@ function verifyOnly(opts) {
     if (typeof f.sha256 !== 'string' || !SHA256_RE.test(f.sha256)) {
       throw new FatalContractError(`清单文件 sha256 非法: ${f.path}`);
     }
+    managedPaths.add(f.path);
     const full = path.join(outReal, ...f.path.split('/'));
     let fst;
     try {
@@ -1650,11 +1682,31 @@ function verifyOnly(opts) {
     if (process.platform !== 'win32' && f.executable && (fst.mode & 0o111) === 0) {
       throw new FatalContractError(`受管可执行文件缺失执行权限位: ${f.path}`);
     }
+    if (f.executable) {
+      verifyBinaryArch(full, targetPlatform, targetArch, false, { relPath: f.path });
+    }
     if (targetPlatform !== 'win32' && (f.path === 'bin/npm' || f.path === 'bin/npx') && !checkedNpmWrappers.has(f.path)) {
       validateUnixNpmWrapper(outReal, f.path, full, targetPlatform);
       checkedNpmWrappers.add(f.path);
     }
   }
+
+  // 检查目录内是否混入未登记多余文件（排除 manifest.json 与 node_modules/npm/）
+  const checkUnexpectedFiles = (dir, relBase = '') => {
+    for (const entry of fs.readdirSync(dir)) {
+      const rel = relBase ? `${relBase}/${entry}` : entry;
+      if (rel === 'manifest.json') continue;
+      if (rel.includes('node_modules/npm')) continue;
+      const full = path.join(dir, entry);
+      const st = fs.lstatSync(full);
+      if (st.isDirectory()) {
+        checkUnexpectedFiles(full, rel);
+      } else if (st.isFile() && !managedPaths.has(rel)) {
+        throw new FatalContractError(`输出目录包含未登记多余文件: ${rel}`);
+      }
+    }
+  };
+  checkUnexpectedFiles(outReal);
 
   // 防遗漏：若非 Windows 含 node 工具且磁盘上存在 bin/npm 或 bin/npx（哪怕旧清单未写入 files/npmEntries），同样强制拒符号链与解引用残骸
   if (targetPlatform !== 'win32' && nodeMeta) {
@@ -1672,6 +1724,10 @@ function verifyOnly(opts) {
 
   checkNoEscapingSymlinks(outReal, outReal);
   if (opts.smoke) {
+    if (process.platform !== targetPlatform) {
+      process.stdout.write(`↷ verify-only 通过（跳过跨内核运行期冒烟: host=${process.platform}, target=${manifest.target}）: ${opts.outDir} (${manifest.files.length} 个受管文件, signatureMode=${manifest.signatureMode})\n`);
+      return;
+    }
     runVerifySmokeTests(outReal, manifest);
     process.stdout.write(`✓ verify-only + smoke 通过: ${opts.outDir} (${manifest.files.length} 个受管文件, signatureMode=${manifest.signatureMode})\n`);
     return;
