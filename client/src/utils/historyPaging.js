@@ -5,18 +5,25 @@ import { isRoundPrompt } from '../../../server/utils/turn-index.js';
 
 /** 首屏与每次「加载更早」取多少条(接口文件 §2)。 */
 export const HISTORY_PAGE_SIZE = 120;
+/** 移动/远程首屏快速消息窗口大小。 */
+export const MOBILE_INITIAL_HISTORY_PAGE_SIZE = 40;
 /** 客户端最多保留多少条已加载历史;超过只留最近 N 条并提示。 */
 export const HISTORY_LOADED_MAX = 2000;
 
 /**
  * 本次 /messages 请求的 limit:
- * - 首屏/短会话 → 120;
+ * - 首屏/短会话 → 120（compactInitial 为 true 时为 40）;
  * - 静默刷新不得把已加载旧消息刷掉 → 至少等于当前已加载条数;
  * - 上限 2000(再大只会把响应体重新拉回去)。
  */
-export function historyFetchLimit(loaded) {
+export function resolveSessionFetchLimit(loaded, { compactInitial = false } = {}) {
   const n = Number.isFinite(loaded) ? Math.floor(loaded) : 0;
-  return Math.min(HISTORY_LOADED_MAX, Math.max(HISTORY_PAGE_SIZE, n));
+  const base = compactInitial ? MOBILE_INITIAL_HISTORY_PAGE_SIZE : HISTORY_PAGE_SIZE;
+  return Math.min(HISTORY_LOADED_MAX, Math.max(base, n));
+}
+
+export function historyFetchLimit(loaded) {
+  return resolveSessionFetchLimit(loaded, { compactInitial: false });
 }
 
 /** 消息身份键:uuid 优先;没有 uuid 的合成条目(旧形态)退回 type+时间戳+正文。 */

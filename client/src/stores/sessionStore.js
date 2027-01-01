@@ -202,6 +202,7 @@ import {
   HISTORY_PAGE_SIZE,
   HISTORY_PANE_SLOTS,
   historyFetchLimit,
+  resolveSessionFetchLimit,
   historyMessageKey,
   historyTabIndex,
   isHistoryJumpCurrent,
@@ -6969,11 +6970,15 @@ export const useStore = create((set, get) => ({
 
     const pagingAfterHydrate = get().historyPagingByTab?.[tab] || null;
     const sameAfterHydrate = !!pagingAfterHydrate && pagingAfterHydrate.sessionId === sessionId;
+    const isCompactInitial = Boolean(
+      (get().remoteAuth?.resolved && get().remoteAuth?.isLocal === false)
+      || (typeof window !== 'undefined' && Number(window.innerWidth) > 0 && window.innerWidth < 768),
+    );
     const requestLimit = useConditionalEtag
       ? (Number.isInteger(cachedHit.tailRequestLimit) && cachedHit.tailRequestLimit >= 1
         ? cachedHit.tailRequestLimit
         : historyFetchLimit(cachedHit.paging?.loaded || 0))
-      : historyFetchLimit((!exitAnchor && sameAfterHydrate) ? pagingAfterHydrate.loaded : 0);
+      : resolveSessionFetchLimit((!exitAnchor && sameAfterHydrate) ? pagingAfterHydrate.loaded : 0, { compactInitial: isCompactInitial });
 
     const reqScopeEpoch = sessionHistoryCache.getScopeEpoch();
     const req = nextHistoryRequestSeq(get().historyReqSeqByTab, tab, sessionId, 'refresh');

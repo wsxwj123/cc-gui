@@ -22529,6 +22529,8 @@ export default function App() {
     try { return localStorage.getItem('cgui-cli-check-dismissed') === '1'; } catch { return false; }
   });
   const checkCli = useCallback(async () => {
+    const ra = useStore.getState().remoteAuth;
+    if (!ra?.resolved || ra?.isLocal !== true) return;
     try {
       const r = await fetch('/api/cli-check');
       const d = await r.json();
@@ -22540,7 +22542,10 @@ export default function App() {
       }
     } catch { /* server 自己挂了就不弹,免得让用户更晕 */ }
   }, []);
-  useEffect(() => { checkCli(); }, [checkCli]);
+  useEffect(() => {
+    if (!appRemoteAuth?.resolved || appRemoteAuth?.isLocal !== true) return;
+    checkCli();
+  }, [checkCli, appRemoteAuth?.resolved, appRemoteAuth?.isLocal]);
   const dismissCliCheck = useCallback(() => {
     try { localStorage.setItem('cgui-cli-check-dismissed', '1'); } catch {}
     setCliCheckDismissed(true);
@@ -22725,6 +22730,7 @@ export default function App() {
   // 以新版本首次启动时(后端比对版本判定更新已完成)提示删除。同意才删;
   // 选择保留则清除记录,之后不再提示。
   useEffect(() => {
+    if (!appRemoteAuth?.resolved || appRemoteAuth?.isLocal !== true) return;
     (async () => {
       try {
         const d = await (await fetch('/api/update-cleanup')).json();
@@ -22736,7 +22742,7 @@ export default function App() {
         await fetch(ok ? '/api/update-cleanup/delete' : '/api/update-cleanup/dismiss', { method: 'POST' });
       } catch { /* 查询/删除失败静默,不影响启动 */ }
     })();
-  }, []);
+  }, [appRemoteAuth?.resolved, appRemoteAuth?.isLocal]);
 
   // Pull the shared session-title map so a rename on the phone shows on the Mac
   // (and vice-versa). Live updates arrive via the ws 'custom-titles' broadcast.
