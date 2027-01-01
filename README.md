@@ -296,6 +296,19 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b>v0.2.522</b>(2027-01-01)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>流式压缩背压加固（r394）</summary>
+
+首波缓冲写入遇到 zlib 背压时正确透传 `res.write` 返回值并桥接 drain；同一轮背压只挂一个 drain 监听，避免重复；真实 Socket 背压排空期间不提前唤醒 zlibStream，大文件 Brotli/Gzip 流式响应更稳。
+
+</details>
+
+</details>
+
+<details>
 <summary><b>v0.2.521</b>(2027-01-01)· 新增 1 条 · 优化 1 条 · 修复 8 条</summary>
 
 **新增**
