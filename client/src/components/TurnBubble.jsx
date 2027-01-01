@@ -857,6 +857,16 @@ export function CoworkBlocks({
   }
   const pendingAgentSummary = useStore((s) => (pendingToolId ? (s.activeAgents[pendingToolId]?.progressSummary || '') : ''));
   const pendingAgentUsage = useStore((s) => (pendingToolId ? (s.activeAgents[pendingToolId]?.progressUsage || null) : null));
+  // r393:外部持久桶退出活跃态时清掉兜底 override。Hook 必须声明在 chatMode 提前返回之前，
+  // 否则 chatMode 切换时 Hook 调用顺序变化会触发 React Rules of Hooks 报错（react-hooks/rules-of-hooks）。
+  const hostLive = isLive || !!liveHost;
+  const prevHostLiveRef = useRef(hostLive);
+  useEffect(() => {
+    if (prevHostLiveRef.current && !hostLive) {
+      setOverride((p) => (p.size > 0 ? new Map() : p));
+    }
+    prevHostLiveRef.current = hostLive;
+  }, [hostLive]);
 
   // r349 M6: 纯聊天模式彻底精简 —— 仅保留纯净正文（Markdown）与报错原文，
   // 隐藏全部思考折叠、工具调用、子代理、技能、工作流与旧折叠条（必答阻断态由 ChatInput 条件渲染强制放行）。
@@ -884,14 +894,6 @@ export function CoworkBlocks({
   // r386:并入切段后流式气泡是多个 TurnBubble(非末段 uuid='streaming-<i>'、isLive=false),
   // 但它们同样挂在 LiveHostContext 下,折叠态应与末段共用同一流式桶(不再去读从未写入的回合表键)。
   const liveTurnHost = isLive || reattachHost;
-  const hostLive = liveTurnHost || !!liveHost;
-  const prevHostLiveRef = useRef(hostLive);
-  useEffect(() => {
-    if (prevHostLiveRef.current && !hostLive) {
-      setOverride((p) => (p.size > 0 ? new Map() : p));
-    }
-    prevHostLiveRef.current = hostLive;
-  }, [hostLive]);
   const activeKey = activeGroupKey(segments, liveTurnHost);
   // r157:流式气泡(有 LiveHostContext:主会话流式气泡,r244 起也有子代理页面在跑的那一轮)里活跃组默认收起,
   // 头行按唯一判定承载实时状态行;没有该 context 的回合仍是活跃组默认展开。
