@@ -242,18 +242,18 @@ ok('gen-release-notes: SemVer sorting & LF/CRLF hash normalization');
 withTmp('r394-wb-bg-', (tmp) => {
   const dir = path.join(tmp, 'rt');
   fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
-  const macho = Buffer.alloc(32);
-  macho.writeUInt32LE(0xfeedfacf, 0);
-  macho.writeUInt32LE(0x0100000c, 4);
+  // 测试桩用可执行的 #!/bin/sh 脚本（detectBinaryArch 识别为 script，macOS 同内核 --smoke 可真实运行；
+  // 32 字节空壳 Mach-O 在本机 macOS 上 spawn 会 ENOEXEC，仅在 Linux 等跨 OS 跳过冒烟时才碰巧通过）
+  const stub = Buffer.from('#!/bin/sh\necho v25.9.0\n');
   const nodePath = path.join(dir, 'bin', 'node');
-  fs.writeFileSync(nodePath, macho, { mode: 0o755 });
-  const sha = crypto.createHash('sha256').update(macho).digest('hex');
+  fs.writeFileSync(nodePath, stub, { mode: 0o755 });
+  const sha = crypto.createHash('sha256').update(stub).digest('hex');
   fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
     schemaVersion: 1,
     target: 'darwin-arm64',
     generatedAt: '2026-12-31T00:00:00.000Z',
     signatureMode: 'none',
-    files: [{ path: 'bin/node', size: macho.length, sha256: sha, executable: true }],
+    files: [{ path: 'bin/node', size: stub.length, sha256: sha, executable: true }],
   }));
   const res = spawnSync(
     process.execPath,
