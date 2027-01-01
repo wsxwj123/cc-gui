@@ -296,6 +296,61 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b>v0.2.520</b>(2027-01-01)· 修复 8 条</summary>
+
+**修复**
+
+<details><summary>首页文件夹胶囊在窄宽与分屏下留白（r393）</summary>
+
+首页项目胶囊紧凑包裹文件夹名，窄窗、分屏下不再在尾部撑出空白或折行。
+
+</details>
+
+<details><summary>空回复观察窗与跨会话结果边界（r393）</summary>
+
+快速复活或回滚的持久会话回复及时取消 7 秒空回复定时器；跨会话 result 增加守卫，避免误判或残留提示。
+
+</details>
+
+<details><summary>流式 Markdown 偏移与块切分（r393）</summary>
+
+跨流式切片保留全文偏移，块切分对齐 CommonMark（围栏代码、松散列表、`$$` 数学块与链接引用定义回退整段解析，围栏正则转义修正）。
+
+</details>
+
+<details><summary>自定义皮肤拖拽优先级（r393）</summary>
+
+单栏与分屏拖动提交保留内联 `!important` 优先级，皮肤卸载时降级，避免样式失效。
+
+</details>
+
+<details><summary>重连流收尾与折叠状态（r393）</summary>
+
+重连流完成收尾只保留单一折叠状态来源；回合别名 LRU 上限收敛到 400 组。
+
+</details>
+
+<details><summary>TurnScrubber 流式测量与焦点同步（r393）</summary>
+
+流式首测允许 turn-2 测量，查看历史时同步焦点。
+
+</details>
+
+<details><summary>快捷键门控与符号键搜索（r393）</summary>
+
+全局快捷键在 preventDefault 前按平台修饰键、输入法组字与锁状态门控；快捷键搜索支持 `-`、`/`、`,` 等符号键。
+
+</details>
+
+<details><summary>支线自动通知提示（r393）</summary>
+
+跨会话总开关关闭时开启「完成后通知主会话」，展示可跳转设置的提示。
+
+</details>
+
+</details>
+
+<details>
 <summary><b>v0.2.519</b>(2026-12-31)· 新增 2 条 · 优化 3 条 · 修复 5 条</summary>
 
 **新增**
