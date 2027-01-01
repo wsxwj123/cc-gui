@@ -13,7 +13,7 @@ import { formatTokenRate, resolveTurnRateInfo, formatRateTooltip, formatUsageLin
 import { formatCompactCount, shortUsageModel } from '../utils/usageFormat.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { BashCard, MoveToBgButton } from './tools/BashCard.jsx';
-import { foregroundMoveTarget, hasMovedCommand, movedIdsKey } from '../utils/movedToBackground.js';
+import { foregroundMoveTarget, movedIdsKey } from '../utils/movedToBackground.js';
 import { EditDiffCard } from './tools/EditDiffCard.jsx';
 import { ReadCard } from './tools/ReadCard.jsx';
 import { TaskCard, TaskOwnerContext } from './tools/TaskCard.jsx';
@@ -74,6 +74,7 @@ import {
   summarizeWorkGroup, estimateThinkingCjkWeightedLen,
   getLiveWorkGroupExpanded, setLiveWorkGroupExpanded,
   getWorkGroupExpanded, setWorkGroupExpanded,
+  resolveWorkGroupDefaultOpen,
 } from '../utils/streamStatus.js';
 import { isLiveLineHostedByGroup, liveLabelFromBlocks } from '../utils/liveStatus.js';
 import { LiveStatusLine } from './LiveStatusLine.jsx';
@@ -481,6 +482,12 @@ function ToolCallRow({ toolCall, onRetryTool, hoverOnly = false }) {
 // ─── Tool Calls Group (collapsed by category) ─────────────────
 function ToolCallsGroup({ toolCalls, onRetryTool }) {
   const [expanded, setExpanded] = useState(false);
+  const turnActive = useContext(TurnActiveContext);
+  const prevActiveRef = useRef(turnActive);
+  useEffect(() => {
+    if (prevActiveRef.current && !turnActive) setExpanded(false);
+    prevActiveRef.current = turnActive;
+  }, [turnActive]);
 
   // Group by category. U9a:Task/Agent 按名字强制归入 agent 组(其 category
   // 兜底是 'call',单看 category 分不出子代理)。
@@ -577,6 +584,12 @@ function TimelineThinkingBlock({ content, live = false }) {
   const [fullOpen, setFullOpen] = useState(false);
   const [needsExpand, setNeedsExpand] = useState(() => weightedLen > 40 || lines > 1);
   const textRef = useRef(null);
+  const turnActive = useContext(TurnActiveContext);
+  const prevActiveRef = useRef(turnActive);
+  useEffect(() => {
+    if (prevActiveRef.current && !turnActive) setFullOpen(false);
+    prevActiveRef.current = turnActive;
+  }, [turnActive]);
 
   useEffect(() => {
     const el = textRef.current;
@@ -757,6 +770,12 @@ function WorkGroup({ groupKey = '', items, expanded, onToggle, onRetryTool, move
 // 思考链折叠(自管展开态,WKWebView <summary> 坑规避,供遗留无 blocks 路径与外部引用兼容)。
 function ThinkingFold({ content, live = false }) {
   const [open, setOpen] = useState(false);
+  const turnActive = useContext(TurnActiveContext);
+  const prevActiveRef = useRef(turnActive);
+  useEffect(() => {
+    if (prevActiveRef.current && !turnActive) setOpen(false);
+    prevActiveRef.current = turnActive;
+  }, [turnActive]);
   const text = typeof content === 'string' ? content : JSON.stringify(content);
   return (
     <div className="mb-1" data-entry-live={live ? 'true' : undefined}>
@@ -809,6 +828,8 @@ export const TurnStateSessionContext = React.createContext(null);
 export const WorkGroupExpandMetaContext = React.createContext({ bucketKey: null, turnUuid: null });
 // r363 M1: 旁路传递当前回合会话标识与历史 toolSummaries（保持 CoworkBlocks 既有导出签名零改动）
 export const TurnSummaryContext = React.createContext({ sessionId: null, historyToolSummaries: null });
+// r396 (BUG-03): 旁路传递当前回合是否处于活跃生成/重接态（不改 CoworkBlocks 既有 props 签名）
+export const TurnActiveContext = React.createContext(false);
 
 // ─── CoworkBlocks:母会话 + 子代理共用的有序 blocks 渲染(单一渲染路径)──
 // 非聊天模式 → cowork 分组折叠(WorkGroup);聊天模式 → 维持现状(思考小折叠 +
@@ -859,7 +880,8 @@ export function CoworkBlocks({
   const pendingAgentUsage = useStore((s) => (pendingToolId ? (s.activeAgents[pendingToolId]?.progressUsage || null) : null));
   // r393:外部持久桶退出活跃态时清掉兜底 override。Hook 必须声明在 chatMode 提前返回之前，
   // 否则 chatMode 切换时 Hook 调用顺序变化会触发 React Rules of Hooks 报错（react-hooks/rules-of-hooks）。
-  const hostLive = isLive || !!liveHost;
+  const turnActive = useContext(TurnActiveContext);
+  const hostLive = isLive || !!liveHost || turnActive;
   const prevHostLiveRef = useRef(hostLive);
   useEffect(() => {
     if (prevHostLiveRef.current && !hostLive) {
@@ -952,8 +974,8 @@ export function CoworkBlocks({
             </ToolCallWithRetry>
           );
         case 'group': {
-          // r198:组里有被转到后台的命令时默认展开(直播与回看一致):它还在后台跑,「已移到后台运行 · 任务 …」要看得见。
-          const autoOpen = hasMovedCommand(seg.items, movedIds) || (hostMode ? false : (seg.key === activeKey));
+          // r396 (BUG-05): 解耦转后台命令与外层 WorkGroup 自动展开，避免消息排队触发转后台时误弹开折叠条。
+          const autoOpen = resolveWorkGroupDefaultOpen({ hostMode, turnActive, segKey: seg.key, activeKey });
           // r386:折叠态按组在整轮 blocks 中的绝对首块下标存(段起点偏移 + 段内下标),
           // 并入切段/锚点冻结让块在两段之间移动时,同一组仍落同一个键;新组不会撞上旧组的键。
           const foldKey = seg.key + (Number.isInteger(blockBase) && blockBase > 0 ? blockBase : 0);
@@ -1256,6 +1278,11 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, forkDisabled = fa
   // 需综合流式态、App 传入的 isLiveTurn 及 LiveHostContext 统一判定回合是否仍在运行,
   // 避免提前显示中间态用量与重做按钮。
   const isTurnActive = isLiveStream || isLiveTurn || Boolean(liveHost);
+  const prevTurnActiveRef = useRef(isTurnActive);
+  useEffect(() => {
+    if (prevTurnActiveRef.current && !isTurnActive) setShowThinking(false);
+    prevTurnActiveRef.current = isTurnActive;
+  }, [isTurnActive]);
   // 条带默认态(真值表见 INTERFACE §E):四项输入缺一不可 —— 流式中 / 本地停止副本
   // (`chat-stopped-*` 的 interrupted,哨兵 uuid 不查表,靠数据里现成字段兜)/
   // 本地报错副本的 errorAction / 落盘后的异常窗口记录。**没有**"空闲态"这类触发点:
@@ -1351,6 +1378,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, forkDisabled = fa
     // 就会取到源会话正在跑的 agent(显示运行中 + 停错会话)。流式的本地 turn 没有
     // sessionId 字段 → null → 完全走原逻辑。
     <TaskOwnerContext.Provider value={turn.sessionId || null}>
+    <TurnActiveContext.Provider value={isTurnActive}>
     <TurnSummaryContext.Provider value={turnSummaryValue}>
     <SubagentCostContext.Provider value={subagentCostValue}>
     <WorkGroupExpandMetaContext.Provider value={expandMetaValue}>
@@ -1621,6 +1649,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, forkDisabled = fa
     </WorkGroupExpandMetaContext.Provider>
     </SubagentCostContext.Provider>
     </TurnSummaryContext.Provider>
+    </TurnActiveContext.Provider>
     </TaskOwnerContext.Provider>
   );
 }

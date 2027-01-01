@@ -752,3 +752,84 @@ export function setWorkGroupExpanded(turnUuid, segKey, expanded) {
   }
   lruSetWorkGroupExpanded(`${turnUuid}:${segKey}`, expanded);
 }
+
+// ── r396 (BUG-03): 仅在真终态或用户主动停止时结算工作组展开态，避免闪断/切走重连误折 ──
+export function shouldSettleWorkGroupsOnStreamEnd({
+  sawDoneEvent = false,
+  sawTopResult = false,
+  endedClean = false,
+  turnAborted = false,
+} = {}) {
+  return Boolean(sawDoneEvent || sawTopResult || endedClean || turnAborted);
+}
+
+const ROUND_BOUNDARY_TYPES = new Set(['compact', 'task-notice', 'peer-message']);
+
+export function collectRoundTurnUuidsForSettle({
+  finalTurnUuid = null,
+  streamOwnUuids = [],
+  resultAssistantUuids = [],
+  roundUuids = [],
+  reattachActiveUuid = null,
+  reattachTailUuid = null,
+  persistedMessages = [],
+  roundStartTs = 0,
+} = {}) {
+  const out = new Set();
+  const add = (u) => {
+    if (typeof u === 'string' && u) out.add(u);
+  };
+  const addAll = (list) => {
+    if (!list) return;
+    for (const u of list) add(u);
+  };
+
+  add(finalTurnUuid);
+  addAll(streamOwnUuids);
+  addAll(resultAssistantUuids);
+  addAll(roundUuids);
+  add(reattachActiveUuid);
+  add(reattachTailUuid);
+
+  const history = Array.isArray(persistedMessages) ? persistedMessages : [];
+  if (history.length) {
+    const useTs = Number.isFinite(roundStartTs) && roundStartTs > 0;
+    if (useTs) {
+      for (let i = 0; i < history.length; i += 1) {
+        const m = history[i];
+        if (m?.type !== 'turn' || !m.uuid) continue;
+        const ts = Date.parse(m.timestamp);
+        if (Number.isFinite(ts) && ts >= roundStartTs) add(m.uuid);
+      }
+    } else {
+      let startIdx = 0;
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const m = history[i];
+        if (!m) continue;
+        if ((m.type === 'user' && !m.steered) || ROUND_BOUNDARY_TYPES.has(m.type)) {
+          startIdx = i + 1;
+          break;
+        }
+      }
+      for (let i = startIdx; i < history.length; i += 1) {
+        const m = history[i];
+        if (m?.type === 'turn' && m.uuid) add(m.uuid);
+      }
+    }
+  }
+  return [...out];
+}
+
+// ── r396 (BUG-05): 解耦转后台命令与 WorkGroup 折叠条默认展开，防止排队时误弹开折叠条 ──
+export function resolveWorkGroupDefaultOpen({
+  hostMode = false,
+  turnActive = false,
+  segKey = null,
+  activeKey = null,
+  hasMoved = false,
+} = {}) {
+  void hasMoved;
+  if (hostMode || turnActive) return false;
+  return activeKey !== null && activeKey !== undefined && segKey === activeKey;
+}
+

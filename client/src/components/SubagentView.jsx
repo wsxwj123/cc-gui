@@ -12,7 +12,7 @@ import { rebuildTodosFromTaskCalls } from '../utils/todos.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
 import { LiveStatusLine } from './LiveStatusLine.jsx';
 import { liveStatusLabel, isLiveLineHostedByGroup } from '../utils/liveStatus.js';
-import { tailBlockInfo, latestToolTitles } from '../utils/streamStatus.js';
+import { tailBlockInfo, latestToolTitles, settleLiveWorkGroupBucket } from '../utils/streamStatus.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 import { resolveOwnedAgent } from '../utils/agentOwner.js';
 import {
@@ -129,6 +129,15 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = null, par
   // r244:子代理自己的会话标识(转写编号;还不知道时用条目自己的键,不会与任何主会话编号相同)。子代理转写里每条记录
   // 带的是母会话编号,页面里的回合读「与回合绑定的全局状态」(异常收尾记录)时按它读,不读母会话的。
   const ownSessionKey = agent?.agentSessionId || metaAgent?.sessionId || `agent:${agentId}`;
+  // r396 (BUG-03): 子代理运行结束时清理该子代理流式工作组展开态桶与 streaming 临时键，
+  // 防止结束/复开/追问唤醒时仍沿用流式期点开的展开态。
+  const prevWorkingRef = useRef(working);
+  useEffect(() => {
+    if (prevWorkingRef.current && !working) {
+      settleLiveWorkGroupBucket(ownSessionKey, ['streaming']);
+    }
+    prevWorkingRef.current = working;
+  }, [working, ownSessionKey]);
   // r244:读子代理自己的转写(与主会话同一个读取端点),页面先画已落盘的历史,再接实时流进来的部分(按消息 uuid
   // 去掉已落盘的重复,见 agentLiveBlocks)。打开页面时读一次 —— 读历史水合的条目刚由卡片 / 监控面板读过,跳过;
   // 在跑的子代理结束时再读一次,结束后以历史为准。读不回来就保持原样(只画流);转写位置还不知道时等它出现再读。

@@ -176,6 +176,7 @@ import {
 import {
   stripSummary, tailBlockInfo, latestToolTitles,
   promoteLiveWorkGroupBucket, clearLiveWorkGroupBucket, settleLiveWorkGroupBucket, linkWorkGroupTurnAliases,
+  shouldSettleWorkGroupsOnStreamEnd, collectRoundTurnUuidsForSettle,
 } from './utils/streamStatus.js';
 import { initialSpan, extendUp, needsExtend, sliceRows, resolveAutoFrom } from './utils/mountWindow.js';
 import { historyMessageKey, HISTORY_PAGE_SIZE, pagingHasOlder, persistedTurnCount } from './utils/historyPaging.js';
@@ -7216,6 +7217,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 跨会话残留无害:uuid 全局唯一,判据只与【本会话已渲染的 turn】比对。存数组进 state 前
   // 必须拷贝(`[...roundUuidsRef.current]`),绝不把活的 Set 塞进 chatMessages。
   const roundUuidsRef = useRef(new Set());
+  const reattachTargetUuidRef = useRef(null);
   // "重做此工具"进行中的 turn uuid——只控制转圈指示器的显示。截断由 turn 上的
   // _retryTrimToolId 标记负责(回退状态需一直保持),指示器在重跑流式内容出现后清掉,
   // 否则会一直转(用户报告:AI 回复完成后仍显示"正在重做")。
@@ -12787,6 +12789,26 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (isClear && isCliNoContentPlaceholder(accumulatedText)) {
         accumulatedText = '';
       }
+      // r396 (BUG-03): 仅在真终态或用户主动停止时结算工作组展开态；网络闪断/切走重连全假时保留桶。
+      // 即使无快照重接流未累积新文本/工具块，也结算本轮重接回合与尾巴桶。
+      const canSettleWorkGroups = shouldSettleWorkGroupsOnStreamEnd({
+        sawDoneEvent,
+        sawTopResult,
+        endedClean,
+        turnAborted,
+      });
+      const reattachTailSettleUuid = `reattach-tail:${streamOwnerKeyRef.current || streamSid || initialWorkBucketKey}`;
+      if (canSettleWorkGroups && !(accumulatedText || accumulatedThinking || currentToolCalls.length > 0)) {
+        const emptySettleUuids = collectRoundTurnUuidsForSettle({
+          streamOwnUuids,
+          resultAssistantUuids,
+          roundUuids: roundUuidsRef.current,
+          reattachActiveUuid: reattachTargetUuidRef.current,
+          reattachTailUuid: reattachTailSettleUuid,
+        });
+        settleLiveWorkGroupBucket(streamSid || initialWorkBucketKey, emptySettleUuids);
+        linkWorkGroupTurnAliases(emptySettleUuids);
+      }
       if (accumulatedText || accumulatedThinking || currentToolCalls.length > 0) {
         producedReply = true;
         // reattach 不 push 本地副本:accumulatedText 只是 detach 之后被重放的那半截,
@@ -12813,16 +12835,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ...streamOwnUuids,
           ...resultAssistantUuids,
         ];
-        // r386:回复完成统一结算为折叠——流式期的展开态不继承进回合表,定稿本地副本与历史回合开局都收起。
-        // 同一回合的多个 uuid 互登记为别名,完成后用户手点的状态在本地副本换成历史回合后仍沿用同一份记录。
-        const settleTurnUuids = [...new Set([
+        // r386 / r396: 回复完成统一结算为折叠——仅在真终态或主动停止时清流式桶与回合表记录。
+        const settleTurnUuids = collectRoundTurnUuidsForSettle({
           finalTurnUuid,
-          ...streamOwnUuids,
-          ...resultAssistantUuids,
-          ...roundUuidsRef.current,
-        ])];
-        settleLiveWorkGroupBucket(streamSid || initialWorkBucketKey, settleTurnUuids);
-        linkWorkGroupTurnAliases(settleTurnUuids);
+          streamOwnUuids,
+          resultAssistantUuids,
+          roundUuids: roundUuidsRef.current,
+          reattachActiveUuid: reattachTargetUuidRef.current,
+          reattachTailUuid: reattachTailSettleUuid,
+        });
+        if (canSettleWorkGroups) {
+          settleLiveWorkGroupBucket(streamSid || initialWorkBucketKey, settleTurnUuids);
+          linkWorkGroupTurnAliases(settleTurnUuids);
+        }
         // r361b 第 1 段灯箱交接：流式气泡 → 本地定稿副本 / 已知真实 assistant uuid
         const lbSourceKeys = new Set([
           streamSid || initialWorkBucketKey,
@@ -13352,6 +13377,21 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // 孪生 —— CLI 不把 permission_denied 写进转写),整清会让它们在回合结束时
             // 凭空消失(拒绝原因只闪现几秒);保留,切会话/刷新时自然清掉。
             try { await fetchMessagesForTab(finalizeSid, finalizePh, { silent: true }); } catch {}
+            // r396 (BUG-03): 历史刷新完成后补结算本轮全部已落盘回合（含重接前历史首条 turn uuid 与尾巴键）。
+            if (shouldSettleWorkGroupsOnStreamEnd({ sawDoneEvent: streamSawDone, sawTopResult, endedClean, turnAborted })) {
+              const postFetchSettleUuids = collectRoundTurnUuidsForSettle({
+                streamOwnUuids,
+                resultAssistantUuids,
+                roundUuids: roundUuidsRef.current,
+                reattachActiveUuid: reattachTargetUuidRef.current,
+                reattachTailUuid: `reattach-tail:${streamOwnerKeyRef.current || streamSid || initialWorkBucketKey}`,
+                persistedMessages: getLocalMessages(),
+                roundStartTs: turnStreamStart || 0,
+              });
+              settleLiveWorkGroupBucket(streamSid || initialWorkBucketKey, postFetchSettleUuids);
+              linkWorkGroupTurnAliases(postFetchSettleUuids);
+              reattachTargetUuidRef.current = null;
+            }
             localCopiesCleared = true; // r119:见声明处 —— 之后不许再补本地副本
             setChatMessages((prev) => {
               if (!isCurrentTurn()) return prev; // await 期间开了新回合 → 不清在途消息
@@ -16455,6 +16495,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
     return null;
   }, [reattachEntries, reattachStreamToolIds, isStreaming, selectedSession?.sessionId, peerPlacement.list]);
+  reattachTargetUuidRef.current = reattachActiveUuid || reattachHostUuid || null;
   // 词取自重新接上的流(与原来底部那行同源同函数);流里还什么都没有(「连接中」)时不给词,
   // 由头行按历史里这一组的 blocks 取词 —— 历史已经证明这一轮有产出,头行写「连接中」不对。
   const reattachLabel = reattachHostUuid ? streamingLineLabel({
@@ -16488,15 +16529,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     reattach: true, stopping, compacting: liveCompacting,
     label: reattachTailLabelUse, startedAt: reattachStartedAt, headExtra: reattachHeadExtra,
   } : null), [reattachTailHosted, stopping, liveCompacting, reattachTailLabelKey, reattachStartedAt, reattachHeadExtra]); // eslint-disable-line react-hooks/exhaustive-deps
+  const reattachTailOwnerKey = streamOwnerKeyRef.current || selectedSession?.sessionId || sessionQueueKey;
+  const reattachTailUuid = `reattach-tail:${reattachTailOwnerKey}`;
   const reattachTailView = useMemo(() => {
     if (!reattachTailBlocks.length) return null;
     const bubble = (
       <TurnBubble turn={{
-        uuid: 'reattach-tail', type: 'turn', timestamp: new Date().toISOString(), model: streamingModel,
+        uuid: reattachTailUuid, type: 'turn', timestamp: new Date().toISOString(), model: streamingModel,
+        sessionId: selectedSession?.sessionId || null,
+        ownerKey: reattachTailOwnerKey,
         text: [], thinking: [], toolCalls: [],
         blocks: reattachTailBlocks,
         usage: null,
-      }} />
+      }} isLiveTurn={true} />
     );
     return (
       <div data-turn-role="reattach-tail">
@@ -16507,7 +16552,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         </StripRoundContext.Provider>
       </div>
     );
-  }, [reattachTailBlocks, streamingModel, reattachTailHostValue]);
+  }, [reattachTailBlocks, streamingModel, reattachTailHostValue, reattachTailUuid, reattachTailOwnerKey, selectedSession?.sessionId]);
   // r361a (P0-THINK-01): 并入后非 partial legacy 切口偏移切片与底部 StreamingStatusLine 可展开条目（零双份渲染）。
   const tailLegacySlice = useMemo(() => {
     if (!Array.isArray(liveSteerSegments) || !liveSteerSegments.length) return null;
