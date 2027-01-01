@@ -1,10 +1,24 @@
 #!/usr/bin/env node
+const fs = require('fs');
 const { spawnSync, execFileSync } = require('child_process');
-const { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } = require('fs');
+const { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, chmodSync } = fs;
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
 const stashRoot = path.join(root, '.cgui-local-disabled');
+
+function moveFileWithExdevFallback(src, dest, fsImpl = fs) {
+  try {
+    fsImpl.renameSync(src, dest);
+  } catch (err) {
+    if (!err || err.code !== 'EXDEV') throw err;
+    fsImpl.copyFileSync(src, dest);
+    if (!fsImpl.existsSync(dest)) {
+      throw new Error(`cross-device copy verification failed: ${dest}`);
+    }
+    fsImpl.unlinkSync(src);
+  }
+}
 
 function walk(dir, matcher, out = []) {
   if (!existsSync(dir)) return out;
@@ -45,28 +59,56 @@ function moveLocalFilesOut(moved) {
     if (existsSync(dest)) {
       throw new Error(`temporary local stash already exists: ${path.relative(root, dest)}`);
     }
+    mkdirSync(stashRoot, { recursive: true, mode: 0o700 });
+    try { chmodSync(stashRoot, 0o700); } catch {}
     mkdirSync(path.dirname(dest), { recursive: true });
-    renameSync(file, dest);
-    moved.push([dest, file]);
+    moveFileWithExdevFallback(file, dest, fs);
+    moved.push({ orig: file, stash: dest });
   }
 }
 
-function restoreLocalFiles(moved) {
-  // 逐个 try/catch:某个还原失败不应中断其余文件还原(否则工作区一半文件还躺在
-  // .cgui-local-disabled、一半已还原且无提示)。失败聚合后统一报,提示手动恢复。
-  const failed = [];
-  for (const [from, to] of moved.reverse()) {
+function restoreLocalFiles(moved, { fsImpl = fs } = {}) {
+  // 逐项尽力恢复：单个失败不中断其余文件恢复，全部失败项汇总后抛出 LOCAL_RESTORE_FAILED，
+  // 阻止调用方 finally 提前清空暂存区备份。
+  const items = Array.isArray(moved) ? [...moved].reverse() : [];
+  const failures = [];
+  for (const item of items) {
+    const from = item?.stash;
+    const to = item?.orig;
+    if (!from || !to) continue;
     try {
-      if (!existsSync(from)) continue;
-      mkdirSync(path.dirname(to), { recursive: true });
-      renameSync(from, to);
+      if (!fsImpl.existsSync(from)) continue;
+      fsImpl.mkdirSync(path.dirname(to), { recursive: true });
+      moveFileWithExdevFallback(from, to, fsImpl);
     } catch (e) {
-      failed.push(`${path.relative(root, from)} → ${path.relative(root, to)}: ${e.message}`);
+      failures.push({
+        orig: to,
+        stash: from,
+        message: e?.message || String(e),
+        code: e?.code || null,
+      });
     }
   }
-  if (failed.length) {
-    console.error('[public-build] ⚠️ 以下本地文件未能自动还原,请手动从 .cgui-local-disabled/ 移回:');
-    for (const f of failed) console.error(`  - ${f}`);
+  if (failures.length > 0) {
+    console.error('[public-build] ⚠️ 以下本地文件未能自动还原,暂存备份已保留,请手动移回:');
+    for (const f of failures) {
+      console.error(`  - ${f.stash} → ${f.orig}: ${f.message}`);
+    }
+    const err = new Error(`Failed to restore ${failures.length} local file(s)`);
+    err.code = 'LOCAL_RESTORE_FAILED';
+    err.failures = failures;
+    throw err;
+  }
+}
+
+async function withStashedLocalFiles({ stashRoot: rootToClean, moved, runTask, fsImpl = fs } = {}) {
+  try {
+    return await runTask();
+  } finally {
+    restoreLocalFiles(moved, { fsImpl });
+    if (rootToClean) {
+      try { fsImpl.rmSync(rootToClean, { recursive: true, force: true }); } catch {}
+    }
   }
 }
 
@@ -173,46 +215,53 @@ function verifyMacBundleAfterBuild() {
   return 0;
 }
 
-const mode = process.argv[2] || 'build';
-const command = mode === 'tauri'
-  ? ['cargo', ['tauri', 'build', ...process.argv.slice(3)]]
-  : mode === 'build'
-    ? ['npm', ['run', 'build:local']]
-    : null;
+module.exports = {
+  moveFileWithExdevFallback,
+  restoreLocalFiles,
+  withStashedLocalFiles,
+};
 
-if (!command) {
-  console.error('usage: node scripts/public-build.cjs [build|tauri]');
-  process.exit(2);
-}
+if (require.main === module) {
+  const mode = process.argv[2] || 'build';
+  const command = mode === 'tauri'
+    ? ['cargo', ['tauri', 'build', ...process.argv.slice(3)]]
+    : mode === 'build'
+      ? ['npm', ['run', 'build:local']]
+      : null;
 
-let moved = [];
-let status = 1;
-try {
-  moveLocalFilesOut(moved);
-  const signEnv = (mode === 'tauri' && command[0] === 'cargo') ? localSignEnv() : {};
-  // r326: 正式打包前先确定 APPLE_SIGNING_IDENTITY，再准备并签好随包运行时（严禁打包后再改写已签名字节）。
-  if (mode === 'tauri' && process.env.CGUI_SKIP_PREPARE_RUNTIME !== '1') {
-    const prepStatus = run('node', ['scripts/prepare-bundled-runtime.mjs'], signEnv);
-    if (prepStatus !== 0) {
-      status = prepStatus;
+  if (!command) {
+    console.error('usage: node scripts/public-build.cjs [build|tauri]');
+    process.exit(2);
+  }
+
+  let moved = [];
+  let status = 1;
+  try {
+    moveLocalFilesOut(moved);
+    const signEnv = (mode === 'tauri' && command[0] === 'cargo') ? localSignEnv() : {};
+    // r326: 正式打包前先确定 APPLE_SIGNING_IDENTITY，再准备并签好随包运行时（严禁打包后再改写已签名字节）。
+    if (mode === 'tauri' && process.env.CGUI_SKIP_PREPARE_RUNTIME !== '1') {
+      const prepStatus = run('node', ['scripts/prepare-bundled-runtime.mjs'], signEnv);
+      if (prepStatus !== 0) {
+        status = prepStatus;
+      } else {
+        status = run(command[0], command[1], signEnv);
+      }
     } else {
       status = run(command[0], command[1], signEnv);
     }
-  } else {
-    status = run(command[0], command[1], signEnv);
+  } finally {
+    restoreLocalFiles(moved);
+    // restoreLocalFiles throws LOCAL_RESTORE_FAILED if any file failed to restore,
+    // skipping rmSync(stashRoot) so backup files are never lost.
+    try { rmSync(stashRoot, { recursive: true, force: true }); } catch {}
   }
-} finally {
-  restoreLocalFiles(moved);
-  // restoreLocalFiles only renames files back, leaving empty dir scaffolding in
-  // the stash. Remove it so it doesn't accumulate. If a restore threw above, the
-  // throw exits before this line, preserving the stash for manual recovery.
-  try { rmSync(stashRoot, { recursive: true, force: true }); } catch {}
-}
 
-if (status !== 0) process.exit(status);
-if (mode === 'tauri') {
-  const verifyStatus = verifyMacBundleAfterBuild();
-  if (verifyStatus !== 0) process.exit(verifyStatus);
-  process.env.CGUI_AUDIT_TAURI_BUNDLE = '1';
+  if (status !== 0) process.exit(status);
+  if (mode === 'tauri') {
+    const verifyStatus = verifyMacBundleAfterBuild();
+    if (verifyStatus !== 0) process.exit(verifyStatus);
+    process.env.CGUI_AUDIT_TAURI_BUNDLE = '1';
+  }
+  process.exit(run('node', ['scripts/audit-public.cjs']));
 }
-process.exit(run('node', ['scripts/audit-public.cjs']));
