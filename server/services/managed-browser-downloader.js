@@ -16,6 +16,8 @@ import {
   parseSafeJson,
 } from '../utils/managed-browser-guard.js';
 import { detectBrowsers } from './managed-browser-detect.js';
+import { isWindowsReservedPathSegment } from '../utils/win-reserved.js';
+import { atomicWriteJsonSync } from '../utils/atomic-json.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCK_FILE_PATH = path.resolve(__dirname, '..', '..', 'vendor', 'managed-browser.lock.json');
@@ -38,7 +40,6 @@ const HARD_MAX_RATIO = 32;
 const MAX_SYMLINK_HOPS = 16;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const WIN_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 
 // ── 纯 JS CRC32 兜底（当 Node 无 zlib.crc32 时使用）───────────────────────────
 const CRC32_TABLE = (() => {
@@ -155,7 +156,7 @@ export function validateZipEntryName(rawName) {
     if (/[.\s]$/.test(seg)) {
       throw archiveError(`ZIP 条目段含非法尾点或尾空格: ${rawName}`);
     }
-    if (WIN_RESERVED_NAME_RE.test(seg)) {
+    if (isWindowsReservedPathSegment(seg)) {
       throw archiveError(`ZIP 条目命中 Windows 保留设备名: ${rawName}`);
     }
     if (/[\x00-\x1f<>:"|?*]/.test(seg)) {
@@ -1449,31 +1450,20 @@ async function runDownloadPipeline({ jobId, requestedSource, lockEntry, runtimeR
     verifyExtractedExecutable(extractDir, lockEntry.executableRelPath);
     const currentDir = path.join(runtimeRoot, 'current');
     const backupDir = path.join(runtimeRoot, `.old-${crypto.randomBytes(3).toString('hex')}`);
-    const hadOld = fs.existsSync(currentDir);
-    if (hadOld) {
-      await renameWithRetry(currentDir, backupDir);
-    }
-    try {
-      await renameWithRetry(extractDir, currentDir);
-      const meta = {
-        version: lockEntry.version,
-        platKey: lockEntry.platKey,
-        executableRelPath: lockEntry.executableRelPath,
-        sha256: lockEntry.sha256,
-        installedAt: new Date().toISOString(),
-      };
-      const metaTmp = path.join(runtimeRoot, `.current-${crypto.randomBytes(3).toString('hex')}.json`);
-      fs.writeFileSync(metaTmp, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
-      fs.renameSync(metaTmp, path.join(runtimeRoot, 'current.json'));
-      if (hadOld) {
-        try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      }
-    } catch (actErr) {
-      if (hadOld && fs.existsSync(backupDir) && !fs.existsSync(currentDir)) {
-        try { fs.renameSync(backupDir, currentDir); } catch { /* ignore */ }
-      }
-      throw actErr;
-    }
+    const meta = {
+      version: lockEntry.version,
+      platKey: lockEntry.platKey,
+      executableRelPath: lockEntry.executableRelPath,
+      sha256: lockEntry.sha256,
+      installedAt: new Date().toISOString(),
+    };
+    activateStagedRuntime({
+      currentDir,
+      stageDir: extractDir,
+      backupDir,
+      metaPath: path.join(runtimeRoot, 'current.json'),
+      metaPayload: meta,
+    });
 
     setPhase('ready', 'done', { error: null });
   } catch (err) {
@@ -1552,4 +1542,57 @@ export function deleteManagedRuntime({ isBrowserRunning = false, homeOverride = 
     removed = true;
   }
   return { ok: true, removed };
+}
+
+/**
+ * 同步激活暂存的托管浏览器运行时目录：
+ * - 升级场景（currentDir 已存在）：先移至 backupDir，再将 stageDir 移至 currentDir 并写 metaPath；
+ *   若写 metaPath 失败，清理半成品 currentDir 并恢复 backupDir -> currentDir；成功后清理 backupDir。
+ * - 首次安装场景（currentDir 不存在）：将 stageDir 移至 currentDir 后若写 metaPath 失败，清理半成品 currentDir。
+ */
+export function activateStagedRuntime({
+  currentDir,
+  stageDir,
+  backupDir,
+  metaPath,
+  metaPayload,
+  writeMetaSync = (p, data) => atomicWriteJsonSync(p, data),
+} = {}) {
+  if (backupDir && fs.existsSync(backupDir)) {
+    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+  let hadBackup = false;
+  let promoted = false;
+  if (fs.existsSync(currentDir)) {
+    fs.renameSync(currentDir, backupDir);
+    hadBackup = true;
+  }
+  try {
+    fs.renameSync(stageDir, currentDir);
+    promoted = true;
+    writeMetaSync(metaPath, metaPayload);
+  } catch (err) {
+    let rollbackError = null;
+    if (promoted && fs.existsSync(currentDir)) {
+      try {
+        fs.rmSync(currentDir, { recursive: true, force: true });
+      } catch (rmErr) {
+        rollbackError = rmErr;
+      }
+    }
+    if (hadBackup && fs.existsSync(backupDir) && !fs.existsSync(currentDir)) {
+      try {
+        fs.renameSync(backupDir, currentDir);
+      } catch (restoreErr) {
+        rollbackError = rollbackError || restoreErr;
+      }
+    }
+    if (rollbackError && err && typeof err === 'object') {
+      err.rollbackError = rollbackError;
+    }
+    throw err;
+  }
+  if (hadBackup && backupDir && fs.existsSync(backupDir)) {
+    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
 }

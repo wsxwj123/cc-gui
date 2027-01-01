@@ -1228,12 +1228,18 @@ function runGitProcess(args, { env, cwd = null, timeoutMs = GIT_CMD_TIMEOUT_MS, 
 
     let pollTimer = null;
     if (watchDir) {
+      let measuring = false;
       pollTimer = setInterval(async () => {
-        if (settled) return;
-        const sz = await computeDirSizeBytes(watchDir).catch(() => 0);
-        if (sz > maxWatchBytes) {
-          sizeExceeded = true;
-          triggerKill();
+        if (settled || measuring) return;
+        measuring = true;
+        try {
+          const sz = await computeDirSizeBytes(watchDir).catch(() => 0);
+          if (sz > maxWatchBytes) {
+            sizeExceeded = true;
+            triggerKill();
+          }
+        } finally {
+          measuring = false;
         }
       }, 250);
       pollTimer.unref?.();

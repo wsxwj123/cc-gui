@@ -30,16 +30,63 @@ const GROUP_HEADING = /^###\s+(.*)$/;
 const BULLET = /^[-*]\s+(.*)$/;
 const SUB_BULLET = /^\s+[-*]\s+(.*)$/;
 
-// 语义化版本降序比较(新的排前面)。预发布后缀只参与字符串兜底比较,够用。
+const STRICT_SEMVER_RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const LOOSE_SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+
+function parseSemver(v) {
+  const s = String(v ?? '').trim();
+  const m = s.match(STRICT_SEMVER_RE) || s.match(LOOSE_SEMVER_RE);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split('.') : null,
+  };
+}
+
+function compareAsciiDesc(a, b) {
+  if (a === b) return 0;
+  return a > b ? -1 : 1;
+}
+
+// 语义化版本降序比较（更新返回 < 0，更旧返回 > 0，相等或仅 +build 元数据不同返回 0）。
 export function compareVersions(a, b) {
-  const pa = String(a).split(/[.\-+]/);
-  const pb = String(b).split(/[.\-+]/);
-  for (let i = 0; i < 3; i++) {
-    const na = Number(pa[i]) || 0;
-    const nb = Number(pb[i]) || 0;
-    if (na !== nb) return nb - na;
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  const pa = parseSemver(sa);
+  const pb = parseSemver(sb);
+  if (!pa || !pb) {
+    return compareAsciiDesc(sa, sb);
   }
-  return String(b).localeCompare(String(a));
+  if (pa.major !== pb.major) return pb.major - pa.major;
+  if (pa.minor !== pb.minor) return pb.minor - pa.minor;
+  if (pa.patch !== pb.patch) return pb.patch - pa.patch;
+  // 同主次修订号：正式版优先（排在前面）于预发布版
+  if (!pa.prerelease && !pb.prerelease) return 0;
+  if (!pa.prerelease) return -1;
+  if (!pb.prerelease) return 1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === undefined) return 1;  // 标识符更短的预发布版更旧
+    if (ib === undefined) return -1;
+    if (ia === ib) continue;
+    const aNum = DIGITS_ONLY_RE.test(ia);
+    const bNum = DIGITS_ONLY_RE.test(ib);
+    if (aNum && bNum) {
+      const diff = Number(ib) - Number(ia);
+      if (diff !== 0) return diff;
+    } else if (aNum !== bNum) {
+      // SemVer 2.0.0 §11：数字标识符优先级低于字母标识符
+      return aNum ? 1 : -1;
+    } else {
+      return compareAsciiDesc(ia, ib);
+    }
+  }
+  return 0;
 }
 
 // CHANGELOG 文本 → [{ version, date, groups:[{ title, items:[string] }] }],新→旧。
@@ -95,7 +142,8 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function generate({ changelogPath = DEFAULT_CHANGELOG, outDir = DEFAULT_OUT_DIR, force = false } = {}) {
   let text = '';
   try { text = readFileSync(changelogPath, 'utf8'); } catch { text = ''; } // 缺文件 = 空 index,不炸构建
-  const hash = sha256(text);
+  const normalizedText = text.replace(/\r\n?/g, '\n');
+  const hash = sha256(normalizedText);
   const hashPath = join(outDir, HASH_FILE);
   const indexPath = join(outDir, INDEX_FILE);
   if (!force && existsSync(hashPath) && existsSync(indexPath)) {

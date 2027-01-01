@@ -193,7 +193,7 @@ withTmp('anchor', (tmp) => {
 
   const manifest = {
     schemaVersion: 1,
-    target: `${process.platform}-${process.arch}`,
+    target: `${(process.platform === 'darwin' || process.platform === 'win32') ? process.platform : 'darwin'}-${process.arch}`,
     generatedAt: '2026-12-28T00:00:00Z',
     signatureMode: 'none',
     npmVersion: '10.9.0',
@@ -358,14 +358,19 @@ if (process.platform !== 'win32') {
     assert.equal(files.some((f) => f.path === 'bin/npm'), true, '实体包装脚本 bin/npm 须写入 manifest.files');
     assert.equal(npmEntries.npm.sha256, sha256(npmCli), 'npmEntries 须记录底层实体入口哈希');
 
+    const partialNotesBuf = Buffer.from('ok\n');
+    const manifestFilesWithNotes = [
+      ...files,
+      { path: 'partial-notes.txt', size: partialNotesBuf.length, sha256: sha256(partialNotesBuf), executable: false },
+    ];
     const validManifest = {
       schemaVersion: 1,
-      target: `${process.platform}-${process.arch}`,
+      target: `${(process.platform === 'darwin' || process.platform === 'win32') ? process.platform : 'darwin'}-${process.arch}`,
       generatedAt: '2026-12-28T00:00:00Z',
       signatureMode: 'none',
       npmVersion: '10.9.9',
       tools: { node: { version: '22.24.0', license: 'MIT', emulated: false, entry: 'bin/node', npmEntries } },
-      files,
+      files: manifestFilesWithNotes,
     };
     fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify(validManifest));
     const vOk = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
@@ -393,7 +398,7 @@ if (process.platform !== 'win32') {
     // M7: 空 files 数组须被 verify-only 拒绝
     fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify({
       schemaVersion: 1,
-      target: `${process.platform}-${process.arch}`,
+      target: `${(process.platform === 'darwin' || process.platform === 'win32') ? process.platform : 'darwin'}-${process.arch}`,
       generatedAt: '2026-12-28T00:00:00Z',
       signatureMode: 'none',
       tools: {},
@@ -497,7 +502,7 @@ if (process.platform === 'darwin') {
         fs.writeFileSync(lf, JSON.stringify({
           version: 1,
           targets: {
-            [`${process.platform}-${process.arch}`]: {
+            [`${(process.platform === 'darwin' || process.platform === 'win32') ? process.platform : 'darwin'}-${process.arch}`]: {
               rg: {
                 version: '1.0.0', license: 'MIT', url: 'https://127.0.0.1:1/big.tar.xz',
                 mirrors: [], sha256: sha256(fs.readFileSync(arch)), archiveType: 'tar.xz',
@@ -578,7 +583,7 @@ withTmp('m4-alias-and-diag', (tmp) => {
   fs.writeFileSync(path.join(rtDir, 'bin', 'uvx'), uvBuf, { mode: 0o755 });
   fs.writeFileSync(path.join(rtDir, 'manifest.json'), JSON.stringify({
     schemaVersion: 1,
-    target: `${process.platform}-${process.arch}`,
+    target: `${(process.platform === 'darwin' || process.platform === 'win32') ? process.platform : 'darwin'}-${process.arch}`,
     generatedAt: '2026-12-28T00:00:00Z',
     signatureMode: 'none',
     tools: { uv: { version: '0.14.0', license: 'MIT OR Apache-2.0', emulated: false, entry: 'bin/uv' } },

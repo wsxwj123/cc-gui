@@ -310,7 +310,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = null, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false, ephemeralDraft = false, onEphemeralDirtyChange = null }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = null, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false, ephemeralDraft = false, onEphemeralDirtyChange = null, onComposerDirtyChange = null }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -773,6 +773,21 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
     );
     onEphemeralDirtyChange(hasContent);
   }, [ephemeralDraft, onEphemeralDirtyChange, text, attachments, draftContextChips]);
+
+  // r394: 仅在输入框草稿脏态 false <-> true 翻转时通知父组件，避免每次按键重渲 SessionDetail
+  const lastComposerDirtyRef = useRef(false);
+  useEffect(() => {
+    if (typeof onComposerDirtyChange !== 'function') return;
+    const hasContent = Boolean(
+      (typeof text === 'string' && text.trim().length > 0)
+      || (Array.isArray(attachments) && attachments.length > 0)
+      || (Array.isArray(draftContextChips) && draftContextChips.length > 0),
+    );
+    if (lastComposerDirtyRef.current !== hasContent) {
+      lastComposerDirtyRef.current = hasContent;
+      onComposerDirtyChange(hasContent);
+    }
+  }, [onComposerDirtyChange, text, attachments, draftContextChips]);
 
   // r26-B2③:切会话防串 —— 本 pane 名下的 sendable claim 若其来源会话不是当前 permKey
   // (窗格切到了别的会话),释放回源会话队列(可见 needs-review):A 会话取回的草稿绝不

@@ -9,7 +9,8 @@ import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import fileRewindRoutes from './routes/file-rewind.js';
-import chatRoutes, { queueShutdownDeps, getActiveChatProcesses, abortAllChatSlotsForShutdown } from './routes/chat.js';
+import chatRoutes, { queueShutdownDeps, getActiveChatProcesses, abortAllChatSlotsForShutdown, isSessionTurnRunning } from './routes/chat.js';
+import { isGuiManagedSessionFileChange } from './utils/gui-session-writes.js';
 import sessionProvidersRoutes, { sessionProvidersBodyErrorHandler } from './routes/session-providers.js';
 import { setMainServerRef, shutdownAllProxiesAndRoutes } from './services/proxy-route-registry.js';
 import { handleProviderConfigChanged, sweepOrphanTmpSettings } from './services/session-providers.js';
@@ -116,6 +117,8 @@ import {
 } from './services/managed-browser-canvas-ws.js';
 import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
+import { createHttpCompressionMiddleware } from './utils/http-compression.js';
+import { applyStaticAssetCacheHeaders } from './utils/static-cache-headers.js';
 import {
   isSessionProviderEndpoint,
   isTunnelRestrictedRead,
@@ -389,6 +392,10 @@ const app = express();
 app.use(pathNormalizationMiddleware);
 // r331b (选项 A): 独立内部 MCP 通道挂载在全局 25mb jsonParser / window-gate / authMiddleware 之前，自带 5 重独立门禁
 app.use(managedBrowserInternalMcpRouter);
+// r394: 零依赖异步流式 Brotli/Gzip 压缩中间件（自动绕过 SSE、Set-Cookie、敏感端点、Range/206、HEAD 与小包）
+app.use(createHttpCompressionMiddleware({
+  shouldSkip: (req) => isSessionProviderEndpoint(req),
+}));
 // r300 (A02) / r371: 确保 /api/automations*（含大小写/重斜杠变体）的全部响应均携带 no-store 头。
 app.use((req, res, next) => {
   if (matchesApiPrefix(req, '/api/automations')) {
@@ -1446,13 +1453,7 @@ if (existsSync(clientDist)) {
     // per-request meta tag (busts stuck browser HTML caches).
     index: false,
     setHeaders: (res, filePath) => {
-      if (filePath.endsWith('index.html')) {
-        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-        res.setHeader('Pragma', 'no-cache');
-        res.setHeader('Expires', '0');
-      } else if (filePath.includes('/assets/')) {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      }
+      applyStaticAssetCacheHeaders(res, filePath, { rootDir: clientDist });
     },
   }));
   app.get('/{*splat}', async (req, res) => {
@@ -1930,7 +1931,10 @@ if (process.env.CGUI_DISABLE_FILE_WATCHER !== '1') {
       if (normPath.endsWith('/.claude/settings.json')) {
         broadcastProviderChange(normPath);
       }
-      broadcast({ type: 'file-change', eventType, path: normPath });
+      const guiManaged = normPath.endsWith('.jsonl')
+        ? isGuiManagedSessionFileChange(normPath, { isTurnRunning: isSessionTurnRunning })
+        : false;
+      broadcast({ type: 'file-change', eventType, path: normPath, guiManaged });
     });
   } catch {
     console.warn('File watcher failed to start (chokidar)');

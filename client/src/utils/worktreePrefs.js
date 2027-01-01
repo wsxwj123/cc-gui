@@ -1,6 +1,8 @@
 // r352 M10: 独立分支（Git Worktree）前端偏好与同源校验（4 项均 100% 真实生效）
 // 校验规则与后端 server/services/worktree-ops.js 的 WORKTREE_NAME_RE / isValidWorktreeName 完全同源。
 
+import { isWindowsReservedPathSegment } from '../../../server/utils/win-reserved.js';
+
 export const WT_DEFAULT_MODE_KEY = 'cgui-wt-default-mode';
 export const WT_NAME_PREFIX_KEY = 'cgui-wt-name-prefix';
 export const WT_AUTO_ARCHIVE_KEY = 'cgui-wt-auto-archive';
@@ -11,8 +13,6 @@ export const WT_VISIBILITY_EVENT = 'cgui:worktree-visibility';
 
 export const WORKTREE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const WORKTREE_PREFIX_MAX_LEN = 32;
-
-const WINDOWS_RESERVED_DEVICE_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 
 /**
  * 校验用户配置的自动分支前缀（允许留空）。
@@ -53,7 +53,7 @@ export function validateWorktreePrefix(raw) {
   if (/\.lock$/i.test(raw)) {
     return { ok: false, error: '前缀不能以 .lock 结尾。' };
   }
-  if (WINDOWS_RESERVED_DEVICE_RE.test(raw)) {
+  if (isWindowsReservedPathSegment(raw)) {
     return { ok: false, error: '前缀不能使用 Windows 保留设备名（如 CON、NUL、COM1 等）。' };
   }
   return { ok: true, value: raw };
@@ -67,7 +67,7 @@ export function isValidWorktreeNameClient(name) {
   if (name.includes('..')) return false;
   if (name.endsWith('.')) return false;
   if (/\.lock$/i.test(name)) return false;
-  if (WINDOWS_RESERVED_DEVICE_RE.test(name)) return false;
+  if (isWindowsReservedPathSegment(name)) return false;
   return true;
 }
 

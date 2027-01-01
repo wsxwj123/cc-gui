@@ -643,9 +643,10 @@ export async function startManagedTunnel({
     tailLog = '';
     activeSecrets = [...genSecrets];
 
-    const args = mode === 'named'
-      ? ['tunnel', '--no-autoupdate', 'run']
-      : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${boundLocalPort}`];
+    const args = buildCloudflaredTunnelArgs({
+      mode,
+      localOriginUrl: `http://127.0.0.1:${boundLocalPort}`,
+    });
     const env = buildIsolatedCloudflaredEnv(isoHome, { namedToken: namedCfg?.token || null });
 
     let child;
@@ -973,6 +974,13 @@ export async function emergencyStopManagedTunnel() {
     auditEvent: 'tunnel_emergency_stopped',
     auditDetail: '执行紧急熔断关停，已强杀隧道进程并踢出全部公网设备',
   });
+}
+
+export function buildCloudflaredTunnelArgs({ mode, localOriginUrl } = {}) {
+  if (mode === 'named') {
+    return ['tunnel', '--protocol', 'http2', '--no-autoupdate', 'run'];
+  }
+  return ['tunnel', '--protocol', 'http2', '--no-autoupdate', '--url', localOriginUrl];
 }
 
 // ── 退出钩子注册（release 异步释放 + kill/exit 同步兜底） ─────────────────────

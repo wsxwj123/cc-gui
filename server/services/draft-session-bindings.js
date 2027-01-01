@@ -3,13 +3,16 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sameProjectDirName } from '../utils/safe-path.js';
+import { atomicWriteText } from '../utils/atomic-json.js';
+
+const DEFAULT_FS = { mkdir, readFile, rename, unlink, writeFile };
 
 export const DRAFT_SESSION_BINDINGS_MAX = 256;
 export const DRAFT_SESSION_BINDINGS_FILE = join(homedir(), '.claude-gui', 'draft-session-bindings.json');
 
 export function createDraftSessionBindingsStore({
   file = DRAFT_SESSION_BINDINGS_FILE,
-  fs = { mkdir, readFile, rename, unlink, writeFile },
+  fs = DEFAULT_FS,
   now = () => Date.now(),
   makeTempId = () => randomUUID(),
 } = {}) {
@@ -55,15 +58,19 @@ export function createDraftSessionBindingsStore({
       const bounded = Object.fromEntries(Object.entries(next)
         .sort(([, a], [, b]) => Number(b?.at || 0) - Number(a?.at || 0))
         .slice(0, DRAFT_SESSION_BINDINGS_MAX));
-      await fs.mkdir(dirname(file), { recursive: true, mode: 0o700 });
-      const temp = `${file}.tmp-${makeTempId()}`;
-      try {
-        // 内容含会话/项目标识:按用户私有落盘,不跟随 umask 放宽。
-        await fs.writeFile(temp, JSON.stringify(bounded), { encoding: 'utf8', mode: 0o600 });
-        await fs.rename(temp, file);
-      } catch (error) {
-        try { await fs.unlink(temp); } catch {}
-        throw error;
+      const serialized = JSON.stringify(bounded);
+      if (fs === DEFAULT_FS) {
+        await atomicWriteText(file, serialized, { mode: 0o600, dirMode: 0o700 });
+      } else {
+        await fs.mkdir(dirname(file), { recursive: true, mode: 0o700 });
+        const temp = `${file}.tmp-${makeTempId()}`;
+        try {
+          await fs.writeFile(temp, serialized, { encoding: 'utf8', mode: 0o600 });
+          await fs.rename(temp, file);
+        } catch (error) {
+          try { await fs.unlink(temp); } catch {}
+          throw error;
+        }
       }
       return bounded[draftId];
     });

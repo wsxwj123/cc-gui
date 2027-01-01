@@ -1174,6 +1174,8 @@ export class CuRuntimeManager {
       const onExit = () => finish(true);
       child.once('exit', onExit);
       if (state && state.exited) { finish(true); return; }
+      // r394 审查修正：此处的 timer/poll 是下面 await Promise 的唯一解决来源，必须保持 ref；
+      // unref 会让事件循环在等待期间提前耗尽，触发 Node 的 unsettled top-level await（exit 13）/ 永不 settle。
       timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
       poll = setInterval(() => {
         if (state && state.exited) finish(true);

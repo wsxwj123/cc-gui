@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, statSync, writeFileSync, unlinkSync, readdirSync, watch, existsSync, createReadStream } from 'node:fs';
 import { readFile, readdir, access, lstat, realpath } from 'node:fs/promises';
 import { forEachLineNL } from '../utils/jsonl-parser.js';
+import { markGuiManagedSessionWrite } from '../utils/gui-session-writes.js';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { query as sdkQuery, AbortError } from '@anthropic-ai/claude-agent-sdk';
@@ -228,10 +229,12 @@ export function maybeBroadcastTurnComplete(slot, line) {
   // SDK 引擎自管子进程,slot.proc 恒为 null —— 真正关 stdin 由消息泵的 input.close() 完成。
   // (旧裸 spawn 模型遗留的 slot.proc.stdin.end() 已删,它在 SDK 路径恒为 no-op。)
   const text = typeof obj.result === 'string' ? obj.result : '';
+  const turnSid = obj.session_id || slot.sessionId || null;
+  if (turnSid) markGuiManagedSessionWrite(turnSid);
   try {
     broadcast({
       type: 'turn-complete',
-      sessionId: obj.session_id || slot.sessionId || null,
+      sessionId: turnSid,
       // r219:命令行的会话目录名,只读建 slot 时存下的那份(见 turnCompleteProjectHash)
       projectHash: turnCompleteProjectHash(slot),
       isError: !!obj.is_error,
@@ -2134,6 +2137,7 @@ export function emitSessionIdleIfNeeded(slot, { procs = activeProcesses, emit = 
   slot.sdkSessionState = 'idle';
   slot.lastBroadcastStateSid = null;
   if (!sid) return false;
+  markGuiManagedSessionWrite(sid);
   const sidKey = normalizeSessionKey(sid);
   let hasOtherLive = false;
   const list = procs instanceof Map ? procs.values() : (Array.isArray(procs) ? procs : []);
@@ -7179,6 +7183,7 @@ async function handleChatPostWithDraftGuard(req, res, contCtx, {
         if (m.type === 'result' && !m.parent_tool_use_id && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
           slot.sessionId = m.session_id;
+          markGuiManagedSessionWrite(m.session_id);
           migrateDraftSubagentBypass(slot, m.session_id);
           registerLedgerSlot(procId, slot); // r217:新会话拿到编号,账本里本进程的记录据此归到这个会话
           adoptTurnSession(slot, m.session_id); // R13:draft 回合的 owner 换成真实 sid(同一回合)
@@ -9791,6 +9796,7 @@ router.get('/chat/:pid/stream', (req, res) => {
     keepAlive = setInterval(() => {
       if (!safeWrite(': keep-alive\n\n')) { clearInterval(keepAlive); keepAlive = null; }
     }, 10000);
+    keepAlive.unref?.();
     slot.listeners.add(onLine);
     // 接管时要能主动 end 掉老响应,故把 onLine 与它的 end 成对登记。
     slot.attachments.add({ onLine, end: safeEnd });

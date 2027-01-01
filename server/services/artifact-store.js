@@ -18,7 +18,8 @@ import {
   realpathOutcome,
 } from '../utils/safe-path.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
-import { isSessionIdShape } from './session-reader.js';
+import { isWindowsReservedPathSegment } from '../utils/win-reserved.js';
+import { isSessionIdShape } from '../utils/session-id-shape.js';
 
 export const ARTIFACT_PROJECT_HASH_RE = /^[A-Za-z0-9-]+$/;
 
@@ -65,7 +66,6 @@ export const RECONCILE_MAX_FILES = 5000;
 const O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 
 const RAW_FORBIDDEN_ENC_RE = /%2f|%5c|%00|%2e%2e|\.%2e|%2e\.|%25|\\/i;
-const WIN_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
 const SAFE_ASCII_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const PROTO_POLLUTION_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
@@ -297,14 +297,8 @@ export function validateMediaFileName(rawFileName, { rawEncodedSegment = null } 
   ) {
     throw new ArtifactStoreError(403, 'ARTIFACT_FORBIDDEN', '媒体文件名包含禁止的路径或设备保留特征');
   }
-  // 剥尾空格与尾点后取首个 '.' 之前段，匹配 Windows 保留设备名（CON/PRN/AUX/NUL/COM0-9/LPT0-9）
-  const strippedTail = rawFileName.replace(/[ .]+$/, '');
-  if (strippedTail) {
-    const dotPos = strippedTail.indexOf('.');
-    const baseName = (dotPos === -1 ? strippedTail : strippedTail.slice(0, dotPos)).replace(/ +$/, '');
-    if (WIN_RESERVED_BASE_RE.test(baseName)) {
-      throw new ArtifactStoreError(403, 'ARTIFACT_FORBIDDEN', '媒体文件名命中系统保留设备名，已拒绝');
-    }
+  if (isWindowsReservedPathSegment(rawFileName)) {
+    throw new ArtifactStoreError(403, 'ARTIFACT_FORBIDDEN', '媒体文件名命中系统保留设备名，已拒绝');
   }
 
   // 400 参数校验：控制符、前导点、尾点、尾空格、总长 <= 120、严格 ASCII 安全白名单
@@ -1466,7 +1460,9 @@ export async function runLazyExpiredMediaCleanup({
   batchLimit = CLEANUP_BATCH_LIMIT,
   throttleMs = CLEANUP_THROTTLE_MS,
   force = false,
+  fsOps = null,
 } = {}) {
+  const unlinkFile = typeof fsOps?.unlinkFile === 'function' ? fsOps.unlinkFile : unlink;
   const state = getQuotaState(home);
   if (!force && state.lastCleanupAt > 0 && nowMs - state.lastCleanupAt < throttleMs) {
     return { ran: false, scanned: 0, cleanedSessions: 0, deletedFiles: 0, freedBytes: 0 };
@@ -1591,26 +1587,44 @@ export async function runLazyExpiredMediaCleanup({
 
         let sDeleted = 0;
         let sFreed = 0;
+        const removedNames = new Set();
+        const failedNames = new Set();
         for (const t of mediaTargets) {
           try {
-            await unlink(t.full);
+            await unlinkFile(t.full);
+            removedNames.add(t.fname);
             sDeleted += 1;
             sFreed += t.size;
             state.globalMediaBytes = Math.max(0, state.globalMediaBytes - t.size);
             state.mutationEpoch += 1;
-          } catch { /* ignore */ }
+          } catch (err) {
+            if (err && err.code === 'ENOENT') {
+              removedNames.add(t.fname);
+            } else {
+              failedNames.add(t.fname);
+            }
+          }
         }
         for (const t of tmpTargets) {
           if (t.mtimeMs <= cutoffMs) {
             try {
-              await unlink(t.full);
+              await unlinkFile(t.full);
               sFreed += t.size;
             } catch { /* ignore */ }
           }
         }
 
-        if (sDeleted > 0) {
-          const nextManifest = { schemaVersion: 1, updatedAt: nowMs, files: {} };
+        if (sDeleted > 0 || removedNames.size > 0) {
+          let nextFiles = {};
+          if (failedNames.size > 0 && manifestDoc && isPlainObjectNoProto(manifestDoc.files)) {
+            nextFiles = {};
+            for (const [k, v] of Object.entries(manifestDoc.files)) {
+              if (!removedNames.has(k)) {
+                nextFiles[k] = v;
+              }
+            }
+          }
+          const nextManifest = { schemaVersion: 1, updatedAt: nowMs, files: nextFiles };
           await atomicWriteArtifactFile(check.sessDir, 'manifest.json', JSON.stringify(nextManifest)).catch(() => {});
         }
         return { cleaned: sDeleted > 0, deletedFiles: sDeleted, freedBytes: sFreed };

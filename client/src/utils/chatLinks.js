@@ -1,6 +1,8 @@
 // r339: AI 回复正文链接分类、跨平台本地文件路径安全解析、风格 1 无底原生微标映射、
 // 网页链接打开方式三态偏好存取与内置浏览器事件去重标记（纯 JS，无 React/Node 依赖，裸 node 可直接单测）。
 
+import { isWindowsReservedPathSegment } from '../../../server/utils/win-reserved.js';
+
 export const CHAT_WEB_LINK_MODE_KEY = 'cgui-chat-web-link-open-mode';
 export const CHAT_WEB_LINK_MODES = Object.freeze(['ask', 'builtin', 'external']);
 export const MAX_CHAT_LINK_HREF_BYTES = 4096;
@@ -14,7 +16,6 @@ const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
 const WIN_DRIVE_SEG_RE = /^[A-Za-z]:$/;
 const WIN_DOUBLE_SEP_RE = /^[/\\]{2}/;
 const WIN_DEVICE_PREFIX_RE = /^(?:\\\\[.?]\\|\\\?\?\\|\\Device\\)/i;
-const WINDOWS_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
 const LINE_FRAGMENT_RE = /^#(?:L(\d+)(?:-L?(\d+))?|(\d+)-(\d+))$/i;
 const ANCHORED_COLON_LINE_RANGE_RE = /^:(\d+)(?::(\d+)(?:-L?(\d+)(?::(\d+))?)?|-L?(\d+)(?::(\d+))?)?$/;
 
@@ -438,40 +439,12 @@ function splitTailFragmentAndQuery(rawPath, { allowReversedHashLine = false } = 
   };
 }
 
-function isSpaceCharCode(code) {
-  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 160;
-}
-
 /**
- * 双平台统一检测单段是否命中 Windows 保留设备名：
- * 倒序线性扫描去尾空白与点号再取首段，严格 O(N) 零正则回溯。
+ * 双平台统一检测单段是否命中 Windows 保留设备名（委托 server/utils/win-reserved.js 单一事实源）。
  */
 export function isWindowsReservedSegmentName(seg) {
   if (typeof seg !== 'string' || !seg || seg === '.' || seg === '..') return false;
-  let end = seg.length;
-  while (end > 0) {
-    const code = seg.charCodeAt(end - 1);
-    if (code === 46 || isSpaceCharCode(code)) {
-      end -= 1;
-    } else {
-      break;
-    }
-  }
-  if (end === 0) return false;
-  let splitIdx = end;
-  for (let i = 0; i < end; i += 1) {
-    const code = seg.charCodeAt(i);
-    if (code === 46 || code === 58) {
-      splitIdx = i;
-      break;
-    }
-  }
-  while (splitIdx > 0 && isSpaceCharCode(seg.charCodeAt(splitIdx - 1))) {
-    splitIdx -= 1;
-  }
-  if (splitIdx === 0) return false;
-  const base = seg.slice(0, splitIdx);
-  return WINDOWS_RESERVED_BASE_RE.test(base);
+  return isWindowsReservedPathSegment(seg);
 }
 
 /**

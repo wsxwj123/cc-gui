@@ -6,6 +6,7 @@
 import { Router } from 'express';
 import { realpathSync } from 'node:fs';
 import { isPathInside, isWindowsNetworkPath } from '../utils/safe-path.js';
+import { atomicWriteJson as atomicWriteJsonShared } from '../utils/atomic-json.js';
 import { readFile, writeFile, mkdir, rename, unlink, stat, access } from 'fs/promises';
 import { constants } from 'fs';
 import { join, isAbsolute, basename } from 'path';
@@ -226,15 +227,7 @@ const sendRouteError = (res, err) => (isConfigGuardError(err) ? sendConfigGuardE
 // mode 0600:providers 文件里有明文 apiKey,默认 0644 等于同机其他用户可读
 // (历史文件不存 key,但同目录同口径写,不必区分)。
 async function atomicWriteJson(target, data) {
-  await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
-  const tmp = `${target}.tmp-${randomUUID()}`;
-  try {
-    await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-    await rename(tmp, target);
-  } catch (err) {
-    try { await unlink(tmp); } catch {}
-    throw err;
-  }
+  await atomicWriteJsonShared(target, data, { mode: 0o600, dirMode: 0o700 });
 }
 
 async function atomicWriteProviders(list) {
