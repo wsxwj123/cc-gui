@@ -40,6 +40,8 @@ import { resolveSelectorModel } from '../utils/routing.js';
 import { attachmentBlockReason, buildAttachmentMessage, pendingAttachment, uploadAttachmentFile, draftAttachmentRestoreNotice } from '../utils/attachments.js';
 import { attachmentNoVision } from '../../../server/utils/vision-capability.js';
 import { buildSessionComposerPriorityAttrs, buildStatusPillsPriorityAttrs } from '../utils/priorityLayout.js';
+import { readOwnEffort } from '../utils/effortCaps.js';
+import { resolveEffectiveModelContextFromBinding, resolveSessionProviderBindingForPermKey } from '../utils/sessionProviderModel.js';
 
 const ComposerFileInput = React.memo(function ComposerFileInput({ inputRef, onPickRef }) {
   return (
@@ -374,6 +376,33 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const pillsPrioCollapsedRef = useRef(null);
   const [composerToolsWidth, setComposerToolsWidth] = useState(0);
   const [pillsWidth, setPillsWidth] = useState(0);
+  const prioModel = useStore((s) => resolveSelectorModel(s, permKey) || '');
+  const prioEffort = useStore((s) => readOwnEffort(s.effortBySession, permKey, s.effort) || '');
+  const prioPerm = useStore((s) => resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, permKey) || 'default');
+  const prioProviderBinding = useStore((s) => resolveSessionProviderBindingForPermKey(s, permKey));
+  const prioProviderCatalogRaw = useStore((s) => s.providerCatalogRaw);
+  const prioProviderModelSelections = useStore((s) => s.providerModelSelections);
+  const prioGlobalAvailableModels = useStore((s) => s.availableModels);
+  const prioGlobalCurrentProvider = useStore((s) => s.currentProvider);
+  const prioGlobalProviderName = useStore((s) => s.providerName || '');
+  const prioGlobalCurrentModel = useStore((s) => s.currentModel);
+  const prioProviderCtx = useMemo(() => resolveEffectiveModelContextFromBinding({
+    bindingState: prioProviderBinding,
+    providerCatalogRaw: prioProviderCatalogRaw,
+    providerModelSelections: prioProviderModelSelections,
+    globalAvailableModels: prioGlobalAvailableModels,
+    globalCurrentProvider: prioGlobalCurrentProvider,
+    globalProviderName: prioGlobalProviderName,
+    globalCurrentModel: prioGlobalCurrentModel,
+  }), [
+    prioProviderBinding,
+    prioProviderCatalogRaw,
+    prioProviderModelSelections,
+    prioGlobalAvailableModels,
+    prioGlobalCurrentProvider,
+    prioGlobalProviderName,
+    prioGlobalCurrentModel,
+  ]);
   // r361a: 窄窗格与桌面小分屏（<=540px）经单帧 rAF 合批 ResizeObserver 切换属性收起底栏按钮文字，避免 container-type 劫持内部浮层。
   // r387: 拖动面板边界时窗格宽度逐帧变化，RO 回调与 rAF 在 data-cgui-resizing 期间早退暂停读取 clientWidth，松手由 cgui:resize-end 单次同步。
   useEffect(() => {
@@ -2068,11 +2097,19 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
           <div
             ref={sessionToolsRef}
             {...(() => {
+              const prioEffortLabel = EFFORT_LEVELS.find((e) => e.id === prioEffort)?.label || '';
+              const prioPermLabel = ({ default: '默认权限', acceptEdits: '接受编辑', plan: '计划', auto: '自动', bypassPermissions: '放任' }[prioPerm] || prioPerm);
+              const prioProviderLabel = prioProviderCtx.isSessionBound
+                ? (prioProviderCtx.bindingUnavailable ? '失效' : (prioProviderCtx.providerName || ''))
+                : '';
               const res = buildSessionComposerPriorityAttrs({
                 containerWidth: composerToolsWidth,
-                modelLabel: 'deepseek-flash',
-                effortLabel: '高',
-                permLabel: '默认权限',
+                modelLabel: String(prioModel).replace(/\[1m\]/gi, '').trim() || '模型',
+                has1m: /\[1m\]/i.test(prioModel),
+                effortLabel: prioEffort ? prioEffortLabel : '',
+                permLabel: prioPermLabel,
+                providerLabel: prioProviderLabel,
+                providerUnavailable: Boolean(prioProviderCtx.isSessionBound && prioProviderCtx.bindingUnavailable),
                 sendLabel: working ? '停止' : '发送',
                 extraFixedWidth: onBtwOpen ? 68 : 34,
                 prevCollapsedIds: sessionPrioCollapsedRef.current,

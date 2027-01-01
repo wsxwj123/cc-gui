@@ -4084,6 +4084,9 @@ function HomeState({ tabIndex = 0 }) {
   const homeToolsRef = useRef(null);
   const homePrioCollapsedRef = useRef(null);
   const [homeToolsWidth, setHomeToolsWidth] = useState(0);
+  const homePrioModel = useStore((s) => resolveSelectorModel(s, HOME_DRAFT_KEY) || '');
+  const homePrioEffort = useStore((s) => readOwnEffort(s.effortBySession, null, s.effort) || '');
+  const homePrioPerm = useStore((s) => resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, HOME_DRAFT_KEY) || 'default');
   useEffect(() => {
     const el = homeToolsRef.current;
     if (!el || typeof ResizeObserver !== 'function') return undefined;
@@ -5118,9 +5121,10 @@ function HomeState({ tabIndex = 0 }) {
               const res = buildHomeComposerPriorityAttrs({
                 containerWidth: homeToolsWidth,
                 projectLabel: project ? formatPathShort(project.path) : '选择工作区',
-                modelLabel: 'deepseek-flash',
-                effortLabel: '高',
-                permLabel: '默认权限',
+                modelLabel: String(homePrioModel).replace(/\[1m\]/gi, '').trim() || '模型',
+                has1m: /\[1m\]/i.test(homePrioModel),
+                effortLabel: ({ low: '低', medium: '中', high: '高', xhigh: '极高', max: '极限' }[homePrioEffort] || ''),
+                permLabel: ({ default: '默认权限', acceptEdits: '接受编辑', plan: '计划', auto: '自动', bypassPermissions: '放任' }[homePrioPerm] || homePrioPerm),
                 branchLabel: homeBranchDisplay?.label || '',
                 hasBranch: Boolean(project && !isHomeNotGit),
                 sendLabel: wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送'),
