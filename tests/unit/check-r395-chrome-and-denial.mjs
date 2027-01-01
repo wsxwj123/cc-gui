@@ -21,6 +21,8 @@ import {
   pruneRewoundDenials,
 } from '../../client/src/utils/localNotice.js';
 
+import { SKIN_ANCHOR_IDS } from '../../client/src/utils/skinAnchors.js';
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
@@ -144,6 +146,8 @@ check('App.jsx / useAtomicIconGroup.js / WorktreeSessionPopover.jsx / index.css 
   assert.ok(app.includes('shouldRenderTrailingLiveEntry('));
   assert.ok(app.includes('pruneRewoundDenials('));
   assert.ok(app.includes('toolUseId: event.tool_use_id || null'));
+  assert.ok(app.includes('data-sh-cluster="session-actions"'));
+  assert.ok(!app.includes('data-cgui="session-actions-cluster"'));
 
   assert.ok(hook.includes('TOPBAR_SESSION_SLOT_BUDGET_PX'));
   assert.ok(!hook.includes('Math.min(Math.ceil(Math.max(child.offsetWidth || 0, child.scrollWidth || 0)), 320)'));
@@ -153,6 +157,21 @@ check('App.jsx / useAtomicIconGroup.js / WorktreeSessionPopover.jsx / index.css 
 
   assert.ok(css.includes('[data-testid="pane-header"]:not([data-sh-tier]) .cgui-breadcrumb-parent'));
   assert.ok(css.includes('[data-sh-tier="tight"] .cgui-breadcrumb-parent'));
+});
+
+check('App.jsx and WorktreeSessionPopover.jsx data-cgui anchors stay within SKIN_ANCHOR_IDS', () => {
+  const registered = new Set(SKIN_ANCHOR_IDS);
+  const re = /data-cgui="([a-z0-9-]+)"/g;
+  for (const rel of ['client/src/App.jsx', 'client/src/components/WorktreeSessionPopover.jsx']) {
+    const src = read(rel);
+    const unknown = new Set();
+    for (const m of src.matchAll(re)) {
+      const id = m[1];
+      if (id === 'pane') continue;
+      if (!registered.has(id)) unknown.add(id);
+    }
+    assert.deepEqual([...unknown], [], `${rel} contains unregistered data-cgui anchors`);
+  }
 });
 
 console.log(`check-r395-chrome-and-denial: ${passed} passed`);

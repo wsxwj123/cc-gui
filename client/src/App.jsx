@@ -17308,7 +17308,7 @@ ${statsScopeLabel}`;
       const sepEl = rootEl.querySelector('.cgui-breadcrumb-sep');
       const titleEl = rootEl.querySelector('.group\\/title > span');
       const ctxEl = rootEl.querySelector('[data-cgui="badge-context"]');
-      const actionsEl = rootEl.querySelector('[data-cgui="session-actions-cluster"]');
+      const actionsEl = rootEl.querySelector('[data-sh-cluster="session-actions"]');
 
       const cur = headerWidthsRef.current;
       const parentW = parentEl && parentEl.offsetParent !== null
@@ -17363,7 +17363,7 @@ ${statsScopeLabel}`;
     } else if (headerTierRef.current !== 'full') {
       // 进入 compact/tight 后记录一次紧凑胶囊实测宽度
       const ctxEl = rootEl.querySelector('[data-cgui="badge-context"]');
-      const actionsEl = rootEl.querySelector('[data-cgui="session-actions-cluster"]');
+      const actionsEl = rootEl.querySelector('[data-sh-cluster="session-actions"]');
       const badgesW = Math.ceil((ctxEl ? ctxEl.offsetWidth : 0) + (actionsEl ? actionsEl.offsetWidth : 0));
       if (badgesW > 0) headerWidthsRef.current.badgesCompactWidth = badgesW;
     }
@@ -17387,7 +17387,7 @@ ${statsScopeLabel}`;
   }, [useTopbarPortal, topbarSlotEl, headerMeasureSig, headerTier]);
 
   const sessionActionsCluster = (
-    <div data-cgui="session-actions-cluster" className="flex items-center gap-1 shrink-0">
+    <div data-sh-cluster="session-actions" className="flex items-center gap-1 shrink-0">
       <WorktreeSessionPopover
         cwd={parentPath}
         branchHint={selectedSession?.worktreeBranch || null}
