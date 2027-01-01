@@ -131,3 +131,130 @@ export function getSideBranchStatusMeta({ sessionId, running = false, pendingPer
   }
   return { key: 'done', dot: 'bg-emerald-500', text: '已完成', tone: 'text-emerald-700' };
 }
+
+const BG_TASK_TERMINAL_SET = new Set(['done', 'failed', 'killed', 'stopped', 'error']);
+
+/**
+ * 从 /api/agents/active 进程列表或已有集合中提取当前会话存活后台任务 ID（toolUseId / taskId）。
+ * 支持传入：
+ * - agents 数组（提取 kind === 'chat-process' 且 sessionId 大小写不敏感匹配项的 liveBgTasks / movedTasks）
+ * - Set<string> 或 string[]
+ * - null / undefined
+ */
+export function collectLiveBgTaskIds(agentsOrIds, sessionId = null) {
+  const out = new Set();
+  if (!agentsOrIds) return out;
+  const targetSidLow = typeof sessionId === 'string' && sessionId ? sessionId.toLowerCase() : null;
+  if (agentsOrIds instanceof Set) {
+    for (const v of agentsOrIds) {
+      if (typeof v === 'string' && v) out.add(v);
+    }
+    return out;
+  }
+  if (!Array.isArray(agentsOrIds)) return out;
+  for (const item of agentsOrIds) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      out.add(item);
+      continue;
+    }
+    if (typeof item !== 'object') continue;
+    if (item.kind !== 'chat-process') continue;
+    if (targetSidLow) {
+      const sid = typeof item.sessionId === 'string' ? item.sessionId.toLowerCase() : '';
+      if (sid !== targetSidLow) continue;
+    }
+    for (const list of [item.liveBgTasks, item.movedTasks]) {
+      if (!Array.isArray(list)) continue;
+      for (const t of list) {
+        if (!t) continue;
+        if (typeof t === 'string') {
+          out.add(t);
+          continue;
+        }
+        if (typeof t.toolUseId === 'string' && t.toolUseId) out.add(t.toolUseId);
+        if (typeof t.taskId === 'string' && t.taskId) out.add(t.taskId);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 判定后台任务是否处于活跃运行态：
+ * 1. 空对象、终态、无有效标识或跨会话 → false；
+ * 2. livePhase !== 'idle'（含刚起跑尚无 outputPath）→ true；
+ * 3. livePhase === 'idle' → 仅当 liveBgIds 命中 task.id 或 task.shellId 时返回 true。
+ */
+export function isBgTaskActive(task, liveBgIds = null, sessionId = null) {
+  if (!task || typeof task !== 'object') return false;
+  if (BG_TASK_TERMINAL_SET.has(task.status)) return false;
+  const hasIdentity = Boolean(task.id || task.outputPath || task.shellId || task.command);
+  if (!hasIdentity) return false;
+  if (typeof sessionId === 'string' && sessionId) {
+    const taskSid = typeof task.sessionId === 'string' ? task.sessionId : '';
+    if (taskSid && taskSid.toLowerCase() !== sessionId.toLowerCase()) return false;
+  }
+  if (task.livePhase !== 'idle') return true;
+  if (!liveBgIds) return false;
+  const idSet = liveBgIds instanceof Set ? liveBgIds : collectLiveBgTaskIds(liveBgIds, sessionId);
+  if (idSet.size === 0) return false;
+  if (typeof task.id === 'string' && task.id && idSet.has(task.id)) return true;
+  if (typeof task.shellId === 'string' && task.shellId && idSet.has(task.shellId)) return true;
+  return false;
+}
+
+/** 判定支线会话是否处于活跃态（运行中 / 后台运行 / 待授权）。 */
+export function isSideBranchActive({
+  sessionId,
+  runningSessionIds = null,
+  backgroundSessions = null,
+  pendingPermissions = null,
+} = {}) {
+  const low = typeof sessionId === 'string' ? sessionId.toLowerCase() : '';
+  if (!low) return false;
+  if (runningSessionIds instanceof Set) {
+    for (const id of runningSessionIds) {
+      if (typeof id === 'string' && id.toLowerCase() === low) return true;
+    }
+  } else if (Array.isArray(runningSessionIds)) {
+    for (const id of runningSessionIds) {
+      if (typeof id === 'string' && id.toLowerCase() === low) return true;
+    }
+  }
+  if (backgroundSessions && typeof backgroundSessions === 'object') {
+    for (const [k, v] of Object.entries(backgroundSessions)) {
+      if (v && k.toLowerCase() === low) return true;
+    }
+  }
+  if (Array.isArray(pendingPermissions)) {
+    for (const p of pendingPermissions) {
+      if (typeof p?.sessionId === 'string' && p.sessionId.toLowerCase() === low) return true;
+    }
+  }
+  return false;
+}
+
+/** 格式化会话监控按钮右上角运行总数角标。 */
+export function formatMonitorBadgeCount(count) {
+  const n = Number(count);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 100) return '99+';
+  return String(Math.floor(n));
+}
+
+/** 按活跃判据保序拆分为活跃与已结束两列表。 */
+export function partitionMonitorItems(items, isActiveFn) {
+  const active = [];
+  const finished = [];
+  if (!Array.isArray(items)) return { active, finished };
+  for (const item of items) {
+    if (typeof isActiveFn === 'function' && isActiveFn(item)) {
+      active.push(item);
+    } else {
+      finished.push(item);
+    }
+  }
+  return { active, finished };
+}
+

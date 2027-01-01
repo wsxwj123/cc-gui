@@ -12,6 +12,8 @@ import {
   createSessionMonitorState,
   filterActiveSideBranchesForFamily,
   getSideBranchStatusMeta,
+  isBgTaskActive,
+  partitionMonitorItems,
   reconcileSessionMonitorState,
   toggleGroupState,
 } from '../utils/sessionMonitorState.js';
@@ -61,7 +63,7 @@ function agentRateText(agent, now) {
   return null;
 }
 
-function BgCommandRow({ task, now, narrow = false }) {
+function BgCommandRow({ task, now, liveBgIdsSet = null, sessionId = null }) {
   const [logOpen, setLogOpen] = useState(false);
   const [logText, setLogText] = useState('');
   const [stopping, setStopping] = useState(false);
@@ -70,7 +72,14 @@ function BgCommandRow({ task, now, narrow = false }) {
   const preRef = useRef(null);
 
   const isTerminal = BG_TERMINAL.has(task.status);
-  const isIdle = !isTerminal && task.livePhase === 'idle';
+  const isServerAlive = Boolean(
+    liveBgIdsSet
+    && liveBgIdsSet.size > 0
+    && ((typeof task.id === 'string' && task.id && liveBgIdsSet.has(task.id))
+      || (typeof task.shellId === 'string' && task.shellId && liveBgIdsSet.has(task.shellId))),
+  );
+  const isActive = isBgTaskActive(task, liveBgIdsSet, sessionId);
+  const isIdle = !isTerminal && task.livePhase === 'idle' && !isServerAlive;
   const elapsed = task.startedAt
     ? Math.max(0, (isTerminal ? (task.finishedAt || task.startedAt) : (task.finishedAt || now)) - task.startedAt)
     : 0;
@@ -142,13 +151,17 @@ function BgCommandRow({ task, now, narrow = false }) {
     }
   };
 
-  const statusText = bgTaskStatusLabel(task.status, task.livePhase);
+  const statusText = bgTaskStatusLabel(task.status, task.livePhase, isServerAlive);
   const dotCls = isTerminal
     ? (task.status === 'done' ? 'bg-emerald-500' : (task.status === 'failed' || task.status === 'error' ? 'bg-red-500' : 'bg-ink-ghost'))
-    : (isIdle ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse');
+    : (isIdle ? 'bg-amber-500' : (isActive ? 'bg-accent animate-pulse' : 'bg-amber-500'));
   const statusToneCls = task.status === 'done'
     ? 'text-emerald-700'
-    : (task.status === 'failed' || task.status === 'error' ? 'text-red-600' : (isTerminal ? 'text-ink-faint' : 'text-ink'));
+    : (task.status === 'failed' || task.status === 'error'
+      ? 'text-red-600'
+      : (isTerminal
+        ? 'text-ink-faint'
+        : (isIdle || !isActive ? 'text-amber-700 dark:text-amber-400' : 'text-accent')));
 
   return (
     <div
@@ -260,6 +273,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
 }) {
   const activeAgents = useStore((s) => s.activeAgents);
   const bgTasks = useStore((s) => s.bgTasks);
+  const liveBgIdsArr = useStore((s) => (sessionId ? s.liveBgTaskIdsBySession?.[String(sessionId).toLowerCase()] : null));
   const pendingPermissions = useStore((s) => s.pendingPermissions);
   const sessions = useStore((s) => s.sessions);
   const sessionsByProject = useStore((s) => s.sessionsByProject);
@@ -423,8 +437,28 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
     return (pendingPermissions || []).some((p) => p?.sessionId === sessionId);
   }, [pendingPermissions, sessionId]);
 
-  const anyRunning = sessionAgents.some((a) => !AGENT_TERMINAL.has(a.status))
-    || sessionBgTasks.some((t) => !BG_TERMINAL.has(t.status) && t.livePhase !== 'idle');
+  const liveBgIdsSet = useMemo(
+    () => (Array.isArray(liveBgIdsArr) && liveBgIdsArr.length > 0 ? new Set(liveBgIdsArr) : null),
+    [liveBgIdsArr],
+  );
+  const [finishedOpenMap, setFinishedOpenMap] = useState(() => ({}));
+  const subagentsFinishedOpen = Boolean(finishedOpenMap[`${scopeKey}:subagents`]);
+  const bgtasksFinishedOpen = Boolean(finishedOpenMap[`${scopeKey}:bgtasks`]);
+  const toggleFinished = (groupKey) => {
+    const k = `${scopeKey}:${groupKey}`;
+    setFinishedOpenMap((prev) => ({ ...prev, [k]: !prev[k] }));
+  };
+
+  const subagentParts = useMemo(
+    () => partitionMonitorItems(sessionAgents, (a) => !AGENT_TERMINAL.has(a.status)),
+    [sessionAgents],
+  );
+  const bgTaskParts = useMemo(
+    () => partitionMonitorItems(sessionBgTasks, (t) => isBgTaskActive(t, liveBgIdsSet, sessionId)),
+    [sessionBgTasks, liveBgIdsSet, sessionId],
+  );
+
+  const anyRunning = subagentParts.active.length > 0 || bgTaskParts.active.length > 0;
 
   useEffect(() => {
     if (!open || !anyRunning) return undefined;
@@ -690,75 +724,97 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                 <div className="py-1.5 text-center text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">
                   当前会话暂无子智能体
                 </div>
-              ) : sessionAgents.map((agent) => {
-                const st = agentStatusMeta(agent, hasPendingPerm);
-                const isLive = !AGENT_TERMINAL.has(agent.status);
-                const elapsed = agent.startedAt ? Math.max(0, (agent.finishedAt || now) - agent.startedAt) : 0;
-                const rate = agentRateText(agent, now);
-                const progressUsageText = formatTaskProgressUsage(agent.progressUsage);
-                const summary = agentSummary(agent);
-                const displayName = agent.teammateName || agent.name || 'Subagent';
-                return (
-                  <div
-                    key={agent.id}
-                    data-testid="monitor-subagent-row"
-                    className="rounded-md border border-canvas-deep bg-canvas-warm px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap text-[length:var(--fs-meta)] leading-[1.2] font-mono">
-                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${st.dot}`} />
-                        <span className={`font-medium ${st.tone}`}>{st.text}</span>
-                        <span className="font-body font-medium text-ink truncate max-w-[180px]" title={displayName}>{displayName}</span>
-                        <span className="text-ink-faint tabular-nums">{formatElapsed(elapsed)}</span>
-                        {progressUsageText && (
-                          <span data-testid="monitor-subagent-progress-usage" className="text-ink-faint tabular-nums">
-                            {progressUsageText}
-                          </span>
-                        )}
-                        {rate && (
-                          <span style={{ color: 'var(--cgui-rate-ink, var(--color-accent))' }}>
-                            {rate}
-                          </span>
-                        )}
+              ) : (() => {
+                const renderAgentRow = (agent) => {
+                  const st = agentStatusMeta(agent, hasPendingPerm);
+                  const isLive = !AGENT_TERMINAL.has(agent.status);
+                  const elapsed = agent.startedAt ? Math.max(0, (agent.finishedAt || now) - agent.startedAt) : 0;
+                  const rate = agentRateText(agent, now);
+                  const progressUsageText = formatTaskProgressUsage(agent.progressUsage);
+                  const summary = agentSummary(agent);
+                  const displayName = agent.teammateName || agent.name || 'Subagent';
+                  return (
+                    <div
+                      key={agent.id}
+                      data-testid="monitor-subagent-row"
+                      className="rounded-md border border-canvas-deep bg-canvas-warm px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap text-[length:var(--fs-meta)] leading-[1.2] font-mono">
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${st.dot}`} />
+                          <span className={`font-medium ${st.tone}`}>{st.text}</span>
+                          <span className="font-body font-medium text-ink truncate max-w-[180px]" title={displayName}>{displayName}</span>
+                          <span className="text-ink-faint tabular-nums">{formatElapsed(elapsed)}</span>
+                          {progressUsageText && (
+                            <span data-testid="monitor-subagent-progress-usage" className="text-ink-faint tabular-nums">
+                              {progressUsageText}
+                            </span>
+                          )}
+                          {rate && (
+                            <span style={{ color: 'var(--cgui-rate-ink, var(--color-accent))' }}>
+                              {rate}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted truncate mt-0.5 font-body" title={summary}>
+                          {summary}
+                        </div>
                       </div>
-                      <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted truncate mt-0.5 font-body" title={summary}>
-                        {summary}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenAgentDetail(agent)}
-                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink transition-colors"
-                        title="展开子代理会话视图"
-                      >
-                        详情
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="monitor-subagent-open-split"
-                        onClick={() => handleOpenAgentSplit(agent)}
-                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
-                        title="在独立分屏窗格打开子智能体"
-                      >
-                        <Columns2 size={14} />
-                        <span>分屏</span>
-                      </button>
-                      {isLive && (
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleStopAgent(agent)}
-                          disabled={stoppingAgentId === agent.id}
-                          className="h-6 px-2 rounded border border-red-300 bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors"
-                          title="中断该子代理"
+                          onClick={() => handleOpenAgentDetail(agent)}
+                          className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink transition-colors"
+                          title="展开子代理会话视图"
                         >
-                          {stoppingAgentId === agent.id ? '…' : '停止'}
+                          详情
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          data-testid="monitor-subagent-open-split"
+                          onClick={() => handleOpenAgentSplit(agent)}
+                          className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
+                          title="在独立分屏窗格打开子智能体"
+                        >
+                          <Columns2 size={14} />
+                          <span>分屏</span>
+                        </button>
+                        {isLive && (
+                          <button
+                            type="button"
+                            onClick={() => handleStopAgent(agent)}
+                            disabled={stoppingAgentId === agent.id}
+                            className="h-6 px-2 rounded border border-red-300 bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors"
+                            title="中断该子代理"
+                          >
+                            {stoppingAgentId === agent.id ? '…' : '停止'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  );
+                };
+                return (
+                  <>
+                    {subagentParts.active.map(renderAgentRow)}
+                    {subagentParts.finished.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="session-monitor-subagents-finished-toggle"
+                          aria-expanded={subagentsFinishedOpen}
+                          onClick={() => toggleFinished('subagents')}
+                          className="w-full px-2 py-1 rounded border border-dashed border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm/60 flex items-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <ChevronRight size={14} className={`shrink-0 transition-transform ${subagentsFinishedOpen ? 'rotate-90' : ''}`} />
+                          <span>{`已结束（${subagentParts.finished.length}） · ${subagentsFinishedOpen ? '点击收起' : '点击展开'}`}</span>
+                        </button>
+                        {subagentsFinishedOpen && subagentParts.finished.map(renderAgentRow)}
+                      </>
+                    )}
+                  </>
                 );
-              })}
+              })()}
             </div>
           )}
         </div>
@@ -795,9 +851,30 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                 <div className="py-1.5 text-center text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">
                   当前会话暂无后台任务
                 </div>
-              ) : sessionBgTasks.map((task) => (
-                <BgCommandRow key={task.id} task={task} now={now} />
-              ))}
+              ) : (
+                <>
+                  {bgTaskParts.active.map((task) => (
+                    <BgCommandRow key={task.id} task={task} now={now} liveBgIdsSet={liveBgIdsSet} sessionId={sessionId} />
+                  ))}
+                  {bgTaskParts.finished.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="session-monitor-bgtasks-finished-toggle"
+                        aria-expanded={bgtasksFinishedOpen}
+                        onClick={() => toggleFinished('bgtasks')}
+                        className="w-full px-2 py-1 rounded border border-dashed border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm/60 flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <ChevronRight size={14} className={`shrink-0 transition-transform ${bgtasksFinishedOpen ? 'rotate-90' : ''}`} />
+                        <span>{`已结束（${bgTaskParts.finished.length}） · ${bgtasksFinishedOpen ? '点击收起' : '点击展开'}`}</span>
+                      </button>
+                      {bgtasksFinishedOpen && bgTaskParts.finished.map((task) => (
+                        <BgCommandRow key={task.id} task={task} now={now} liveBgIdsSet={liveBgIdsSet} sessionId={sessionId} />
+                      ))}
+                    </>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>

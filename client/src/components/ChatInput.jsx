@@ -21,7 +21,14 @@ import { TodoPanel } from './TodoPanel.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
-import { buildArchivedSessionIdSet, countActiveSideBranchesForFamily } from '../utils/sessionMonitorState.js';
+import {
+  buildArchivedSessionIdSet,
+  countActiveSideBranchesForFamily,
+  filterActiveSideBranchesForFamily,
+  formatMonitorBadgeCount,
+  isBgTaskActive,
+  isSideBranchActive,
+} from '../utils/sessionMonitorState.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
 import { ComposerProviderContext } from './SessionProviderSelector.jsx';
@@ -398,6 +405,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const pendingPermCount = useStore((s) => (
     sessionId ? (s.pendingPermissions || []).filter((p) => p?.sessionId === sessionId).length : 0
   ));
+  const liveBgIdsArr = useStore((s) => (sessionId ? s.liveBgTaskIdsBySession?.[String(sessionId).toLowerCase()] : null));
+  const liveBgIdsSet = useMemo(() => (Array.isArray(liveBgIdsArr) && liveBgIdsArr.length > 0 ? new Set(liveBgIdsArr) : null), [liveBgIdsArr]);
   const sessionActiveAgentsCount = useStore((s) => {
     if (!sessionId) return 0;
     return Object.values(s.activeAgents || {}).filter((a) => (
@@ -407,10 +416,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   });
   const sessionActiveBgCount = useStore((s) => {
     if (!sessionId) return 0;
-    return Object.values(s.bgTasks || {}).filter((t) => (
-      t && t.outputPath && t.sessionId === sessionId
-      && !TODO_BG_TERMINAL.includes(t.status) && t.livePhase !== 'idle'
-    )).length;
+    const rawIds = s.liveBgTaskIdsBySession?.[String(sessionId).toLowerCase()];
+    const idSet = Array.isArray(rawIds) && rawIds.length > 0 ? new Set(rawIds) : null;
+    return Object.values(s.bgTasks || {}).filter((t) => isBgTaskActive(t, idSet, sessionId)).length;
   });
   const sessionSideBranchCount = useStore((s) => {
     if (!sessionId) return 0;
@@ -422,6 +430,24 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
     });
     return countActiveSideBranchesForFamily(s.sideBranchesById, sessionId, archivedIds);
   });
+  const sessionActiveSideBranchCount = useStore((s) => {
+    if (!sessionId) return 0;
+    const archivedIds = buildArchivedSessionIdSet({
+      sessions: s.sessions,
+      sessionsByProject: s.sessionsByProject,
+      paneSessions: s.paneSessions,
+      selectedSession: s.selectedSession,
+    });
+    const family = filterActiveSideBranchesForFamily(s.sideBranchesById, sessionId, archivedIds);
+    return family.filter((b) => isSideBranchActive({
+      sessionId: b.sessionId,
+      runningSessionIds: s.runningSessionIds,
+      backgroundSessions: s.backgroundSessions,
+      pendingPermissions: s.pendingPermissions,
+    })).length;
+  });
+  const monitorActiveTotal = sessionActiveAgentsCount + sessionActiveBgCount + sessionActiveSideBranchCount;
+  const monitorBadgeText = formatMonitorBadgeCount(monitorActiveTotal);
   const prevPermCountRef = useRef(pendingPermCount);
   useEffect(() => {
     if (pendingPermCount > prevPermCountRef.current) setPermFolded(false);
@@ -675,8 +701,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   // livePhase 由 App 根的全局活性轮询维护('running'/'idle');'idle'=输出30s无增长≈
   // 不再工作(自然结束无退出码事件,这是唯一可得信号)。无 livePhase(刚起跑)按工作中。
   const bgWorking = useStore((s) => (sessionId
-    ? Object.values(s.bgTasks || {}).some((t) => t && t.sessionId === sessionId
-        && !TODO_BG_TERMINAL.includes(t.status) && t.livePhase !== 'idle')
+    ? Object.values(s.bgTasks || {}).some((t) => isBgTaskActive(t, liveBgIdsSet, sessionId))
     : false));
   // 停止按钮「工作中」判据 = 主会话流在进行 || 本会话有待处理授权卡。服务端已修「子代理后主 agent
   // 续跑过早关流」(chat.js idle 复活守卫),isStreaming 现在能准确反映主流是否在进行(含等前台
@@ -1859,21 +1884,26 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                   });
                 }}
                 aria-expanded={monitorOpen}
-                title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionSideBranchCount} 条支线会话）`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
-                  monitorOpen
-                    ? 'border border-[var(--cgui-brand)] bg-[var(--cgui-brand-soft)] text-[var(--cgui-brand)] font-medium'
-                    : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0)
-                      ? 'border border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
+                aria-label={monitorActiveTotal > 0 ? `会话监控（${monitorActiveTotal} 项运行中）` : '会话监控'}
+                title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionActiveSideBranchCount} 条活跃支线，共 ${sessionSideBranchCount} 条支线）`}
+                className={`relative cgui-pill-btn md:h-7 h-6 px-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
+                  monitorActiveTotal > 0
+                    ? 'border border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
+                    : monitorOpen
+                      ? 'bg-canvas-warm text-ink font-medium'
                       : 'text-ink-muted hover:text-ink hover:bg-canvas-warm/60'
                 }`}
               >
                 <Activity size={14} className="shrink-0" />
-                <span className="whitespace-nowrap">
-                  {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0
-                    ? <>会话监控 · 子智能体 <span className="font-mono tabular-nums">{sessionActiveAgentsCount}</span> · 后台 <span className="font-mono tabular-nums">{sessionActiveBgCount}</span>{sessionSideBranchCount > 0 ? <> · 支线 <span className="font-mono tabular-nums">{sessionSideBranchCount}</span></> : null}</>
-                    : '会话监控'}
-                </span>
+                <span className="cgui-pill-label whitespace-nowrap">会话监控</span>
+                {monitorActiveTotal > 0 && (
+                  <span
+                    data-testid="session-monitor-badge"
+                    className="absolute -top-1.5 -right-1.5 min-w-[16px] h-[16px] px-1 rounded-full bg-accent text-white text-[length:var(--fs-xs)] leading-[16px] font-mono font-medium text-center pointer-events-none shadow-xs"
+                  >
+                    {monitorBadgeText}
+                  </span>
+                )}
               </button>
             )}
             {((!chatMode && goal) || (chatMode && isActiveGoal)) && (

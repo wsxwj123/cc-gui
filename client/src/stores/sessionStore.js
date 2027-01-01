@@ -4806,6 +4806,8 @@ export const useStore = create((set, get) => ({
   // 两个来源:直播事件即时增删(markFgTask / clearFgTask,at = 标记时刻);/agents/active 轮询按会话整份对账
   // (reconcileLiveTurns,切走再切回、刷新、事件丢了之后以它为准)。
   fgTasks: {},
+  // r396 FEAT-02: 每会话服务端权威存活后台任务 ID 列表（小写 sessionId -> 排序去重 string[]）
+  liveBgTaskIdsBySession: {},
   markFgTask: (toolUseId, { sessionId = null, taskId = null } = {}) => {
     if (!toolUseId) return;
     set((s) => ({ fgTasks: { ...s.fgTasks, [toolUseId]: { sessionId, taskId, at: Date.now() } } }));
@@ -4891,11 +4893,52 @@ export const useStore = create((set, get) => ({
         };
       }
     }
-    if (fgChanged || nextBg || nextAgents) {
+    const nextLiveBgIds = {};
+    for (const a of list) {
+      const sidLow = String(a.sessionId).toLowerCase();
+      if (!sidLow) continue;
+      let idSet = nextLiveBgIds[sidLow];
+      for (const taskList of [a.liveBgTasks, a.movedTasks]) {
+        if (!Array.isArray(taskList)) continue;
+        for (const t of taskList) {
+          if (!t) continue;
+          if (typeof t === 'string' && t) {
+            if (!idSet) { idSet = new Set(); nextLiveBgIds[sidLow] = idSet; }
+            idSet.add(t);
+            continue;
+          }
+          if (typeof t.toolUseId === 'string' && t.toolUseId) {
+            if (!idSet) { idSet = new Set(); nextLiveBgIds[sidLow] = idSet; }
+            idSet.add(t.toolUseId);
+          }
+          if (typeof t.taskId === 'string' && t.taskId) {
+            if (!idSet) { idSet = new Set(); nextLiveBgIds[sidLow] = idSet; }
+            idSet.add(t.taskId);
+          }
+        }
+      }
+    }
+    const prevLiveBgMap = st.liveBgTaskIdsBySession || {};
+    const prevKeys = Object.keys(prevLiveBgMap);
+    const nextKeys = Object.keys(nextLiveBgIds);
+    let liveBgChanged = prevKeys.length !== nextKeys.length;
+    const finalizedLiveBgMap = {};
+    for (const k of nextKeys) {
+      const sorted = [...nextLiveBgIds[k]].sort();
+      const prevArr = prevLiveBgMap[k];
+      if (!liveBgChanged && Array.isArray(prevArr) && prevArr.length === sorted.length && prevArr.every((v, i) => v === sorted[i])) {
+        finalizedLiveBgMap[k] = prevArr;
+      } else {
+        liveBgChanged = true;
+        finalizedLiveBgMap[k] = sorted;
+      }
+    }
+    if (fgChanged || nextBg || nextAgents || liveBgChanged) {
       set({
         ...(fgChanged ? { fgTasks: nextFg } : {}),
         ...(nextBg ? { bgTasks: nextBg } : {}),
         ...(nextAgents ? { activeAgents: nextAgents } : {}),
+        ...(liveBgChanged ? { liveBgTaskIdsBySession: finalizedLiveBgMap } : {}),
       });
     }
   },

@@ -22,12 +22,12 @@ export function resolveBgTaskFinalStatus(rawStatus) {
   return 'stopped';
 }
 
-export function bgTaskStatusLabel(status, livePhase = '') {
+export function bgTaskStatusLabel(status, livePhase = '', isServerAlive = false) {
   if (status === 'done') return '已完成';
   if (status === 'failed' || status === 'error') return '已失败';
   if (status === 'stopped' || status === 'killed') return '已停';
-  if (livePhase === 'idle') return '空闲';
-  return '后台';
+  if (livePhase === 'idle' && !isServerAlive) return '空闲';
+  return '运行中';
 }
 
 function parseValidTs(raw) {
