@@ -186,7 +186,23 @@ await checkAsync('http-compression streams chunked br/gzip and removes Content-L
       req.end();
     });
 
-    for (const bypassPath of ['/set-cookie-head', '/no-transform', '/206', '/304', '/font', '/api/auth/session']) {
+    for (const bypassPath of [
+      '/set-cookie-head',
+      '/no-transform',
+      '/206',
+      '/304',
+      '/font',
+      '/api/auth/session',
+      '//api/tunnel/status',
+      '/api/%61uth/login',
+      '/api/auth-status',
+      '/api/remote-hosts',
+      '/api/sessions/s1/provider',
+      '/api/drafts/d1/provider',
+      '/api/providers',
+      '/api/web-preview',
+      '/api/managed-browser',
+    ]) {
       const res = await rawRequest(port, bypassPath, { headers: { 'Accept-Encoding': 'br, gzip' } });
       assert.equal(res.headers['content-encoding'], undefined, `should bypass ${bypassPath}`);
     }
@@ -336,7 +352,7 @@ check('source wiring guards confirm all B5, tunnel accel, and conflict fixes are
   assert.match(read('server/computer-use/cu-runtime.js'), /poll\.unref\?\.\(\)/);
 
   const serverIndex = read('server/index.js');
-  assert.match(serverIndex, /createHttpCompressionMiddleware\(\)/);
+  assert.match(serverIndex, /createHttpCompressionMiddleware\(\{[\s\S]*?isSessionProviderEndpoint\(req\)/);
   assert.match(serverIndex, /applyStaticAssetCacheHeaders\(res, filePath, \{ rootDir: clientDist \}\)/);
   assert.match(serverIndex, /isGuiManagedSessionFileChange\(normPath, \{ isTurnRunning: isSessionTurnRunning \}\)/);
 

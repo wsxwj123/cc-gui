@@ -1,6 +1,35 @@
 import { createBrotliCompress, createGzip, constants as zlibConstants } from 'node:zlib';
 
-const SENSITIVE_PATH_RE = /^\/api\/(?:auth|tunnel|onboarding|provider)(?:\/|$|\?)/i;
+const SENSITIVE_API_PREFIX_RE = /^\/api\/(?:auth|auth-status|tunnel|onboarding|provider|providers|remote-hosts|web-preview|managed-browser)(?:\/|$)/;
+const SENSITIVE_SESSION_PROVIDER_RE = /^\/api\/(?:sessions|drafts)\/[^/]+\/provider(?:\/|$)/;
+
+function normalizeCandidatePath(rawValue) {
+  const withoutQuery = String(rawValue || '').split('?')[0].split('#')[0];
+  let decoded;
+  try {
+    decoded = decodeURIComponent(withoutQuery);
+  } catch {
+    return null;
+  }
+  return decoded.replace(/\\+/g, '/').replace(/\/+/g, '/').toLowerCase();
+}
+
+export function isSensitiveBreachRequest(req) {
+  const candidates = [
+    req?.normalizedPath,
+    req?.literalPath,
+    req?.originalUrl || req?.url || '',
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const normalized = normalizeCandidatePath(raw);
+    if (normalized === null) return true;
+    if (SENSITIVE_API_PREFIX_RE.test(normalized) || SENSITIVE_SESSION_PROVIDER_RE.test(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function isCompressibleContentType(rawContentType) {
   if (!rawContentType) return false;
@@ -140,7 +169,7 @@ function hasSetCookieValue(val) {
   return String(val).length > 0;
 }
 
-export function createHttpCompressionMiddleware({ thresholdBytes = 1024 } = {}) {
+export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldSkip = null } = {}) {
   const minBytes = Math.max(0, Number.isFinite(thresholdBytes) ? thresholdBytes : 1024);
 
   return function httpCompressionMiddleware(req, res, next) {
@@ -148,8 +177,8 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024 } = {}) 
     if (req.headers?.upgrade) return next();
     if (req.headers?.range) return next();
 
-    const rawUrl = req.originalUrl || req.url || '';
-    if (SENSITIVE_PATH_RE.test(rawUrl)) return next();
+    if (isSensitiveBreachRequest(req)) return next();
+    if (typeof shouldSkip === 'function' && shouldSkip(req)) return next();
 
     const encoding = negotiateAcceptEncoding(req.headers?.['accept-encoding']);
     if (!encoding) return next();

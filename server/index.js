@@ -393,7 +393,9 @@ app.use(pathNormalizationMiddleware);
 // r331b (选项 A): 独立内部 MCP 通道挂载在全局 25mb jsonParser / window-gate / authMiddleware 之前，自带 5 重独立门禁
 app.use(managedBrowserInternalMcpRouter);
 // r394: 零依赖异步流式 Brotli/Gzip 压缩中间件（自动绕过 SSE、Set-Cookie、敏感端点、Range/206、HEAD 与小包）
-app.use(createHttpCompressionMiddleware());
+app.use(createHttpCompressionMiddleware({
+  shouldSkip: (req) => isSessionProviderEndpoint(req),
+}));
 // r300 (A02) / r371: 确保 /api/automations*（含大小写/重斜杠变体）的全部响应均携带 no-store 头。
 app.use((req, res, next) => {
   if (matchesApiPrefix(req, '/api/automations')) {
