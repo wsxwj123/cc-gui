@@ -730,7 +730,7 @@ fn backend_url(port: u16) -> String {
 fn port_accepts_tcp(port: u16) -> bool {
     if let Ok(mut addrs) = backend_addr(port).to_socket_addrs() {
         if let Some(addr) = addrs.next() {
-            return TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok();
+            return TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok();
         }
     }
     false
@@ -1222,7 +1222,7 @@ fn find_system_node() -> Option<PathBuf> {
         if let Ok(out) = std::process::Command::new("powershell")
             .args([
                 "-NoProfile", "-NonInteractive", "-Command",
-                "[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User')",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User')",
             ])
             .creation_flags(NO_WINDOW)
             .output()
@@ -1786,7 +1786,12 @@ fn wait_child_until_accepting(
                 detail: format!("did not accept connections on port {port} within {}s", timeout.as_secs()),
             });
         }
-        std::thread::sleep(Duration::from_millis(150));
+        let poll_ms = if start.elapsed() < Duration::from_secs(2) {
+            40
+        } else {
+            120
+        };
+        std::thread::sleep(Duration::from_millis(poll_ms));
     }
 }
 
@@ -2302,7 +2307,7 @@ pub fn run() {
 
             let healthy = backend_healthy(DEFAULT_BACKEND_PORT);
             let version_ok = healthy && backend_version_matches(DEFAULT_BACKEND_PORT);
-            let local_ok = !requires_local_routes || backend_has_local_routes(DEFAULT_BACKEND_PORT);
+            let local_ok = healthy && (!requires_local_routes || backend_has_local_routes(DEFAULT_BACKEND_PORT));
 
             if healthy && version_ok && local_ok {
                 selected_port = Some(DEFAULT_BACKEND_PORT);
@@ -2376,16 +2381,16 @@ pub fn run() {
                         None
                     }
                 };
-                system_node = find_system_node();
-                let mut candidates: Vec<(NodeSource, PathBuf)> = Vec::new();
-                if let Some(rt) = bundled_rt_ref {
-                    candidates.push((NodeSource::Bundled, rt.node_path.clone()));
-                }
-                if let Some(sys) = system_node.clone() {
-                    candidates.push((NodeSource::System, sys));
-                }
+                let mut tried_system_fallback = false;
+                let mut next_candidate: Option<(NodeSource, PathBuf)> = if let Some(rt) = bundled_rt_ref {
+                    Some((NodeSource::Bundled, rt.node_path.clone()))
+                } else {
+                    tried_system_fallback = true;
+                    system_node = find_system_node();
+                    system_node.clone().map(|sys| (NodeSource::System, sys))
+                };
 
-                'outer: for (source, node_path) in candidates {
+                'outer: while let Some((source, node_path)) = next_candidate.take() {
                     let fb_reason = if source == NodeSource::System {
                         bundled_failure.as_ref().map(|f| f.reason)
                     } else {
@@ -2450,8 +2455,17 @@ pub fn run() {
                                             fail.reason, fail.detail
                                         ));
                                         if source == NodeSource::Bundled {
-                                            // 随包内置 Node 故障立即停止在剩余端口重试并回退系统 Node
+                                            // 随包内置 Node 故障立即停止在剩余端口重试并惰性回退系统 Node
                                             bundled_failure = Some(fail);
+                                            if !tried_system_fallback {
+                                                tried_system_fallback = true;
+                                                system_node = find_system_node();
+                                                if let Some(ref sys) = system_node {
+                                                    if sys != &node_path {
+                                                        next_candidate = Some((NodeSource::System, sys.clone()));
+                                                    }
+                                                }
+                                            }
                                             continue 'outer;
                                         }
                                         break;
@@ -2461,6 +2475,15 @@ pub fn run() {
                             Err(fail) => {
                                 if source == NodeSource::Bundled {
                                     bundled_failure = Some(fail);
+                                    if !tried_system_fallback {
+                                        tried_system_fallback = true;
+                                        system_node = find_system_node();
+                                        if let Some(ref sys) = system_node {
+                                            if sys != &node_path {
+                                                next_candidate = Some((NodeSource::System, sys.clone()));
+                                            }
+                                        }
+                                    }
                                     continue 'outer;
                                 }
                                 break;
