@@ -129,7 +129,7 @@ jobs:
           BUNDLED_NODE="$BUNDLED_RT/bin/node"
           PTY_MOD="$APP/Contents/Resources/_up_/node_modules/node-pty"
           if [ -x "$BUNDLED_NODE" ] && [ -d "$PTY_MOD" ]; then
-            "$BUNDLED_NODE" -e "const pty=require(process.argv[1]);const p=pty.spawn('/bin/sh',['-c','echo PTY_OK_R326'],{cols:80,rows:24});let out='',s=false;const done=(c)=>{if(s)return;s=true;try{p.kill()}catch{}process.exit(c)};p.onData((d)=>{out+=d;if(out.includes('PTY_OK_R326'))setTimeout(()=>done(0),100)});p.onExit(({exitCode})=>done(exitCode===0&&out.includes('PTY_OK_R326')?0:1));setTimeout(()=>done(1),10000);" "$PTY_MOD"
+            "$BUNDLED_NODE" -e "const pty=require(require('node:path').resolve(process.argv[1]));const p=pty.spawn('/bin/sh',['-c','echo PTY_OK_R326'],{cols:80,rows:24});let out='',s=false;const done=(c)=>{if(s)return;s=true;try{p.kill()}catch{}process.exit(c)};p.onData((d)=>{out+=d;if(out.includes('PTY_OK_R326'))setTimeout(()=>done(0),100)});p.onExit(({exitCode})=>done(exitCode===0&&out.includes('PTY_OK_R326')?0:1));setTimeout(()=>done(1),10000);" "$PTY_MOD"
           fi
 
       # r360: Windows 构建后对称执行随包运行时静态校验与极简 PATH 烟测（与 macOS 对齐）。

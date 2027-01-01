@@ -1135,7 +1135,7 @@ function materializeUnixNpmWrappers(stageDir, { forceBoth = false } = {}) {
   }
 }
 
-function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
+export function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
   const win = targetPlatform === 'win32';
   const layout = tool.layout;
 
@@ -1157,7 +1157,23 @@ function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
   if (layout && layout.mode === 'node-dist') {
     const root = singleTopDir(extractedDir);
     if (win) {
-      copyTree(root, path.join(stageDir, 'bin'));
+      // r394 审查修正：Windows Node 发行 zip 根目录还带 CHANGELOG.md / README.md / LICENSE / corepack 等
+      // 文档与附属文件；--verify-only 的未登记文件检查要求输出目录只留 manifest 管理的文件，因此只拷运行所需：
+      // node.exe、npm.cmd、npx.cmd（npm.cmd/npx.cmd 经 %~dp0 调 node_modules/npm 的 cli.js）。
+      const binDst = path.join(stageDir, 'bin');
+      fs.mkdirSync(binDst, { recursive: true });
+      for (const distName of ['node.exe', 'npm.cmd', 'npx.cmd']) {
+        const src = path.join(root, distName);
+        if (!fs.existsSync(src) || !fs.lstatSync(src).isFile()) {
+          throw new FatalContractError(`Windows Node 发行包缺少 ${distName}: ${src}`);
+        }
+        fs.copyFileSync(src, path.join(binDst, distName));
+      }
+      const npmPkg = path.join(root, 'node_modules', 'npm');
+      if (!fs.existsSync(npmPkg) || !fs.lstatSync(npmPkg).isDirectory()) {
+        throw new FatalContractError(`Windows Node 发行包缺少 node_modules/npm: ${npmPkg}`);
+      }
+      copyTree(npmPkg, path.join(binDst, 'node_modules', 'npm'));
     } else {
       for (const sub of ['bin', 'lib']) {
         const p = path.join(root, sub);
@@ -1696,6 +1712,9 @@ function verifyOnly(opts) {
     for (const entry of fs.readdirSync(dir)) {
       const rel = relBase ? `${relBase}/${entry}` : entry;
       if (rel === 'manifest.json') continue;
+      // Windows 随包还包含整棵 PortableGit 目录（git/**；manifest 只登记 git/cmd/git.exe 与 git/bin/bash.exe，
+      // 不逐个哈希整个发行树），该子树不属未登记残留。
+      if (targetPlatform === 'win32' && (rel === 'git' || rel.startsWith('git/'))) continue;
       if (
         rel === 'node_modules/npm'
         || rel.startsWith('node_modules/npm/')

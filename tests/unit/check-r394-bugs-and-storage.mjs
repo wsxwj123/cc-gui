@@ -23,6 +23,7 @@ import {
   resolveSessionArtifactDir,
 } from '../../server/services/artifact-store.js';
 import { compareVersions, generate } from '../../scripts/gen-release-notes.mjs';
+import { integrateExtractedTool } from '../../scripts/prepare-bundled-runtime.mjs';
 
 const require = createRequire(import.meta.url);
 const {
@@ -275,5 +276,80 @@ withTmp('r394-wb-bg-', (tmp) => {
   assert.notEqual(rogueRes.status, 0, 'fake-node_modules/npm-rogue.txt must be rejected by --verify-only');
 });
 ok('prepare-bundled-runtime: cross-OS verify-only, smoke skip & boundary check for node_modules/npm');
+
+// 8. r394 审查修正：Windows node-dist 只拷受管运行文件；verify-only 放行 PortableGit 整树但仍拒未登记 bin 文件
+withTmp('r394-win-node-dist-', (tmp) => {
+  const extracted = path.join(tmp, 'extracted');
+  const root = path.join(extracted, 'node-v22.24.0-win-x64');
+  fs.mkdirSync(path.join(root, 'node_modules', 'npm', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'node.exe'), 'MZ');
+  fs.writeFileSync(path.join(root, 'npm.cmd'), '@echo off\r\n');
+  fs.writeFileSync(path.join(root, 'npx.cmd'), '@echo off\r\n');
+  fs.writeFileSync(path.join(root, 'CHANGELOG.md'), '# changelog');
+  fs.writeFileSync(path.join(root, 'README.md'), '# readme');
+  fs.writeFileSync(path.join(root, 'corepack.cmd'), '@echo off\r\n');
+  fs.writeFileSync(path.join(root, 'node_modules', 'npm', 'bin', 'npm-cli.js'), '// cli');
+  const stage = path.join(tmp, 'stage');
+  fs.mkdirSync(stage, { recursive: true });
+  integrateExtractedTool(extracted, stage, {
+    name: 'node',
+    layout: { mode: 'node-dist' },
+    requiredFiles: ['bin/node.exe', 'bin/npm.cmd', 'bin/npx.cmd'],
+  }, 'win32');
+  const stageFiles = [];
+  (function walk(dir, rel = '') {
+    for (const n of fs.readdirSync(dir)) {
+      const full = path.join(dir, n);
+      const r = rel ? `${rel}/${n}` : n;
+      if (fs.lstatSync(full).isDirectory()) walk(full, r); else stageFiles.push(r);
+    }
+  })(stage);
+  assert.deepEqual(stageFiles.sort(), ['bin/node.exe', 'bin/node_modules/npm/bin/npm-cli.js', 'bin/npm.cmd', 'bin/npx.cmd']);
+});
+ok('prepare-bundled-runtime: win32 node-dist copies only managed runtime entries (no CHANGELOG/corepack extras)');
+
+withTmp('r394-win-verify-', (tmp) => {
+  const dir = path.join(tmp, 'rt');
+  const mkPe = (machine) => {
+    const b = Buffer.alloc(128);
+    b.write('MZ', 0, 'ascii');
+    b.writeUInt32LE(64, 0x3c);
+    b.write('PE\0\0', 64, 'ascii');
+    b.writeUInt16LE(machine, 68);
+    return b;
+  };
+  const pe = mkPe(0x8664);
+  const entries = [
+    ['bin/node.exe', pe, true],
+    ['bin/npm.cmd', Buffer.from('@echo off\r\n'), true],
+    ['bin/npx.cmd', Buffer.from('@echo off\r\n'), true],
+    ['git/cmd/git.exe', pe, true],
+    ['git/bin/bash.exe', pe, true],
+  ];
+  const manifestFiles = [];
+  for (const [rel, buf, executable] of entries) {
+    const full = path.join(dir, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, buf);
+    if (executable) fs.chmodSync(full, 0o755);
+    manifestFiles.push({ path: rel, size: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex'), executable });
+  }
+  fs.mkdirSync(path.join(dir, 'git', 'usr', 'share'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'git', 'usr', 'share', 'git-doc.txt'), 'portable git extra');
+  fs.writeFileSync(path.join(dir, 'git', 'README.md'), 'portable git readme');
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    target: 'win32-x64',
+    generatedAt: '2026-12-31T00:00:00.000Z',
+    signatureMode: 'none',
+    files: manifestFiles,
+  }));
+  const res = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', dir], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  fs.writeFileSync(path.join(dir, 'bin', 'CHANGELOG.md'), 'extra');
+  const badRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', dir], { encoding: 'utf8' });
+  assert.notEqual(badRes.status, 0, 'bin/CHANGELOG.md 未登记应被 --verify-only 拒绝');
+});
+ok('prepare-bundled-runtime: win32 verify-only allows PortableGit tree extras but rejects unregistered bin files');
 
 console.log(`\nALL ${passed} WHITEBOX CHECKS PASSED`);
