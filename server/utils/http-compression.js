@@ -360,7 +360,16 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
           if (typeof cb === 'function') cb();
           return true;
         }
-        return zlibStream.write(buf, typeof enc === 'function' ? enc : cb);
+        // 背压桥接：上层（fs 流 pipe 等）只监听 res 的 drain 来恢复写入；
+        // 这里返回 zlibStream.write 的 false 时必须把 zlibStream 的 drain 转回 res，
+        // 否则源流等待一个永不触发的 res drain，响应会写到一半永久停住（大静态资源 br/gzip 挂死）。
+        const ok = zlibStream.write(buf, typeof enc === 'function' ? enc : cb);
+        if (!ok) {
+          zlibStream.once('drain', () => {
+            if (!res.destroyed && !res.writableEnded) res.emit('drain');
+          });
+        }
+        return ok;
       }
 
       const { bypass, compressible } = inspectResponse(
