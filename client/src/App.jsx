@@ -7638,11 +7638,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         return prev.filter((m) => !known.has(m) || keepLivePeer(m, persisted));
       });
       const ownerKeys = [selectedSession.sessionId, sessionQueueKey].filter(Boolean);
-      setChatMessages((prev) => pruneRewoundDenials(
-        anchorTurnDenials(prev, persisted, null, { fallbackToLatestTurn: false, ownerKeys }),
-        persisted,
-        { isPagingTruncated: false, ownerKeys },
-      ));
+      setChatMessages((prev) => {
+        const persistedNow = getLocalMessages();
+        return pruneRewoundDenials(
+          anchorTurnDenials(prev, persistedNow, null, { fallbackToLatestTurn: false, ownerKeys }),
+          persistedNow,
+          { isPagingTruncated: false, ownerKeys },
+        );
+      });
     };
     // WS 重连成功 → 断线期间本会话的 file-change 可能已丢,合成一个命中自己 sid 的
     // 事件走同一条 refetch+去重链(streamingRef 守卫原样生效,不打断流式)。per-pane
@@ -17001,18 +17004,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     };
   }, []);
 
-  // In split mode, tab 0's `loading` would otherwise blank out tab 1 too.
-  // We only let the loading screen short-circuit the primary tab — tab 1
-  // fetches with silent:true so it never sets the global flag, and tab 0
-  // remains the one that owns the spinner.
-  // r11-②:无选中会话时按 homeView 判定 —— 有项目进 Home(新建会话形态),
-  // 零项目保留既有 EmptyState(「添加一个项目开始」)。
-  if (!selectedSession) {
-    return homeView({ hasSession: false, projectCount }) === 'home'
-      ? <HomeState tabIndex={tabIndex} mobileChrome={mobileChrome} />
-      : <EmptyState tabIndex={tabIndex} />;
-  }
-
   // C1:流式缓冲(chatMessages)只在它归属当前查看的会话时才计入统计/渲染 —— liveVisible
   // 与 visibleChat 已上移到 currentTodos 之前(串扰窗口2,hook 区),这里直接使用。
   // BF-1:展示口径统一走 finalizedMessages(=visibleMessages 再补历史中断态,活跃流
@@ -17228,7 +17219,7 @@ ${statsScopeLabel}`;
   // 与徽章分子同源),不能用整轮累加的 result.usage —— 那会把 cache_read 加 N 遍。
   const turnCache = readCacheUsage(effectiveUsage);
   const badgeInfo = {
-    sessionId: selectedSession.sessionId || null,
+    sessionId: selectedSession?.sessionId || null,
     messageCount: historyTotalCount + chatMessages.filter((m) => m.type !== 'btw').length,
     historyLoadedCount,
     historyTotalCount,
@@ -17385,6 +17376,20 @@ ${statsScopeLabel}`;
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, [useTopbarPortal, topbarSlotEl, headerMeasureSig, headerTier]);
+
+  // In split mode, tab 0's `loading` would otherwise blank out tab 1 too.
+  // We only let the loading screen short-circuit the primary tab — tab 1
+  // fetches with silent:true so it never sets the global flag, and tab 0
+  // remains the one that owns the spinner.
+  // r11-②:无选中会话时按 homeView 判定 —— 有项目进 Home(新建会话形态),
+  // 零项目保留既有 EmptyState(「添加一个项目开始」)。
+  // 注意：必须放在本组件全部 hook（含顶栏测量 useLayoutEffect）之后，
+  // 否则切会话时 hook 数量变化会触发 React 报错。
+  if (!selectedSession) {
+    return homeView({ hasSession: false, projectCount }) === 'home'
+      ? <HomeState tabIndex={tabIndex} mobileChrome={mobileChrome} />
+      : <EmptyState tabIndex={tabIndex} />;
+  }
 
   const sessionActionsCluster = (
     <div data-sh-cluster="session-actions" className="flex items-center gap-1 shrink-0">
