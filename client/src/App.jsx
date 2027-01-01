@@ -2657,6 +2657,24 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
   const weightsRef = useRef(weights);
   weightsRef.current = weights;
   const activeSplitDragCleanupRef = useRef(null);
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!root || typeof MutationObserver !== 'function') return undefined;
+    const downgradeSplitFlex = () => {
+      if (root.hasAttribute('data-cgui-skin')) return;
+      const children = rowRef.current ? Array.from(rowRef.current.children) : [];
+      for (const el of children) {
+        if (el.getAttribute?.('data-testid') !== 'pane') continue;
+        if (el.style.getPropertyPriority('flex-grow') === 'important') {
+          const val = el.style.getPropertyValue('flex-grow');
+          if (val) el.style.setProperty('flex-grow', val);
+        }
+      }
+    };
+    const mo = new MutationObserver(downgradeSplitFlex);
+    mo.observe(root, { attributes: true, attributeFilter: ['data-cgui-skin'] });
+    return () => mo.disconnect();
+  }, []);
   const [rowWidth, setRowWidth] = useState(0);
 
   useLayoutEffect(() => {
@@ -3001,8 +3019,9 @@ function SplitMain({ setActiveTabIndex, visiblePaneIndices = null, foldedTabs = 
       } else {
         saved = saveWeightsFor(paneCount, latestWeights);
       }
-      if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]));
-      if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]));
+      const commitPrio = document.documentElement?.hasAttribute('data-cgui-skin') ? 'important' : '';
+      if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]), commitPrio);
+      if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]), commitPrio);
       if (isOverflowDrag) {
         restoreProp(leftNode, 'min-width', prevLeftMinW, prevLeftMinWPrio);
         restoreProp(rightNode, 'min-width', prevRightMinW, prevRightMinWPrio);
@@ -5044,11 +5063,11 @@ function HomeState({ tabIndex = 0 }) {
                     openProjectListbox(event.key);
                   }
                 }}
-                className="flex w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
+                className="inline-flex max-w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
                 title={project ? formatPath(project.path) : '选择工作区'}
               >
                 <FolderOpen size={14} className="text-ink-faint shrink-0" />
-                <span className="truncate min-w-0 flex-1 text-left">{project ? formatPathShort(project.path) : '选择工作区'}</span>
+                <span className="truncate min-w-0 text-left">{project ? formatPathShort(project.path) : '选择工作区'}</span>
                 <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
               </button>
               <AnchoredPopover anchorRef={projBtnRef} open={projOpen}
@@ -7210,8 +7229,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 每次真正进入发送/reattach 起流前同步递增。旧 finally 的异步轮询只认自己的 token，
   // 不再等 /api/chat 返回 pid 才判断新回合是否已经开始。
   const streamTurnTokenRef = useRef(0);
-  // r391:等待观察窗确认的空回复提示定时器(非终态 idlePaused done 之后);有新流开始(含自动重接待复活进程)立即作废。
+  // r391:等待观察窗确认的空回复提示定时器(非终态 idlePaused done 之后);有新流开始(含自动重接待复活进程)、落盘回复或回滚立即作废。
   const pendingEmptyNoticeTimerRef = useRef(null);
+  const clearPendingEmptyNoticeTimer = useCallback(() => {
+    if (pendingEmptyNoticeTimerRef.current) {
+      clearTimeout(pendingEmptyNoticeTimerRef.current);
+      pendingEmptyNoticeTimerRef.current = null;
+    }
+  }, []);
   // r177:本窗格切会话的次数(切会话清理处递增,草稿升级成真会话不算)。发送开始时记下,
   // POST 返回后对比 —— 变过就说明发起之后离开过这个会话,最初那次发送让位(见 shouldYieldOrphanSend)。
   const paneSwitchCountRef = useRef(0);
@@ -7265,10 +7290,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 此前只在新流开始处清:切走后旧流的 isCurrentTurn() 仍为真(token 未变),卸载后组件已拆除,
     // 定时器到点会向已离开窗格的 chatMessages 写入提示,或对已卸载组件 setState。
     // 只放在 detachStream 内:草稿升级(isPromotion)与 /clear 换绑不走这里,正在观察的提示不受影响。
-    if (pendingEmptyNoticeTimerRef.current) {
-      clearTimeout(pendingEmptyNoticeTimerRef.current);
-      pendingEmptyNoticeTimerRef.current = null;
-    }
+    clearPendingEmptyNoticeTimer();
     activeProcRef.current = null;
     // r119:丢掉挂起的流式提交(卸载/切会话)。收尾路径(broken 流的 finally)也会再 cancel
     // 一次,幂等;此处保证"组件已经拆了"这一刻不再有任何排队中的帧回调。
@@ -7501,11 +7523,22 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const prevCount = prevList.length;
       const prevLast = prevCount > 0 ? prevList[prevCount - 1] : null;
       const prevLastId = prevLast ? (prevLast.uuid || prevLast.id || prevLast.timestamp || null) : null;
+      const prevTurns = prevList.filter((m) => m.type === 'turn');
+      const prevTurnLast = prevTurns[prevTurns.length - 1];
+      const prevTurnLastId = prevTurnLast ? (prevTurnLast.uuid || prevTurnLast.id || prevTurnLast.timestamp || null) : null;
       const fetchedOk = await fetchMessagesForTab(
         selectedSession.sessionId,
         selectedSession.projectHash,
         { silent: true },
       );
+      if (fetchedOk === true && pendingEmptyNoticeTimerRef.current) {
+        const refreshedTurns = (getLocalMessages() || []).filter((m) => m.type === 'turn');
+        const nextTurnLast = refreshedTurns[refreshedTurns.length - 1];
+        const nextTurnLastId = nextTurnLast ? (nextTurnLast.uuid || nextTurnLast.id || nextTurnLast.timestamp || null) : null;
+        if (refreshedTurns.length > prevTurns.length || (nextTurnLastId && nextTurnLastId !== prevTurnLastId)) {
+          clearPendingEmptyNoticeTimer();
+        }
+      }
       if (!isInternalChange && hadOwnedBaseline && fetchedOk === true) {
         const iAfter = paneIndexNow();
         const stAfter = useStore.getState();
@@ -9815,10 +9848,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 本次真正起流的 generation。必须在任何 await、updateStreaming(true) 和用户消息写入前
     // 同步抢占；否则旧回合 finally 的落盘轮询会在本回合尚未拿到 pid 时误判为“没有新回合”。
     // r391:任何新流开始(新回合 / 自动重接)都作废上一流待定的空回复提示确认 —— 重接到同一 pid 的活流程即说明上次收尾不是终态。
-    if (pendingEmptyNoticeTimerRef.current) {
-      clearTimeout(pendingEmptyNoticeTimerRef.current);
-      pendingEmptyNoticeTimerRef.current = null;
-    }
+    clearPendingEmptyNoticeTimer();
     const streamTurnToken = ++streamTurnTokenRef.current;
     const isCurrentTurn = () => isCurrentStreamTurn(streamTurnTokenRef.current, streamTurnToken);
     const paneSwitchCountAtSend = paneSwitchCountRef.current; // r177:POST 返回后的让位判据用
@@ -10080,7 +10110,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // text-based check match a PRIOR round's turn and clear the new reply early.
     // r208:按发送开头那份快照数(originMessagesAtStart,见 handleSend 开头),不在上面剥思考块的等待之后现读窗格。
     let turnsBefore = 0;
-    try { turnsBefore = (originMessagesAtStart || []).filter((m) => m.type === 'turn').length; } catch {}
+    let lastTurnIdBefore = null;
+    try {
+      const prevTurns = (originMessagesAtStart || []).filter((m) => m.type === 'turn');
+      turnsBefore = prevTurns.length;
+      const lt = prevTurns[prevTurns.length - 1];
+      lastTurnIdBefore = lt ? (lt.uuid || lt.id || lt.timestamp || null) : null;
+    } catch {}
     // 提升到 try 外:用户中途按停止(AbortError)时,catch 需要读到已流式累积的内容
     // 才能把它保留成气泡,而不是连同用户消息一起丢弃(#6)。
     let accumulatedText = '';
@@ -11284,7 +11320,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 模型输出之前补发);顶层 result 带 origin.kind:"peer"、不是子代理回传、不是 GUI 自己投递的
           // (senderTaskId / hostInjected)= 经 CLI 原生通道从别的会话来的。本回合的回复在流结束时才进
           // chatMessages,所以追加在末尾就是"该回合之前";按 uuid 去重(重放 / reattach 不画两遍)。
-          if (event.type === 'xs_message' || event.type === 'result') {
+          if (event.type === 'xs_message' || (event.type === 'result' && !event.parent_tool_use_id)) {
             // r151c 先修 4:原生气泡带上本回合的起流时刻(按来源名对账时历史条目不得早于它,见 utils/xsession.js peerLanded)
             const peer = event.type === 'xs_message' ? peerFromXsEvent(event) : peerFromResultEvent(event, turnStreamStart);
             if (peer) setChatMessages((prev) => (prev.some((m) => m.uuid === peer.uuid) ? prev : [...prev, { ...peer, ownerKey: streamOwnerSid() }]));
@@ -12818,7 +12854,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // "provider returned nothing" — warning there is a false positive (the
         // ⚠️ that intermittently appeared at the end of a good reply).
         const appendEmptyReplyNotice = () => {
-          if (!isCurrentTurn()) return; // r391:只由当前回合落提示,旧流/已被接替的流不得再追加
+          if (!isCurrentTurn() || !paneStillOn(sessionQueueKey, streamSid)) return; // r391/r393:只由当前回合且窗格仍在该会话时落提示
+          const persistedTurnsNow = (getLocalMessages() || []).filter((m) => m.type === 'turn');
+          const ltNow = persistedTurnsNow[persistedTurnsNow.length - 1];
+          const lastTurnIdNow = ltNow ? (ltNow.uuid || ltNow.id || ltNow.timestamp || null) : null;
+          if (persistedTurnsNow.length > turnsBefore || (lastTurnIdNow && lastTurnIdNow !== lastTurnIdBefore)) return;
           const msg = 'provider 没有返回任何内容。常见原因：① 会话上下文已满（看顶部 token 占比，接近/超过上限时上游会拒绝整个请求 → 用 /compact 压缩或新建会话）；② 认证失败 401 或模型不存在（检查 key 与模型，或切换其它 provider）。';
           setChatMessages((prev) => [...prev, {
             uuid: 'chat-empty-' + Date.now(),
@@ -12840,6 +12880,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 重接流抢占 streamTurnToken 使本流 isCurrentTurn() 变假 → 不落提示;窗口过后仍由本流独占当前回合,
         // 才按终态空回复提示(真正终态空回复的提示只推迟观察窗)。
         if (sawIdlePausedDone && streamProcExited !== true) {
+          clearPendingEmptyNoticeTimer();
           pendingEmptyNoticeTimerRef.current = setTimeout(() => {
             pendingEmptyNoticeTimerRef.current = null;
             if (!isCurrentTurn()) return;
@@ -14168,6 +14209,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // r217(接口 3.2、3.4):停回合请求另带 withdrawUuids(目标及其后本页面发出、还没写进记录的气泡编号)与 cancelQueued
   // (预览的目标已写进记录时为 true);调用方在预览通过之后、窗格仍是该会话时才调这里。
   const stopTurnForRollback = useCallback(async ({ pid, ownerKey, sessionId, withdrawUuids = null, cancelQueued = false }) => {
+    clearPendingEmptyNoticeTimer();
     const owner = pid ? resolveStopOwner({
       pid,
       recordedPid: activeProcOwnerRef.current?.pid,
@@ -14211,6 +14253,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 输入框草稿(草稿为空时),回到 A 能看到、自己决定发不发。
     let rbKey = queueKeyFor(sel);
     const stillHere = () => paneStillOn(rbKey);
+    if (stillHere()) clearPendingEmptyNoticeTimer();
     // r146b:磁盘侧(还原文件 → 裁剪)只动本会话自己的文件与会话记录、与窗格无关,一旦开始就做完,
     // 中途切走也不停在"文件已回退、历史没裁"的半截;只在做完之后才判断窗格动作做不做。
     // 开始那一刻本会话在跑的进程记下来(窗格级 ref 切走后就属于别的会话了),切走时按它停。
@@ -14914,6 +14957,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const trimAnchor = trimAnchorForCheckpoint(entry);
     const trimByUuid = !!trimAnchor?.uuid;
     const rbKey = queueKeyFor({ sessionId, projectHash });
+    if (paneStillOn(rbKey)) clearPendingEmptyNoticeTimer();
     // 本窗格此刻显示的不是该会话时,窗格 ref 里的回合属于别的会话:不提示、不停。
     const runningPidHere = () => (paneStillOn(rbKey) ? (activeProcRef.current || backgroundPidRef.current) : null);
     if (!projectHash || !trimByUuid) {
@@ -17377,7 +17421,7 @@ ${statsScopeLabel}`;
       data-cgui-pane-shell=""
       data-cgui-single-chat={paneCount === 1 && !mobileChrome && !showAgentView ? '1' : undefined}
       data-cgui-chat-pane-scope={paneCount > 1 && !mobileChrome && !showAgentView ? '1' : undefined}
-      data-has-scrubber={paneCount === 1 && !mobileChrome && !showAgentView && userTurns.length >= 2 ? '1' : undefined}
+      data-has-scrubber={!mobileChrome && !showAgentView && userTurns.length >= 2 ? '1' : undefined}
       className="flex-1 flex flex-col min-h-0 glass-base relative"
     >
       {/* ③ 背景层已升级为全局(见 App 根节点的 GlobalBackgroundLayer),此处不再各 pane
@@ -17423,6 +17467,7 @@ ${statsScopeLabel}`;
           jumpingUuid={jumpingTurnUuid}
           totalTurnCount={scrubberTotalTurns}
           liveStreaming={isStreaming}
+          liveReading={!autoScroll}
         />
       )}
       {/* 旁问浮窗:右下角浮动小窗,把本会话 /btw 线程聚合成连续对话。z-46 高于子代理面板
@@ -21864,6 +21909,8 @@ export default function App() {
   // Auth gate: external clients with a password set must log in first. Loopback
   // (Mac) always reports authed, so this is a no-op locally.
   const [authLocked, setAuthLocked] = useState(false);
+  const authLockedRef = useRef(false);
+  authLockedRef.current = authLocked;
   const [authNotice, setAuthNotice] = useState('');
   const appRemoteAuth = useStore((s) => s.remoteAuth);
   const appProjects = useStore((s) => s.projects);
@@ -22084,63 +22131,78 @@ export default function App() {
   //    （r390：设置面板打开期间按既有门控不触发；.xterm 终端内放行）
   useEffect(() => {
     const isEditable = isEditableTarget; // 口径统一在 utils/escAction.js
+    let sidebarSearchFocusTimer = 0;
+    const cancelSidebarSearchFocus = () => {
+      if (sidebarSearchFocusTimer) {
+        window.clearTimeout(sidebarSearchFocusTimer);
+        sidebarSearchFocusTimer = 0;
+      }
+    };
+    const isMacHost = typeof navigator !== 'undefined' && /Mac/i.test(String(navigator.platform || navigator.userAgent || ''));
     const onKey = (e) => {
-      const meta = e.metaKey || e.ctrlKey;
+      if (authLockedRef.current || isImeKeydown(e)) return;
+      const meta = isMacHost ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
       const keyLower = String(e.key || '').toLowerCase();
       if (meta && !e.altKey && (
         (e.shiftKey && keyLower === 'h')
         || (!e.shiftKey && (keyLower === 'b' || keyLower === 'k'))
       )) {
         if (e.target?.closest?.('.xterm') || document.activeElement?.closest?.('.xterm')) return;
-        e.preventDefault();
         if (e.repeat || settingsModalOpenRef.current) return;
+        e.preventDefault();
         if (e.shiftKey) {
           window.dispatchEvent(new CustomEvent('cgui:focus-composer'));
           return;
         }
         const st = useStore.getState();
         if (keyLower === 'b') {
+          cancelSidebarSearchFocus();
           st.toggleSidebar();
           return;
         }
-        // ⌘K：侧栏收起时先展开；React 提交后侧栏才挂载，逐次等搜索框实例就绪再派发聚焦事件。
+        // ⌘K：侧栏收起时先展开；受控取消重试句柄防随后 ⌘B 收起后抢回焦点。
         if (st.sidebarCollapsed) st.toggleSidebar();
+        cancelSidebarSearchFocus();
         let attempts = 0;
         const focusSidebarSearch = () => {
+          sidebarSearchFocusTimer = 0;
           window.dispatchEvent(new CustomEvent('cgui:focus-sidebar-search'));
           const active = document.activeElement;
           if (active?.getAttribute?.('data-cgui') === 'sidebar-search') return;
-          if (attempts++ < 40) window.setTimeout(focusSidebarSearch, 16);
+          if (attempts++ < 40) sidebarSearchFocusTimer = window.setTimeout(focusSidebarSearch, 16);
         };
         focusSidebarSearch();
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === ',') {
+        if (e.repeat) return;
         e.preventDefault();
         openSettingsCenter(null, { toggle: true });
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === '/') {
+        if (e.repeat) return;
         e.preventDefault();
         openSettingsCenter('shortcuts', { toggle: true });
         return;
       }
       if (meta && e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'c') {
         if (e.target?.closest?.('.xterm') || document.activeElement?.closest?.('.xterm')) return;
+        if (e.repeat) return;
         e.preventDefault();
         const st = useStore.getState();
         st.setChatMode(!st.chatMode);
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'j') {
+        if (e.repeat || settingsModalOpenRef.current) return;
         e.preventDefault();
-        if (settingsModalOpenRef.current) return;
         setRightPanel((cur) => (cur ? null : (lastCanvasPanelRef.current || 'files')));
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === '\\') {
+        if (e.repeat || settingsModalOpenRef.current) return;
         e.preventDefault();
-        if (settingsModalOpenRef.current) return;
         const st = useStore.getState();
         st.setPaneCount((st.paneCount || 1) > 1 ? 1 : 2);
         return;
@@ -22175,7 +22237,10 @@ export default function App() {
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      cancelSidebarSearchFocus();
+      window.removeEventListener('keydown', onKey);
+    };
   }, [openSettingsCenter, setRightPanel]);
 
   // 面板页(设置/MCP/技能…)开着时 Esc 先关面板,不穿透到会话级「生成中单击即停」。

@@ -25,6 +25,7 @@ import {
   CommentableMarkdownBlock,
   InsideCommentableBlockContext,
   MarkdownBlockCommentContext,
+  MarkdownBlockOffsetContext,
   MarkdownBlockPlusButton,
   MarkdownInlineCommentCard,
   makeMarkdownBlockId,
@@ -320,7 +321,7 @@ function InlineCodeGate({ children, codeProps }) {
 
 // 围栏代码渲染。抽成函数以便注入 dockKeyPrefix(#3 稳定停靠身份的前缀);node 由
 // react-markdown 透传(passNode),node.position.start.offset 是本块在源文本中的起始偏移。
-function renderCode({ children, className, node, dockKeyPrefix, isStreaming, ...props }) {
+function renderCode({ children, className, node, dockKeyPrefix, isStreaming, baseOffset = 0, ...props }) {
   // children 空值守卫:围栏刚开头(```lang 已到、正文一个字都还没到)时 react-markdown 给的
   // children 是 undefined,String(undefined) 会把字面量 "undefined" 当代码显示出来。
   // 这是既有瑕疵(今天任何语言的围栏在流式首帧都会闪一下),修在这个共用点一次覆盖所有语言。
@@ -341,7 +342,9 @@ function renderCode({ children, className, node, dockKeyPrefix, isStreaming, ...
     if (isGenuiLang(lang)) return <GenuiFenceGate raw={codeStr} lang={lang} settled={!isStreaming} />;
     // html/svg/mermaid 代码块给「代码/预览」切换;其余语言走普通代码块。
     if (isPreviewable(lang)) {
-      const dockKey = dockKeyFor(dockKeyPrefix, node?.position?.start?.offset);
+      const rawOffset = node?.position?.start?.offset;
+      const effectiveOffset = Number.isInteger(rawOffset) && Number.isInteger(baseOffset) ? rawOffset + baseOffset : rawOffset;
+      const dockKey = dockKeyFor(dockKeyPrefix, effectiveOffset);
       return <ArtifactPreview lang={lang} code={codeStr} dockKey={dockKey} />;
     }
     return (
@@ -359,11 +362,12 @@ const DEFAULT_REHYPE_PLUGINS = [rehypeKatex];
 function MdListItem({ children, node }) {
   const ctx = useContext(MarkdownBlockCommentContext);
   const inside = useContext(InsideCommentableBlockContext);
+  const baseOffset = useContext(MarkdownBlockOffsetContext);
   const liRef = React.useRef(null);
   if (!ctx?.enabled || inside) {
     return <li className="leading-relaxed">{children}</li>;
   }
-  const blockId = makeMarkdownBlockId('li', node);
+  const blockId = makeMarkdownBlockId('li', node, baseOffset);
   const isActive = ctx.activeBlockId === blockId;
   const isHovered = ctx.hoveredBlockId === blockId;
   const isTapped = ctx.tappedBlockId === blockId;
@@ -548,14 +552,17 @@ const markdownComponents = {
 // 语义与整段解析一致的前提：块边界只取围栏代码块之外的顶层空行，且下一非空行不是缩进/列表/引用续行；
 // 含有跨块语义的数学块($$)或链接引用定义时回退到整段解析。流式结束(isStreaming=false)仍走整段解析。
 export function splitStableStreamBlocks(text) {
-  if (!text) return { blocks: [], tail: '' };
+  if (!text) return { blocks: [], blockOffsets: [], tail: '', tailOffset: 0 };
   // HTML 块类型 1–5（<pre>/<script>/<style>/<textarea>、<!-- -->、<? ?>、<!>、<![CDATA[]]>）可跨空行；
   // 行首出现这些标记时保守回退整段解析，避免把同一 HTML 块从空行处切开。
   const htmlBlockStart = /^ {0,3}(?:<(?:pre|script|style|textarea)(?:[\s>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/im;
   // 链接引用定义可嵌在引用块/列表项里（`> [a]: url`、`- [a]: url`）：逐层剥掉行首引用/列表标记后仍以 `[label]:` 开头即回退。
   const linkRefDefStart = /^[ \t]*(?:(?:>[ \t]*)|(?:(?:[-*+]|\d{1,9}[.)])[ \t]+))*\[[^\]\n]+\]:/m;
-  if (text.includes('$$') || linkRefDefStart.test(text) || htmlBlockStart.test(text)) return { blocks: [], tail: text };
+  if (text.includes('$$') || linkRefDefStart.test(text) || htmlBlockStart.test(text)) {
+    return { blocks: [], blockOffsets: [], tail: text, tailOffset: 0 };
+  }
   const blocks = [];
+  const blockOffsets = [];
   let fenceChar = '';
   let fenceLen = 0;
   let blockStart = 0;
@@ -568,28 +575,46 @@ export function splitStableStreamBlocks(text) {
     const line = text.slice(pos, nl);
     const lineEnd = nl < len ? nl + 1 : len;
     if (fenceLen > 0) {
-      const m = line.match(/^ {0,3}(`+|~+)[ \t]*\r?$/);
-      if (m && m[1][0] === fenceChar && m[1].length >= fenceLen) fenceLen = 0;
+      const m = line.match(/^ {0,3}(\x60{3,}|~{3,})[ \t]*\r?$/);
+      if (m && m[1][0] === fenceChar && m[1].length >= fenceLen) { fenceLen = 0; fenceChar = ''; }
     } else {
-      const m = line.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (m) { fenceChar = m[1][0]; fenceLen = m[1].length; }
+      // CommonMark §4.5: 反引号开围栏的 info string 不得再包含反引号（行首三反引号行内代码并非围栏）。
+      const m = line.match(/^ {0,3}(?:(\x60{3,})[^\x60\r]*|(~{3,})[^\r]*)\r?$/);
+      if (m) { const mk = m[1] || m[2]; fenceChar = mk[0]; fenceLen = mk.length; }
     }
     if (line.trim() === '' && fenceLen === 0) {
       if (lastContentEnd > blockStart) {
         let nextPos = lineEnd;
         let nextLine = null;
+        let nextLineTerminated = false;
         while (nextPos < len) {
           let nl2 = text.indexOf('\n', nextPos);
-          if (nl2 === -1) nl2 = len;
+          const hasNl = nl2 !== -1;
+          if (!hasNl) nl2 = len;
           const l2 = text.slice(nextPos, nl2);
-          if (l2.trim() !== '') { nextLine = l2; break; }
-          nextPos = nl2 < len ? nl2 + 1 : len;
+          if (l2.trim() !== '') { nextLine = l2; nextLineTerminated = hasNl; break; }
+          nextPos = hasNl ? nl2 + 1 : len;
         }
-        const continuation = nextLine !== null && /^(\s{2,}|\t|[-*+][ \t]|\d+[.)][ \t]|>)/.test(nextLine);
-        if (!continuation) {
-          blocks.push(text.slice(blockStart, lastContentEnd).replace(/\s+$/, ''));
-          blockStart = lastContentEnd;
-          lastContentEnd = 0;
+        if (nextLine !== null) {
+          const isContinuation = /^(?: {2,}|\t| {0,3}(?:[-*+][ \t]|\d{1,9}[.)][ \t]|>))/.test(nextLine);
+          const isPendingContinuationPrefix = !nextLineTerminated && /^(?: +| {0,3}(?:[-*+]|\d{1,9}[.)]?))\r?$/.test(nextLine);
+          if (!isContinuation && !isPendingContinuationPrefix) {
+            let s = blockStart;
+            while (s < lastContentEnd) {
+              const nlB = text.indexOf('\n', s);
+              const endB = nlB === -1 || nlB >= lastContentEnd ? lastContentEnd : nlB + 1;
+              if (/^[ \t]*\r?\n$/.test(text.slice(s, endB))) s = endB;
+              else break;
+            }
+            let e = lastContentEnd;
+            while (e > s && /\s/.test(text[e - 1])) e -= 1;
+            if (e > s) {
+              blocks.push(text.slice(s, e));
+              blockOffsets.push(s);
+            }
+            blockStart = lastContentEnd;
+            lastContentEnd = 0;
+          }
         }
       }
     } else if (line.trim() !== '') {
@@ -597,7 +622,11 @@ export function splitStableStreamBlocks(text) {
     }
     pos = lineEnd;
   }
-  return { blocks: blocks.filter(Boolean), tail: text.slice(blockStart).replace(/^(?:[ \t]*\r?\n)+/, '') };
+  const rawTail = text.slice(blockStart);
+  const mLead = rawTail.match(/^(?:[ \t]*\r?\n)+/);
+  const tailOffset = blockStart + (mLead ? mLead[0].length : 0);
+  const tail = text.slice(tailOffset);
+  return { blocks, blockOffsets, tail, tailOffset: tail ? tailOffset : text.length };
 }
 
 function buildRehypePluginsFor({ text, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming }) {
@@ -623,11 +652,11 @@ function buildRehypePluginsFor({ text, normalizedHeadingPrefix, workspaceRoot, w
 
 // 流式块解析单元：props 稳定时跳过重解析。已完成块以 isStreaming=false 定稿解析，仅尾块按流式处理。
 const MarkdownStreamBlock = React.memo(function MarkdownStreamBlock({
-  content, basePath, dockKeyPrefix, isStreaming, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted,
+  content, basePath, dockKeyPrefix, isStreaming, baseOffset = 0, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted,
 }) {
   const components = useMemo(() => ({
     ...markdownComponents,
-    code: (props) => renderCode({ ...props, dockKeyPrefix, isStreaming }),
+    code: (props) => renderCode({ ...props, dockKeyPrefix, isStreaming, baseOffset }),
     a: ({ href, children }) => <MarkdownLink href={href} basePath={basePath}>{children}</MarkdownLink>,
     img: ({ src, alt, title, width, height }) => (
       <MarkdownInlineMedia
@@ -640,7 +669,7 @@ const MarkdownStreamBlock = React.memo(function MarkdownStreamBlock({
         isStreaming={isStreaming}
       />
     ),
-  }), [basePath, dockKeyPrefix, isStreaming]);
+  }), [basePath, dockKeyPrefix, isStreaming, baseOffset]);
   const rehypePlugins = useMemo(() => buildRehypePluginsFor({
     text: content,
     normalizedHeadingPrefix,
@@ -650,7 +679,7 @@ const MarkdownStreamBlock = React.memo(function MarkdownStreamBlock({
     isRestricted,
     isStreaming,
   }), [content, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming]);
-  return (
+  const md = (
     <ReactMarkdown
       remarkPlugins={[remarkGfm, remarkMath]}
       rehypePlugins={rehypePlugins}
@@ -660,6 +689,9 @@ const MarkdownStreamBlock = React.memo(function MarkdownStreamBlock({
       {content}
     </ReactMarkdown>
   );
+  return baseOffset > 0
+    ? <MarkdownBlockOffsetContext.Provider value={baseOffset}>{md}</MarkdownBlockOffsetContext.Provider>
+    : md;
 });
 
 // isStreaming:本条消息是否还在流式产出。genui 围栏据此决定要不要做结构补全、要不要
@@ -750,24 +782,25 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
       && cache.touchedSig === touchedSig
       && cache.isRestricted === isRestricted;
     if (!sameSig) {
-      cache = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, touchedSig, isRestricted, blocks: [], elems: [] };
+      cache = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, touchedSig, isRestricted, blocks: [], blockOffsets: [], elems: [] };
       streamCacheRef.current = cache;
     }
     let reusable = split.blocks.length >= cache.blocks.length;
     if (reusable) {
       for (let i = 0; i < cache.blocks.length; i += 1) {
-        if (split.blocks[i] !== cache.blocks[i]) { reusable = false; break; }
+        if (split.blocks[i] !== cache.blocks[i] || split.blockOffsets[i] !== cache.blockOffsets[i]) { reusable = false; break; }
       }
     }
-    if (!reusable) { cache.blocks = []; cache.elems = []; }
+    if (!reusable) { cache.blocks = []; cache.blockOffsets = []; cache.elems = []; }
     const blockProps = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted };
     for (let i = cache.blocks.length; i < split.blocks.length; i += 1) {
       cache.blocks.push(split.blocks[i]);
-      cache.elems.push(<MarkdownStreamBlock key={`sb-${i}`} content={split.blocks[i]} isStreaming={false} {...blockProps} />);
+      cache.blockOffsets.push(split.blockOffsets[i]);
+      cache.elems.push(<MarkdownStreamBlock key={`sb-${i}`} content={split.blocks[i]} baseOffset={split.blockOffsets[i]} isStreaming={false} {...blockProps} />);
     }
     streamNodes = cache.elems.slice();
     if (split.tail) {
-      streamNodes.push(<MarkdownStreamBlock key="tail" content={split.tail} isStreaming {...blockProps} />);
+      streamNodes.push(<MarkdownStreamBlock key="tail" content={split.tail} baseOffset={split.tailOffset} isStreaming {...blockProps} />);
     }
   } else if (streamCacheRef.current) {
     streamCacheRef.current = null;

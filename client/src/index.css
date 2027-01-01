@@ -4077,7 +4077,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 /* === 首页输入框底栏：Mobile-first 默认极窄态 (< 380px，覆盖 280px 窄窗全四档字号) === */
 .cgui-home-composer .cgui-composer-tools {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 2px;
   padding: 4px 8px 8px;
@@ -4112,12 +4112,13 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   flex-shrink: 0;
 }
 .cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
-  flex: 1 1 0%;
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: none;
+  max-width: 148px;
 }
 .cgui-home-composer .cgui-composer-tools [data-testid="project-selector"] {
-  width: 100%;
+  width: auto;
+  max-width: 100%;
   height: 28px;
   padding-left: 6px;
   padding-right: 6px;
@@ -4204,7 +4205,8 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     max-width: 148px;
   }
   .cgui-home-composer .cgui-composer-tools [data-testid="project-selector"] {
-    width: 100%;
+    width: auto;
+    max-width: 100%;
     height: 28px;
     padding-left: 6px;
     padding-right: 6px;
@@ -4250,7 +4252,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     gap: 4px;
   }
   .cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
-    min-width: 68px;
+    min-width: 0;
     max-width: 148px;
     flex: 0 1 auto;
   }

@@ -591,11 +591,27 @@ export function estimateThinkingCjkWeightedLen(text) {
 
 // ── r352 M1: 过程折叠组展开态分桶桥接（按 sessionId 分桶 + 200 项 LRU 持久化表）──
 const WORK_GROUP_EXPANDED_LRU_MAX = 200;
+const WORK_GROUP_ALIAS_LRU_MAX = 400;
 const liveWorkExpandedBuckets = new Map(); // bucketKey (sessionId | draftKey) -> Map<segKey, boolean>
 const workGroupExpandedMap = new Map();    // `${turnUuid}:${segKey}` -> boolean (200 LRU)
 // r386:同一回合在定稿本地副本(chat-assistant-*)、历史真实 uuid 之间换过身份,展开态须共用同一组成员。
-// uuid -> Set<uuid>(同回合所有别名共用同一个集合,集合内成员互相可见)
+// uuid -> Set<uuid>(同回合所有别名共用同一个集合,集合内成员互相可见；按集合 400 组 LRU 淘汰)
 const workGroupTurnAliases = new Map();
+const workGroupAliasGroups = new Set();
+
+function touchAliasGroup(groupSet) {
+  if (!groupSet) return;
+  if (workGroupAliasGroups.has(groupSet)) workGroupAliasGroups.delete(groupSet);
+  workGroupAliasGroups.add(groupSet);
+  while (workGroupAliasGroups.size > WORK_GROUP_ALIAS_LRU_MAX) {
+    const oldestSet = workGroupAliasGroups.values().next().value;
+    if (!oldestSet) break;
+    workGroupAliasGroups.delete(oldestSet);
+    for (const u of oldestSet) {
+      if (workGroupTurnAliases.get(u) === oldestSet) workGroupTurnAliases.delete(u);
+    }
+  }
+}
 
 function lruSetWorkGroupExpanded(compositeKey, val) {
   if (workGroupExpandedMap.has(compositeKey)) {
@@ -619,7 +635,10 @@ export function linkWorkGroupTurnAliases(turnUuids) {
   const merged = new Set(list);
   for (const u of list) {
     const prev = workGroupTurnAliases.get(u);
-    if (prev) for (const m of prev) merged.add(m);
+    if (prev) {
+      workGroupAliasGroups.delete(prev);
+      for (const m of prev) merged.add(m);
+    }
   }
   if (merged.size <= 1) return;
   const segVals = new Map();
@@ -630,6 +649,7 @@ export function linkWorkGroupTurnAliases(turnUuids) {
     segVals.set(key.slice(ci + 1), val);
   }
   for (const u of merged) workGroupTurnAliases.set(u, merged);
+  touchAliasGroup(merged);
   if (segVals.size) {
     for (const u of merged) {
       for (const [segKey, val] of segVals) lruSetWorkGroupExpanded(`${u}:${segKey}`, val);
@@ -702,6 +722,7 @@ export function getWorkGroupExpanded(turnUuid, segKey) {
   if (!workGroupExpandedMap.has(k)) {
     const members = workGroupTurnAliases.get(turnUuid);
     if (members) {
+      touchAliasGroup(members);
       for (const m of members) {
         if (m === turnUuid) continue;
         const mk = `${m}:${segKey}`;
@@ -710,6 +731,8 @@ export function getWorkGroupExpanded(turnUuid, segKey) {
     }
     return undefined;
   }
+  const members = workGroupTurnAliases.get(turnUuid);
+  if (members) touchAliasGroup(members);
   const v = workGroupExpandedMap.get(k);
   // 命中刷新 LRU 顺序
   workGroupExpandedMap.delete(k);
@@ -720,9 +743,12 @@ export function getWorkGroupExpanded(turnUuid, segKey) {
 export function setWorkGroupExpanded(turnUuid, segKey, expanded) {
   if (!turnUuid || segKey == null) return;
   const members = workGroupTurnAliases.get(turnUuid);
-  if (members && members.size > 1) {
-    for (const m of members) lruSetWorkGroupExpanded(`${m}:${segKey}`, expanded);
-    return;
+  if (members) {
+    touchAliasGroup(members);
+    if (members.size > 1) {
+      for (const m of members) lruSetWorkGroupExpanded(`${m}:${segKey}`, expanded);
+      return;
+    }
   }
   lruSetWorkGroupExpanded(`${turnUuid}:${segKey}`, expanded);
 }

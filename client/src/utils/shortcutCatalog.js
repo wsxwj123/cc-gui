@@ -171,8 +171,15 @@ export function formatAccelerator(accelerator, isMac = defaultIsMac()) {
   return parts.join('+');
 }
 
+const SYMBOL_KEY_TOKENS = Object.freeze({
+  ',': 'comma', '/': 'slash', '\\': 'backslash', '@': 'at',
+  '-': 'minus', '=': 'equal', '[': 'bracketleft', ']': 'bracketright',
+  ';': 'semicolon', "'": 'quote', '`': 'backquote', '.': 'period',
+});
+
 function normalizeQueryToken(token) {
   const t = String(token || '').toLowerCase();
+  if (Object.hasOwn(SYMBOL_KEY_TOKENS, t)) return SYMBOL_KEY_TOKENS[t];
   if (MOD_TOKENS.has(t)) return 'mod';
   if (CTRL_TOKENS.has(t)) return 'ctrl';
   if (SHIFT_TOKENS.has(t)) return 'shift';
@@ -198,6 +205,7 @@ function parseQueryTokens(query) {
   let s = String(query || '').toLowerCase().trim();
   if (!s) return [];
   s = s
+    .replace(/\b(?:cmd\s*\/\s*ctrl|ctrl\s*\/\s*cmd|command\s*\/\s*control)\b/g, ' mod ')
     .replace(/⌘/g, ' cmd ')
     .replace(/⌃/g, ' ctrl ')
     .replace(/⇧/g, ' shift ')
@@ -205,8 +213,19 @@ function parseQueryTokens(query) {
     .replace(/←/g, ' left ')
     .replace(/→/g, ' right ')
     .replace(/↑/g, ' up ')
-    .replace(/↓/g, ' down ');
-  return s.split(/[^a-z0-9\u4e00-\u9fff]+/).filter(Boolean).map(normalizeQueryToken);
+    .replace(/↓/g, ' down ')
+    .replace(/\b(cmd|ctrl|control|command|mod|shift|alt|option|opt|meta)([,/\\@=\[\];'`.-])(?=\s|$)/g, '$1 $2');
+  const out = [];
+  for (const seg of s.split(/[\s+]+/).filter(Boolean)) {
+    if (Object.hasOwn(SYMBOL_KEY_TOKENS, seg)) {
+      out.push(SYMBOL_KEY_TOKENS[seg]);
+      continue;
+    }
+    for (const part of seg.split(/[^a-z0-9\u4e00-\u9fff]+/).filter(Boolean)) {
+      out.push(normalizeQueryToken(part));
+    }
+  }
+  return out;
 }
 
 function comboComponentSets(combo) {

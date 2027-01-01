@@ -115,7 +115,7 @@ export function clearChatContentWidth(storage = defaultStorage()) {
   } catch {}
 }
 
-export function applyChatContentWidth(px, root = defaultRoot()) {
+export function applyChatContentWidth(px, root = defaultRoot(), priority = '') {
   if (!root || !root.style) return null;
   if (px === null || px === undefined) {
     try {
@@ -125,8 +125,9 @@ export function applyChatContentWidth(px, root = defaultRoot()) {
   }
   const clamped = clampChatContentWidth(px);
   if (clamped === null) return null;
+  const prio = priority === 'important' ? 'important' : '';
   try {
-    root.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, `${clamped}px`);
+    root.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, `${clamped}px`, prio);
   } catch {}
   return clamped;
 }
@@ -135,12 +136,13 @@ export function applyChatContentWidth(px, root = defaultRoot()) {
 // 不触碰全局 --cgui-single-pane-content-max 与本地存储。
 export const CSS_VAR_PANE_SCOPED_CONTENT_MAX = '--content-max';
 
-export function applyScopedChatContentWidth(el, px) {
+export function applyScopedChatContentWidth(el, px, priority = '') {
   if (!el || !el.style) return null;
   const clamped = clampChatContentWidth(px);
   if (clamped === null) return null;
+  const prio = priority === 'important' ? 'important' : '';
   try {
-    el.style.setProperty(CSS_VAR_PANE_SCOPED_CONTENT_MAX, `${clamped}px`);
+    el.style.setProperty(CSS_VAR_PANE_SCOPED_CONTENT_MAX, `${clamped}px`, prio);
   } catch {}
   return clamped;
 }

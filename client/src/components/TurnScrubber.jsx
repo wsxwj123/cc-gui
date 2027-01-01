@@ -57,11 +57,15 @@ export default function TurnScrubber({
   jumpingUuid = null,
   totalTurnCount = null,
   liveStreaming = false,
+  liveReading = false,
 }) {
   const rootRef = useRef(null);
   // r388: 流式跟底期间由宿主统一驱动，暂停滚动触发的刻度测量（避免每帧读 scrollHeight/clientHeight 触发布局）。
   const liveStreamingRef = useRef(liveStreaming);
   liveStreamingRef.current = liveStreaming;
+  const liveReadingRef = useRef(liveReading);
+  liveReadingRef.current = liveReading;
+  const boxRef = useRef(null);
   const cardRef = useRef(null);
   const chatMode = useStore((s) => s.chatMode);
   const uiDensity = useStore((s) => s.uiDensity);
@@ -184,9 +188,10 @@ export default function TurnScrubber({
     });
   }, [firstUuid, lastUuid, turns.length, clearTransientState]);
 
-  const measure = useCallback(() => {
+  const measure = useCallback((force = false) => {
     const el = containerRef.current;
-    if (!el || liveStreamingRef.current) return;
+    if (!el) return;
+    if (!force && liveStreamingRef.current && boxRef.current && boxRef.current.height > 0 && boxRef.current.paneWidth > 0) return;
     const base = rootRef.current?.offsetParent || el.offsetParent;
     let top = 0;
     let node = el;
@@ -194,9 +199,11 @@ export default function TurnScrubber({
       top += node.offsetTop;
       node = node.offsetParent;
     }
+    const height = el.offsetHeight;
     const paneWidth = Math.round(base?.clientWidth || el.clientWidth || 0);
-    setBox((prev) => (prev && prev.top === top && prev.height === el.offsetHeight && prev.paneWidth === paneWidth)
-      ? prev : { top, height: el.offsetHeight, paneWidth });
+    if (height > 0 && paneWidth > 0) boxRef.current = { top, height, paneWidth };
+    setBox((prev) => (prev && prev.top === top && prev.height === height && prev.paneWidth === paneWidth)
+      ? prev : { top, height, paneWidth });
   }, [containerRef]);
 
   // turns 从 1 轮增至 2 轮时首次挂载 rootRef，重新以真实 offsetParent 测量 box.top 与 paneWidth。
@@ -214,18 +221,19 @@ export default function TurnScrubber({
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-        measure();
+        measure(true);
       });
     };
+    const onResizeEnd = () => measure(true);
     const ro = new ResizeObserver(onObs);
     ro.observe(el);
     window.addEventListener('resize', onObs);
-    window.addEventListener('cgui:resize-end', measure);
+    window.addEventListener('cgui:resize-end', onResizeEnd);
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('resize', onObs);
-      window.removeEventListener('cgui:resize-end', measure);
+      window.removeEventListener('cgui:resize-end', onResizeEnd);
     };
   }, [containerRef, measure]);
 
@@ -233,7 +241,13 @@ export default function TurnScrubber({
   const syncFocusFromScroll = useCallback(() => {
     const el = containerRef.current;
     const list = turnsRef.current;
-    if (!el || list.length === 0 || liveStreamingRef.current) return;
+    if (!el || list.length === 0) return;
+    if (liveStreamingRef.current && !liveReadingRef.current) {
+      const last = list.length - 1;
+      focusUuidRef.current = list[last]?.uuid || null;
+      setFocusIndex((cur) => (cur === last ? cur : last));
+      return;
+    }
     if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
     if (isProgrammaticScrollActive()) return;
 
@@ -302,6 +316,14 @@ export default function TurnScrubber({
     });
     return () => cancelAnimationFrame(raf);
   }, [chatMode, uiDensity, hasMultipleTurns, liveStreaming, measure, syncFocusFromScroll]);
+
+  useEffect(() => {
+    if (!hasMultipleTurns || !liveReading) return undefined;
+    const raf = requestAnimationFrame(() => {
+      syncFocusFromScroll();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [hasMultipleTurns, liveReading, syncFocusFromScroll]);
 
   // 卸载统一清理所有在途定时器、rAF 与锁。
   useEffect(() => () => clearTransientState(), [clearTransientState]);
