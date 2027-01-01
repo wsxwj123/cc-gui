@@ -23,6 +23,7 @@ import {
   parsePaxRecords,
   parseTarOctal,
 } from '../server/utils/safe-archive.js';
+import { isWindowsReservedPathSegment } from '../server/utils/win-reserved.js';
 
 export { extractTarBufferSafely, parsePaxRecords, parseTarOctal };
 
@@ -45,7 +46,6 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const SAFE_IDENT_RE = /^[a-z0-9-]+$/;
 const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 const ALLOWED_SIGNATURE_MODES = new Set(['none', 'adhoc', 'cert']);
@@ -129,7 +129,7 @@ function isSafeRelativePath(rel) {
     if (!seg || seg === '.' || seg === '..') return false;
     if (seg.includes(':')) return false;
     if (/[ .]$/.test(seg)) return false;
-    if (WIN_RESERVED_RE.test(seg)) return false;
+    if (isWindowsReservedPathSegment(seg)) return false;
   }
   return true;
 }

@@ -16,6 +16,7 @@ import {
   parseSafeJson,
 } from '../utils/managed-browser-guard.js';
 import { detectBrowsers } from './managed-browser-detect.js';
+import { isWindowsReservedPathSegment } from '../utils/win-reserved.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCK_FILE_PATH = path.resolve(__dirname, '..', '..', 'vendor', 'managed-browser.lock.json');
@@ -38,7 +39,6 @@ const HARD_MAX_RATIO = 32;
 const MAX_SYMLINK_HOPS = 16;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const WIN_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 
 // ── 纯 JS CRC32 兜底（当 Node 无 zlib.crc32 时使用）───────────────────────────
 const CRC32_TABLE = (() => {
@@ -155,7 +155,7 @@ export function validateZipEntryName(rawName) {
     if (/[.\s]$/.test(seg)) {
       throw archiveError(`ZIP 条目段含非法尾点或尾空格: ${rawName}`);
     }
-    if (WIN_RESERVED_NAME_RE.test(seg)) {
+    if (isWindowsReservedPathSegment(seg)) {
       throw archiveError(`ZIP 条目命中 Windows 保留设备名: ${rawName}`);
     }
     if (/[\x00-\x1f<>:"|?*]/.test(seg)) {

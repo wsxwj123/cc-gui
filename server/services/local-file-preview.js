@@ -18,6 +18,7 @@ import {
   stripWin32LongPrefix,
 } from '../utils/safe-path.js';
 import { resolveFilesReadWithWithin } from '../routes/files.js';
+import { isWindowsReservedPathSegment } from '../utils/win-reserved.js';
 
 export const MAX_LOCAL_FILE_SESSIONS = 4;
 export const LOCAL_FILE_IDLE_TTL_MS = 30 * 60 * 1000;        // 30 分钟空闲滑动超时
@@ -33,7 +34,6 @@ const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ENCODED_FORBIDDEN_RE = /%(?:2e|2f|5c|00|3a)/i;
 const INVALID_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
 const WIN_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]*$/;
-const WIN_RESERVED_BASE_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
 
 export const LOCAL_PREVIEW_STRICT_CSP = [
   "default-src 'self' data: blob:",
@@ -158,10 +158,7 @@ function hasWindowsReservedSegment(rawPath) {
     const seg = segs[i];
     if (!seg) continue;
     if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue;
-    const cleaned = seg.replace(/[. ]+$/g, '');
-    if (!cleaned) continue;
-    const base = cleaned.split('.')[0].replace(/[. ]+$/g, '');
-    if (WIN_RESERVED_BASE_RE.test(base)) return true;
+    if (isWindowsReservedPathSegment(seg)) return true;
   }
   return false;
 }
@@ -228,8 +225,7 @@ function validateRelativePathSegments(segs, { checkFinalFile = false } = {}) {
     if (SENSITIVE_HIDDEN_DIRS.has(winTrimmed.toLowerCase())) {
       return { ok: false, error: '禁止访问敏感隐藏目录' };
     }
-    const winBase = winTrimmed.split('.')[0].replace(/[. ]+$/g, '');
-    if (!winTrimmed || WIN_RESERVED_BASE_RE.test(winBase)) {
+    if (!winTrimmed || isWindowsReservedPathSegment(seg)) {
       return { ok: false, error: '禁止访问保留设备名' };
     }
   }

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { stripWin32LongPrefix } from './safe-path.js';
 import { stripLocalWinLongPrefix } from './artifact-id.js';
+import { isWindowsReservedPathSegment } from './win-reserved.js';
 
 export const SVG_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const INLINE_MEDIA_MAX_PATH_LEN = 4096;
@@ -39,7 +40,6 @@ export const INLINE_MEDIA_EXTS = Object.freeze(new Set(Object.keys(INLINE_MEDIA_
 const CTRL_RE = /[\x00-\x1f\x7f]/;
 const DOUBLE_SLASH_OR_DEVICE_RE = /^(?:[/\\]{2}|[/\\]{2}[.?][/\\]|[/\\]\?\?[/\\]|[/\\]device[/\\])/i;
 const ENCODED_SEP_RE = /%2f|%5c/i;
-const WIN_RESERVED_STEM_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3])$/i;
 const POSIX_ADS_RE = /::\$[A-Za-z0-9_]+|:\$DATA\b/i;
 
 const BMP_DIB_HEADER_SIZES = new Set([12, 40, 52, 56, 64, 108, 124]);
@@ -106,11 +106,7 @@ export function hasReservedWindowsDeviceName(rawPath) {
     const seg = segs[i];
     if (!seg || seg === '.' || seg === '..') continue;
     if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue;
-    const s1 = seg.replace(/[\s.]+$/g, '');
-    const s2 = s1.split(':')[0];
-    const s3 = s2.split('.')[0];
-    const stem = s3.replace(/[\s.]+$/g, '');
-    if (stem && WIN_RESERVED_STEM_RE.test(stem)) return true;
+    if (isWindowsReservedPathSegment(seg)) return true;
   }
   return false;
 }

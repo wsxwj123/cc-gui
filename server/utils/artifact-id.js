@@ -2,6 +2,8 @@
 // 硬性约束：100% 零 Node 依赖纯 ESM JavaScript，严禁导入任何 node:* 模块、严禁访问 process / Buffer，
 // 供 Node 后端与 Vite 浏览器前端直接同源导入并保证逐字节一致。
 
+import { isWindowsReservedPathSegment } from './win-reserved.js';
+
 export const ARTIFACT_ID_RE = /^[a-z]+:[A-Za-z0-9_-]{1,64}$/;
 export const PLAN_ARTIFACT_ID = 'plan:session';
 export const TASK_ARTIFACT_ID = 'task:session';
@@ -15,7 +17,6 @@ export const ALLOWED_ARTIFACT_ID_PREFIXES = Object.freeze(new Set([
   'media',
 ]));
 
-const WINDOWS_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
 const WIN_LOCAL_LONG_RE = /^\\\\\?\\([A-Za-z]:\\.*)$/;
 const WIN_UNC_LONG_RE = /^\\\\\?\\UNC\\/i;
 const WIN_DOUBLE_SEP_RE = /^[\\/]{2}/;
@@ -215,12 +216,7 @@ export function hasWindowsReservedOrAds(rawPath) {
     if (i === 0 && WIN_DRIVE_SEG_RE.test(seg)) continue;
     // 拦截任何非盘符冒号（NTFS ADS，如 `CON:stream`、`doc.md:hidden`、`C:rel`）
     if (seg.includes(':')) return true;
-    // 去尾空格与尾点号 → 截首个 `.` 或 `:` 之前并 trim 尾空格 → 匹配 DOS 保留设备名
-    const strippedTail = seg.replace(/[ .]+$/, '');
-    if (!strippedTail) continue;
-    const dotIdx = strippedTail.search(/[.:]/);
-    const base = (dotIdx === -1 ? strippedTail : strippedTail.slice(0, dotIdx)).replace(/ +$/, '');
-    if (WINDOWS_RESERVED_BASE_RE.test(base)) return true;
+    if (isWindowsReservedPathSegment(seg)) return true;
   }
   return false;
 }

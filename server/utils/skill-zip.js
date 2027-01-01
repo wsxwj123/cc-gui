@@ -19,10 +19,11 @@ const SIG_EOCD = 0x06054b50;
 const SIG_CDH = 0x02014b50;
 const SIG_LFH = 0x04034b50;
 
+import { isWindowsReservedPathSegment } from './win-reserved.js';
+
 const CTRL_RE = /[\x00-\x1f\x7f]/;
 const WIN_ILLEGAL_CHAR_RE = /[<>:"|?*]/;
 const WIN_DRIVE_RE = /^[A-Za-z]:/;
-const WIN_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN\$|CONOUT\$)$/i;
 const TRAILING_DOT_SPACE_RE = /[. ]$/;
 const SKILL_MD_NAME_RE = /^SKILL\.md$/i;
 const FORBIDDEN_PROTO_IDS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -57,10 +58,7 @@ export function crc32(buf) {
 }
 
 export function isWindowsReservedName(seg) {
-  if (typeof seg !== 'string' || !seg) return false;
-  // 剥离首个点后的扩展名及尾部空格（封堵 "CON .txt"、"COM0"、"CONIN$" 等绕过）
-  const stem = seg.split('.')[0].replace(/[ ]+$/, '');
-  return WIN_RESERVED_RE.test(stem);
+  return isWindowsReservedPathSegment(seg);
 }
 
 export function isValidSkillId(id) {

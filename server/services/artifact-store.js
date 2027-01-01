@@ -18,6 +18,7 @@ import {
   realpathOutcome,
 } from '../utils/safe-path.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
+import { isWindowsReservedPathSegment } from '../utils/win-reserved.js';
 import { isSessionIdShape } from './session-reader.js';
 
 export const ARTIFACT_PROJECT_HASH_RE = /^[A-Za-z0-9-]+$/;
@@ -65,7 +66,6 @@ export const RECONCILE_MAX_FILES = 5000;
 const O_NOFOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 
 const RAW_FORBIDDEN_ENC_RE = /%2f|%5c|%00|%2e%2e|\.%2e|%2e\.|%25|\\/i;
-const WIN_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
 const SAFE_ASCII_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const PROTO_POLLUTION_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
@@ -297,14 +297,8 @@ export function validateMediaFileName(rawFileName, { rawEncodedSegment = null } 
   ) {
     throw new ArtifactStoreError(403, 'ARTIFACT_FORBIDDEN', '媒体文件名包含禁止的路径或设备保留特征');
   }
-  // 剥尾空格与尾点后取首个 '.' 之前段，匹配 Windows 保留设备名（CON/PRN/AUX/NUL/COM0-9/LPT0-9）
-  const strippedTail = rawFileName.replace(/[ .]+$/, '');
-  if (strippedTail) {
-    const dotPos = strippedTail.indexOf('.');
-    const baseName = (dotPos === -1 ? strippedTail : strippedTail.slice(0, dotPos)).replace(/ +$/, '');
-    if (WIN_RESERVED_BASE_RE.test(baseName)) {
-      throw new ArtifactStoreError(403, 'ARTIFACT_FORBIDDEN', '媒体文件名命中系统保留设备名，已拒绝');
-    }
+  if (isWindowsReservedPathSegment(rawFileName)) {
+    throw new ArtifactStoreError(403, 'ARTIFACT_FORBIDDEN', '媒体文件名命中系统保留设备名，已拒绝');
   }
 
   // 400 参数校验：控制符、前导点、尾点、尾空格、总长 <= 120、严格 ASCII 安全白名单

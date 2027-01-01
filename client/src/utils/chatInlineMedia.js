@@ -12,6 +12,7 @@ import { buildStaticSvgDataUrl } from './svgSanitize.js';
 import { extractToolResultImages } from './toolResult.js';
 import { isValidRetryUserMessage } from './messageAnchor.js';
 import { groupCoworkBlocks } from './streamStatus.js';
+import { isWindowsReservedPathSegment } from '../../../server/utils/win-reserved.js';
 
 export const IMAGE_MEDIA_EXTS = Object.freeze(new Set([
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg',
@@ -144,7 +145,6 @@ const ALLOWED_TOOL_IMAGE_MIMES = new Set([
 const CTRL_RE = /[\x00-\x1f\x7f]/;
 const DOUBLE_SLASH_OR_DEVICE_RE = /^(?:[/\\]{2}|[/\\]{2}[.?][/\\]|[/\\]\?\?[/\\]|[/\\]device[/\\])/i;
 const ENCODED_SEP_RE = /%2f|%5c/i;
-const WIN_RESERVED_STEM_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3])$/i;
 const POSIX_ADS_RE = /::\$[A-Za-z0-9_]+|:\$DATA\b/i;
 const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
 const SCHEME_PREFIX_RE = /^([A-Za-z][A-Za-z0-9+.-]*):/;
@@ -304,11 +304,7 @@ export function hasReservedWindowsDeviceName(rawPath) {
     const seg = segs[i];
     if (!seg || seg === '.' || seg === '..') continue;
     if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue;
-    const s1 = seg.replace(/[\s.]+$/g, '');
-    const s2 = s1.split(':')[0];
-    const s3 = s2.split('.')[0];
-    const stem = s3.replace(/[\s.]+$/g, '');
-    if (stem && WIN_RESERVED_STEM_RE.test(stem)) return true;
+    if (isWindowsReservedPathSegment(seg)) return true;
   }
   return false;
 }
