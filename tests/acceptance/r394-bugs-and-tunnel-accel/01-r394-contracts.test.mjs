@@ -830,6 +830,136 @@ test('T15 [B07 反向用例] createHttpCompressionMiddleware 不压缩 SSE 流/�
   }
 });
 
+test('T15b [B07 背压回归] 真实 HTTP 流式 300KB+ 分块响应 br/gzip 背压均完整送达且不挂死', { timeout: 20000 }, async () => {
+  const mod = await importRepoModule('server', 'utils', 'http-compression.js');
+  assert.equal(typeof mod.createHttpCompressionMiddleware, 'function', '应导出 createHttpCompressionMiddleware');
+
+  const mw = mod.createHttpCompressionMiddleware({ thresholdBytes: 1024 });
+  const payload = Buffer.from(
+    Array.from({ length: 6000 }, (_, i) => crypto.createHash('sha256').update(`r394-backpressure-${i}`).digest('hex')).join('\n') + '\n',
+    'utf8',
+  );
+  assert.ok(payload.length > 300 * 1024, `测试载荷应大于 300KB，实际 ${payload.length}`);
+
+  const server = http.createServer((req, res) => {
+    mw(req, res, () => {
+      res.writeHead(200, {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      });
+      let offset = 0;
+      const pump = () => {
+        while (offset < payload.length) {
+          const chunk = payload.subarray(offset, Math.min(offset + 16384, payload.length));
+          offset += chunk.length;
+          // 模拟 fs.ReadStream.pipe：res.write 返回 false 时等待 res 的 drain 再续写
+          if (!res.write(chunk)) { res.once('drain', pump); return; }
+        }
+        res.end();
+      };
+      pump();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const fetchStream = (acceptEncoding, { slowStartMs = 0 } = {}) => new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const finish = (fn, value) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); fn(value); };
+      const req = http.request({ host: '127.0.0.1', port, path: '/stream.js', headers: { 'Accept-Encoding': acceptEncoding } }, (res) => {
+        const chunks = [];
+        if (slowStartMs > 0) {
+          res.pause();
+          setTimeout(() => res.resume(), slowStartMs);
+        }
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => finish(resolve, { statusCode: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        res.on('error', (err) => finish(reject, err));
+      });
+      timer = setTimeout(() => { req.destroy(); finish(reject, new Error(`Accept-Encoding=${acceptEncoding} 超过 8s 未完成（压缩背压挂死）`)); }, 8000);
+      req.on('error', (err) => finish(reject, err));
+      req.end();
+    });
+
+    const brRes = await fetchStream('br');
+    assert.equal(brRes.statusCode, 200);
+    assert.equal(brRes.headers['content-encoding'], 'br');
+    assert.match(String(brRes.headers.vary || ''), /accept-encoding/i);
+    assert.match(String(brRes.headers['cache-control'] || ''), /immutable/i);
+    assert.ok(brRes.body.length < payload.length, 'Brotli 响应体应小于明文');
+    assert.deepEqual(zlib.brotliDecompressSync(brRes.body), payload, 'Brotli 流式分块解压后应与原文逐字节一致');
+
+    // 慢读客户端让真实 Socket 产生背压（rawWrite 返回 false），验证 drain 桥接不会丢失唤醒或提前唤醒
+    const gzRes = await fetchStream('gzip', { slowStartMs: 80 });
+    assert.equal(gzRes.statusCode, 200);
+    assert.equal(gzRes.headers['content-encoding'], 'gzip');
+    assert.ok(gzRes.body.length < payload.length, 'Gzip 响应体应小于明文');
+    assert.deepEqual(zlib.gunzipSync(gzRes.body), payload, 'Gzip 流式分块（含 Socket 背压）解压后应与原文逐字节一致');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('T15c [B07 首波背压] 首块写入即触发 startCompression 首波 zlib 背压时 res.write 返回 false 且后续写入完整送达', { timeout: 15000 }, async () => {
+  const mod = await importRepoModule('server', 'utils', 'http-compression.js');
+  assert.equal(typeof mod.createHttpCompressionMiddleware, 'function', '应导出 createHttpCompressionMiddleware');
+
+  const mw = mod.createHttpCompressionMiddleware({ thresholdBytes: 1024 });
+  const payload = Buffer.from(
+    Array.from({ length: 6000 }, (_, i) => crypto.createHash('sha256').update(`r394-firstwave-${i}`).digest('hex')).join('\n') + '\n',
+    'utf8',
+  );
+  assert.ok(payload.length > 300 * 1024, `测试载荷应大于 300KB，实际 ${payload.length}`);
+  let firstWriteReturn = null;
+
+  const server = http.createServer((req, res) => {
+    mw(req, res, () => {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+      let offset = 0;
+      const pump = () => {
+        while (offset < payload.length) {
+          const step = offset === 0 ? 65536 : 16384;
+          const chunk = payload.subarray(offset, Math.min(offset + step, payload.length));
+          offset += chunk.length;
+          const ret = res.write(chunk);
+          if (firstWriteReturn === null) firstWriteReturn = ret;
+          if (!ret) { res.once('drain', pump); return; }
+        }
+        res.end();
+      };
+      pump();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const fetchOnce = (ae) => new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => { if (!settled) { settled = true; req.destroy(); reject(new Error(`${ae} 超过 8s 未完成`)); } }, 8000);
+      const req = http.request({ host: '127.0.0.1', port, path: '/first-wave.js', headers: { 'Accept-Encoding': ae } }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => { if (settled) return; settled = true; clearTimeout(timer); resolve({ statusCode: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }); });
+        res.on('error', (e) => { if (settled) return; settled = true; clearTimeout(timer); reject(e); });
+      });
+      req.on('error', (e) => { if (settled) return; settled = true; clearTimeout(timer); reject(e); });
+      req.end();
+    });
+
+    for (const [ae, decompress] of [['br', zlib.brotliDecompressSync], ['gzip', zlib.gunzipSync]]) {
+      firstWriteReturn = null;
+      const res = await fetchOnce(ae);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers['content-encoding'], ae);
+      assert.equal(firstWriteReturn, false, `${ae}: 首块 64KB 写入触发 zlib 背压时 res.write 应返回 false（透传 zlibStream.write 背压）`);
+      assert.deepEqual(decompress(res.body), payload, `${ae}: 首波背压经 drain 桥接后解压应与原文逐字节一致`);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 // ---------------------------------------------------------------------------
 // B08: cloudflared HTTP/2 参数与跨平台静态资源缓存头
 // ---------------------------------------------------------------------------
