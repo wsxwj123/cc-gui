@@ -426,7 +426,7 @@ import { notifyWaiting } from './utils/desktopNotify.js';
 import { BG_BANNER_DELAY_MS, backgroundTurnKey, computeRoundTailCheck, dropStreamSnapshot, extractCutoffSteeredItems, hasOtherActivePaneStream, hasStreamSnapshot, histSig, isCurrentStreamTurn, isRoundTailLanded, isStoppedSegment, mergeLiveSteerItems, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
 import { dropStashedUserBubble, dropUserStash, migrateUserStash, pickStashableUserBubbles, stashUserBubbles, takePendingUserBubbles } from './utils/localUserStash.js';
 import { addRetained, applyRetained, cutTsOf, dropRetained, dropRetainedSince, listRetainedFor, makeRetainedEntry, migrateRetained, removeRetained, retainKindOf, retainedVersion, subscribeRetained } from './utils/retainedCopies.js';
-import { dropStaleUserEchoes } from './utils/userEcho.js';
+import { dropStaleUserEchoes, isControlUserBubbleSettled, dropSettledControlUserBubbles, hasSettledRoundCompact } from './utils/userEcho.js';
 import { dropLiveCompactCoveredByHistory } from './utils/liveCompactDivider.js';
 import { pruneByLiveSet } from './utils/levelPrune.js';
 import { rebuildWorkflowEntry } from './utils/workflowEntry.js';
@@ -6459,6 +6459,7 @@ function makePersistedIndex(persisted) {
       if (m?.type !== 'user') {
         return weak.has(`${m?.type}|${text.slice(0, 80)}`) || localTurnTakenOver(m, turnIdentity);
       }
+      if (isControlUserBubbleSettled(m, persisted, msgTextOf)) return true;
       const latest = userLatest.get(text);
       const ts = Date.parse(m?.timestamp);
       return latest !== undefined && Number.isFinite(ts) && latest >= ts;
@@ -9934,6 +9935,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
     const isCompact = /^\/compact\b/.test(String(prompt || '').trim());
     const isClear = /^\/clear\b/.test(String(prompt || '').trim());
+    if (!reattachPid) {
+      setChatMessages((prev) => dropSettledControlUserBubbles(prev, getLocalMessages(), {
+        ownerKeys: noticeOwnerKeys,
+        textOf: msgTextOf,
+        settledByNewTurn: true,
+      }));
+    }
     // r68 种回:取出切走时存的直播快照(取出即删,见 utils/reattach.js takeStreamSnapshot)。
     // 无条件取、只在 reattach 时用 —— 普通发送 = 用户开了新回合,上一回合遗留的快照一律
     // 作废(#26 会话常驻让整个会话共用一个 pid,pid 认不出跨回合的陈旧快照)。
@@ -13274,6 +13282,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // ≤ 基准 → 本地副本永不清 → 持久化版+本地版双渲染。回放内容来自同一进程,
           // done 到达即意味着该回合 jsonl 已写;保留 tail 匹配确认整轮(含尾部)落盘。
           // r207:peek 只取最后一页,回合数按 persistedTurnCount 换回整份的口径再比(判据与原来拉整份时相同)。
+          if (!reattachPid && isCompact) return hasSettledRoundCompact(persisted, Date.parse(userMsgTimestamp) || turnStreamStart);
+          if (!reattachPid && isClear) return true;
           if (!reattachPid && persistedTurnCount({
             page: persisted, pageHasMore: peekedHasMore, origin: originMessagesAtStart, originHasOlder: originHasOlderAtStart,
           }) <= turnsBefore) return false;

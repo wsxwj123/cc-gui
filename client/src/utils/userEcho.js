@@ -11,16 +11,101 @@
 // 不会被误伤。
 const normalize = (text) => String(text || '').replace(/\s+/g, ' ').trim();
 const squash = (text) => String(text || '').replace(/\s+/g, '');
+const COMPACT_CMD_RE = /^\/compact(?:\s|$)/i;
+const CLEAR_CMD_RE = /^\/clear(?:\s|$)/i;
+
+const parseTs = (m) => {
+  const t = Date.parse(m?.timestamp);
+  return Number.isFinite(t) ? t : null;
+};
+
+const defaultTextOf = (m) => (typeof m?.text === 'string' ? m.text : '');
+
+const isControlCommandText = (text) => COMPACT_CMD_RE.test(text) || CLEAR_CMD_RE.test(text);
+
+export function isControlUserBubbleSettled(entry, historyMessages, textOf) {
+  if (entry?.type !== 'user') return false;
+  const getText = typeof textOf === 'function' ? textOf : defaultTextOf;
+  const text = normalize(getText(entry));
+  const isCompact = COMPACT_CMD_RE.test(text);
+  const isClear = CLEAR_CMD_RE.test(text);
+  if (!isCompact && !isClear) return false;
+
+  const entryTs = parseTs(entry);
+  if (entryTs == null) return false;
+  const history = Array.isArray(historyMessages) ? historyMessages : [];
+  if (!history.length) return false;
+
+  for (let i = 0; i < history.length; i += 1) {
+    const m = history[i];
+    if (!m) continue;
+    const mTs = parseTs(m);
+    if (mTs == null) continue;
+    // /compact（含带参）在严格 >= entryTs 的非直播 compact 分隔线出现时结清（零提前容差）
+    if (isCompact && m.type === 'compact' && !m._live && mTs >= entryTs) {
+      return true;
+    }
+    // /compact 与 /clear 在出现时间严格晚于气泡的非并入普通用户消息时结清
+    if (m.type === 'user' && !m.steered && mTs > entryTs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function dropSettledControlUserBubbles(
+  localEntries,
+  historyMessages,
+  { ownerKeys = null, textOf = null, settledByNewTurn = false } = {},
+) {
+  if (!Array.isArray(localEntries) || !localEntries.length) return localEntries;
+  const getText = typeof textOf === 'function' ? textOf : defaultTextOf;
+  const ownerArr = ownerKeys == null
+    ? null
+    : (Array.isArray(ownerKeys) ? ownerKeys : [ownerKeys]).filter(Boolean);
+  const ownerSet = ownerArr && ownerArr.length ? new Set(ownerArr) : null;
+
+  let changed = false;
+  const next = localEntries.filter((entry) => {
+    if (entry?.type !== 'user') return true;
+    const text = normalize(getText(entry));
+    if (!isControlCommandText(text)) return true;
+    if (ownerSet && entry.ownerKey && !ownerSet.has(entry.ownerKey)) return true;
+    const settled = settledByNewTurn === true
+      || isControlUserBubbleSettled(entry, historyMessages, getText);
+    if (settled) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  return changed ? next : localEntries;
+}
+
+export function hasSettledRoundCompact(historyMessages, sinceTs) {
+  if (!Number.isFinite(sinceTs) || sinceTs <= 0) return false;
+  const history = Array.isArray(historyMessages) ? historyMessages : [];
+  for (let i = 0; i < history.length; i += 1) {
+    const m = history[i];
+    if (m?.type !== 'compact' || m._live) continue;
+    const ts = parseTs(m);
+    if (ts != null && ts >= sinceTs) return true;
+  }
+  return false;
+}
 
 export function dropStaleUserEchoes(localEntries, historyMessages, textOf) {
   const local = Array.isArray(localEntries) ? localEntries : [];
   const history = Array.isArray(historyMessages) ? historyMessages : [];
   if (!local.length || !history.length) return local;
-  const getText = typeof textOf === 'function' ? textOf : (m) => (typeof m?.text === 'string' ? m.text : '');
-  const lastTs = (m) => { const t = Date.parse(m?.timestamp); return Number.isFinite(t) ? t : null; };
+  const getText = typeof textOf === 'function' ? textOf : defaultTextOf;
   const stale = new Set();
   for (const entry of local) {
     if (entry?.type !== 'user') continue;
+    if (isControlUserBubbleSettled(entry, history, getText)) {
+      stale.add(entry);
+      continue;
+    }
     const text = normalize(getText(entry));
     const textSquashed = squash(getText(entry));
     if (!text) continue;
@@ -30,7 +115,7 @@ export function dropStaleUserEchoes(localEntries, historyMessages, textOf) {
       const m = history[i];
       if (m?.type !== 'user') continue;
       if (normalize(getText(m)) !== text && squash(getText(m)) !== textSquashed) continue;
-      hitAt = lastTs(m);
+      hitAt = parseTs(m);
       hitIdx = i;
       break;
     }
@@ -39,9 +124,10 @@ export function dropStaleUserEchoes(localEntries, historyMessages, textOf) {
     const advanced = hitIdx < history.length - 1;
     if (!advanced) continue;
     // 双保险:本地气泡必须不晚于历史那条(同文本连发时,后发的那条要保留)。
-    const entryTs = lastTs(entry);
+    const entryTs = parseTs(entry);
     if (entryTs != null && hitAt != null && entryTs > hitAt + 1500) continue;
     stale.add(entry);
   }
   return stale.size ? local.filter((m) => !stale.has(m)) : local;
 }
+
