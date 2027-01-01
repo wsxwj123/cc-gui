@@ -26,6 +26,7 @@ import { readFile, writeFile, rename, unlink, mkdir, readdir, lstat, utimes } fr
 import { join } from 'path';
 import { randomBytes } from 'crypto';
 import { homedir } from 'os';
+import { atomicWriteText } from '../utils/atomic-json.js';
 import { isSessionIdShape } from './session-reader.js';
 
 export const XS_DIR = join(homedir(), '.claude-gui', 'xsession');
@@ -69,17 +70,9 @@ function enqueue(task) {
   return run;
 }
 
-let tmpSeq = 0;
 async function atomicWrite(file, data, dir = BODIES_DIR) {
-  await mkdir(dir, { recursive: true, mode: 0o700 }); // 默认连带建出 xsession/;发送档案只建 xsession/
-  const tmp = `${file}.tmp.${process.pid}.${tmpSeq++}`;
-  try {
-    await writeFile(tmp, data, { encoding: 'utf-8', mode: 0o600 });
-    await rename(tmp, file);
-  } catch (e) {
-    try { await unlink(tmp); } catch {}
-    throw e;
-  }
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await atomicWriteText(file, data, { mode: 0o600, dirMode: 0o700 });
 }
 
 const bodyPath = (id) => join(BODIES_DIR, `${id}.txt`);
