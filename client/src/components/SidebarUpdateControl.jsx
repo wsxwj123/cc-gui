@@ -656,15 +656,17 @@ function CliUpdateCard({
               >
                 {updating ? <><RefreshCw size={14} className="animate-spin" />更新中…</> : <>一键更新</>}
               </button>
-              <button
-                type="button"
-                onClick={doUpdateTerminal}
-                disabled={updating || updateRunning}
-                className="text-[length:var(--fs-ui)] leading-[1.2] text-[var(--cg-warn-ink)] opacity-85 hover:opacity-100 underline disabled:opacity-50"
-                title="若应用内更新卡住(如 npm 需 sudo),改用外部终端"
-              >
-                改用终端
-              </button>
+              {state.method !== 'managed' && (
+                <button
+                  type="button"
+                  onClick={doUpdateTerminal}
+                  disabled={updating || updateRunning}
+                  className="text-[length:var(--fs-ui)] leading-[1.2] text-[var(--cg-warn-ink)] opacity-85 hover:opacity-100 underline disabled:opacity-50"
+                  title="若应用内更新卡住(如 npm 需 sudo),改用外部终端"
+                >
+                  改用终端
+                </button>
+              )}
             </div>
           </div>
         ) : (
@@ -951,14 +953,16 @@ function CliUpdateCard({
                     重试
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={doUpdateTerminal}
-                  disabled={updating || updateRunning}
-                  className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error/80 hover:text-error underline disabled:opacity-50"
-                >
-                  改用终端更新
-                </button>
+                {state.method !== 'managed' && (
+                  <button
+                    type="button"
+                    onClick={doUpdateTerminal}
+                    disabled={updating || updateRunning}
+                    className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error/80 hover:text-error underline disabled:opacity-50"
+                  >
+                    改用终端更新
+                  </button>
+                )}
               </div>
             </div>
           )

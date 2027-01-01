@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { readFileSync, writeFileSync, existsSync, realpathSync, readdirSync } from 'fs';
-import { resolveClaudeAsync, listClaudeInstallsAsync, getClaudeOverride, setClaudeOverride, getClaudeOverrideRaw, pauseClaudeOverride, winLivePathDirsAsync, classifyShim, claudeExecSpec, isPathInsideManagedCli } from '../utils/claude-resolver.js';
+import { resolveClaudeAsync, resolveManagedClaude, listClaudeInstallsAsync, getClaudeOverride, setClaudeOverride, getClaudeOverrideRaw, pauseClaudeOverride, winLivePathDirsAsync, classifyShim, claudeExecSpec, isPathInsideManagedCli } from '../utils/claude-resolver.js';
 import { isCliInstallRunning, setBeforeManagedUninstallHook, setExternalUpdateRunningChecker, setLiveProxyDetector, syncManagedPreferFromClaudeActive } from '../services/cli-installer.js';
+import { resolveCliCompareSrcKey, withDefaultVersionCheckHeaders, fetchCliNpmLatestWithFallback } from '../utils/cli-version-source.js';
 import { scanAllTools, nodeMeets, NODE_MIN_MAJOR, probeNpm } from '../utils/env-scanner.js';
 import { parsePrefsJson } from '../utils/prefs-json.js';
 import { gfetch } from '../utils/github-fetch.js'; // r14-1:GitHub 直连失败/限流自动走本机代理
@@ -369,6 +370,7 @@ router.get('/version-check', async (req, res) => {
 // ─── Claude Code CLI 版本检测 + 一键更新 ───────────────────────────────
 let ccCache = null;       // claude-code 最新版本(native 渠道或 npm,按 ccCacheSrc 区分)
 let ccCacheSrc = '';      // 'native' | 'npm' — 缓存来自哪个真源,防止跨源错用
+let ccCacheVariant = '';  // r395: 细分 npm / managed:<source> 变体,防止切换安装方式或源时缓存串味
 let ccCachedAt = 0;
 
 // 本机 claude 版本的内存缓存(按解析到的路径分键,不同安装各记各的)。版本号是强缓存
@@ -409,22 +411,32 @@ async function getClaudeVersion(claudePath) {
 
 // 带代理回退的 GET:node fetch 不读系统代理,墙内直连 downloads.claude.ai 必失败
 // → 探测本机代理端口后经 curl 重试(mac 自带、Win10+ 自带 curl.exe)。
-async function httpGetText(url, headers = {}) {
+async function httpGetText(url, headers = {}, opts = {}) {
+  const mergedHeaders = withDefaultVersionCheckHeaders(headers);
+  const timeoutMs = Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0
+    ? Number(opts.timeoutMs)
+    : 8000;
   try {
-    const r = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+    const r = await fetch(url, { headers: mergedHeaders, signal: AbortSignal.timeout(timeoutMs) });
     if (!r.ok) { const e = new Error(`HTTP ${r.status} (${new URL(url).host})`); e.status = r.status; throw e; }
     return await r.text();
   } catch (err) {
     const proxy = await detectLocalProxy().catch(() => null);
     if (!proxy) throw err;
-    const { stdout } = await execFileP('curl', ['-fsSL', '--max-time', '15', '-x', proxy, url], { timeout: 20000 });
+    const maxTimeSec = Math.max(1, Math.min(15, Math.ceil(timeoutMs / 1000)));
+    const { stdout } = await execFileP('curl', ['-fsSL', '--max-time', String(maxTimeSec), '-x', proxy, url], { timeout: maxTimeSec * 1000 + 5000 });
     return stdout;
   }
 }
 
-async function fetchNpmLatest() {
-  const text = await httpGetText('https://registry.npmjs.org/@anthropic-ai/claude-code/latest', { 'Accept': 'application/json' });
-  return String(JSON.parse(text).version || '');
+async function fetchNpmLatest(activeMethod = null) {
+  const preferredSource = activeMethod === 'managed'
+    ? (resolveManagedClaude()?.source || null)
+    : null;
+  return await fetchCliNpmLatestWithFallback({
+    preferredSource,
+    getText: (url, headers, opts) => httpGetText(url, headers, opts),
+  });
 }
 
 // 原生安装(claude update)的真源是官方下载渠道清单,不是 npm。两渠道发布有时间差
@@ -547,7 +559,10 @@ export function resolveSrcKey(channel, installMethod) {
 // 渠道从此只管「更新走哪条管线 + 用哪个渠道的 claude」(见 pickChannelInstall),不参与比较。
 // 一元签名是刻意的:渠道参数物理上进不来,想塞回去必须改签名。
 export function compareSrcKey(installMethod) {
-  return installMethod === 'npm' ? 'npm' : 'native';
+  if (installMethod === 'managed') {
+    return resolveCliCompareSrcKey(installMethod, { managedSource: resolveManagedClaude()?.source || null });
+  }
+  return resolveCliCompareSrcKey(installMethod);
 }
 
 // r36-②:选渠道 = 同时把 GUI 实际用的 claude 钉到该渠道的安装。挑选逻辑抽成纯函数
@@ -1051,21 +1066,28 @@ router.get('/claude-version-check', async (req, res) => {
   // 渠道仍决定更新走哪条管线(updateCommand/crossChannel 照旧按渠道算)。
   const channel = readUpdateChannel();
   const srcKey = compareSrcKey(method);
-  if (ccCache && ccCacheSrc === srcKey && now - ccCachedAt < CACHE_TTL_MS) {
+  const cacheVariant = method === 'managed'
+    ? `managed:${resolveManagedClaude()?.source || 'auto'}`
+    : String(method || '');
+  if (ccCache && ccCacheSrc === srcKey && ccCacheVariant === cacheVariant && now - ccCachedAt < CACHE_TTL_MS) {
     latest = ccCache;
   } else {
     try {
       latest = srcKey === 'native'
         ? await fetchNativeLatest()
-        : await fetchNpmLatest();
-      ccCache = latest; ccCacheSrc = srcKey; ccCachedAt = now;
+        : await fetchNpmLatest(method);
+      ccCache = latest; ccCacheSrc = srcKey; ccCacheVariant = cacheVariant; ccCachedAt = now;
     } catch (err) {
       if (ccCache && ccCacheSrc === srcKey) {
-        // r23-④:静默复用旧缓存 = 界面照显「✓ 已是最新版本」,用户根本不知道这次没查成
-        // (与 GUI 那条链路 r14-1 修掉的是同一个症状,CLI 这条一直原样留着)。
-        latest = ccCache;
-        const mins = Math.max(1, Math.round((now - ccCachedAt) / 60000));
-        staleError = `${err.message || '版本查询失败'}(这次没查成,显示的是 ${mins} 分钟前的结果)`;
+        if (ccCacheVariant === cacheVariant) {
+          // r23-④:静默复用旧缓存 = 界面照显「✓ 已是最新版本」,用户根本不知道这次没查成
+          // (与 GUI 那条链路 r14-1 修掉的是同一个症状,CLI 这条一直原样留着)。
+          latest = ccCache;
+          const mins = Math.max(1, Math.round((now - ccCachedAt) / 60000));
+          staleError = `${err.message || '版本查询失败'}(这次没查成,显示的是 ${mins} 分钟前的结果)`;
+        } else {
+          return res.json({ currentVersion, version: currentVersion, installed: true, updating: updatingNow, method, path: claudePath, error: err.message || '版本查询失败' });
+        }
       } else return res.json({ currentVersion, version: currentVersion, installed: true, updating: updatingNow, method, path: claudePath, error: err.message || '版本查询失败' });
     }
   }
