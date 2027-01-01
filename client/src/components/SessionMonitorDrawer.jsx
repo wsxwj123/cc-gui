@@ -804,7 +804,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                           data-testid="session-monitor-subagents-finished-toggle"
                           aria-expanded={subagentsFinishedOpen}
                           onClick={() => toggleFinished('subagents')}
-                          className="w-full px-2 py-1 rounded border border-dashed border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm/60 flex items-center gap-1.5 transition-colors cursor-pointer"
+                          className="w-full px-2 py-1 rounded border border-dashed border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm flex items-center gap-1.5 transition-colors cursor-pointer"
                         >
                           <ChevronRight size={14} className={`shrink-0 transition-transform ${subagentsFinishedOpen ? 'rotate-90' : ''}`} />
                           <span>{`已结束（${subagentParts.finished.length}） · ${subagentsFinishedOpen ? '点击收起' : '点击展开'}`}</span>
@@ -863,7 +863,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                         data-testid="session-monitor-bgtasks-finished-toggle"
                         aria-expanded={bgtasksFinishedOpen}
                         onClick={() => toggleFinished('bgtasks')}
-                        className="w-full px-2 py-1 rounded border border-dashed border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm/60 flex items-center gap-1.5 transition-colors cursor-pointer"
+                        className="w-full px-2 py-1 rounded border border-dashed border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm flex items-center gap-1.5 transition-colors cursor-pointer"
                       >
                         <ChevronRight size={14} className={`shrink-0 transition-transform ${bgtasksFinishedOpen ? 'rotate-90' : ''}`} />
                         <span>{`已结束（${bgTaskParts.finished.length}） · ${bgtasksFinishedOpen ? '点击收起' : '点击展开'}`}</span>

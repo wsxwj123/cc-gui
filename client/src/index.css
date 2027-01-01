@@ -4334,6 +4334,73 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   }
 }
 
+/* r396 FEAT-04: 窄宽优先级预算与纯图标退化规则（严格位于 @container cgui-composer-shell 之后、r383 分屏规则之前） */
+[data-prio-hide-caret="1"] .ctrl-caret { display: none !important; }
+[data-prio-hide-effort="1"] .cgui-effort-label,
+[data-prio-hide-effort="1"] .cgui-model-1m-badge { display: none !important; }
+[data-prio-hide-provider="1"] .cgui-session-provider-badge { display: none !important; }
+[data-prio-icon-send="1"] .cgui-action-label { display: none !important; }
+[data-prio-icon-send="1"] [data-testid="home-send"],
+[data-prio-icon-send="1"] [data-cgui="send-btn"],
+[data-prio-icon-send="1"] [data-cgui="stop-btn"] {
+  width: 32px;
+  min-width: 32px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  justify-content: center;
+}
+[data-prio-icon-branch="1"] .cgui-worktree-label { display: none !important; }
+[data-prio-icon-branch="1"] [data-testid="home-worktree-toggle"] {
+  width: 28px;
+  min-width: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  justify-content: center;
+}
+[data-prio-icon-perm="1"] .cgui-perm-label { display: none !important; }
+[data-prio-icon-perm="1"] [data-cgui="mode-selector"] > button {
+  width: 28px;
+  min-width: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  justify-content: center;
+}
+[data-prio-icon-model="1"] .cgui-model-label,
+[data-prio-icon-model="1"] .cgui-model-1m-badge,
+[data-prio-icon-model="1"] .cgui-effort-label { display: none !important; }
+[data-prio-icon-model="1"] .cgui-model-icon { display: inline-flex !important; }
+[data-prio-icon-model="1"] [data-cgui="model-selector"] > button {
+  width: 28px;
+  min-width: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  justify-content: center;
+}
+[data-prio-truncate-project="1"] .cgui-home-project-wrap {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+[data-prio-icon-monitor="1"] [data-testid="session-monitor-toggle"] .cgui-pill-label,
+[data-prio-icon-goal="1"] .cgui-pill-label-goal,
+[data-prio-icon-plan="1"] .cgui-pill-label-plan,
+[data-prio-icon-todo="1"] .cgui-pill-label-todo,
+[data-prio-icon-xs="1"] .cgui-pill-label-xs,
+[data-prio-icon-queue="1"] .cgui-pill-label-queue {
+  display: none !important;
+}
+[data-prio-icon-monitor="1"] [data-testid="session-monitor-toggle"] {
+  width: 28px;
+  min-width: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  justify-content: center;
+}
+
 /* r383: 多窗格分屏纯图标规则必须位于所有 @container cgui-composer-shell 规则之后，
    防止首页 >= 560px 的 .cgui-action-label (0,4,0) 覆写 display:none 而按钮宽度仍被锁 32px，造成「发送」与图标裁切。
    选择器挂 SplitMain 根节点专用的 data-cgui-pane-split,不挂 data-testid。 */

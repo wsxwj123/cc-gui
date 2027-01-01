@@ -39,6 +39,7 @@ import { ElapsedTime } from './LoadingBits.jsx';
 import { resolveSelectorModel } from '../utils/routing.js';
 import { attachmentBlockReason, buildAttachmentMessage, pendingAttachment, uploadAttachmentFile, draftAttachmentRestoreNotice } from '../utils/attachments.js';
 import { attachmentNoVision } from '../../../server/utils/vision-capability.js';
+import { buildSessionComposerPriorityAttrs, buildStatusPillsPriorityAttrs } from '../utils/priorityLayout.js';
 
 const ComposerFileInput = React.memo(function ComposerFileInput({ inputRef, onPickRef }) {
   return (
@@ -368,6 +369,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const composerColRef = useRef(null);
   const drawerStackRef = useRef(null);
   const pillsRef = useRef(null);
+  const sessionToolsRef = useRef(null);
+  const sessionPrioCollapsedRef = useRef(null);
+  const pillsPrioCollapsedRef = useRef(null);
+  const [composerToolsWidth, setComposerToolsWidth] = useState(0);
+  const [pillsWidth, setPillsWidth] = useState(0);
   // r361a: 窄窗格与桌面小分屏（<=540px）经单帧 rAF 合批 ResizeObserver 切换属性收起底栏按钮文字，避免 container-type 劫持内部浮层。
   // r387: 拖动面板边界时窗格宽度逐帧变化，RO 回调与 rAF 在 data-cgui-resizing 期间早退暂停读取 clientWidth，松手由 cgui:resize-end 单次同步。
   useEffect(() => {
@@ -385,6 +391,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
           return prev === next ? prev : next;
         });
       }
+      const tw = sessionToolsRef.current?.clientWidth || w;
+      if (tw > 0) setComposerToolsWidth((prev) => (Math.abs(prev - tw) < 1 ? prev : tw));
+      const pw = pillsRef.current?.clientWidth || w;
+      if (pw > 0) setPillsWidth((prev) => (Math.abs(prev - pw) < 1 ? prev : pw));
     };
     measure();
     const ro = new ResizeObserver(() => {
@@ -1869,6 +1879,26 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
             ref={pillsRef}
             data-cgui="composer-status-pills"
             data-cgui-group="composer-pills"
+            {...(() => {
+              const res = buildStatusPillsPriorityAttrs({
+                containerWidth: pillsWidth,
+                hasQueue: visibleQueueCount > 0,
+                queueLabel: `排队 ${visibleQueueCount}`,
+                hasXs: xsEnabled && xsCount > 0,
+                xsLabel: `跨会话 ${xsCount}`,
+                hasMonitor: !chatMode,
+                monitorLabel: '会话监控',
+                hasTodo: !chatMode && todos.length > 0,
+                todoLabel: `待办 ${todos.length}`,
+                hasPlan: !chatMode && Boolean(plan),
+                planLabel: '计划',
+                hasGoal: Boolean((!chatMode && goal) || (chatMode && isActiveGoal)),
+                goalLabel: '目标',
+                prevCollapsedIds: pillsPrioCollapsedRef.current,
+              });
+              pillsPrioCollapsedRef.current = res.collapsedIds;
+              return res.attrs;
+            })()}
             className="cgui-composer-pills-scroll gap-1.5 mb-2"
           >
             {!chatMode && (
@@ -1899,7 +1929,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
                 {monitorActiveTotal > 0 && (
                   <span
                     data-testid="session-monitor-badge"
-                    className="absolute -top-1.5 -right-1.5 min-w-[16px] h-[16px] px-1 rounded-full bg-accent text-white text-[length:var(--fs-xs)] leading-[16px] font-mono font-medium text-center pointer-events-none shadow-xs"
+                    className="absolute -top-1.5 -right-1.5 min-w-[16px] h-[16px] px-1 rounded-full bg-accent text-white text-[length:var(--fs-meta)] leading-[1.2] font-mono font-medium inline-flex items-center justify-center pointer-events-none shadow-xs"
                   >
                     {monitorBadgeText}
                   </span>
@@ -2035,7 +2065,23 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
             className="w-full bg-transparent text-[0.875rem] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[38px] max-h-[220px]"
           />
           {/* r251/r277/r325/r381:工具行从左到右 [复合服务商+模型+思考强度][权限模式][附件][旁问] */}
-          <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
+          <div
+            ref={sessionToolsRef}
+            {...(() => {
+              const res = buildSessionComposerPriorityAttrs({
+                containerWidth: composerToolsWidth,
+                modelLabel: 'deepseek-flash',
+                effortLabel: '高',
+                permLabel: '默认权限',
+                sendLabel: working ? '停止' : '发送',
+                extraFixedWidth: onBtwOpen ? 68 : 34,
+                prevCollapsedIds: sessionPrioCollapsedRef.current,
+              });
+              sessionPrioCollapsedRef.current = res.collapsedIds;
+              return res.attrs;
+            })()}
+            className="cgui-composer-tools flex items-center gap-0.5 mt-1"
+          >
             <ComposerProviderContext.Provider value={composerProviderCtx}>
             <ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />
             </ComposerProviderContext.Provider>

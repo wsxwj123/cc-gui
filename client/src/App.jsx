@@ -442,6 +442,7 @@ import { createStreamCommit } from './utils/streamCommit.js';
 import { subscribeAgentsActive, fetchAgentsActiveFresh, setAgentsActiveBeforeFetch } from './utils/agentsActivePoller.js';
 import { startBackgroundDrainer, registerPaneDrain, beginFinalizing, setRollbackBusy, clearRollbackBusy, isRollbackBusy, bgAcceptedPids } from './utils/backgroundDrain.js';
 import { createLatestGate } from './utils/latestRequest.js';
+import { buildHomeComposerPriorityAttrs } from './utils/priorityLayout.js';
 
 // r146b/r146c:没有任何窗格承载、也回不去的内容,按"它转成的 draft 身份"记成孤儿 draft 排队消息
 // (首页「未发出的消息」按项目过滤展示)。回退裁空会话、会话失效两处共用这一个键形。
@@ -4080,6 +4081,33 @@ function HomeState({ tabIndex = 0 }) {
   const homeStageRef = useRef(null);
   const attachWrapRef = useRef(null);
   const usageDrawerRef = useRef(null);
+  const homeToolsRef = useRef(null);
+  const homePrioCollapsedRef = useRef(null);
+  const [homeToolsWidth, setHomeToolsWidth] = useState(0);
+  useEffect(() => {
+    const el = homeToolsRef.current;
+    if (!el || typeof ResizeObserver !== 'function') return undefined;
+    let rafId = 0;
+    const isResizing = () => document.documentElement?.hasAttribute('data-cgui-resizing');
+    const measure = () => {
+      rafId = 0;
+      if (isResizing()) return;
+      const w = el.clientWidth;
+      if (w > 0) setHomeToolsWidth((prev) => (Math.abs(prev - w) < 1 ? prev : w));
+    };
+    measure();
+    const ro = new ResizeObserver(() => {
+      if (isResizing()) return;
+      if (!rafId) rafId = requestAnimationFrame(measure);
+    });
+    ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, []);
   const [lockedTopPad, setLockedTopPad] = useState(48);
   const [floorSpacerPx, setFloorSpacerPx] = useState(0);
   const floorSpacerRef = useRef(0);
@@ -5084,7 +5112,26 @@ function HomeState({ tabIndex = 0 }) {
             aria-label={project ? '输入消息，开始一个新会话… (/ 打开命令)' : '先选择一个工作区'}
             className="w-full bg-transparent px-4 pt-2.5 pb-1 text-[0.875rem] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
           />
-          <div className="cgui-composer-tools flex items-center gap-1 px-2 pb-2 pt-1">
+          <div
+            ref={homeToolsRef}
+            {...(() => {
+              const res = buildHomeComposerPriorityAttrs({
+                containerWidth: homeToolsWidth,
+                projectLabel: project ? formatPathShort(project.path) : '选择工作区',
+                modelLabel: 'deepseek-flash',
+                effortLabel: '高',
+                permLabel: '默认权限',
+                branchLabel: homeBranchDisplay?.label || '',
+                hasBranch: Boolean(project && !isHomeNotGit),
+                sendLabel: wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送'),
+                isSplit: paneCount > 1,
+                prevCollapsedIds: homePrioCollapsedRef.current,
+              });
+              homePrioCollapsedRef.current = res.collapsedIds;
+              return res.attrs;
+            })()}
+            className="cgui-composer-tools flex items-center gap-1 px-2 pb-2 pt-1"
+          >
             <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />
             <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
             <button
