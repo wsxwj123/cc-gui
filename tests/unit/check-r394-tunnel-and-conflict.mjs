@@ -348,8 +348,11 @@ check('source wiring guards confirm all B5, tunnel accel, and conflict fixes are
   assert.match(read('server/routes/skins-packs.js'), /meter\.unref\?\.\(\)/);
   assert.match(read('server/services/skill-staging.js'), /let measuring = false/);
   assert.match(read('server/routes/chat.js'), /keepAlive\.unref\?\.\(\)/);
-  assert.match(read('server/computer-use/cu-runtime.js'), /timer\.unref\?\.\(\)/);
-  assert.match(read('server/computer-use/cu-runtime.js'), /poll\.unref\?\.\(\)/);
+  // r394 审查修正：_waitChildExit 的 timer/poll 是 await Promise 的唯一解决来源，须保持 ref（unref 会触发 exit 13）
+  const cuRuntimeSrc = read('server/computer-use/cu-runtime.js');
+  assert.match(cuRuntimeSrc, /_waitChildExit\(/);
+  assert.doesNotMatch(cuRuntimeSrc, /timer\.unref\?\.\(\)/);
+  assert.doesNotMatch(cuRuntimeSrc, /poll\.unref\?\.\(\)/);
 
   const serverIndex = read('server/index.js');
   assert.match(serverIndex, /createHttpCompressionMiddleware\(\{[\s\S]*?isSessionProviderEndpoint\(req\)/);

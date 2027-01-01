@@ -313,7 +313,11 @@ ok(!/^\s*import\s/m.test(code) && !/\bimport\s*\(/.test(code), '信封模块不 
 ok(!/\b(process|require|globalThis|Date|Math\.random|setTimeout|console)\b/.test(code), '信封模块不碰运行环境');
 const shapeOf = (s, re) => (s.match(re) || [])[1];
 const mine = shapeOf(src, /const SESSION_ID_SHAPE = (\/.+\/[a-z]*);/);
-const reader = shapeOf(readFileSync(join(ROOT, 'server/services/session-reader.js'), 'utf8'), /export const SESSION_ID_SHAPE = (\/.+\/[a-z]*);/);
-ok(mine && reader, '两处都找到 SESSION_ID_SHAPE'); eq(mine, reader, '会话 id 判据与 session-reader.js 一致');
+// r394 BUG-B 起 SESSION_ID_SHAPE 收敛到零依赖共享模块 server/utils/session-id-shape.js，session-reader 转出它
+const sharedSrc = readFileSync(join(ROOT, 'server/utils/session-id-shape.js'), 'utf8');
+const shared = shapeOf(sharedSrc, /export const SESSION_ID_SHAPE = (\/.+\/[a-z]*);/);
+ok(mine && shared, '两处都找到 SESSION_ID_SHAPE'); eq(mine, shared, '会话 id 判据与共享 session-id-shape.js 一致');
+const readerSrc = readFileSync(join(ROOT, 'server/services/session-reader.js'), 'utf8');
+ok(/from '\.\.\/utils\/session-id-shape\.js'/.test(readerSrc) && /export \{[^}]*SESSION_ID_SHAPE[^}]*\}/.test(readerSrc), 'session-reader 仍从共享模块转出 SESSION_ID_SHAPE');
 
 console.log(`check-r151b-envelope: OK(${n} 项断言;验证 C 37 个变体、T 集合写法 ${tagCases} 条、随机串 ${FUZZ} 条、来源名 ${NAME_CASES.length} 条)`);
