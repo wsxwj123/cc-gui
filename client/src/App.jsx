@@ -521,7 +521,16 @@ import { notifyWaiting } from './utils/desktopNotify.js';
 import { BG_BANNER_DELAY_MS, backgroundTurnKey, computeRoundTailCheck, dropStreamSnapshot, extractCutoffSteeredItems, hasOtherActivePaneStream, hasStreamSnapshot, histSig, isCurrentStreamTurn, isRoundTailLanded, isStoppedSegment, mergeLiveSteerItems, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
 import { dropStashedUserBubble, dropUserStash, migrateUserStash, pickStashableUserBubbles, stashUserBubbles, takePendingUserBubbles } from './utils/localUserStash.js';
 import { addRetained, applyRetained, cutTsOf, dropRetained, dropRetainedSince, listRetainedFor, makeRetainedEntry, migrateRetained, removeRetained, retainKindOf, retainedVersion, subscribeRetained } from './utils/retainedCopies.js';
-import { dropStaleUserEchoes, isControlUserBubbleSettled, dropSettledControlUserBubbles, hasSettledRoundCompact } from './utils/userEcho.js';
+import {
+  dropStaleUserEchoes,
+  isControlUserBubbleSettled,
+  dropSettledControlUserBubbles,
+  hasSettledRoundCompact,
+  normalizeUserEchoText,
+  squashUserEchoText,
+  userEchoMessageUuids,
+  isSameSessionSelection,
+} from './utils/userEcho.js';
 import { dropLiveCompactCoveredByHistory } from './utils/liveCompactDivider.js';
 import { pruneByLiveSet } from './utils/levelPrune.js';
 import { rebuildWorkflowEntry } from './utils/workflowEntry.js';
@@ -6624,14 +6633,33 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
 const msgTextOf = (m) => (Array.isArray(m?.text) ? m.text.join('') : (m?.text || ''));
 function makePersistedIndex(persisted) {
   const weak = new Set();
-  const userLatest = new Map();
+  const userUuids = new Set();
+  const userLatestAll = { norm: new Map(), squash: new Map() };
+  const userLatestUntracked = { norm: new Map(), squash: new Map() };
+  const recordLatest = (bucket, normText, sqText, ts) => {
+    if (normText && !(bucket.norm.get(normText) >= ts)) bucket.norm.set(normText, ts);
+    if (sqText && !(bucket.squash.get(sqText) >= ts)) bucket.squash.set(sqText, ts);
+  };
+  const hasLatestAtOrAfter = (bucket, normText, sqText, ts) => {
+    const nLatest = normText ? bucket.norm.get(normText) : undefined;
+    if (nLatest !== undefined && nLatest >= ts) return true;
+    const sLatest = sqText ? bucket.squash.get(sqText) : undefined;
+    return sLatest !== undefined && sLatest >= ts;
+  };
   const turnIdentity = makeTurnIdentityIndex(persisted);
   for (const m of persisted || []) {
     const text = msgTextOf(m);
     weak.add(`${m?.type}|${text.slice(0, 80)}`);
-    if (m?.type === 'user') {
+    if (m?.type === 'user' && !m.steered) {
+      const ids = userEchoMessageUuids(m);
+      for (const uid of ids) userUuids.add(uid);
+      const normText = normalizeUserEchoText(text);
+      const sqText = squashUserEchoText(text);
       const ts = Date.parse(m?.timestamp);
-      if (Number.isFinite(ts) && !(userLatest.get(text) >= ts)) userLatest.set(text, ts);
+      if (Number.isFinite(ts) && (normText || sqText)) {
+        recordLatest(userLatestAll, normText, sqText, ts);
+        if (ids.length === 0) recordLatest(userLatestUntracked, normText, sqText, ts);
+      }
     }
   }
   return {
@@ -6641,9 +6669,17 @@ function makePersistedIndex(persisted) {
         return weak.has(`${m?.type}|${text.slice(0, 80)}`) || localTurnTakenOver(m, turnIdentity);
       }
       if (isControlUserBubbleSettled(m, persisted, msgTextOf)) return true;
-      const latest = userLatest.get(text);
+      const entryIds = userEchoMessageUuids(m);
+      for (const uid of entryIds) {
+        if (userUuids.has(uid)) return true;
+      }
       const ts = Date.parse(m?.timestamp);
-      return latest !== undefined && Number.isFinite(ts) && latest >= ts;
+      if (!Number.isFinite(ts)) return false;
+      const normText = normalizeUserEchoText(text);
+      const sqText = squashUserEchoText(text);
+      if (!normText && !sqText) return false;
+      const bucket = entryIds.length > 0 ? userLatestUntracked : userLatestAll;
+      return hasLatestAtOrAfter(bucket, normText, sqText, ts);
     },
   };
 }
@@ -7961,9 +7997,105 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     //     !m.steered 后,本回合并入消息直播期间由下方 liveSteerSegments 按切口渲染,回合结束
     //     streamHistCutoff 清空后再由 session-reader 落盘切段历史统一接管;历史旧轮次
     //     (timestamp < cut.sinceTs)的并入消息走前一条保留,不受影响。
-    const localUserTexts = new Set(visibleChat.filter((m) => m?.type === 'user').map(msgTextOf));
-    const next = messages.filter((m) => {
+    // r399: 与 userEcho.js 共用 messageUuid（含 mergedUuids）一等主键与归一化/压缩空白口径；
+    // 兼顾单测独立提取本 memo 执行，未注入模块导入时回退为等价内联逻辑。
+    const normEcho = typeof normalizeUserEchoText === 'function'
+      ? normalizeUserEchoText
+      : (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const squashEcho = typeof squashUserEchoText === 'function'
+      ? squashUserEchoText
+      : (t) => String(t || '').replace(/\s+/g, '');
+    const echoUuidsOf = typeof userEchoMessageUuids === 'function'
+      ? userEchoMessageUuids
+      : (item) => {
+        if (!item || typeof item !== 'object') return [];
+        const out = [];
+        const push = (v) => {
+          if (typeof v !== 'string') return;
+          const s = v.trim().toLowerCase();
+          if (s && !s.startsWith('chat-') && !out.includes(s)) out.push(s);
+        };
+        push(item.messageUuid);
+        push(item.uuid);
+        if (Array.isArray(item.mergedUuids)) {
+          for (let i = 0; i < item.mergedUuids.length; i += 1) push(item.mergedUuids[i]);
+        }
+        return out;
+      };
+    const makeTextMatcher = () => {
+      const rawSet = new Set();
+      const normSet = new Set();
+      const sqSet = new Set();
+      return {
+        add(raw) {
+          const norm = normEcho(raw);
+          if (norm) {
+            rawSet.add(raw);
+            normSet.add(norm);
+          }
+          const sq = squashEcho(raw);
+          if (sq) sqSet.add(sq);
+        },
+        has(raw) {
+          const norm = normEcho(raw);
+          if (!norm) return false;
+          if (rawSet.has(raw) || normSet.has(norm)) return true;
+          const sq = squashEcho(raw);
+          return !!(sq && sqSet.has(sq));
+        },
+      };
+    };
+    const localUserUuids = new Set();
+    const localUserTexts = makeTextMatcher();
+    // 仅收纳无真实 UUID 的本地气泡文本：当历史条带真实 UUID 但未命中 localUserUuids 时，
+    // 严禁拿异 UUID 的本地气泡文本把上轮历史藏到归 0，只能与无真实 UUID 的本地气泡对照。
+    const localUntrackedTexts = makeTextMatcher();
+    for (const lm of visibleChat) {
+      if (lm?.type !== 'user') continue;
+      const lmIds = echoUuidsOf(lm);
+      for (const uid of lmIds) localUserUuids.add(uid);
+      const raw = msgTextOf(lm);
+      localUserTexts.add(raw);
+      if (lmIds.length === 0) localUntrackedTexts.add(raw);
+    }
+    // 本轮尾部界线：不可越过 turn、非 steered user 或任意 isPreCut 保留条目（compact / task-notice / 旧轮 steered 等），
+    // 仅跳过 ts >= cut.sinceTs 的本轮截断非用户/本轮 steered。跨 sinceTs 的 UUID 隐藏严格限于尾部本轮，不抽走旧轮历史。
+    let tailUserBoundaryIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const item = messages[i];
+      const itemTs = item?.timestamp ? Date.parse(item.timestamp) : NaN;
+      if (
+        item?.type === 'turn'
+        || (item?.type === 'user' && !item.steered)
+        || !Number.isFinite(itemTs)
+        || itemTs < cut.sinceTs
+      ) {
+        tailUserBoundaryIdx = i;
+        break;
+      }
+    }
+    const next = messages.filter((m, idx) => {
       const ts = m?.timestamp ? Date.parse(m.timestamp) : NaN;
+      const isPreCut = !Number.isFinite(ts) || ts < cut.sinceTs;
+      if (!m?.steered && m?.type === 'user') {
+        const histIds = echoUuidsOf(m);
+        if (histIds.length > 0) {
+          let matchedUuid = false;
+          if (localUserUuids.size > 0) {
+            for (let j = 0; j < histIds.length; j += 1) {
+              if (localUserUuids.has(histIds[j])) {
+                matchedUuid = true;
+                break;
+              }
+            }
+          }
+          if (matchedUuid) {
+            if (!isPreCut || idx >= tailUserBoundaryIdx) return false;
+          } else if (!isPreCut) {
+            return !localUntrackedTexts.has(msgTextOf(m));
+          }
+        }
+      }
       return !Number.isFinite(ts) || ts < cut.sinceTs
         || (!m.steered && m.type === 'user' && !localUserTexts.has(msgTextOf(m)));
     });
@@ -14412,6 +14544,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const prev = prevSessionRef.current;
     const curr = selectedSession;
     if (prev !== curr) {
+      // r399: 同一正式会话或同一草稿会话仅对象引用刷新（例如侧栏重复点击、标题/元数据更新）
+      // 不是切换会话，直接更新 prevSessionRef 并豁免，避免误 detachStream() 与无快照重接。
+      if (isSameSessionSelection(prev, curr)) {
+        prevSessionRef.current = curr;
+        return;
+      }
       const isPromotion =
         prev && curr &&
         !prev.sessionId && curr.sessionId &&
