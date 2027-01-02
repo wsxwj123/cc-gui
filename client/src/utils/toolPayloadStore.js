@@ -187,10 +187,18 @@ export function createToolPayloadStore({
   singleMaxBytes = TOOL_PAYLOAD_SINGLE_MAX_BYTES,
 } = {}) {
   const lru = new Map(); // key -> entry
-  const inFlight = new Map(); // key -> { promise, epoch }
+  const inFlight = new Map(); // key -> { promise, epoch, keyVersion }
+  const keyVersions = new Map(); // key -> monotonic integer version
   const listeners = new Set();
   let totalBytes = 0;
   let scopeEpoch = 0;
+
+  const getKeyVersion = (key) => keyVersions.get(key) || 0;
+  const bumpKeyVersion = (key) => {
+    const next = getKeyVersion(key) + 1;
+    keyVersions.set(key, next);
+    return next;
+  };
 
   const notify = () => {
     for (const fn of [...listeners]) {
@@ -210,7 +218,15 @@ export function createToolPayloadStore({
     }
   };
 
+  /** 纯只读查询（render 期绝不修改 Map 顺序）。 */
   const peek = (projectHash, sessionId, toolUseId) => {
+    if (!projectHash || !sessionId || !toolUseId) return null;
+    const key = buildToolPayloadKey(projectHash, sessionId, toolUseId);
+    return lru.get(key) || null;
+  };
+
+  /** 显式刷新指定条目的 LRU 热度（仅在交互或 fetch 命中时调用）。 */
+  const touch = (projectHash, sessionId, toolUseId) => {
     if (!projectHash || !sessionId || !toolUseId) return null;
     const key = buildToolPayloadKey(projectHash, sessionId, toolUseId);
     const hit = lru.get(key);
@@ -224,6 +240,13 @@ export function createToolPayloadStore({
     if (!entry) return { stored: false, bypassedLru: false };
     const key = buildToolPayloadKey(projectHash, sessionId, toolUseId);
     if (entry.bytes > singleMaxBytes) {
+      // >4 MiB 旁路条目直出前必须清理同键旧 LRU 条目，防止旧降级条目永久遮蔽触发无限重拉循环
+      const existing = lru.get(key);
+      if (existing) {
+        totalBytes = Math.max(0, totalBytes - (existing.bytes || 0));
+        lru.delete(key);
+        notify();
+      }
       return { stored: false, bypassedLru: true };
     }
     const existing = lru.get(key);
@@ -241,6 +264,8 @@ export function createToolPayloadStore({
   const invalidate = (projectHash, sessionId, toolUseId) => {
     if (!projectHash || !sessionId || !toolUseId) return false;
     const key = buildToolPayloadKey(projectHash, sessionId, toolUseId);
+    bumpKeyVersion(key);
+    inFlight.delete(key);
     const existing = lru.get(key);
     if (!existing) return false;
     totalBytes = Math.max(0, totalBytes - (existing.bytes || 0));
@@ -252,6 +277,8 @@ export function createToolPayloadStore({
   const invalidateResult = (projectHash, sessionId, toolUseId) => {
     if (!projectHash || !sessionId || !toolUseId) return false;
     const key = buildToolPayloadKey(projectHash, sessionId, toolUseId);
+    const nextKeyVer = bumpKeyVersion(key);
+    inFlight.delete(key);
     const existing = lru.get(key);
     if (!existing || !existing.hasResult) return false;
     totalBytes = Math.max(0, totalBytes - (existing.bytes || 0));
@@ -266,6 +293,8 @@ export function createToolPayloadStore({
         omittedImages: 0,
         resultIsError: false,
         bytes: nextBytes,
+        scopeEpoch,
+        keyVersion: nextKeyVer,
       };
       if (nextBytes <= singleMaxBytes) {
         lru.set(key, downgraded);
@@ -279,6 +308,7 @@ export function createToolPayloadStore({
 
   const clear = () => {
     scopeEpoch += 1;
+    keyVersions.clear();
     lru.clear();
     inFlight.clear();
     totalBytes = 0;
@@ -309,22 +339,24 @@ export function createToolPayloadStore({
         const resultOk = !needResult
           || (hit.hasResult === true && (expectedResult == null || !detectResultStale(expectedResult, hit)));
         if (inputOk && resultOk) {
+          touch(projectHash, sessionId, toolUseId);
           return { ok: true, entry: hit, fromCache: true, bypassedLru: false };
         }
       }
       const pending = inFlight.get(key);
-      if (pending && pending.epoch === scopeEpoch) {
+      if (pending && pending.epoch === scopeEpoch && pending.keyVersion === getKeyVersion(key)) {
         return pending.promise;
       }
     }
 
     const reqEpoch = scopeEpoch;
+    const reqKeyVersion = forceRefresh ? bumpKeyVersion(key) : getKeyVersion(key);
     const url = `/api/sessions/${encodeURIComponent(sessionId)}/tool-payload/${encodeURIComponent(toolUseId)}?projectHash=${encodeURIComponent(projectHash)}`;
 
     const run = (async () => {
       try {
         const res = await fetchImpl(url);
-        if (reqEpoch !== scopeEpoch) {
+        if (reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
           return { ok: false, aborted: true };
         }
         const status = Number(res?.status) || 0;
@@ -342,17 +374,21 @@ export function createToolPayloadStore({
         } catch {
           return { ok: false, status: 200, error: '完整内容响应解析失败，请重试' };
         }
-        if (reqEpoch !== scopeEpoch) {
+        if (reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
           return { ok: false, aborted: true };
         }
         if (!data || data.ok !== true) {
           return { ok: false, status: 200, error: data?.error || '加载完整内容失败，请重试' };
         }
-        const entry = buildCacheEntryFromPayload(projectHash, sessionId, toolUseId, data);
+        const entry = {
+          ...buildCacheEntryFromPayload(projectHash, sessionId, toolUseId, data),
+          scopeEpoch: reqEpoch,
+          keyVersion: reqKeyVersion,
+        };
         const { bypassedLru } = put(projectHash, sessionId, toolUseId, entry);
         return { ok: true, entry, fromCache: false, bypassedLru };
       } catch {
-        if (reqEpoch !== scopeEpoch) {
+        if (reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
           return { ok: false, aborted: true };
         }
         return { ok: false, status: 0, error: '网络请求失败，请点击重试' };
@@ -364,7 +400,7 @@ export function createToolPayloadStore({
       }
     });
 
-    inFlight.set(key, { promise: run, epoch: reqEpoch });
+    inFlight.set(key, { promise: run, epoch: reqEpoch, keyVersion: reqKeyVersion });
     return run;
   };
 
@@ -373,6 +409,8 @@ export function createToolPayloadStore({
     listeners.add(fn);
     return () => { listeners.delete(fn); };
   };
+
+  const getScopeEpoch = () => scopeEpoch;
 
   const getStats = () => ({
     entries: lru.size,
@@ -383,17 +421,23 @@ export function createToolPayloadStore({
 
   return {
     peek,
+    touch,
     put,
     invalidate,
     invalidateResult,
     clear,
     fetch: fetchPayload,
     subscribe,
+    getScopeEpoch,
     getStats,
   };
 }
 
 export const toolPayloadStore = createToolPayloadStore();
+
+export function getToolPayloadScopeEpoch() {
+  return toolPayloadStore.getScopeEpoch();
+}
 
 export function clearToolPayloadStore() {
   toolPayloadStore.clear();

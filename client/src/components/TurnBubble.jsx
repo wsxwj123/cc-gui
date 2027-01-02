@@ -29,7 +29,11 @@ import {
   ToolPayloadContext,
   ToolPayloadExpandContext,
 } from './tools/ToolCardShell.jsx';
-import { toolPayloadStore, mergeHydratedToolCall } from '../utils/toolPayloadStore.js';
+import {
+  toolPayloadStore,
+  getToolPayloadScopeEpoch,
+  mergeHydratedToolCall,
+} from '../utils/toolPayloadStore.js';
 import {
   computeCostForMessage, costUnavailableReason, costSourceLabel, costUnknownNote, COST_REASON_TEXT,
   formatCost, displayUsd, isPlanBilling, costTitle,
@@ -182,22 +186,41 @@ function HydratedToolCall({ toolCall, children }) {
   const projectHash = payloadLoc?.projectHash || null;
   const toolUseId = toolCall?.id || null;
 
+  // 身份变更时复位局部加载态与展开标记，避免跨会话/复用组件残留旧错误或旧旁路条目
+  useEffect(() => {
+    openedRef.current = false;
+    setFetchState({ loading: false, error: null });
+    setLocalEntry(null);
+  }, [projectHash, sessionId, toolUseId]);
+
   const rawTruncated = Boolean(
     toolCall?._truncated === true
     || toolCall?._inputTruncated === true
     || toolCall?.result?._truncated === true,
   );
 
+  const currentScopeEpoch = getToolPayloadScopeEpoch();
   const cachedFromLru = (sessionId && projectHash && toolUseId)
     ? toolPayloadStore.peek(projectHash, sessionId, toolUseId)
     : null;
   const matchingLocal = (localEntry
     && localEntry.projectHash === projectHash
     && localEntry.sessionId === sessionId
-    && localEntry.toolUseId === toolUseId)
+    && localEntry.toolUseId === toolUseId
+    && localEntry.scopeEpoch === currentScopeEpoch)
     ? localEntry
     : null;
-  const effectiveCached = cachedFromLru || matchingLocal;
+  // 防同键旧降级 LRU 条目遮蔽更新的 >4 MiB 旁路条目
+  const effectiveCached = (() => {
+    if (cachedFromLru && matchingLocal) {
+      const lruVer = Number.isFinite(cachedFromLru.keyVersion) ? cachedFromLru.keyVersion : 0;
+      const locVer = Number.isFinite(matchingLocal.keyVersion) ? matchingLocal.keyVersion : 0;
+      if (locVer >= lruVer) return matchingLocal;
+      if (!cachedFromLru.hasResult && matchingLocal.hasResult) return matchingLocal;
+      return cachedFromLru;
+    }
+    return cachedFromLru || matchingLocal;
+  })();
 
   const merged = useMemo(
     () => mergeHydratedToolCall(toolCall, effectiveCached),
@@ -256,10 +279,17 @@ function HydratedToolCall({ toolCall, children }) {
 
   const handleExpand = useCallback(() => {
     openedRef.current = true;
+    if (sessionId && projectHash && toolUseId) {
+      toolPayloadStore.touch(projectHash, sessionId, toolUseId);
+    }
     if (isStillTruncated) {
       void triggerFetch(false);
     }
-  }, [isStillTruncated, triggerFetch]);
+  }, [sessionId, projectHash, toolUseId, isStillTruncated, triggerFetch]);
+
+  const handleCollapse = useCallback(() => {
+    openedRef.current = false;
+  }, []);
 
   const handleRetry = useCallback(() => {
     openedRef.current = true;
@@ -279,9 +309,10 @@ function HydratedToolCall({ toolCall, children }) {
       loading: fetchState.loading,
       error: fetchState.error,
       onExpand: handleExpand,
+      onCollapse: handleCollapse,
       onRetry: handleRetry,
     } : null),
-    [needsExpandCtx, isStillTruncated, needInput, needResult, omittedImages, fetchState.loading, fetchState.error, handleExpand, handleRetry],
+    [needsExpandCtx, isStillTruncated, needInput, needResult, omittedImages, fetchState.loading, fetchState.error, handleExpand, handleCollapse, handleRetry],
   );
 
   return (
@@ -1112,16 +1143,29 @@ export function CoworkBlocks({
         case 'skill': {
           const latest = seg.calls[seg.calls.length - 1];
           return (
-            <ToolCallWithRetry toolCall={latest} onRetryTool={onRetryTool} hoverOnly>
-              <SkillCard toolCall={latest} calls={seg.calls} />
-            </ToolCallWithRetry>
+            <HydratedToolCall toolCall={latest}>
+              {(hydratedTc) => {
+                const nextCalls = seg.calls.length > 1
+                  ? seg.calls.map((c) => (c === latest || (c?.id && c.id === hydratedTc?.id) ? hydratedTc : c))
+                  : [hydratedTc];
+                return (
+                  <ToolCallWithRetry toolCall={hydratedTc} onRetryTool={onRetryTool} hoverOnly>
+                    <SkillCard toolCall={hydratedTc} calls={nextCalls} />
+                  </ToolCallWithRetry>
+                );
+              }}
+            </HydratedToolCall>
           );
         }
         case 'skilldoc':
           return (
-            <ToolCallWithRetry toolCall={seg.toolCall} onRetryTool={onRetryTool} hoverOnly>
-              <SkillCard toolCall={seg.toolCall} nameOverride={seg.name} subLabel="读取技能文档" />
-            </ToolCallWithRetry>
+            <HydratedToolCall toolCall={seg.toolCall}>
+              {(hydratedTc) => (
+                <ToolCallWithRetry toolCall={hydratedTc} onRetryTool={onRetryTool} hoverOnly>
+                  <SkillCard toolCall={hydratedTc} nameOverride={seg.name} subLabel="读取技能文档" />
+                </ToolCallWithRetry>
+              )}
+            </HydratedToolCall>
           );
         case 'group': {
           // r396 (BUG-05): 解耦转后台命令与外层 WorkGroup 自动展开，避免消息排队触发转后台时误弹开折叠条。

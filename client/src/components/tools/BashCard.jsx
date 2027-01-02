@@ -94,8 +94,13 @@ export function BashCard({ toolCall }) {
   // 结果的那个窗格靠它与另一窗格一致。
   const movedEntry = ownedMovedEntry(useStore((s) => s.bgTasks[toolCall.id]), ownerSid);
   const moved = isMovedToBackground(result) || !!movedEntry;
+  const isTruncated = Boolean(
+    toolCall?._truncated === true
+    || toolCall?._inputTruncated === true
+    || toolCall?.result?._truncated === true,
+  );
   const [expandedByUser, setExpanded] = useState(null);
-  const expanded = expandedByUser ?? moved;
+  const expanded = expandedByUser ?? (moved && !isTruncated);
   // 「移到后台」按钮:前台任务表里有这条、还没出结果、没被记为已转走、卡片属主与任务所属会话一致(分支复制出的卡片不显示)。
   const fgEntry = useStore((s) => s.fgTasks[toolCall.id]);
   const showMoveBtn = !movedEntry && canMoveToBackground(toolCall, fgEntry, ownerSid);

@@ -32,6 +32,7 @@ export function TurnChangedFilesCard({ files = [], sessionId = null }) {
 
   const totalAdd = files.reduce((sum, f) => sum + (f.additions || 0), 0);
   const totalDel = files.reduce((sum, f) => sum + (f.deletions || 0), 0);
+  const hideTotalStats = totalAdd === 0 && totalDel === 0 && files.some((f) => f?.statsTruncated === true);
   const firstFile = files[0];
 
   return (
@@ -50,10 +51,12 @@ export function TurnChangedFilesCard({ files = [], sessionId = null }) {
           <span className="text-[length:var(--fs-prose)] leading-[var(--lh-ui)] font-body font-medium text-ink whitespace-nowrap">
             已更改 {files.length} 个文件
           </span>
-          <span className="inline-flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono tabular-nums shrink-0">
-            <span className="text-emerald-600 dark:text-emerald-400">+{totalAdd}</span>
-            <span className="text-red-500 dark:text-red-400">-{totalDel}</span>
-          </span>
+          {!hideTotalStats && (
+            <span className="inline-flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono tabular-nums shrink-0">
+              <span className="text-emerald-600 dark:text-emerald-400">+{totalAdd}</span>
+              <span className="text-red-500 dark:text-red-400">-{totalDel}</span>
+            </span>
+          )}
           {expanded
             ? <ChevronDown size={15} className="text-ink-faint shrink-0" />
             : <ChevronRight size={15} className="text-ink-faint shrink-0" />}
@@ -95,10 +98,12 @@ export function TurnChangedFilesCard({ files = [], sessionId = null }) {
                     {f.dirPath}
                   </span>
                 )}
-                <span className="ml-auto inline-flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono tabular-nums shrink-0">
-                  <span className="text-emerald-600 dark:text-emerald-400">+{f.additions}</span>
-                  <span className="text-red-500 dark:text-red-400">-{f.deletions}</span>
-                </span>
+                {!(f?.statsTruncated === true && (f.additions || 0) === 0 && (f.deletions || 0) === 0) && (
+                  <span className="ml-auto inline-flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono tabular-nums shrink-0">
+                    <span className="text-emerald-600 dark:text-emerald-400">+{f.additions}</span>
+                    <span className="text-red-500 dark:text-red-400">-{f.deletions}</span>
+                  </span>
+                )}
               </button>
             );
           })}

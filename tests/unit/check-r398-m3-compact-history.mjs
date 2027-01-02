@@ -508,7 +508,7 @@ await check('6.1 App.jsx 接入 registerAuthResetCleanup(clearToolPayloadStore) 
   assert.ok(subSrc.includes('<ToolPayloadContext.Provider value={subagentPayloadCtx}>'), 'SubagentView.jsx 须挂载子代理 ToolPayloadContext');
 });
 
-await check('6.2 summarizeWorkGroup 与 extractTurnChangedFiles 对 _inputTruncated 隐藏假行统计且正常态照常统计', () => {
+await check('6.2 summarizeWorkGroup 与 extractTurnChangedFiles 对 _inputTruncated 隐藏假行统计并标 statsTruncated', () => {
   const truncatedEdit = {
     id: 't-ed-1',
     name: 'Edit',
@@ -525,6 +525,7 @@ await check('6.2 summarizeWorkGroup 与 extractTurnChangedFiles 对 _inputTrunca
   assert.equal(cfTrunc[0].fileName, 'a.js');
   assert.equal(cfTrunc[0].additions, 0);
   assert.equal(cfTrunc[0].deletions, 0);
+  assert.equal(cfTrunc[0].statsTruncated, true, '截断写盘须标记 statsTruncated=true');
 
   const fullEdit = { ...truncatedEdit, _truncated: undefined, _inputTruncated: undefined };
   const wgFull = summarizeWorkGroup([{ type: 'tool_use', toolCall: fullEdit }]);
@@ -533,6 +534,156 @@ await check('6.2 summarizeWorkGroup 与 extractTurnChangedFiles 对 _inputTrunca
   const cfFull = extractTurnChangedFiles({ toolCalls: [fullEdit], blocks: [{ type: 'tool_use', toolCall: fullEdit }] }, '/ws');
   assert.equal(cfFull[0].additions, 4);
   assert.equal(cfFull[0].deletions, 3);
+  assert.equal(Object.prototype.hasOwnProperty.call(cfFull[0], 'statsTruncated'), false, '非截断写盘不得附多余 statsTruncated 键');
+});
+
+await check('6.3 [重要-1] >4MiB 旁路条目清除同键旧降级 LRU 防永久遮蔽与无限重拉循环，且绑定 scopeEpoch', async () => {
+  const store = createToolPayloadStore();
+  // 先入同键旧条目并降级 result（模拟运行中先拉 input，之后结果推进变成 >4MiB）
+  const oldEntry = buildCacheEntryFromPayload('p1', 's1', 't-big-loop', {
+    name: 'Bash',
+    input: { command: 'run-huge' },
+    result: { toolUseId: 't-big-loop', content: 'old-v1', isError: false },
+  });
+  store.put('p1', 's1', 't-big-loop', oldEntry);
+  store.invalidateResult('p1', 's1', 't-big-loop');
+  assert.equal(store.peek('p1', 's1', 't-big-loop')?.hasResult, false, '降级后旧 LRU 条目保留 hasInput 且 hasResult=false');
+  assert.ok(store.getStats().bytes > 0);
+
+  // 拉取 >4 MiB 旁路结果
+  const giantContent = `GIANT_${'M'.repeat(4 * 1024 * 1024 + 2048)}`;
+  const epochBefore = store.getScopeEpoch();
+  const res = await store.fetch('p1', 's1', 't-big-loop', {
+    needResult: true,
+    forceRefresh: true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        name: 'Bash',
+        input: { command: 'run-huge' },
+        result: { toolUseId: 't-big-loop', content: giantContent, isError: false },
+      }),
+    }),
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.bypassedLru, true);
+  assert.equal(res.entry.scopeEpoch, epochBefore, '旁路条目须绑定当前 scopeEpoch');
+  assert.equal(store.peek('p1', 's1', 't-big-loop'), null, '旁路 >4MiB 前必须清除同键旧降级 LRU 条目');
+  assert.equal(store.getStats().entries, 0);
+  assert.equal(store.getStats().bytes, 0, '清除旧 LRU 后 totalBytes 须正确扣减归零');
+
+  // 合并新快照：无旧 LRU 遮蔽，直接使用旁路 entry 且 staleResult === false
+  const snap = {
+    id: 't-big-loop',
+    name: 'Bash',
+    _truncated: true,
+    input: { command: 'run-huge' },
+    result: { toolUseId: 't-big-loop', content: giantContent.slice(0, 1024), _truncated: true, _fullBytes: utf8ByteLength(giantContent), isError: false },
+  };
+  const merged = mergeHydratedToolCall(snap, res.entry);
+  assert.equal(merged.staleResult, false, '合并旁路新结果后 staleResult 必须为 false，杜绝无限重拉');
+  assert.equal(merged.toolCall._truncated, undefined);
+  assert.equal(merged.toolCall.result.content.length, giantContent.length);
+
+  // 切域 clear 后 scopeEpoch 递增，旧 localEntry 失效
+  store.clear();
+  assert.notEqual(store.getScopeEpoch(), res.entry.scopeEpoch, '切域后 scopeEpoch 须递增使旧旁路条目失效');
+});
+
+await check('6.4 [重要-2] forceRefresh 与旧在途请求乱序返回防脏写（缓存稳定保留 NEW_V2_FULL）', async () => {
+  const store = createToolPayloadStore();
+  let resolveReq1;
+  let resolveReq2;
+  const p1 = store.fetch('p1', 's1', 't-race', {
+    needResult: true,
+    fetchImpl: () => new Promise((r) => { resolveReq1 = r; }),
+  });
+  // req1 仍在飞时，触发 forceRefresh req2
+  const p2 = store.fetch('p1', 's1', 't-race', {
+    needResult: true,
+    forceRefresh: true,
+    fetchImpl: () => new Promise((r) => { resolveReq2 = r; }),
+  });
+
+  // req2 先返回（快新）
+  resolveReq2({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, name: 'Bash', input: { command: 'v2' }, result: { content: 'NEW_V2_FULL', isError: false } }),
+  });
+  const r2 = await p2;
+  assert.equal(r2.ok, true);
+  assert.equal(store.peek('p1', 's1', 't-race')?.result?.content, 'NEW_V2_FULL');
+
+  // req1 晚到（慢旧）
+  resolveReq1({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, name: 'Bash', input: { command: 'v1' }, result: { content: 'OLD_V1_STALE', isError: false } }),
+  });
+  const r1 = await p1;
+  assert.equal(r1.ok, false);
+  assert.equal(r1.aborted, true, '乱序晚到的旧请求必须返回 aborted:true');
+  assert.equal(store.peek('p1', 's1', 't-race')?.result?.content, 'NEW_V2_FULL', '缓存必须稳定保留 NEW_V2_FULL');
+
+  // invalidate 后在途旧请求晚到同样不可脏写
+  let resolveReq3;
+  const p3 = store.fetch('p1', 's1', 't-inv', {
+    needResult: true,
+    fetchImpl: () => new Promise((r) => { resolveReq3 = r; }),
+  });
+  store.invalidate('p1', 's1', 't-inv');
+  resolveReq3({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, name: 'Bash', input: {}, result: { content: 'STALE_AFTER_INV' } }),
+  });
+  const r3 = await p3;
+  assert.equal(r3.ok, false);
+  assert.equal(r3.aborted, true);
+  assert.equal(store.peek('p1', 's1', 't-inv'), null);
+});
+
+await check('6.5 [加固-2] peek 纯只读不改 LRU 顺序，touch 显式刷新热度', () => {
+  const store = createToolPayloadStore({ maxEntries: 2, maxBytes: 1024 * 1024, singleMaxBytes: 512 * 1024 });
+  store.put('p1', 's1', 'a', buildCacheEntryFromPayload('p1', 's1', 'a', { name: 'Bash', input: {}, result: { content: 'A' } }));
+  store.put('p1', 's1', 'b', buildCacheEntryFromPayload('p1', 's1', 'b', { name: 'Bash', input: {}, result: { content: 'B' } }));
+  // peek('a') 不改变顺序，插入 'c' 仍应驱逐最老的 'a'
+  assert.equal(store.peek('p1', 's1', 'a')?.result?.content, 'A');
+  store.put('p1', 's1', 'c', buildCacheEntryFromPayload('p1', 's1', 'c', { name: 'Bash', input: {}, result: { content: 'C' } }));
+  assert.equal(store.peek('p1', 's1', 'a'), null, 'peek 纯只读不得改变 LRU 驱逐序');
+  assert.ok(store.peek('p1', 's1', 'b'));
+  // touch('b') 刷新热度后插入 'd' 应驱逐 'c' 而保留 'b'
+  store.touch('p1', 's1', 'b');
+  store.put('p1', 's1', 'd', buildCacheEntryFromPayload('p1', 's1', 'd', { name: 'Bash', input: {}, result: { content: 'D' } }));
+  assert.ok(store.peek('p1', 's1', 'b'), 'touch 刷新后的条目须保留');
+  assert.equal(store.peek('p1', 's1', 'c'), null);
+});
+
+await check('6.6 [重要-3/4 & 加固-1/2] Skill/Bash 展开、finalize/WorkflowCard compact=1 与 TurnChangedFilesCard 接线守卫', () => {
+  const turnSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/TurnBubble.jsx'), 'utf8');
+  assert.ok(turnSrc.includes("case 'skill':") && turnSrc.includes('HydratedToolCall toolCall={latest}'), 'skill 分支须包裹 HydratedToolCall');
+  assert.ok(turnSrc.includes("case 'skilldoc':") && turnSrc.includes('HydratedToolCall toolCall={seg.toolCall}'), 'skilldoc 分支须包裹 HydratedToolCall');
+  assert.ok(turnSrc.includes('onCollapse: handleCollapse'), 'HydratedToolCall 须提供 onCollapse 复位 openedRef');
+  assert.ok(turnSrc.includes('getToolPayloadScopeEpoch()'), 'HydratedToolCall 须校验 scopeEpoch');
+
+  const skillSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/tools/SkillCard.jsx'), 'utf8');
+  assert.ok(skillSrc.includes('ToolPayloadExpandContext') && skillSrc.includes('onExpand') && skillSrc.includes('onCollapse'), 'SkillCard 须消费 ToolPayloadExpandContext');
+
+  const bashSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/tools/BashCard.jsx'), 'utf8');
+  assert.ok(bashSrc.includes('moved && !isTruncated'), 'BashCard 截断态须默认收起且未截断 moved 保持不变');
+
+  const wfSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/tools/WorkflowCard.jsx'), 'utf8');
+  assert.ok(wfSrc.includes("compactParam = (ra?.resolved === true && ra?.isLocal === false) ? '&compact=1' : ''"), 'WorkflowCard 内层子代理拉取须远程附 compact=1');
+  assert.ok(wfSrc.includes('agentSessionId: key') && wfSrc.includes('agentProjectHash: hash'), 'WorkflowCard 须回填 agentSessionId 与 agentProjectHash');
+
+  const appSrc = fs.readFileSync(path.join(ROOT, 'client/src/App.jsx'), 'utf8');
+  assert.ok(appSrc.includes('finalizeCompactParam'), 'App.jsx finalize 落盘探测须远程附 compact=1');
+
+  const cfCardSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/TurnChangedFilesCard.jsx'), 'utf8');
+  assert.ok(cfCardSrc.includes('statsTruncated'), 'TurnChangedFilesCard 须对截断零统计隐藏 +0 -0');
 });
 
 console.log(`\ncheck-r398-m3-compact-history: ${passed} passed, ${failed} failed`);

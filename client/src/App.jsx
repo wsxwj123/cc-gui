@@ -13534,8 +13534,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           let peeked = [];
           peekedHasMore = false;
           try {
-            // r207 / r364: 带 limit 只取最后一页且传 includeTurnIndex=0 跳过全回合索引载荷 —— 核对只看最后一个回合与本回合的并入条目。
-            const r = await fetch(`/api/sessions/${finalizeSid}/messages?projectHash=${encodeURIComponent(finalizePh)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=0`, { cache: 'no-store' });
+            // r207 / r364 / r398 M3: 带 limit 只取最后一页且传 includeTurnIndex=0 跳过全回合索引载荷；非本机远程态附 compact=1 避免 12 轮轮询重复传未瘦身全量工具输出。
+            const finalizeAuth = useStore.getState().remoteAuth;
+            const finalizeCompactParam = (finalizeAuth?.resolved === true && finalizeAuth?.isLocal === false) ? '&compact=1' : '';
+            const r = await fetch(`/api/sessions/${finalizeSid}/messages?projectHash=${encodeURIComponent(finalizePh)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=0${finalizeCompactParam}`, { cache: 'no-store' });
             // 该端点直接返回数组(res.json(messages)),不是 {messages:[]}。原来取 .messages
             // 永远是 undefined→peeked 恒为 []→roundLanded 恒 false→每轮空跑满 12 次(~2.4s)
             // 才回退,尾部落盘检测形同虚设。兼容两种形态。

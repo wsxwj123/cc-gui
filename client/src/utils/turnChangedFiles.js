@@ -281,6 +281,9 @@ export function extractTurnChangedFiles(turn, cwd = '') {
     rec.deletions += del;
     rec.editCount += 1;
     rec.lastOp = opKind;
+    if (isInputTruncated) {
+      rec.statsTruncated = true;
+    }
   }
 
   return order;

@@ -41,8 +41,10 @@ export function ToolCardShell({
   const resolvedVariant = variant ?? ctxVariant ?? 'card';
   const isTimeline = resolvedVariant === 'timeline';
   const handleToggle = () => {
-    if (!expanded && payloadCtx?.onExpand) {
-      payloadCtx.onExpand();
+    if (!expanded) {
+      payloadCtx?.onExpand?.();
+    } else {
+      payloadCtx?.onCollapse?.();
     }
     onToggle?.();
   };
