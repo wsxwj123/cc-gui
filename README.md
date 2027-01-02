@@ -296,7 +296,7 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b>v0.2.526</b>(2027-01-02)· 优化 1 条 · 修复 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.526">v0.2.526</a></b>(2027-01-02)· 优化 1 条 · 修复 1 条</summary>
 
 **优化**
 
