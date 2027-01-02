@@ -313,6 +313,8 @@ test('T04 [BH-07] HEAD/Range/no-transform/SPA 入口绕过预压直传且直访 
   assert.ok(rNoTrans.body.equals(jsOrig), 'no-transform 正文须为完整原文');
 
   // 4) SPA 入口 / 与 /index.html -> no-store / no-cache / must-revalidate
+  const diskIndexHtml = fs.readFileSync(path.join(CLIENT_DIST_DIR, 'index.html'));
+  const buildMetaRe = /<meta name="cgui-build" content="\d+">/g;
   for (const spaPath of ['/', '/index.html']) {
     const rSpa = await httpRaw(srv.port, { path: spaPath, headers: { 'Accept-Encoding': 'br' } });
     assert.equal(rSpa.status, 200, `${spaPath} 应返 200`);
@@ -323,8 +325,23 @@ test('T04 [BH-07] HEAD/Range/no-transform/SPA 入口绕过预压直传且直访 
     );
     const body = rSpa.headers['content-encoding'] === 'br'
       ? zlib.brotliDecompressSync(rSpa.body)
-      : rSpa.body;
-    assert.ok(body.equals(fs.readFileSync(path.join(CLIENT_DIST_DIR, 'index.html'))), `${spaPath} 须返回最新 index.html`);
+      : (rSpa.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(rSpa.body) : rSpa.body);
+    const html = body.toString('utf8');
+    assert.match(html, /<!doctype html>/i, `${spaPath} 须返回合法 HTML 文档`);
+    assert.match(html, /<\/head>/i, `${spaPath} 须包含 </head> 闭合标签`);
+    const buildMetaMatches = html.match(buildMetaRe) || [];
+    assert.ok(
+      buildMetaMatches.length <= 1,
+      `${spaPath} 动态构建标签 <meta name="cgui-build" content="\\d+"> 仅允许出现 0 或 1 次，实际=${buildMetaMatches.length}`,
+    );
+    if (buildMetaMatches.length === 1) {
+      assert.ok(
+        html.indexOf(buildMetaMatches[0]) < html.search(/<\/head>/i),
+        `${spaPath} 动态构建标签须注入在 </head> 之前`,
+      );
+    }
+    const normalizedBody = Buffer.from(html.replace(buildMetaRe, ''), 'utf8');
+    assert.ok(normalizedBody.equals(diskIndexHtml), `${spaPath} 剥离动态构建标签后须与磁盘最新 index.html 逐字节一致`);
   }
 
   // 5) 直接请求 .br / .BR / .gz / .GZ -> 一律 404（绝不暴露预压文件也不落入 SPA HTML）

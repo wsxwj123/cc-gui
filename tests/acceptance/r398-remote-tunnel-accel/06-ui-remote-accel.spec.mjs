@@ -529,10 +529,35 @@ test('T25 [BH-28] 远程位图气泡请求 thumb=1&w=640、SVG 直通无 thumb�
   const edge = await startTunnelEdgeProxy(srv.port, tun.hostname, { cfIp: tun.cfIp, injectCookie: tun.cookie });
 
   const mediaReqs = [];
+  const mediaResps = [];
   const onReq = (req) => {
     if (req.url().includes('/api/files/inline-media')) mediaReqs.push(req.url());
   };
+  const onResp = (res) => {
+    if (res.url().includes('/api/files/inline-media')) {
+      mediaResps.push({ url: res.url(), status: res.status() });
+    }
+  };
   page.on('request', onReq);
+  page.on('response', onResp);
+
+  const findGalleryCardByFileName = (galleryScope, fileName) => {
+    const esc = fileName.replace(/["\\]/g, '\\$&');
+    const cardScope = galleryScope.getByTestId('inline-media-image');
+    return cardScope.filter({
+      has: page.locator(
+        `img[alt*="${esc}"], img[title*="${esc}"], img[aria-label*="${esc}"], img[src*="${esc}"], `
+        + `[data-testid="inline-media-open-file"][title*="${esc}"], [data-testid="inline-media-open-file"][aria-label*="${esc}"]`,
+      ),
+    })
+      .or(galleryScope.locator(
+        `[data-testid="inline-media-image"][data-media-name*="${esc}"], `
+        + `[data-testid="inline-media-image"][title*="${esc}"], `
+        + `[data-testid="inline-media-image"][aria-label*="${esc}"]`,
+      ))
+      .or(cardScope.filter({ hasText: fileName }))
+      .first();
+  };
 
   try {
     await bootWorkbench(page, edge.base, { cleanStorage: true, mockVersionCheck: false });
@@ -559,25 +584,62 @@ test('T25 [BH-28] 远程位图气泡请求 thumb=1&w=640、SVG 直通无 thumb�
       `SVG 气泡请求绝不得携带 thumb 或 w 参数，实际=${JSON.stringify(svgReqs)}`,
     ).toBe(false);
 
-    // 点击 PNG 卡片打开全屏灯箱 -> 灯箱必须加载不含 thumb/w 的原图（naturalWidth === 1600）
-    const pngCard = cards.filter({ has: page.locator('img[src*="t25-remote-big.png"]') }).first();
-    const beforeLightboxCount = mediaReqs.length;
+    // 点击 PNG 卡片打开全屏灯箱 -> 兼容 blob: 渲染与灯箱渐进原图切换，等待主原图解码 (naturalWidth === 1600)
+    const pngCard = findGalleryCardByFileName(gallery, 't25-remote-big.png');
+    await expect(pngCard, '画廊须按可见语义定位到 t25-remote-big.png 卡片').toBeVisible({ timeout: 8_000 });
+    const beforeLightboxReqCount = mediaReqs.length;
+    const beforeLightboxRespCount = mediaResps.length;
     await pngCard.locator('img').first().click();
 
     const dialog = page.locator('[role="dialog"][aria-modal="true"]').first();
     await expect(dialog, '点击图片须打开全屏灯箱').toBeVisible({ timeout: 8_000 });
-    const lbImg = dialog.locator('img').first();
-    await waitImgDecoded(lbImg, 'T25灯箱原图');
 
-    const lbSrc = await lbImg.getAttribute('src') || '';
-    expect(/[?&](thumb|w)=/.test(lbSrc), `灯箱图片 src 必须为原图 URL（不含 thumb/w），实际=${lbSrc}`).toBe(false);
-    const lbNatW = await lbImg.evaluate((el) => el.naturalWidth);
-    expect(lbNatW, '灯箱解码后的原图宽度须等于原始 1600 px').toBe(1600);
+    // 等待灯箱内非缩略图占位层的可见主原图完成解码（兼容单 <img> 渐进替换与双层占位+原图 DOM）
+    let fullImgInfo = null;
+    await expect.poll(async () => {
+      fullImgInfo = await dialog.evaluate((root) => {
+        for (const img of root.querySelectorAll('img')) {
+          const style = window.getComputedStyle(img);
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+          const rect = img.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          if (img.complete && img.naturalWidth === 1600) {
+            return {
+              src: img.getAttribute('src') || '',
+              naturalWidth: img.naturalWidth,
+              naturalHeight: img.naturalHeight,
+            };
+          }
+        }
+        return null;
+      });
+      return fullImgInfo;
+    }, {
+      timeout: 15_000,
+      message: '灯箱须加载并解码可见主原图 (naturalWidth === 1600)',
+    }).not.toBeNull();
 
-    const origLightboxReq = mediaReqs
-      .slice(beforeLightboxCount)
-      .some((u) => decodeURIComponent(u).includes('t25-remote-big.png') && !/[?&](thumb|w)=/.test(u));
-    expect(origLightboxReq, '打开灯箱须发出不含 thumb/w 的原图网络请求').toBe(true);
+    expect(fullImgInfo.naturalWidth, '灯箱解码后的主原图宽度须等于原始 1600 px').toBe(1600);
+    expect(fullImgInfo.naturalHeight, '灯箱解码后的主原图高度须等于原始 1200 px').toBe(1200);
+    expect(
+      /[?&](thumb|w)=/.test(fullImgInfo.src),
+      `灯箱主原图 src 不得包含 thumb/w 参数，实际=${fullImgInfo.src}`,
+    ).toBe(false);
+
+    await expect.poll(() => mediaReqs
+      .slice(beforeLightboxReqCount)
+      .some((u) => decodeURIComponent(u).includes('t25-remote-big.png') && !/[?&](thumb|w)=/.test(u)), {
+      timeout: 10_000,
+      message: '打开灯箱须发出不含 thumb/w 的原图网络请求',
+    }).toBe(true);
+    await expect.poll(() => mediaResps
+      .slice(beforeLightboxRespCount)
+      .some((r) => decodeURIComponent(r.url).includes('t25-remote-big.png')
+        && !/[?&](thumb|w)=/.test(r.url)
+        && (r.status === 200 || r.status === 304)), {
+      timeout: 10_000,
+      message: '打开灯箱发出的无 thumb/w 原图网络请求须成功返回 200/304',
+    }).toBe(true);
 
     // 下载原图：字节与原始 PNG 逐字节一致
     const dlBtn = dialog.locator('[data-testid="lightbox-download-btn"]').first();
@@ -593,6 +655,7 @@ test('T25 [BH-28] 远程位图气泡请求 thumb=1&w=640、SVG 直通无 thumb�
     await page.keyboard.press('Escape');
   } finally {
     page.off('request', onReq);
+    page.off('response', onResp);
     await page.goto('about:blank', { timeout: 5_000 }).catch(() => {});
     await edge.close();
     await srv.api('POST', '/api/tunnel/stop').catch(() => {});

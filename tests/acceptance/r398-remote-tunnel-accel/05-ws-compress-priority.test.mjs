@@ -2,10 +2,10 @@
 // 覆盖：T18–T20（BH-29 ~ BH-31）
 // 依据：.devflow/INTERFACE-r398-remote-tunnel-accel.md §5 & §8 E
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import test from 'node:test';
 import {
   WIN_SDK_FAKE_CLI_SKIP,
+  buildClientWsFrame,
   httpRaw,
   newUuid,
   openRawWs,
@@ -282,42 +282,133 @@ test('T20 [BH-31] 慢消费连接队列溢出淘汰并收 resync-required；超 
     assert.equal(typeof resyncMsg.json.at, 'number', 'resync-required.at 须为时间戳数字');
     assert.equal(wsSlow.closed, false, '仅 normal 队列溢出淘汰后慢连接应保持在线而非断开');
 
-    // 阶段 2：再次彻底卡死 wsSlow 读取，持续灌入高优/大载荷突破 8 MiB 硬红线 -> 服务端强断 wsSlow
+    // 阶段 2：再次彻底卡死 wsSlow 读取，持续注入超过 8 MiB 的高优帧积压突破硬红线 -> 服务端强断 wsSlow
     wsSlow.pauseReading();
-    // 持续向其推送超过 8 MiB 的高优+缓冲载荷（通过反复切换 provider/触发大体积通知 + 发送 ping 触发高优回包与大 normal）
-    const p1 = await srv.api('POST', '/api/custom-providers', {
-      name: `P1_${crypto.randomBytes(4).toString('hex')}`,
-      type: 'anthropic',
-      baseURL: 'http://127.0.0.1:6898',
-      apiKey: 'sk-r398-bp-1',
-      models: ['m1'],
-      defaultModel: 'm1',
-    });
-    const p1Id = p1.json?.provider?.id || p1.json?.id;
-
+    const HIGH_TARGET_BYTES = 18 * 1024 * 1024; // 留足余量覆盖 OS loopback TCP 缓冲 + 8 MiB 用户态红线
+    let injectedHighBytes = 0;
     let disconnected = false;
-    for (let round = 0; round < 120; round += 1) {
-      if (wsSlow.closed) { disconnected = true; break; }
-      await Promise.all([
-        triggerNormalBroadcast(srv, 5000 + round * 4 + 1, 96 * 1024),
-        triggerNormalBroadcast(srv, 5000 + round * 4 + 2, 96 * 1024),
-        p1Id ? srv.api('POST', '/api/provider/switch', { id: round % 2 === 0 ? p1Id : 'builtin-official' }) : Promise.resolve(),
-      ]);
-      // 同步往连接注入高频 ping（产生 high 帧堆积突破 8 MiB 红线，即使 normal 被淘汰）
-      for (let k = 0; k < 40; k += 1) {
-        if (!wsSlow.closed) {
-          try { wsSlow.sendJson({ type: 'ping' }); } catch { /* ignore */ }
+    const activeChats = [];
+
+    try {
+      if (!WIN_SDK_FAKE_CLI_SKIP) {
+        const wsDir = srv.createWorkspace('ws-bp-high');
+        const bigHighCmd = `echo "${'H'.repeat(512 * 1024)}"`; // 单条 permission:request 高优帧约 512 KiB
+        const stepsPerBatch = 24; // 每轮约 12 MiB
+        srv.writeScript('ws-bp-high-flood', [
+          ...Array.from({ length: stepsPerBatch }, () => ({
+            askPermission: { toolName: 'Bash', input: { command: bigHighCmd } },
+          })),
+          { say: 'WS_BP_HIGH_DONE' },
+        ]);
+
+        const handledPermIds = new Set();
+        let permScanIdx = wsHealthy.messages.length;
+        let midHealthChecked = false;
+
+        for (let batch = 0; batch < 2 && !disconnected && injectedHighBytes < HIGH_TARGET_BYTES; batch += 1) {
+          const sid = newUuid();
+          const chatRes = await srv.api('POST', '/api/chat', {
+            sessionId: sid,
+            cwd: wsDir.cwd,
+            prompt: `触发大载荷高优审批帧压测 batch=${batch} R398_SCRIPT:ws-bp-high-flood`,
+            permissionMode: 'default',
+          });
+          assert.equal(chatRes.status, 200, `阶段 2 触发大载荷高优审批会话应返 200: ${chatRes.text}`);
+          activeChats.push({ pid: chatRes.json?.pid, sessionId: sid });
+
+          for (let step = 0; step < stepsPerBatch; step += 1) {
+            if (wsSlow.closed) { disconnected = true; break; }
+            const permFrame = await wsHealthy.waitMessage(
+              (m) => m.json?.type === 'permission:request'
+                && m.json?.request?.sessionId === sid
+                && Boolean(m.json?.request?.id)
+                && !handledPermIds.has(m.json.request.id),
+              15_000,
+              permScanIdx,
+            );
+            assert.ok(permFrame, `阶段 2 batch=${batch} step=${step} 须在健康连接收到高优 permission:request 帧`);
+            const permReq = permFrame.json.request;
+            handledPermIds.add(permReq.id);
+            const matchedIdx = wsHealthy.messages.indexOf(permFrame, permScanIdx);
+            if (matchedIdx >= permScanIdx) permScanIdx = matchedIdx + 1;
+            injectedHighBytes += permFrame.uncompressedLen;
+
+            // 发送 1 帧心跳探测：若服务端已销毁慢连接可立即触发 RST 观测断开，否则再叠加高优 pong
+            if (!wsSlow.closed) {
+              try { wsSlow.sendJson({ type: 'ping' }); } catch { /* ignore */ }
+            }
+
+            const respHeaders = permReq.nonce ? { 'X-CGUI-Nonce': permReq.nonce } : {};
+            const ackRes = await srv.api(
+              'POST',
+              `/api/permissions/respond/${encodeURIComponent(permReq.id)}`,
+              { decision: 'deny' },
+              { headers: respHeaders },
+            );
+            assert.equal(ackRes.status, 200, `放行高优审批帧应返 200，实际 ${ackRes.status}: ${ackRes.text}`);
+
+            if (!midHealthChecked && handledPermIds.size >= 8) {
+              midHealthChecked = true;
+              const hMidStart = wsHealthy.messages.length;
+              wsHealthy.sendJson({ type: 'ping' });
+              assert.ok(
+                await wsHealthy.waitMessage((m) => m.json?.type === 'pong', 5_000, hMidStart),
+                '阶段 2 高优压测期间健康连接须持续正常响应 pong',
+              );
+            }
+
+            if (wsSlow.closed) { disconnected = true; break; }
+            if (injectedHighBytes >= HIGH_TARGET_BYTES) break;
+          }
+
+          // 若单条 permission:request 被意外裁小导致整轮总量不足，跳出交由下方高优 pong 兜底补足
+          if (batch === 0 && injectedHighBytes < 4 * 1024 * 1024) break;
         }
       }
-      if (wsSlow.closed) { disconnected = true; break; }
+
+      // 兜底（Windows 无假 CLI 或高优审批帧体不足时）：向 wsSlow 批量写入 ping 触发 >18 MiB 高优 pong 积压
+      if (!disconnected && injectedHighBytes < HIGH_TARGET_BYTES) {
+        const pingsPerChunk = 2048;
+        const pongFrameBytes = 17; // {"type":"pong"} (15 B) + 2 B WS header
+        const pingChunk = Buffer.concat(
+          Array.from({ length: pingsPerChunk }, () => buildClientWsFrame(0x01, Buffer.from('{"type":"ping"}', 'utf8'))),
+        );
+        const maxChunks = Math.ceil((HIGH_TARGET_BYTES - injectedHighBytes) / (pingsPerChunk * pongFrameBytes)) + 16;
+        for (let c = 0; c < maxChunks; c += 1) {
+          if (wsSlow.closed) { disconnected = true; break; }
+          try {
+            wsSlow.socket.write(pingChunk);
+          } catch {
+            disconnected = wsSlow.closed;
+            break;
+          }
+          injectedHighBytes += pingsPerChunk * pongFrameBytes;
+          if (c % 4 === 3) await sleep(15);
+          if (wsSlow.closed) { disconnected = true; break; }
+        }
+      }
+    } finally {
+      for (const ch of activeChats) {
+        await srv.api('POST', '/api/chat/stop', ch).catch(() => {});
+      }
     }
+
+    assert.ok(
+      disconnected || injectedHighBytes > 8 * 1024 * 1024,
+      `测试前置: 阶段 2 向 wsSlow 注入的高优帧总量须超过 8 MiB 契约红线，实际=${injectedHighBytes} B`,
+    );
     if (!disconnected) {
-      // 放开读取以观测服务端发出的 Close/FIN
+      // 给服务端完成积压检测与关闭留出短暂窗口，再放开读取以观测 Close/FIN
+      await sleep(250);
       wsSlow.resumeReading();
       const c = await wsSlow.waitClose(8_000);
       disconnected = c.closed;
     }
-    assert.equal(disconnected, true, '彻底卡死突破 8 MiB 背压红线的慢连接必须被服务端主动强断');
+    assert.equal(
+      disconnected,
+      true,
+      `彻底卡死并注入 ${(injectedHighBytes / (1024 * 1024)).toFixed(2)} MiB 高优积压后，服务端必须主动强断慢连接`,
+    );
 
     // 同进程健康连接 wsHealthy 全程不受影响，仍可正常收发
     assert.equal(wsHealthy.closed, false, '强断慢连接不得影响同进程健康连接');

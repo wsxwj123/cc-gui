@@ -310,9 +310,9 @@ function buildExifOrientationApp1(orientation = 6) {
   tiff.writeUInt16BE(0x0112, 10); // Orientation
   tiff.writeUInt16BE(3, 12); // SHORT
   tiff.writeUInt32BE(1, 14); // count = 1
-  tiff.writeUInt16BE(orientation, 16);
-  tiff.writeUInt16BE(0, 18);
-  tiff.writeUInt32BE(0, 20); // next IFD = 0
+  tiff.writeUInt16BE(orientation, 18); // SHORT value (big-endian left-justified in bytes 18..21)
+  tiff.writeUInt16BE(0, 20);
+  tiff.writeUInt32BE(0, 22); // next IFD = 0
   const payload = Buffer.concat([Buffer.from('Exif\0\0', 'ascii'), tiff]);
   const hdr = Buffer.alloc(4);
   hdr[0] = 0xff;
@@ -679,7 +679,10 @@ export function openRawWs(port, {
         const rawLen = fullPayload.length;
         let decodedBuf = fullPayload;
         if (finalRsv1) {
-          decodedBuf = zlib.inflateRawSync(Buffer.concat([fullPayload, Buffer.from([0x00, 0x00, 0xff, 0xff])]));
+          decodedBuf = zlib.inflateRawSync(
+            Buffer.concat([fullPayload, Buffer.from([0x00, 0x00, 0xff, 0xff])]),
+            { finishFlush: zlib.constants.Z_SYNC_FLUSH },
+          );
         }
         const text = finalOpcode === 0x01 ? decodedBuf.toString('utf8') : null;
         let json = null;
