@@ -521,7 +521,16 @@ import { notifyWaiting } from './utils/desktopNotify.js';
 import { BG_BANNER_DELAY_MS, backgroundTurnKey, computeRoundTailCheck, dropStreamSnapshot, extractCutoffSteeredItems, hasOtherActivePaneStream, hasStreamSnapshot, histSig, isCurrentStreamTurn, isRoundTailLanded, isStoppedSegment, mergeLiveSteerItems, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
 import { dropStashedUserBubble, dropUserStash, migrateUserStash, pickStashableUserBubbles, stashUserBubbles, takePendingUserBubbles } from './utils/localUserStash.js';
 import { addRetained, applyRetained, cutTsOf, dropRetained, dropRetainedSince, listRetainedFor, makeRetainedEntry, migrateRetained, removeRetained, retainKindOf, retainedVersion, subscribeRetained } from './utils/retainedCopies.js';
-import { dropStaleUserEchoes, isControlUserBubbleSettled, dropSettledControlUserBubbles, hasSettledRoundCompact } from './utils/userEcho.js';
+import {
+  dropStaleUserEchoes,
+  isControlUserBubbleSettled,
+  dropSettledControlUserBubbles,
+  hasSettledRoundCompact,
+  normalizeUserEchoText,
+  squashUserEchoText,
+  userEchoMessageUuids,
+  isSameSessionSelection,
+} from './utils/userEcho.js';
 import { dropLiveCompactCoveredByHistory } from './utils/liveCompactDivider.js';
 import { pruneByLiveSet } from './utils/levelPrune.js';
 import { rebuildWorkflowEntry } from './utils/workflowEntry.js';
@@ -6624,14 +6633,17 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
 const msgTextOf = (m) => (Array.isArray(m?.text) ? m.text.join('') : (m?.text || ''));
 function makePersistedIndex(persisted) {
   const weak = new Set();
+  const userUuids = new Set();
   const userLatest = new Map();
   const turnIdentity = makeTurnIdentityIndex(persisted);
   for (const m of persisted || []) {
     const text = msgTextOf(m);
     weak.add(`${m?.type}|${text.slice(0, 80)}`);
-    if (m?.type === 'user') {
+    if (m?.type === 'user' && !m.steered) {
+      for (const uid of userEchoMessageUuids(m)) userUuids.add(uid);
+      const normText = normalizeUserEchoText(text);
       const ts = Date.parse(m?.timestamp);
-      if (Number.isFinite(ts) && !(userLatest.get(text) >= ts)) userLatest.set(text, ts);
+      if (normText && Number.isFinite(ts) && !(userLatest.get(normText) >= ts)) userLatest.set(normText, ts);
     }
   }
   return {
@@ -6641,7 +6653,11 @@ function makePersistedIndex(persisted) {
         return weak.has(`${m?.type}|${text.slice(0, 80)}`) || localTurnTakenOver(m, turnIdentity);
       }
       if (isControlUserBubbleSettled(m, persisted, msgTextOf)) return true;
-      const latest = userLatest.get(text);
+      for (const uid of userEchoMessageUuids(m)) {
+        if (userUuids.has(uid)) return true;
+      }
+      const normText = normalizeUserEchoText(text);
+      const latest = normText ? userLatest.get(normText) : undefined;
       const ts = Date.parse(m?.timestamp);
       return latest !== undefined && Number.isFinite(ts) && latest >= ts;
     },
@@ -7961,8 +7977,60 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     //     !m.steered 后,本回合并入消息直播期间由下方 liveSteerSegments 按切口渲染,回合结束
     //     streamHistCutoff 清空后再由 session-reader 落盘切段历史统一接管;历史旧轮次
     //     (timestamp < cut.sinceTs)的并入消息走前一条保留,不受影响。
-    const localUserTexts = new Set(visibleChat.filter((m) => m?.type === 'user').map(msgTextOf));
+    // r399: 与 userEcho.js 共用 messageUuid 一等主键与归一化/压缩空白口径；兼顾单测独立提取本 memo 执行，
+    // 未注入模块导入时回退为等价内联逻辑。
+    const normEcho = typeof normalizeUserEchoText === 'function'
+      ? normalizeUserEchoText
+      : (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const squashEcho = typeof squashUserEchoText === 'function'
+      ? squashUserEchoText
+      : (t) => String(t || '').replace(/\s+/g, '');
+    const echoUuidsOf = typeof userEchoMessageUuids === 'function'
+      ? userEchoMessageUuids
+      : (item) => {
+        if (!item || typeof item !== 'object') return [];
+        const out = [];
+        const push = (v) => {
+          if (typeof v !== 'string') return;
+          const s = v.trim().toLowerCase();
+          if (s && !out.includes(s)) out.push(s);
+        };
+        push(item.messageUuid);
+        if (typeof item.uuid === 'string') {
+          const raw = item.uuid.trim().toLowerCase();
+          if (raw && !raw.startsWith('chat-')) push(raw);
+        }
+        return out;
+      };
+    const localUserUuids = new Set();
+    const localUserRawTexts = new Set();
+    const localUserNormTexts = new Set();
+    const localUserSquashedTexts = new Set();
+    for (const lm of visibleChat) {
+      if (lm?.type !== 'user') continue;
+      for (const uid of echoUuidsOf(lm)) localUserUuids.add(uid);
+      const raw = msgTextOf(lm);
+      localUserRawTexts.add(raw);
+      const norm = normEcho(raw);
+      if (norm) localUserNormTexts.add(norm);
+      const sq = squashEcho(raw);
+      if (sq) localUserSquashedTexts.add(sq);
+    }
+    const localUserTexts = {
+      has(raw) {
+        if (localUserRawTexts.has(raw)) return true;
+        const norm = normEcho(raw);
+        if (norm && localUserNormTexts.has(norm)) return true;
+        const sq = squashEcho(raw);
+        return !!(sq && localUserSquashedTexts.has(sq));
+      },
+    };
     const next = messages.filter((m) => {
+      if (!m?.steered && m?.type === 'user' && localUserUuids.size > 0) {
+        for (const uid of echoUuidsOf(m)) {
+          if (localUserUuids.has(uid)) return false;
+        }
+      }
       const ts = m?.timestamp ? Date.parse(m.timestamp) : NaN;
       return !Number.isFinite(ts) || ts < cut.sinceTs
         || (!m.steered && m.type === 'user' && !localUserTexts.has(msgTextOf(m)));
@@ -14412,6 +14480,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const prev = prevSessionRef.current;
     const curr = selectedSession;
     if (prev !== curr) {
+      // r399: 同一正式会话或同一草稿会话仅对象引用刷新（例如侧栏重复点击、标题/元数据更新）
+      // 不是切换会话，直接更新 prevSessionRef 并豁免，避免误 detachStream() 与无快照重接。
+      if (isSameSessionSelection(prev, curr)) {
+        prevSessionRef.current = curr;
+        return;
+      }
       const isPromotion =
         prev && curr &&
         !prev.sessionId && curr.sessionId &&

@@ -1,16 +1,46 @@
 // 用户消息「本地乐观气泡」与「历史回显」只画一份。
 //
 // 正常路径:流式期间 streamHistCutoff 把历史里那条藏起来;回合结束/落盘对账把本地气泡清掉。
-// 但流式状态可能卡住(SSE 没收到 done、reattach/切窗格时序),对账 effect 因
-// streamingRef.current 直接跳过 → 本地气泡一直留在列表末尾,而历史里其实早已落盘并继续
-// 往后推进。表现:自己刚发的那句话反复出现在「最新消息」位置,切会话再回来就恢复。
+// 但流式状态可能卡住、跨端时钟存在偏移、或切回时历史末条已落盘该 user 而 AI 尚未产出正文/命令,
+// 若渲染层等待「历史之后已有其它内容」才去重,就会在 AI 开口前短暂渲染两个相同用户气泡。
 //
-// 这里给渲染层一道兜底:如果历史里能找到同一句话(文本归一化后相等),且那条历史之后
-// 已经有其它内容(回合已推进),就把对应的本地副本隐藏 —— 历史那份仍在,不会少画。
-// 只处理 user 类型;同一句话真的连发两次时,第二次的本地气泡时间戳晚于历史末条用户消息,
-// 不会被误伤。
-const normalize = (text) => String(text || '').replace(/\s+/g, ' ').trim();
-const squash = (text) => String(text || '').replace(/\s+/g, '');
+// 这里统一渲染层与对账层的去重原语:
+//   1. 一等主键 messageUuid 精确对接(无视位置是否在末尾、文本形态差异与跨端时钟偏差);
+//   2. 归一化 / 压缩空白同文本 + 连发防误删时间窗兜底(排除 steered 并入消息与已被主键认领的历史项);
+//   3. /compact 与 /clear 控制命令继续走严格零提前容差结清。
+export const normalizeUserEchoText = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+export const squashUserEchoText = (text) => String(text || '').replace(/\s+/g, '');
+
+export function userEchoMessageUuids(m) {
+  if (!m || typeof m !== 'object') return [];
+  const out = [];
+  const push = (v) => {
+    if (typeof v !== 'string') return;
+    const s = v.trim().toLowerCase();
+    if (s && !out.includes(s)) out.push(s);
+  };
+  push(m.messageUuid);
+  if (typeof m.uuid === 'string') {
+    const rawUuid = m.uuid.trim().toLowerCase();
+    if (rawUuid && !rawUuid.startsWith('chat-')) push(rawUuid);
+  }
+  return out;
+}
+
+export function isSameSessionSelection(prev, curr) {
+  if (!prev || !curr || typeof prev !== 'object' || typeof curr !== 'object') return false;
+  if (prev.projectHash !== curr.projectHash) return false;
+  if (prev.sessionId && curr.sessionId) {
+    return prev.sessionId === curr.sessionId;
+  }
+  if (!prev.sessionId && !curr.sessionId && prev.draftId && curr.draftId) {
+    return prev.draftId === curr.draftId;
+  }
+  return false;
+}
+
+const normalize = normalizeUserEchoText;
+const squash = squashUserEchoText;
 const COMPACT_CMD_RE = /^\/compact(?:\s|$)/i;
 const CLEAR_CMD_RE = /^\/clear(?:\s|$)/i;
 
@@ -103,30 +133,69 @@ export function dropStaleUserEchoes(localEntries, historyMessages, textOf) {
   if (!local.length || !history.length) return local;
   const getText = typeof textOf === 'function' ? textOf : defaultTextOf;
   const stale = new Set();
+
+  // 第一轮：一等主键 messageUuid / 非 chat- 真实 uuid 精确匹配，无视历史位置、文本差异与跨端时钟偏差
+  const histIdxByUuid = new Map();
+  for (let i = 0; i < history.length; i += 1) {
+    const m = history[i];
+    if (m?.type !== 'user') continue;
+    const ids = userEchoMessageUuids(m);
+    for (let j = 0; j < ids.length; j += 1) {
+      const id = ids[j];
+      let list = histIdxByUuid.get(id);
+      if (!list) {
+        list = [];
+        histIdxByUuid.set(id, list);
+      }
+      list.push(i);
+    }
+  }
+
+  const claimedHistoryIndices = new Set();
+  const remaining = [];
   for (const entry of local) {
     if (entry?.type !== 'user') continue;
     if (isControlUserBubbleSettled(entry, history, getText)) {
       stale.add(entry);
       continue;
     }
+    const entryUuids = userEchoMessageUuids(entry);
+    let matchedByUuid = false;
+    for (let j = 0; j < entryUuids.length; j += 1) {
+      const indices = histIdxByUuid.get(entryUuids[j]);
+      if (indices && indices.length) {
+        matchedByUuid = true;
+        for (let k = 0; k < indices.length; k += 1) {
+          claimedHistoryIndices.add(indices[k]);
+        }
+      }
+    }
+    if (matchedByUuid) {
+      stale.add(entry);
+      continue;
+    }
+    remaining.push(entry);
+  }
+
+  // 第二轮：同文本归一化/压缩空白 + 连发防误删时间窗兜底（排除 steered 与第一轮已认领的历史下标）
+  for (const entry of remaining) {
     const text = normalize(getText(entry));
     const textSquashed = squash(getText(entry));
     if (!text) continue;
-    let hitAt = -1;
+    let hitAt = null;
     let hitIdx = -1;
     for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (claimedHistoryIndices.has(i)) continue;
       const m = history[i];
-      if (m?.type !== 'user') continue;
-      if (normalize(getText(m)) !== text && squash(getText(m)) !== textSquashed) continue;
+      if (m?.type !== 'user' || m.steered) continue;
+      const histRaw = getText(m);
+      if (normalize(histRaw) !== text && (!textSquashed || squash(histRaw) !== textSquashed)) continue;
       hitAt = parseTs(m);
       hitIdx = i;
       break;
     }
     if (hitIdx < 0) continue;
-    // 历史里这句话之后已有内容(回复/下一条),说明本回合已推进:本地这份是残留。
-    const advanced = hitIdx < history.length - 1;
-    if (!advanced) continue;
-    // 双保险:本地气泡必须不晚于历史那条(同文本连发时,后发的那条要保留)。
+    // 连发防误删时间守卫：同一句话二次连发时，后发本地气泡明显晚于历史记录则保留。
     const entryTs = parseTs(entry);
     if (entryTs != null && hitAt != null && entryTs > hitAt + 1500) continue;
     stale.add(entry);
