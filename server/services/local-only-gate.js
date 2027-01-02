@@ -108,15 +108,16 @@ export function hasAnyQueryParam(req) {
 
 const ARTIFACT_READ_SINGLE_HASH_KEYS = Object.freeze(new Set(['projectHash']));
 const ARTIFACT_READ_DIFF_KEYS = Object.freeze(new Set(['projectHash', 'from', 'to']));
+const ARTIFACT_READ_MEDIA_KEYS = Object.freeze(new Set(['projectHash', 'thumb', 'w']));
 const EMPTY_QUERY_KEYS = Object.freeze(new Set());
 
 const ARTIFACT_READ_SINGLE_HASH_PATTERNS = [
   /^\/api\/sessions\/[^/]+\/artifacts$/,
   /^\/api\/sessions\/[^/]+\/artifacts\/comments$/,
-  /^\/api\/sessions\/[^/]+\/artifacts\/media\/[^/]+$/,
   /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/versions\/[^/]+$/,
   /^\/api\/sessions\/[^/]+\/file-changes$/,
 ];
+const ARTIFACT_READ_MEDIA_PATTERN = /^\/api\/sessions\/[^/]+\/artifacts\/media\/[^/]+$/;
 const ARTIFACT_READ_DIFF_PATTERN = /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/diff$/;
 const ARTIFACT_WRITE_RESTRICTED_PATTERNS = [
   { method: 'PUT', re: /^\/api\/sessions\/[^/]+\/artifacts\/comments$/ },
@@ -192,6 +193,7 @@ export function resolveArtifactReadAllowedQueryKeys(method, rawPath) {
   const p = normalizeGatePath(rawPath);
   if (!p) return null;
   if (ARTIFACT_READ_DIFF_PATTERN.test(p)) return ARTIFACT_READ_DIFF_KEYS;
+  if (ARTIFACT_READ_MEDIA_PATTERN.test(p)) return ARTIFACT_READ_MEDIA_KEYS;
   for (const re of ARTIFACT_READ_SINGLE_HASH_PATTERNS) {
     if (re.test(p)) return ARTIFACT_READ_SINGLE_HASH_KEYS;
   }
@@ -240,9 +242,11 @@ export function hasArtifactExportAnyQuery(rawUrlOrReq) {
  * r375 [S1]: 路由级公网受限只读 GET/HEAD 查询参数精确白名单双检（与全局中间件同源，消除独立挂载单点风险）。
  * 违规时写入 403 LOCAL_ONLY 响应并返回 true。
  */
-export function rejectTunnelRestrictedReadQuery(req, res, { allowDiffParams = false } = {}) {
+export function rejectTunnelRestrictedReadQuery(req, res, { allowDiffParams = false, allowMediaThumbParams = false } = {}) {
   if (!isTunnelRestrictedReq(req)) return false;
-  const allowed = allowDiffParams ? ARTIFACT_READ_DIFF_KEYS : ARTIFACT_READ_SINGLE_HASH_KEYS;
+  const allowed = allowDiffParams
+    ? ARTIFACT_READ_DIFF_KEYS
+    : (allowMediaThumbParams ? ARTIFACT_READ_MEDIA_KEYS : ARTIFACT_READ_SINGLE_HASH_KEYS);
   const v = validateStrictRawQuery(req, allowed, { allowEmpty: true });
   if (v.ok) return false;
   res.setHeader('Cache-Control', 'no-store');

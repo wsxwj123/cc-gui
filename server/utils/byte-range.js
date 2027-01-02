@@ -23,6 +23,73 @@ export function buildFileValidators(st) {
 }
 
 /**
+ * 变体感知强 ETag 构造器（r398 M4）：
+ * - 原图 / 回退原图："<origSizeHex>-<origMtimeNsHex>"
+ * - 实际缩略图："<origSizeHex>-<origMtimeNsHex>-t<w>q<q>-<fmt>"
+ * @param {import('node:fs').BigIntStats} st
+ * @param {{ kind?: 'original'|'thumb', width?: number, quality?: number, format?: 'jpg'|'png' } | null} [variant]
+ */
+export function buildScopedMediaEtag(st, variant = null) {
+  const size = typeof st.size === 'bigint' ? st.size : BigInt(st.size || 0);
+  const mtimeNs = typeof st.mtimeNs === 'bigint'
+    ? st.mtimeNs
+    : BigInt(Math.round(Number(st.mtimeMs || 0) * 1_000_000));
+  const base = `${size.toString(16)}-${mtimeNs.toString(16)}`;
+  if (variant && variant.kind === 'thumb') {
+    const w = Number(variant.width);
+    const q = Number.isInteger(variant.quality) && variant.quality > 0 ? variant.quality : 78;
+    const fmt = variant.format === 'png' ? 'png' : 'jpg';
+    if (Number.isInteger(w) && w > 0) {
+      return `"${base}-t${w}q${q}-${fmt}"`;
+    }
+  }
+  return `"${base}"`;
+}
+
+function normalizeOpaqueEntityTag(rawTag) {
+  if (typeof rawTag !== 'string') return '';
+  let s = rawTag.trim();
+  if (!s) return '';
+  if (s.startsWith('W/') || s.startsWith('w/')) {
+    s = s.slice(2).trim();
+  }
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return '';
+  return s;
+}
+
+/**
+ * RFC 9110 §13.1.2 If-None-Match 弱比较：
+ * 支持单个强/弱 ETag、引号感知逗号分隔多值列表与通配符 `*`。
+ */
+export function matchesIfNoneMatch(ifNoneMatchHeader, currentEtag) {
+  if (typeof ifNoneMatchHeader !== 'string' || typeof currentEtag !== 'string') return false;
+  const header = ifNoneMatchHeader.trim();
+  if (!header) return false;
+  const targetOpaque = normalizeOpaqueEntityTag(currentEtag);
+  if (!targetOpaque) return false;
+  if (header === '*') return true;
+
+  // 按双引号外的逗号切分 entity-tag 列表，避免误切引号内字符
+  let inQuotes = false;
+  let tokenStart = 0;
+  for (let i = 0; i <= header.length; i += 1) {
+    const ch = i < header.length ? header[i] : ',';
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === ',' && !inQuotes) {
+      const part = header.slice(tokenStart, i).trim();
+      tokenStart = i + 1;
+      if (!part) continue;
+      if (part === '*') return true;
+      if (normalizeOpaqueEntityTag(part) === targetOpaque) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * RFC 9110 §13.1.5 If-Range 条件匹配：
  * - 无 If-Range 头：允许执行 Range（返回 true）；
  * - 弱 ETag（W/...）：一律判不匹配（返回 false）；
