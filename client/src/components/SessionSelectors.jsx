@@ -16,6 +16,7 @@ import { nativeContextWindow } from '../utils/contextWindow.js';
 import { notifyOauthMissing } from '../utils/officialAuth.js';
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickModal.jsx';
 import { fetchProviderList, getCachedProviderList } from '../utils/providerListFetch.js';
+import { registerAuthResetCleanup } from '../utils/bootstrapClient.js';
 import ProviderListWarning from './ProviderListWarning.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { EFFORT_LEVELS, effortCapsFor, effortAllowed, effortMemoryKey, resolveEffortOnModelChange, useEffortFallback, sanitizeGlobalEffort, readGlobalEffort, readOwnEffort, sanitizeCustomModels } from '../utils/effortCaps.js';
@@ -342,6 +343,7 @@ export function ProviderSwitchList({ onSwitched }) {
 const _modelCatalogState = { provider: '', curProv: null, hasSelection: false, rawProviders: null, selections: {}, loaded: false };
 const _modelCatalogListeners = new Set();
 let _modelCatalogInflight = null;
+let _modelCatalogCtrl = null;
 let _modelCatalogListening = false;
 let _modelCatalogSeq = 0;
 
@@ -361,15 +363,42 @@ function _patchModelCatalog(partial) {
   _emitModelCatalog();
 }
 
+/** r398 M2: 认证切域/登出幂等清空共享模型目录模块缓存并中止/作废在飞 loadModelCatalog。 */
+export function resetModelCatalogCache() {
+  _modelCatalogSeq += 1;
+  const ctrl = _modelCatalogCtrl;
+  _modelCatalogCtrl = null;
+  _modelCatalogInflight = null;
+  _modelCatalogState.provider = '';
+  _modelCatalogState.curProv = null;
+  _modelCatalogState.hasSelection = false;
+  _modelCatalogState.rawProviders = null;
+  _modelCatalogState.selections = {};
+  _modelCatalogState.loaded = false;
+  if (ctrl) {
+    try { ctrl.abort(); } catch {}
+  }
+  _emitModelCatalog();
+}
+
+registerAuthResetCleanup(resetModelCatalogCache);
+
 export function loadModelCatalog(force = false) {
   if (!force && _modelCatalogInflight) return _modelCatalogInflight;
   if (!force && _modelCatalogState.loaded) return Promise.resolve(_modelCatalogState);
   const seq = ++_modelCatalogSeq;
+  const prevCtrl = _modelCatalogCtrl;
+  if (prevCtrl) {
+    try { prevCtrl.abort(); } catch {}
+  }
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  _modelCatalogCtrl = ctrl;
+  const signal = ctrl?.signal;
   const job = (async () => {
     let modelOk = false;
     let provOk = false;
 
-    const pModel = fetch('/api/model').then((r) => {
+    const pModel = fetch('/api/model', signal ? { signal } : undefined).then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
     }).then((data) => {
@@ -388,25 +417,29 @@ export function loadModelCatalog(force = false) {
       _emitModelCatalog();
     }).catch(() => {});
 
-    const pProv = Promise.all([
-      fetchProviderList(),
-      fetch('/api/provider-models').then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      }),
-    ]).then(([d, pm]) => {
-      if (seq !== _modelCatalogSeq) return;
-      provOk = true;
-      const raw = d || {};
-      const cur = resolveCurrentProvider(raw);
-      const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
-      _modelCatalogState.curProv = cur;
-      _modelCatalogState.hasSelection = !!(cur?.selectionKey && Array.isArray(selections[cur.selectionKey]) && selections[cur.selectionKey].length);
-      _modelCatalogState.rawProviders = raw;
-      _modelCatalogState.selections = selections;
-      useStore.setState({ providerCatalogRaw: raw, providerModelSelections: selections });
-      _emitModelCatalog();
-    }).catch(() => {});
+    const remoteAuthNow = useStore.getState().remoteAuth;
+    const isReadonlyApprove = remoteAuthNow?.resolved === true && remoteAuthNow?.accessProfile === 'readonly-approve';
+    const pProv = isReadonlyApprove
+      ? Promise.resolve().then(() => { provOk = true; })
+      : Promise.all([
+          fetchProviderList(),
+          fetch('/api/provider-models', signal ? { signal } : undefined).then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+          }),
+        ]).then(([d, pm]) => {
+          if (seq !== _modelCatalogSeq) return;
+          provOk = true;
+          const raw = d || {};
+          const cur = resolveCurrentProvider(raw);
+          const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
+          _modelCatalogState.curProv = cur;
+          _modelCatalogState.hasSelection = !!(cur?.selectionKey && Array.isArray(selections[cur.selectionKey]) && selections[cur.selectionKey].length);
+          _modelCatalogState.rawProviders = raw;
+          _modelCatalogState.selections = selections;
+          useStore.setState({ providerCatalogRaw: raw, providerModelSelections: selections });
+          _emitModelCatalog();
+        }).catch(() => {});
 
     await Promise.all([pModel, pProv]);
     if (seq === _modelCatalogSeq && modelOk && provOk) {
@@ -414,12 +447,15 @@ export function loadModelCatalog(force = false) {
     }
     if (seq === _modelCatalogSeq && modelOk) {
       const prov = _modelCatalogState.provider;
-      if (prov && !useStore.getState().fetchedByProvider[prov]) {
+      const latestAuth = useStore.getState().remoteAuth;
+      const isLocalNow = latestAuth?.resolved === true && latestAuth?.isLocal === true;
+      if (isLocalNow && prov && !useStore.getState().fetchedByProvider[prov]) {
         const curId = _modelCatalogState.curProv?.id;
         fetch('/api/provider/fetch-models', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(curId ? { id: curId } : {}),
+          ...(signal ? { signal } : null),
         })
           .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
@@ -432,6 +468,7 @@ export function loadModelCatalog(force = false) {
     return _modelCatalogState;
   })().finally(() => {
     if (_modelCatalogInflight === job) _modelCatalogInflight = null;
+    if (_modelCatalogCtrl === ctrl) _modelCatalogCtrl = null;
   });
   _modelCatalogInflight = job;
   return job;
@@ -667,7 +704,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
       {/* r16-2:低额度红点(按钮的兄弟节点,不嵌套在 button 里) */}
       {quotaLow && <QuotaLowDot className="absolute -top-0.5 -right-0.5" />}
       <AnchoredPopover anchorRef={wrapRef} open={open} onRequestClose={() => setOpen(false)} drop={drop}
-        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
+        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(calc(var(--app-h,100dvh)*0.6),calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
         {/* data-testid="provider-switch-list":INTERFACE-r125 §D 切换列表根(头 + 列表一起,即浮层里
             "同时罩住当前 provider 标题与「管理 Provider」的最深容器")。 */}
         <div data-testid="provider-switch-list">

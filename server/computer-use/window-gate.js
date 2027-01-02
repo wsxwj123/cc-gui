@@ -23,7 +23,7 @@ const WINDOW_COOKIE_NAME = 'cgui_wt';
 // 密码登录页在 API 层真正需要的端点:登录页只调 GET /api/auth-status 判定是否锁定、POST /api/login 提交密码;
 // /api/health 供外壳健康/版本探测,/api/bots/available 供外壳判断已有后端是否带本地 bot 路由(只返回 available/telegram/wechat
 // 三个布尔值,路由只在带 bots.local.js 的本机构建里存在),始终放行。其余一律不放行(保守取最小)。
-const AUTH_EXEMPT_API_PATHS = new Set(['/api/login', '/api/auth-status', '/api/health', '/api/bots/available']);
+const AUTH_EXEMPT_API_PATHS = new Set(['/api/login', '/api/auth-status', '/api/health', '/api/bots/available', '/api/bootstrap']);
 
 function normalizePathname(pathname) {
   if (typeof pathname !== 'string' || !pathname) return '';

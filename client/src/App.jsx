@@ -423,7 +423,7 @@ import { ProviderPriceEditor } from './components/ProviderPriceEditor.jsx';
 import { ProviderKeyPoolEditor } from './components/ProviderKeyPoolEditor.jsx';
 import { BUILTIN_PROVIDERS, findBuiltin, presetSuggestion } from './utils/builtinProviders.js';
 import { quotaValueText } from './utils/quotaFormat.js';
-import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling } from './utils/pricing.js';
+import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling, hydrateUserPrices, probeOfficialBilling } from './utils/pricing.js';
 import { extractToolResultText, toolResultFromBlock, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
 import { rebuildTodosFromTaskCalls } from './utils/todos.js';
 import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey, isAutoContinueItem, isLocalOnlyCommand } from './utils/steerQueue.js';
@@ -446,6 +446,14 @@ import { autoCompactTransition } from './utils/compactStatus.js';
 import { THEME_TABS, readThemeTab, writeThemeTab } from './utils/themeTabs.js';
 import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights, computeOverflowPaneMinWidths, dragOverflowPaneWeights, PANE_MIN_WIDTH_PX } from './utils/home.js';
 import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin, disposeT2, registerBuiltinSkinsLoader } from './utils/skins.js';
+import { syncMediaLyricsEnabled } from './utils/mediaBridge.js';
+import {
+  fetchBootstrap,
+  isBootstrapAuthed,
+  isBootstrapWindowRestricted,
+  extractRemoteAuthFromBootstrap,
+  resetAuthSessionState,
+} from './utils/bootstrapClient.js';
 // r398 M1: 仅注册懒回调（零首屏加载），命中 builtin-* 对账或打开皮肤面板时才动态加载 registry chunk。
 registerBuiltinSkinsLoader(() => import('./builtin-skins/registry.js'));
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
@@ -1563,8 +1571,18 @@ function makeResolvedWindowKey(model, { sessionId = null, draftId = null } = {})
   if (draftId) return `draft:${draftId}|${model}`;
   return model;
 }
+function clearResolvedWindows() {
+  resolvedWindowCache.clear();
+  resolvedWindowMeta.clear();
+}
+function clearAppRuntimeCaches() {
+  clearResolvedWindows();
+  serverEpochCache = null;
+  serverEpochInFlight = null;
+  sessionSelfWriteAt.clear();
+  stoppedChatPids.clear();
+}
 if (typeof window !== 'undefined') {
-  const clearResolvedWindows = () => { resolvedWindowCache.clear(); resolvedWindowMeta.clear(); };
   window.addEventListener('cgui:provider-change', clearResolvedWindows);
   window.addEventListener('cgui:session-provider-refresh', clearResolvedWindows);
   window.addEventListener('cgui:session-provider-changed', clearResolvedWindows);
@@ -16782,7 +16800,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // pricingVersion:查价读的三样数据(官方价目 / 用户单价 / 官方计费方式)是异步到达的,到了要重算。
   const pricingVersion = useSyncExternalStore(subscribePricingVersion, getPricingVersion, getPricingVersion);
   // r148 P8:启动时的价目加载延后了;这一格只要开着一条会话(要显示金额)就立刻确保有价目,不等启动闸。
-  useEffect(() => { if (selectedSession?.sessionId) ensurePricingCatalog(); }, [selectedSession?.sessionId]);
+  // r398 M2: readonly-approve 档不开放 /api/pricing，打开会话时跳过避免 403。
+  useEffect(() => {
+    if (!selectedSession?.sessionId) return;
+    if (useStore.getState().remoteAuth?.accessProfile === 'readonly-approve') return;
+    ensurePricingCatalog();
+  }, [selectedSession?.sessionId]);
   // r151l 窄复审②:费用计算与「全量 / 仅已加载」标签必须同一个判据(utils/historyStatsScope.js),
   // 不能再各判各的 —— 否则 historyStats 字段异常时会"标全量、按窗口算"。
   const statsFull = hasFullHistoryStats(serverHistoryStats);
@@ -19956,7 +19979,13 @@ function LoginScreen({ onSuccess, notice = '' }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
-      if (res.ok) { onSuccess(); return; }
+      if (res.ok) {
+        const result = await onSuccess?.();
+        if (result && result.ok === false) {
+          setError(result.error || '登录态未生效，请检查浏览器 Cookie 设置后重试');
+        }
+        return;
+      }
       // 透传后端错误体:429 限速返回"尝试过多,请 N 秒后再试",一律显示"密码错误"会误导用户重试
       const j = await res.json().catch(() => null);
       setError(j?.error || '密码错误');
@@ -19994,7 +20023,7 @@ function LoginScreen({ onSuccess, notice = '' }) {
           placeholder="访问密码"
           className="w-full text-[0.9375rem] font-body rounded-panel border border-canvas-deep bg-canvas-warm px-4 py-3 text-ink focus:outline-none focus:border-accent"
         />
-        {error && <span className="text-[length:var(--fs-ui)] leading-[1.2] text-error font-body">{error}</span>}
+        {error && <span className="text-[length:var(--fs-ui)] leading-[1.2] text-error font-body text-center">{error}</span>}
         <button
           type="submit" disabled={busy || !password}
           className="w-full py-3 rounded-panel bg-accent text-on-accent font-body font-medium text-[0.9375rem] disabled:opacity-50 transition-opacity"
@@ -20002,6 +20031,107 @@ function LoginScreen({ onSuccess, notice = '' }) {
           {busy ? '验证中…' : '进入'}
         </button>
       </form>
+    </div>
+  );
+}
+
+// r398 M2: 首屏引导期间轻量占位壳（零业务网络请求，待 GET /api/bootstrap 落定后按唯一判据分流）
+function BootLoadingScreen() {
+  return (
+    <div
+      data-testid="boot-loading-screen"
+      className="flex items-center justify-center bg-canvas px-6"
+      style={{
+        position: 'fixed', left: 0, top: 0,
+        width: 'var(--app-w, 100vw)',
+        height: 'calc(var(--app-h, 100dvh) - var(--kb, 0px))',
+      }}
+    >
+      <div className="flex flex-col items-center gap-3 text-ink-muted font-body">
+        <Loader2 size={20} className="animate-spin text-accent" />
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)]">正在连接工作台…</span>
+      </div>
+    </div>
+  );
+}
+
+// r398 M2: 首屏 GET /api/bootstrap 经有限退避重试耗尽或遇 4xx/畸形响应后的可恢复错误屏
+function BootErrorScreen({ error = '', busy = false, onRetry }) {
+  return (
+    <div
+      data-testid="boot-error-screen"
+      className="flex items-center justify-center bg-canvas px-6"
+      style={{
+        position: 'fixed', left: 0, top: 0,
+        width: 'var(--app-w, 100vw)',
+        height: 'calc(var(--app-h, 100dvh) - var(--kb, 0px))',
+      }}
+    >
+      <div className="w-full max-w-[360px] flex flex-col items-center gap-4 text-center font-body">
+        <div className="w-10 h-10 rounded-full bg-error/10 text-error flex items-center justify-center">
+          <AlertTriangle size={20} />
+        </div>
+        <div className="text-[length:var(--fs-title)] font-semibold text-ink">无法载入工作台</div>
+        <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted">
+          {error || '连接服务失败，请检查服务运行状态或网络后重试。'}
+        </p>
+        <button
+          type="button"
+          data-testid="boot-retry-btn"
+          disabled={busy}
+          onClick={() => onRetry?.()}
+          className="px-5 py-2.5 rounded-panel bg-accent text-on-accent font-medium text-[length:var(--fs-ui)] leading-[1.2] disabled:opacity-50 transition-opacity inline-flex items-center gap-2"
+        >
+          {busy ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />}
+          <span>{busy ? '重试中…' : '重试'}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// r398 M2: 桌面应用宿主下本机普通浏览器未携带窗口凭证时的受限引导提示（0 个 401 / 0 次 WS）
+function WindowRestrictedScreen({ busy = false, onRetry, onSwitchToLogin = null }) {
+  return (
+    <div
+      data-testid="window-restricted-screen"
+      className="flex items-center justify-center bg-canvas px-6"
+      style={{
+        position: 'fixed', left: 0, top: 0,
+        width: 'var(--app-w, 100vw)',
+        height: 'calc(var(--app-h, 100dvh) - var(--kb, 0px))',
+      }}
+    >
+      <div className="w-full max-w-[400px] flex flex-col items-center gap-4 text-center font-body">
+        <div className="w-10 h-10 rounded-full bg-accent/10 text-accent flex items-center justify-center">
+          <Shield size={20} />
+        </div>
+        <div className="text-[length:var(--fs-title)] font-semibold text-ink">请使用桌面应用窗口访问</div>
+        <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted">
+          当前服务运行在桌面应用安全宿主内，本机普通浏览器访问已受限。请直接切回桌面应用窗口继续使用，或在已启用访问密码时通过密码登录。
+        </p>
+        <div className="flex items-center gap-2.5 flex-wrap justify-center">
+          <button
+            type="button"
+            data-testid="window-restricted-retry-btn"
+            disabled={busy}
+            onClick={() => onRetry?.()}
+            className="px-4 py-2 rounded-panel border border-canvas-deep bg-canvas-warm text-ink text-[length:var(--fs-ui)] leading-[1.2] hover:border-accent/50 disabled:opacity-50 transition-colors"
+          >
+            {busy ? '检测中…' : '重新检测'}
+          </button>
+          {typeof onSwitchToLogin === 'function' && (
+            <button
+              type="button"
+              data-testid="window-restricted-login-btn"
+              onClick={() => onSwitchToLogin()}
+              className="px-4 py-2 rounded-panel bg-accent text-on-accent font-medium text-[length:var(--fs-ui)] leading-[1.2] transition-opacity"
+            >
+              密码登录
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -22081,9 +22211,30 @@ const TopbarRemoteControlSlot = React.memo(function TopbarRemoteControlSlot() {
 });
 
 export default function App() {
+  // r398 M2: 全量首帧引导与认证门控状态（严格置于所有 useEffect/useMemo/useWebSocket 之前，杜绝 TDZ 与未登录 401 抢跑）
+  const [bootState, setBootState] = useState('loading'); // 'loading' | 'ready' | 'unauthed' | 'window_restricted' | 'error'
+  const bootStateRef = useRef('loading');
+  bootStateRef.current = bootState;
+  const [bootError, setBootError] = useState('');
+  const [bootBusy, setBootBusy] = useState(false);
+  const [authLocked, setAuthLocked] = useState(false);
+  const authLockedRef = useRef(false);
+  authLockedRef.current = authLocked;
+  const [authNotice, setAuthNotice] = useState('');
+  const [authSessionEpoch, setAuthSessionEpoch] = useState(0);
+  const [bundleMismatch, setBundleMismatch] = useState(null); // { bundle, server }
+  const bootSnapshotRef = useRef(null);
+  const lastBootstrapAtRef = useRef(0);
+  const closeAllPanelsRef = useRef(null);
+  const enforceLocalOnlyPanelGuardRef = useRef(null);
+  const appRemoteAuth = useStore((s) => s.remoteAuth);
+  const bootAuthReady = bootState === 'ready' && !authLocked;
+  const isLocalAuthed = bootAuthReady && appRemoteAuth?.resolved === true && appRemoteAuth?.isLocal === true;
+
   // r196:后台排空(全应用一份,见 utils/backgroundDrain.js)。只管当前没有任何窗格在排空的会话,不读任何窗格状态;
   // 请求经页面自己的 fetch 发出(与窗格同一个 /api/chat),卸载时停下(不改条目,在途的由兜底超时 / 刷新恢复收尾)。
   useEffect(() => {
+    if (!bootAuthReady) return undefined;
     const drainer = startBackgroundDrainer({
       subscribe: subscribeAgentsActive,
       fetchFresh: fetchAgentsActiveFresh,
@@ -22116,8 +22267,8 @@ export default function App() {
       },
     });
     return () => drainer.stop();
-  }, []);
-  useWebSocket();
+  }, [bootAuthReady, authSessionEpoch]);
+  useWebSocket({ enabled: bootAuthReady, authEpoch: authSessionEpoch });
   // r319: 汇总所有打开窗格的已落盘 sessionId（非 draft），返回原始字符串避免新引用与无谓重渲染
   const focusedSessionIdsKey = useStore((s) => {
     const count = Math.max(1, Number(s.paneCount) || 1);
@@ -22140,10 +22291,20 @@ export default function App() {
   useEffect(() => { void loadCuGrantTokenFromTauri(); }, []);
   // 应用重启后恢复所有已绑定真实 session 的附件 sidecar。失败项仍在持久 outbox，
   // SessionDetail 挂载和后续发送还会按 session 重试。
-  useEffect(() => { void retryAttachmentSidecars(); }, []);
+  useEffect(() => {
+    if (!bootAuthReady) return;
+    void retryAttachmentSidecars();
+  }, [bootAuthReady, authSessionEpoch]);
   // R20:官方价目在应用起来后先取一次(失败不影响任何功能),用量面板的价格区打开即有。
   // r148 P8:价目不在启动第一批里取,延后到启动闸之后;有界面要显示金额时会更早取(见 ensurePricingCatalog 的调用处)。
-  useEffect(() => afterBoot(() => ensurePricingCatalog()), []);
+  // r398 M2: 统一在 bootstrap 认证通过后补触发订阅探测与用户/官方价目拉取，杜绝登录前 401 及 readonly-approve 403。
+  useEffect(() => {
+    if (!bootAuthReady) return undefined;
+    void probeOfficialBilling();
+    if (appRemoteAuth?.accessProfile === 'readonly-approve') return undefined;
+    void hydrateUserPrices();
+    return afterBoot(() => ensurePricingCatalog());
+  }, [bootAuthReady, authSessionEpoch, appRemoteAuth?.accessProfile]);
   // r149 S2:启动后把输入历史瘦身一次(幂等)。存量里每个会话键都躺着旧全局 100 条的副本,合起来能占掉
   // 本地存储的九成;剔掉副本不丢任何历史(上键仍从旧全局键翻得出)。放在启动闸之后,不在首屏关键路径上。
   // r150 J2:只在这份本地存储没瘦过身时跑(slimInputHistoryOnce 用一个标记键记着),不再每次启动都跑 ——
@@ -22161,6 +22322,7 @@ export default function App() {
   // 连续 6 轮(≈30s)无增长标 livePhase:'idle'(≈不再工作,不谎称完成),有增长标 'running'。
   // ChatInput 的 bgWorking 据 livePhase 判;无任务时零请求。
   useEffect(() => {
+    if (!bootAuthReady) return undefined;
     const sizes = {}; // taskId -> { size, stale }
     const id = setInterval(async () => {
       const st = useStore.getState();
@@ -22188,7 +22350,7 @@ export default function App() {
       }
     }, 5000);
     return () => clearInterval(id);
-  }, []);
+  }, [bootAuthReady, authSessionEpoch]);
   // r148 P1:只订阅用到的四个字段(原来是整库订阅:store 任何写入都重渲染根组件 → 侧栏 → 所有窗格)。
   const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
@@ -22370,19 +22532,43 @@ export default function App() {
       window.removeEventListener('cgui-open-ssh-terminal', on);
     };
   }, [setRightPanel]);
-  // Auth gate: external clients with a password set must log in first. Loopback
-  // (Mac) always reports authed, so this is a no-op locally.
-  const [authLocked, setAuthLocked] = useState(false);
-  const authLockedRef = useRef(false);
-  authLockedRef.current = authLocked;
-  const [authNotice, setAuthNotice] = useState('');
-  const appRemoteAuth = useStore((s) => s.remoteAuth);
+  // r398 M2: 统一无条件收起所有活动抽屉/右侧面板/设置中心（登出、切域前与无刷新登录前调用）
+  closeAllPanelsRef.current = () => {
+    clearPendingBrowserOpenQueue();
+    setManagedCanvasPendingAnnotationsCount(0);
+    if (hasActivePreviewSession() || hasPendingPreviewAnnotations()) {
+      void destroyActivePreviewSession();
+    }
+    rightPanelRef.current = null;
+    setRightPanelRaw(null);
+    setSettingsModalOpen(false);
+    setSettingsProviderEditId(null);
+    setSettingsModalSection(null);
+    setTourOpen(false);
+    setOauthMissing(false);
+  };
+  enforceLocalOnlyPanelGuardRef.current = (info) => {
+    if (info?.isLocal === true) return;
+    disposeT2();
+    const localOnlyRightPanels = new Set(['term', 'browser', 'image']);
+    if (localOnlyRightPanels.has(rightPanelRef.current)) {
+      rightPanelRef.current = null;
+      setRightPanelRaw(null);
+    }
+    const localOnlySettingsTabs = new Set(['runtime', 'computer-use', 'browser', 'network', 'tunnel', 'remote']);
+    if (settingsModalOpenRef.current && localOnlySettingsTabs.has(settingsModalTabRef.current)) {
+      setSettingsModalOpen(false);
+      setSettingsProviderEditId(null);
+      setSettingsModalSection(null);
+    }
+  };
+
   const appProjects = useStore((s) => s.projects);
   const appExpandedProjects = useStore((s) => s.expandedProjects);
   // r354 M2: 仅在已确认本机态（resolved && isLocal === true）时按需预热当前选中项目或最新展开的项目索引，
   // 未确认/公网受限态严格零请求，且绝不泛洪预热无关未展开仓库。
   useEffect(() => {
-    if (!appRemoteAuth?.resolved || appRemoteAuth?.isLocal !== true) return;
+    if (!isLocalAuthed) return;
     syncWorkspaceIndexAuthState(appRemoteAuth);
     const byHash = new Map();
     if (Array.isArray(appProjects)) {
@@ -22403,96 +22589,198 @@ export default function App() {
     if (targetPath) {
       void refreshWorkspaceFileIndex(targetPath);
     }
-  }, [appRemoteAuth, selectedProject, appProjects, appExpandedProjects]);
+  }, [isLocalAuthed, appRemoteAuth, selectedProject, appProjects, appExpandedProjects]);
+
+  const checkBundleVersion = useCallback((healthObj) => {
+    try {
+      const srvVer = healthObj?.version;
+      if (!srvVer || typeof __BUILD_VERSION__ === 'undefined') return false;
+      if (srvVer === __BUILD_VERSION__) {
+        sessionStorage.removeItem('cgui-ver-busted');
+        return false;
+      }
+      if (sessionStorage.getItem('cgui-ver-busted') !== srvVer) {
+        sessionStorage.setItem('cgui-ver-busted', srvVer);
+        window.location.replace('/?v=' + encodeURIComponent(srvVer) + '&t=' + Date.now());
+        return true;
+      }
+      setBundleMismatch({ bundle: __BUILD_VERSION__, server: srvVer });
+    } catch {}
+    return false;
+  }, []);
+
+  const performFullAuthReset = useCallback(() => {
+    bootSnapshotRef.current = null;
+    closeAllPanelsRef.current?.();
+    resetAuthSessionState({
+      extraCleanup: () => {
+        clearAppRuntimeCaches();
+      },
+    });
+  }, []);
+
+  const applyBootstrapPayload = useCallback((data, { reconcileSkin = true } = {}) => {
+    bootSnapshotRef.current = data;
+    if (typeof data?.health?.serverEpoch === 'string' && data.health.serverEpoch) {
+      serverEpochCache = data.health.serverEpoch;
+    }
+    if (typeof data?.prefs?.mediaLyricsEnabled === 'boolean') {
+      syncMediaLyricsEnabled(data.prefs.mediaLyricsEnabled);
+    }
+    checkBundleVersion(data?.health);
+
+    const info = extractRemoteAuthFromBootstrap(data);
+    window.__cguiRemoteAuth = info;
+    syncWorkspaceIndexAuthState(info);
+    useStore.getState().applyBootstrapSnapshot(data);
+    enforceLocalOnlyPanelGuardRef.current?.(info);
+
+    if (info.isLocal) {
+      const st = useStore.getState();
+      const firstValid = (st.selectedProject?.path && st.selectedProject.exists !== false)
+        ? st.selectedProject.path
+        : (st.projects || []).find((p) => p?.path && p.exists !== false)?.path;
+      if (firstValid) void refreshWorkspaceFileIndex(firstValid);
+      if (reconcileSkin) {
+        void reconcileSkinOnBoot();
+      }
+    } else {
+      disposeT2();
+    }
+  }, [checkBundleVersion]);
+
+  const bootSkinReconciledRef = useRef(false);
+  const runBootstrapFlow = useCallback(async ({ isInitial = false, forceNew = false } = {}) => {
+    if (isInitial) setBootBusy(true);
+    const res = await fetchBootstrap({ forceNew });
+    if (isInitial) setBootBusy(false);
+    if (res.aborted) return res;
+
+    lastBootstrapAtRef.current = Date.now();
+    if (!res.ok) {
+      if (isInitial || bootStateRef.current !== 'ready') {
+        setBootError(res.error || '无法连接服务，请稍后重试');
+        setBootState('error');
+        setAuthLocked(true);
+      }
+      return res;
+    }
+
+    const data = res.data;
+    if (isBootstrapAuthed(data)) {
+      const wasReady = bootStateRef.current === 'ready' && !authLockedRef.current;
+      const shouldReconcileSkin = !bootSkinReconciledRef.current;
+      bootSkinReconciledRef.current = true;
+      applyBootstrapPayload(data, { reconcileSkin: shouldReconcileSkin });
+      setBootError('');
+      setAuthNotice('');
+      setAuthLocked(false);
+      setBootState('ready');
+      if (!wasReady) {
+        setAuthSessionEpoch((n) => n + 1);
+      }
+      return res;
+    }
+
+    const wasReady = bootStateRef.current === 'ready';
+    if (wasReady) {
+      performFullAuthReset();
+    }
+    const info = extractRemoteAuthFromBootstrap(data);
+    window.__cguiRemoteAuth = info;
+    syncWorkspaceIndexAuthState(info);
+    useStore.getState().setRemoteAuth(info);
+    disposeT2();
+
+    if (isBootstrapWindowRestricted(data)) {
+      setBootError('');
+      setBootState('window_restricted');
+      setAuthLocked(true);
+      return res;
+    }
+
+    setBootError('');
+    setBootState('unauthed');
+    setAuthLocked(true);
+    return res;
+  }, [applyBootstrapPayload, performFullAuthReset]);
+
+  const handleLoginSuccess = useCallback(async () => {
+    performFullAuthReset();
+    const res = await fetchBootstrap({ forceNew: true });
+    if (res.aborted) {
+      return { ok: false, error: '登录校验被中断，请重试' };
+    }
+    if (!res.ok) {
+      return { ok: false, error: res.error || '登录后校验状态失败，请点击重试' };
+    }
+    const data = res.data;
+    if (!isBootstrapAuthed(data)) {
+      const info = extractRemoteAuthFromBootstrap(data);
+      window.__cguiRemoteAuth = info;
+      syncWorkspaceIndexAuthState(info);
+      useStore.getState().setRemoteAuth(info);
+      disposeT2();
+      if (isBootstrapWindowRestricted(data)) {
+        setBootState('window_restricted');
+        setAuthLocked(true);
+        return { ok: false, error: '当前处于桌面宿主本机浏览器受限态，请切回桌面应用窗口' };
+      }
+      setBootState('unauthed');
+      setAuthLocked(true);
+      return { ok: false, error: '登录态未生效，请检查浏览器 Cookie 设置后重试' };
+    }
+    lastBootstrapAtRef.current = Date.now();
+    bootSkinReconciledRef.current = true;
+    applyBootstrapPayload(data, { reconcileSkin: true });
+    setBootError('');
+    setAuthNotice('');
+    setAuthLocked(false);
+    setBootState('ready');
+    setAuthSessionEpoch((n) => n + 1);
+    return { ok: true };
+  }, [applyBootstrapPayload, performFullAuthReset]);
+
   useEffect(() => {
-    let alive = true;
-    let inFlight = false;
-    let reqSeq = 0;
-    let bootSkinReconciled = false;
+    void runBootstrapFlow({ isInitial: true });
 
-    const reconcileAuthStatus = ({ isBoot = false } = {}) => {
-      if (!alive) return;
-      if (!isBoot && inFlight) return;
-      inFlight = true;
-      const mySeq = ++reqSeq;
-      fetch('/api/auth-status', { cache: 'no-store' })
-        .then((r) => {
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          return r.json();
-        })
-        .then((d) => {
-          if (mySeq === reqSeq) inFlight = false;
-          if (!alive || mySeq !== reqSeq) return;
-          const info = {
-            isLocal: d?.isLocal === true,
-            viaTunnel: Boolean(d?.viaTunnel),
-            required: Boolean(d?.required),
-            accessProfile: d?.accessProfile || null,
-            resolved: true,
-          };
-          window.__cguiRemoteAuth = info;
-          syncWorkspaceIndexAuthState(info);
-          useStore.getState().setRemoteAuth(info);
-          if (info.isLocal) {
-            const st = useStore.getState();
-            const firstValid = (st.selectedProject?.path && st.selectedProject.exists !== false)
-              ? st.selectedProject.path
-              : (st.projects || []).find((p) => p?.path && p.exists !== false)?.path;
-            if (firstValid) void refreshWorkspaceFileIndex(firstValid);
-          }
-          setAuthLocked(!!(d?.required && !d?.authed));
-          if (!info.isLocal) {
-            disposeT2();
-          }
-          if (!bootSkinReconciled) {
-            bootSkinReconciled = true;
-            // r349 R2: 串行在 /api/auth-status 落定后再执行皮肤对账，杜绝远端访问抢跑加载 T2 脚本。
-            reconcileSkinOnBoot();
-          }
-        })
-        .catch(() => {
-          if (mySeq === reqSeq) inFlight = false;
-          if (!alive || mySeq !== reqSeq) return;
-          const fallback = { isLocal: false, viaTunnel: true, required: false, accessProfile: null, resolved: true };
-          window.__cguiRemoteAuth = fallback;
-          syncWorkspaceIndexAuthState(fallback);
-          useStore.getState().setRemoteAuth(fallback);
-          disposeT2();
-        });
-    };
-
-    const onForegroundReconcile = () => {
+    const onForegroundReconcile = (ev) => {
+      if (bootStateRef.current !== 'ready') return;
       if (document.visibilityState === 'hidden' || document.hidden) return;
-      reconcileAuthStatus({ isBoot: false });
+      if (ev?.type === 'pageshow' && ev.persisted !== true) return;
+      if (Date.now() - lastBootstrapAtRef.current < 2_000) return;
+      void runBootstrapFlow({ isInitial: false });
     };
     const onForceReconcile = () => {
-      reconcileAuthStatus({ isBoot: false });
+      void runBootstrapFlow({ isInitial: false, forceNew: true });
     };
 
-    reconcileAuthStatus({ isBoot: true });
     window.addEventListener('focus', onForegroundReconcile);
     window.addEventListener('pageshow', onForegroundReconcile);
     window.addEventListener('online', onForegroundReconcile);
     window.addEventListener('cgui:reconcile-auth', onForceReconcile);
     document.addEventListener('visibilitychange', onForegroundReconcile);
     return () => {
-      alive = false;
       window.removeEventListener('focus', onForegroundReconcile);
       window.removeEventListener('pageshow', onForegroundReconcile);
       window.removeEventListener('online', onForegroundReconcile);
       window.removeEventListener('cgui:reconcile-auth', onForceReconcile);
       document.removeEventListener('visibilitychange', onForegroundReconcile);
     };
-  }, []);
+  }, [runBootstrapFlow]);
+
   useEffect(() => {
     const onRevoked = () => {
-      useStore.getState().setRemoteAccessProfile(null);
+      if (bootStateRef.current === 'unauthed' && authLockedRef.current === true) return;
+      performFullAuthReset();
       setAuthNotice('当前远程会话已被关闭、踢下线或已过期，请重新输入访问密码登录。');
+      setBootState('unauthed');
       setAuthLocked(true);
     };
     const onLogout = () => {
-      useStore.getState().setRemoteAccessProfile(null);
+      performFullAuthReset();
       setAuthNotice('已退出登录，请重新输入访问密码进入。');
+      setBootState('unauthed');
       setAuthLocked(true);
     };
     window.addEventListener('cgui:session-revoked', onRevoked);
@@ -22501,7 +22789,7 @@ export default function App() {
       window.removeEventListener('cgui:session-revoked', onRevoked);
       window.removeEventListener('cgui:remote-logout', onLogout);
     };
-  }, []);
+  }, [performFullAuthReset]);
 
   // CK-6: Cmd/Ctrl+N 在「当前聚焦窗格的会话所属项目」下新建草稿会话(Mac+Win 通用)。
   // 复用 startNew 的草稿逻辑;写 activeTabIndex 对应窗格,不打扰分屏里其它窗格。
@@ -22966,6 +23254,7 @@ export default function App() {
   // 防"用户删过 agent 又被装回":仅当内置 agent 一个都没装时才安装;已装过任意一个
   // 视为用户已接管,直接记 marker 不再打扰。
   useEffect(() => {
+    if (!isLocalAuthed) return;
     try { if (localStorage.getItem('cgui-builtin-agents-installed') === '1') return; } catch {}
     (async () => {
       try {
@@ -22982,7 +23271,7 @@ export default function App() {
         try { localStorage.setItem('cgui-builtin-agents-installed', '1'); } catch {}
       } catch { /* 静默,下次启动再试 */ }
     })();
-  }, []);
+  }, [isLocalAuthed, authSessionEpoch]);
 
   // Bug #11:首次启动检测 claude CLI;没装就弹模态按系统给安装指引(给小白用户)。
   // dismissed 仅本次会话生效 — 跳过后下次启动还会再问,不本地永存(用户可能装了又卸)。
@@ -23007,9 +23296,9 @@ export default function App() {
     } catch { /* server 自己挂了就不弹,免得让用户更晕 */ }
   }, []);
   useEffect(() => {
-    if (!appRemoteAuth?.resolved || appRemoteAuth?.isLocal !== true) return;
+    if (!isLocalAuthed) return;
     checkCli();
-  }, [checkCli, appRemoteAuth?.resolved, appRemoteAuth?.isLocal]);
+  }, [checkCli, isLocalAuthed, authSessionEpoch]);
   const dismissCliCheck = useCallback(() => {
     try { localStorage.setItem('cgui-cli-check-dismissed', '1'); } catch {}
     setCliCheckDismissed(true);
@@ -23023,22 +23312,20 @@ export default function App() {
   const openOnboardingManual = useOnboardingStore((s) => s.openWizardManual);
   const onboardingHandledEnv = !onboardingStatusLoaded || onboardingStatus !== null || onboardingOpen;
   useEffect(() => {
+    if (!isLocalAuthed) return undefined;
     void useOnboardingStore.getState().loadOnboardingStatus({ autoOpen: true });
     const onCliChanged = () => { checkCli(); };
     window.addEventListener('cgui:cli-status-changed', onCliChanged);
     return () => window.removeEventListener('cgui:cli-status-changed', onCliChanged);
-  }, [checkCli]);
+  }, [checkCli, isLocalAuthed, authSessionEpoch]);
 
   // L2: macOS 首次启动权限引导。本机 dismissed flag 落盘到 ~/.claude-gui/(避免 localStorage 跨壳不一致)。
   const [needsFDA, setNeedsFDA] = useState(false);
   const [fdaDismissed, setFdaDismissed] = useState(false);
   useEffect(() => {
+    if (!isLocalAuthed || !isTauri()) return;
     (async () => {
       try {
-        // FDA 引导只对 Tauri 打包 app 有意义(文案即"给 /Applications/cc-gui.app 授权",
-        // TCC 按 bundle ID);浏览器访问 node server 的场景弹它纯属误弹,还会用全屏遮罩
-        // 挡住顶栏入口 —— 只在 Tauri 环境检测/弹出。
-        if (!isTauri()) return;
         const [s, d] = await Promise.all([
           fetch('/api/system/permission-status').then((r) => r.json()),
           fetch('/api/system/permission-guide-dismissed').then((r) => r.json()),
@@ -23047,7 +23334,7 @@ export default function App() {
         setFdaDismissed(!!d.dismissed);
       } catch {}
     })();
-  }, []);
+  }, [isLocalAuthed, authSessionEpoch]);
   const dismissFDA = useCallback(async () => {
     setFdaDismissed(true);
     try { await fetch('/api/system/permission-guide-dismissed', { method: 'POST' }); } catch {}
@@ -23070,6 +23357,7 @@ export default function App() {
     window.dispatchEvent(new CustomEvent('cgui:open-update-popover', { detail: { focus } }));
   }, []);
   useEffect(() => {
+    if (!isLocalAuthed) return undefined;
     // 原实现只在启动查一次且只置不清 → 用户随后把 CLI/GUI 更到最新,红色「更新」按钮
     // 仍常亮到重启(用户报告)。改为可重跑 + 无更新即清:启动 / 每 30 分钟 / 窗口重获
     // 焦点(限 5 分钟一次,覆盖"在终端更完 CLI 切回来")/ 设置页更新完成事件,都重查。
@@ -23122,21 +23410,28 @@ export default function App() {
       window.removeEventListener('cgui:dismiss-update-modal', onDismissModal);
       window.removeEventListener('cgui:resize-end', onResizeEndFlush);
     };
-  }, []);
+  }, [isLocalAuthed, authSessionEpoch]);
 
   // r17-2:装完新版打开 GUI → 弹「更新说明」。内容全程离线(CHANGELOG.md 构建期切成
   // bundle 内的 JSON,这里本地 import),不问 GitHub Release API。
   const [releaseNotes, setReleaseNotes] = useState(null);        // 预加载好的当前版正文
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
   useEffect(() => {
+    if (!bootAuthReady) return undefined;
+    if (useStore.getState().remoteAccessProfile === 'readonly-approve') return undefined;
     let alive = true;
     let idleId = 0;
     let fallbackTimer = 0;
     const ver = typeof __BUILD_VERSION__ === 'string' ? __BUILD_VERSION__ : '';
     (async () => {
-      // 「已读版本」读服务端 prefs.json(不用 localStorage:绑 WebView 数据目录会丢)。
+      // r398 M2: 优先消费 /api/bootstrap.prefs.releaseNotesSeen，避免首帧独立 GET
       let lastSeen = null;
-      try { lastSeen = await fetchLastSeen(); } catch { return; }
+      const bootPrefs = bootSnapshotRef.current?.prefs;
+      if (bootPrefs && Object.prototype.hasOwnProperty.call(bootPrefs, 'releaseNotesSeen')) {
+        lastSeen = typeof bootPrefs.releaseNotesSeen === 'string' ? bootPrefs.releaseNotesSeen : null;
+      } else {
+        try { lastSeen = await fetchLastSeen(); } catch { return; }
+      }
       if (!alive || !shouldShowReleaseNotes(ver, lastSeen) || !hasReleaseNotes(ver)) return;
       let data = null;
       try { data = await loadVersionNotes(ver); } catch { return; }
@@ -23155,7 +23450,7 @@ export default function App() {
       if (idleId && typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId);
       if (fallbackTimer) clearTimeout(fallbackTimer);
     };
-  }, []);
+  }, [bootAuthReady, authSessionEpoch]);
   // 手动入口:设置 → 通用 → GUI 版本与更新 的「更新说明」。不受"同版本只弹一次"限制。
   useEffect(() => {
     const onOpen = () => setReleaseNotesOpen(true);
@@ -23163,38 +23458,11 @@ export default function App() {
     return () => window.removeEventListener('cgui:open-release-notes', onOpen);
   }, []);
 
-  // Q1: bundle↔server 版本握手。__BUILD_VERSION__ 由 vite 烤进 bundle;server 版本
-  // 走 /api/health(no-store,永远新鲜)。不一致说明本页面是旧 bundle(WebView 缓存/
-  // 代理/打包塞了旧 dist),先带 ?v= 强制换缓存键重载一次自愈;重载后仍不一致则是
-  // dist 本身是旧的(重载救不了),挂红色横幅报警——旧版界面从此不可能"伪装"成新版。
-  const [bundleMismatch, setBundleMismatch] = useState(null); // { bundle, server }
-  useEffect(() => {
-    (async () => {
-      try {
-        const h = await (await fetch('/api/health')).json();
-        if (!h.version || typeof __BUILD_VERSION__ === 'undefined') return;
-        if (h.version === __BUILD_VERSION__) {
-          sessionStorage.removeItem('cgui-ver-busted');
-          return;
-        }
-        if (sessionStorage.getItem('cgui-ver-busted') !== h.version) {
-          sessionStorage.setItem('cgui-ver-busted', h.version);
-          // CL-3:重载目标带 ?v=版本 + &t=时间戳。固定的 /?v=X 在 Windows WebView2 上可能被
-          // 当成可缓存条目重新端出旧 bundle(用户报"重装后爆红、设置版本却一致");加每次不同的
-          // &t= 让它永远 cache-miss、强制取新 index.html(→新 hash 资源)。SPA 不读 query 无副作用。
-          window.location.replace('/?v=' + encodeURIComponent(h.version) + '&t=' + Date.now());
-          return;
-        }
-        setBundleMismatch({ bundle: __BUILD_VERSION__, server: h.version });
-      } catch {}
-    })();
-  }, []);
-
   // 更新完成后的安装包清理:GUI 一键更新把安装包下到 ~/Downloads 并记录路径;
   // 以新版本首次启动时(后端比对版本判定更新已完成)提示删除。同意才删;
   // 选择保留则清除记录,之后不再提示。
   useEffect(() => {
-    if (!appRemoteAuth?.resolved || appRemoteAuth?.isLocal !== true) return;
+    if (!isLocalAuthed) return;
     (async () => {
       try {
         const d = await (await fetch('/api/update-cleanup')).json();
@@ -23206,36 +23474,49 @@ export default function App() {
         await fetch(ok ? '/api/update-cleanup/delete' : '/api/update-cleanup/dismiss', { method: 'POST' });
       } catch { /* 查询/删除失败静默,不影响启动 */ }
     })();
-  }, [appRemoteAuth?.resolved, appRemoteAuth?.isLocal]);
+  }, [isLocalAuthed, authSessionEpoch]);
 
   // Pull the shared session-title map so a rename on the phone shows on the Mac
   // (and vice-versa). Live updates arrive via the ws 'custom-titles' broadcast.
   // 审计批A6:ws-reconnected 时重跑 —— 断线期间的 custom/auto-titles、context-1m
   // 广播已永久丢失,重连补拉一次收敛(与权限卡/列表对账同构;hydrate 均幂等)。
   useEffect(() => {
-    if (authLocked) return undefined;
-    const hydrate = () => {
-      useStore.getState().hydrateCustomTitles();
-      useStore.getState().hydrateAutoTitles();
-      useStore.getState().hydrateContext1m();
-      useStore.getState().hydrateDisplayName();
-      useStore.getState().hydrateSidebarView();
-      useStore.getState().hydrateSideBranches();
-      useStore.getState().hydrateBusySendMode();
+    if (!bootAuthReady) return undefined;
+    const runHydrateAll = ({ fromBoot = false } = {}) => {
+      const st = useStore.getState();
+      const isReadonlyApprove = st.remoteAccessProfile === 'readonly-approve';
+      const boot = fromBoot ? bootSnapshotRef.current : null;
+      const partialSet = new Set(Array.isArray(boot?.partialErrors) ? boot.partialErrors : []);
+      const bootPrefs = boot?.prefs && typeof boot.prefs === 'object' ? boot.prefs : null;
+      const hasBootPref = (key) => Boolean(bootPrefs && !partialSet.has('prefs') && Object.prototype.hasOwnProperty.call(bootPrefs, key));
+
+      if (!isReadonlyApprove) {
+        if (!hasBootPref('customTitles')) st.hydrateCustomTitles();
+        if (!hasBootPref('autoTitles')) st.hydrateAutoTitles();
+        if (!hasBootPref('context1m')) st.hydrateContext1m();
+        if (!hasBootPref('sidebarView')) st.hydrateSidebarView();
+      }
+      if (!hasBootPref('displayName')) st.hydrateDisplayName();
+      if (!hasBootPref('busySendMode')) st.hydrateBusySendMode();
+      if (!(boot && Array.isArray(boot.sideBranches) && !partialSet.has('sideBranches'))) {
+        st.hydrateSideBranches();
+      }
     };
-    hydrate();
-    window.addEventListener('cgui:ws-reconnected', hydrate);
-    return () => window.removeEventListener('cgui:ws-reconnected', hydrate);
-  }, [authLocked]);
+    runHydrateAll({ fromBoot: true });
+    const onReconnect = () => runHydrateAll({ fromBoot: false });
+    window.addEventListener('cgui:ws-reconnected', onReconnect);
+    return () => window.removeEventListener('cgui:ws-reconnected', onReconnect);
+  }, [bootAuthReady, authSessionEpoch]);
 
   // R13:serverEpoch 是"当前服务实例"的身份,进程重启必变,而重启必然断开 WS —— 重连即重取,
-  // 免得重启后的下一次发送被 409 TURN_SERVER_CHANGED 打回(启动那一份在这里顺带取)。
+  // 免得重启后的下一次发送被 409 TURN_SERVER_CHANGED 打回(启动那一份已由 /api/bootstrap 注入)。
   useEffect(() => {
-    fetchServerEpoch();
+    if (!bootAuthReady) return undefined;
+    if (!serverEpochCache) fetchServerEpoch();
     const onReconn = () => { serverEpochCache = null; fetchServerEpoch(); };
     window.addEventListener('cgui:ws-reconnected', onReconn);
     return () => window.removeEventListener('cgui:ws-reconnected', onReconn);
-  }, []);
+  }, [bootAuthReady, authSessionEpoch]);
 
   // r11-③ / r349 R2: 皮肤明暗联动观察器（启动对账 reconcileSkinOnBoot 已串行收口于 /api/auth-status 落定后执行）
   useEffect(() => {
@@ -23449,6 +23730,10 @@ export default function App() {
   // 不为角标另起一条。存成逗号串而不是数组:新数组引用会让 App 根组件每 1.5s 白重渲一次。
   const [waitingKeys, setWaitingKeys] = useState('');
   useEffect(() => {
+    if (!bootAuthReady) {
+      setWaitingKeys('');
+      return undefined;
+    }
     let cancelled = false;
     // r363 R2: 每次轮询发出 /api/agents/active 前同步冻结当前 wsSeq，防止在途旧 HTTP 回包覆写期间新到的 WS session-state
     setAgentsActiveBeforeFetch(() => ({ wsSeq: useStore.getState().wsSeq || 0 }));
@@ -23519,7 +23804,7 @@ export default function App() {
     };
     const unsubscribe = subscribeAgentsActive(poll);
     return () => { cancelled = true; unsubscribe(); };
-  }, []);
+  }, [bootAuthReady, authSessionEpoch]);
   // app 级"在等你"提示:待处理卡片 + 在等你的代理(同一会话两边都有则只算一件事)。
   // Dock 角标(mac)+ 窗口标题计数(跨平台兜底)+ 坞图标小红点(前台可见)。
   // 选择器只返回字符串(基元):返回数组会因新引用触发 React #185 整页白屏。
@@ -23527,7 +23812,11 @@ export default function App() {
   const attentionCount = countAttention(waitingKeys, pendingKeys);
   useEffect(() => { applyAttentionBadge(attentionCount); }, [attentionCount]);
   // r151b:跨会话消息 —— 读总开关、WS 重连后对账(状态收敛全在 utils/xsession.js)。
-  useEffect(() => startXsession(), []);
+  useEffect(() => {
+    if (!bootAuthReady) return undefined;
+    if (appRemoteAuth?.accessProfile === 'readonly-approve') return undefined;
+    return startXsession();
+  }, [bootAuthReady, appRemoteAuth?.accessProfile, authSessionEpoch]);
   // L2:窗口不在前台时,后台代理【新】转 waiting/blocked 发一条系统通知。依赖是等待集合
   // 本身(字符串),notifyWaiting 内部只挑上升沿 —— 按水平值发会每 1.5s 重发一遍。
   useEffect(() => { notifyWaiting(waitingKeys); }, [waitingKeys]);
@@ -23553,7 +23842,9 @@ export default function App() {
   // 【另一个项目】→ 左侧列表莫名跳走(用户实报)。窗格空(null)时 activeProjectHash
   // 为 undefined,effect 早退,selectedProject 留在原项目不动。非分屏仍用 selectedSession。
   // r388: 根组件不订阅 activeTabIndex（切换聚焦不重渲 App 根）；聚焦会话/项目同步改由 store 订阅驱动。
+  // r398 M2: 未通过 bootstrap 认证前不得执行聚焦项目同步与 fetchSessions（防残留 cgui-selected-session 首帧 401 抢跑）。
   useEffect(() => {
+    if (!bootAuthReady) return undefined;
     const readFocused = (s) => {
       const idx = s.activeTabIndex || 0;
       const pane = s.paneSessions && s.paneSessions[idx];
@@ -23585,7 +23876,7 @@ export default function App() {
     };
     apply(useStore.getState());
     return useStore.subscribe(apply);
-  }, []);
+  }, [bootAuthReady, authSessionEpoch]);
 
   // Apply persisted UI font scale on mount. Use document.documentElement.style
   // .zoom so even text-[0.8125rem]-style hardcoded sizes scale (not just rem).
@@ -23623,7 +23914,7 @@ export default function App() {
   // 被盖灰的顶栏,看着就是一堆灰框(用户实测:更新弹窗关掉后手动点问号即正常)。deps 含这些
   // 弹窗态 → 它们关闭后 effect 重跑,届时界面干净才弹。手动点问号不受此 gate 限制。
   useEffect(() => {
-    if (isMobile || tourOpen) return;
+    if (!bootAuthReady || isMobile || tourOpen) return;
     try { if (localStorage.getItem('cgui-tour-seen')) return; } catch { return; }
     const envBlocking = (!cliInstalled && !cliCheckDismissed && !onboardingHandledEnv) || onboardingOpen;
     const updateBlocking = !!updateNotice && !updateModalDismissed; // 更新大弹窗在显示
@@ -23631,7 +23922,7 @@ export default function App() {
     const t = setTimeout(() => { setTourModal(false); setTourOpen(true); }, 600);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isMobile, tourOpen, cliInstalled, cliCheckDismissed, onboardingHandledEnv, onboardingOpen, updateNotice, updateModalDismissed, releaseNotesOpen]);
+  }, [bootAuthReady, isMobile, tourOpen, cliInstalled, cliCheckDismissed, onboardingHandledEnv, onboardingOpen, updateNotice, updateModalDismissed, releaseNotesOpen]);
   const closeTour = useCallback(() => {
     setTourOpen(false);
     setTourModal(true);
@@ -23772,11 +24063,12 @@ export default function App() {
   // hidden RC pty is still alive — re-enabling sends and risking a double-write
   // to the same session jsonl. Pull the server's active list and restore locks.
   useEffect(() => {
+    if (!isLocalAuthed) return;
     fetch('/api/remote-control')
       .then((r) => r.json())
       .then((d) => (d?.active || []).forEach((sid) => useStore.getState().setRemoteControl(sid, true)))
       .catch(() => {});
-  }, []);
+  }, [isLocalAuthed, authSessionEpoch]);
 
   // A1 裁决单点化:原"切到放任批量放行本会话 pending"effect 已删 —— 切档的
   // POST /chat/permission-mode 在服务端按新档对 pending 重裁(resolvePendingForSession),
@@ -23786,87 +24078,104 @@ export default function App() {
   // history + the project's session list. silent:true so we don't render the
   // loading screen and lose the page's restored scroll position.
   useEffect(() => {
+    if (!bootAuthReady) return undefined;
     let { selectedProject: p, selectedSession: s } = useStore.getState();
-    const { fetchProjects, fetchSessions, fetchMessages, setSelectedProject, setSelectedSession } = useStore.getState();
+    const { fetchProjects, fetchSessions, fetchMessages, setSelectedProject } = useStore.getState();
+    const isReadonlyApprove = useStore.getState().remoteAccessProfile === 'readonly-approve';
+    const boot = bootSnapshotRef.current;
+    const partialSet = new Set(Array.isArray(boot?.partialErrors) ? boot.partialErrors : []);
+    const bootPrefs = boot?.prefs && typeof boot.prefs === 'object' ? boot.prefs : null;
 
-    // r219:选中工作区的目录名(hash)不再按路径自算 —— 页面取不到真实路径,经符号链接、超长、含分解字符、大小写与磁盘不同的
-    // 路径上自算的名字不是命令行存会话的目录,刷新后会把选中的工作区改成别的。一律用服务端给的:工作区列表拉回来后,hash 不在
-    // 列表里(例如以前的 bug 存了缺前导 - 的名字)而 path 能对上某一条时,换成那一条的 hash 并重拉它的会话;对不上不改。
     if (p?.path) {
-      // Normalize the SELECTED PROJECT's path for nice display + clean git
-      // operations. But DO NOT touch selectedSession.projectHash — that hash
-      // must continue to match the on-disk jsonl directory exactly, even if
-      // it has trailing dashes, because the CLI uses it to locate the session
-      // for --resume. Sanitizing it here would orphan the session pointer.
       const cleanPath = p.path.replace(/\/{2,}/g, '/').replace(/(.)\/$/, '$1');
       if (p.path !== cleanPath) {
         const corrected = { ...p, path: cleanPath };
         setSelectedProject(corrected);
         p = corrected;
-        // selectedSession kept as-is on purpose.
       }
     }
 
     const restoredProject = p;
-    void useStore.getState().hydrateHiddenProjects();
-    Promise.resolve(fetchProjects()).then(() => {
+    const reconcileRestoredProjectHash = () => {
       if (!restoredProject?.path) return;
       const st = useStore.getState();
       const list = Array.isArray(st.projects) ? st.projects : [];
       if (restoredProject.hash && list.some((x) => x?.hash === restoredProject.hash)) return;
       const match = list.find((x) => x?.path === restoredProject.path);
       if (!match?.hash) return;
-      // 拉列表期间用户换了选中的工作区就不动。
       const cur = st.selectedProject;
       if (!cur || cur.hash !== restoredProject.hash || cur.path !== restoredProject.path) return;
       setSelectedProject({ ...cur, hash: match.hash });
       fetchSessions(match.hash, { silent: true });
-    }).catch(() => {});
+    };
+
+    const hasBootHidden = Boolean(bootPrefs && !partialSet.has('prefs') && Object.prototype.hasOwnProperty.call(bootPrefs, 'hiddenProjects'));
+    if (!isReadonlyApprove && !hasBootHidden) {
+      void useStore.getState().hydrateHiddenProjects();
+    }
+
+    const hasBootProjects = Boolean(boot && Array.isArray(boot.projects) && !partialSet.has('projects'));
+    if (hasBootProjects) {
+      reconcileRestoredProjectHash();
+    } else {
+      Promise.resolve(fetchProjects()).then(reconcileRestoredProjectHash).catch(() => {});
+    }
+
     if (p?.hash) fetchSessions(p.hash, { silent: true });
     if (s?.sessionId && s?.projectHash) fetchMessages(s.sessionId, s.projectHash, { silent: true });
-    // Detect the active upstream provider (anthropic / deepseek / mimo / ...)
-    // so pricing is computed against the real backend even when cc switch
-    // routes Claude-shaped API calls elsewhere. Refresh on settings.json
-    // change (the WS file-watcher dispatches cgui:provider-change).
-    useStore.getState().fetchProvider();
-    // 手机批#3:全局默认模型(settings.json 解析结果)在挂载时就拉一次。桌面顶栏的
-    // ModelSelector 也会拉,但手机端不挂它 → currentModel 一直是 null,菜单里模型
-    // 徽章显示"?",被用户误读为"手机不继承、必须重新选"。实际发送链(pin→历史→
-    // 全局默认)一直是对的,这里只把"解析后的全局默认"显示出来。
-    useStore.getState().fetchModel();
-    // 审计批A2:会话级偏好(权限档/模型 pin/力度 pin)水合 —— 服务端值优先收敛,
-    // 本地存量实键回推。挂载 + ws-reconnected 触发;provider-change 不触发(切换
-    // 链路里 clearModelOverrides 的 clear PUT 与 GET 会竞速,旧 pin 可能被拉回)。
-    useStore.getState().hydrateSessionSync();
+
+    const hasBootProvider = Boolean(boot && boot.provider && typeof boot.provider === 'object' && !partialSet.has('provider'));
+    if (!isReadonlyApprove && !hasBootProvider) {
+      useStore.getState().fetchProvider();
+    }
+
+    const hasBootModel = Boolean(boot && boot.model && typeof boot.model === 'object' && !partialSet.has('model'));
+    if (!hasBootModel) {
+      useStore.getState().fetchModel();
+    }
+
+    const hasBootSessionSync = Boolean(bootPrefs && !partialSet.has('prefs') && Object.prototype.hasOwnProperty.call(bootPrefs, 'sessionSync'));
+    if (!isReadonlyApprove && !hasBootSessionSync) {
+      useStore.getState().hydrateSessionSync();
+    }
+
     // r300: 挂载静默拉取自动化摘要与任务（无任务时服务端零写盘），驱动入口数字角标与运行绿点
-    void useAutomationStore.getState().fetchTasks({ silent: true });
-    const onProvCh = () => { useStore.getState().fetchProvider(); useStore.getState().fetchModel(); };
+    if (!isReadonlyApprove) {
+      void useAutomationStore.getState().fetchTasks({ silent: true });
+    }
+
+    const onProvCh = () => {
+      const st = useStore.getState();
+      if (st.remoteAccessProfile !== 'readonly-approve') st.fetchProvider();
+      st.fetchModel();
+    };
     window.addEventListener('cgui:provider-change', onProvCh);
-    // 审计批A1:断线期间 provider-change 广播已丢(半死连接常态)→ 重连成功即补拉
-    // provider/model 对账,与权限卡 refetchPendingPermissions 同构。
     const onReconn = () => {
       onProvCh();
-      useStore.getState().hydrateSessionSync();
-      void useAutomationStore.getState().reconcileOnReconnect();
+      const st = useStore.getState();
+      if (st.remoteAccessProfile !== 'readonly-approve') {
+        st.hydrateSessionSync();
+        void useAutomationStore.getState().reconcileOnReconnect();
+      }
     };
     window.addEventListener('cgui:ws-reconnected', onReconn);
-    // 回前台补拉(手机切后台期间 WS 冻结,回来时广播早丢):节流 60s,频繁切 tab 不打。
-    // 审计批收尾#4:session-sync 也补拉,与 ws-reconnected 路径对齐(后台期间对端改的
-    // 权限档/模型 pin/力度 pin 广播已丢);首次迁移后水合纯拉取(收尾#1),多拉无副作用。
     let lastVisPull = Date.now();
     const onVis = () => {
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - lastVisPull < 60_000) return;
       lastVisPull = Date.now();
       onProvCh();
-      useStore.getState().hydrateSessionSync();
-      void useAutomationStore.getState().reconcileOnReconnect();
+      const st = useStore.getState();
+      if (st.remoteAccessProfile !== 'readonly-approve') {
+        st.hydrateSessionSync();
+        void useAutomationStore.getState().reconcileOnReconnect();
+      }
     };
     document.addEventListener('visibilitychange', onVis);
-    // Warm the MCP cache so the first click on the MCP panel is instant
-    // (claude mcp list cold spawn is ~2s).
-    // r148 P8:预热延后到启动闸之后(它要起子进程,不必和首屏请求挤在第一批)。
-    const cancelMcpWarm = afterBoot(() => { fetch('/api/mcp').catch(() => {}); });
+    // Warm the MCP cache only on local host (never probe /api/mcp over remote/tunnel).
+    const cancelMcpWarm = isLocalAuthed
+      ? afterBoot(() => { fetch('/api/mcp').catch(() => {}); })
+      : () => {};
     return () => {
       cancelMcpWarm();
       window.removeEventListener('cgui:provider-change', onProvCh);
@@ -23874,7 +24183,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVis);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [bootAuthReady, isLocalAuthed, authSessionEpoch]);
 
   // r275/r324: macOS Tauri Overlay 标题栏原生全屏态感知（仅非全屏 macOS 桌面应用挂 data-cgui-mac-overlay="1"，
   // 进入原生全屏红黄绿灯隐藏时自动摘除、退出全屏恢复；同时持续挂 data-cgui-mac-shell="1" 维持 44pt 视觉顶栏高度，
@@ -24132,12 +24441,37 @@ export default function App() {
       uiFontScale,
       isMobile,
       authLocked,
+      bootState,
     ],
-    { measureKey: `${uiFontScale}|${isMobile}|${authLocked}` },
+    { measureKey: `${uiFontScale}|${isMobile}|${authLocked}|${bootState}` },
   );
 
-  // All hooks above; safe to short-circuit to the login gate here.
-  if (authLocked) return <LoginScreen notice={authNotice} onSuccess={() => window.location.reload()} />;
+  // All hooks above; safe to short-circuit to boot/error/restricted/login gates here.
+  if (bootState === 'loading') return <BootLoadingScreen />;
+  if (bootState === 'error') {
+    return (
+      <BootErrorScreen
+        error={bootError}
+        busy={bootBusy}
+        onRetry={() => { void runBootstrapFlow({ isInitial: true, forceNew: true }); }}
+      />
+    );
+  }
+  if (bootState === 'window_restricted') {
+    return (
+      <WindowRestrictedScreen
+        busy={bootBusy}
+        onRetry={() => { void runBootstrapFlow({ isInitial: true, forceNew: true }); }}
+        onSwitchToLogin={appRemoteAuth?.required ? () => {
+          setBootState('unauthed');
+          setAuthLocked(true);
+        } : null}
+      />
+    );
+  }
+  if (authLocked || bootState !== 'ready') {
+    return <LoginScreen notice={authNotice} onSuccess={handleLoginSuccess} />;
+  }
 
   // 审计批A3:版本不一致横幅抽成共享块 —— 手机经局域网访问同一前端,旧 bundle 告警
   // 同样需要可见(原来只在桌面 return 里渲染,手机端旧前端会静默伪装成新版)。

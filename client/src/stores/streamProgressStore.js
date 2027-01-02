@@ -247,6 +247,20 @@ export const useStreamProgressStore = create((set, get) => {
         return patch;
       });
     },
+
+    /** r398 M2: 认证切域/登出全量清理全部思考估算定时器与工具摘要缓存。 */
+    resetAll: () => {
+      for (const t of throttleTimersBySid.values()) {
+        try { clearTimeout(t); } catch {}
+      }
+      throttleTimersBySid.clear();
+      rawThinkingBySid.clear();
+      lastFlushAtBySid.clear();
+      set({
+        thinkingHintBySid: {},
+        toolSummariesBySid: Object.create(null),
+      });
+    },
   };
 });
 

@@ -572,6 +572,11 @@ export function bootReplaySkin() {
  *  查无且 builtin- 前缀才进本地 gallery 分支(命中 BUILTIN_SKINS → 本地激活,
  *  r28 起由 registry.js 自注册填充、带 t2Texts;未命中 → deactivate)。 */
 export async function reconcileSkinOnBoot() {
+  // r398 M2: 非本机远程态短路跳过 /api/skins 并立即清理 T2 开发者脚本，消除未授权/远端冗余请求
+  if (isRemoteSkinSession()) {
+    disposeT2();
+    return;
+  }
   let id = null;
   try { id = localStorage.getItem(LS_ID); } catch {}
   if (!id) return;

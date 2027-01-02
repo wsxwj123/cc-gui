@@ -355,7 +355,7 @@ export function isWsConnectionHealthy({
   );
 }
 
-export function useWebSocket() {
+export function useWebSocket({ enabled = true, authEpoch = 0 } = {}) {
   const wsRef = useRef(null);
   const reconnectRef = useRef(null);
   const pongTimerRef = useRef(null);
@@ -368,6 +368,32 @@ export function useWebSocket() {
   const setCurrentModel = useStore((s) => s.setCurrentModel);
 
   useEffect(() => {
+    function clearPongTimer() {
+      if (pongTimerRef.current) {
+        clearTimeout(pongTimerRef.current);
+        pongTimerRef.current = null;
+      }
+    }
+
+    if (!enabled) {
+      clearPongTimer();
+      pongTimedOutRef.current = false;
+      if (reconnectRef.current) {
+        clearTimeout(reconnectRef.current);
+        reconnectRef.current = null;
+      }
+      if (wsRef.current) {
+        if (activeWsForFocus === wsRef.current) {
+          activeWsForFocus = null;
+          clearSessionPeersCache();
+        }
+        wsRef.current.onclose = null;
+        try { wsRef.current.close(); } catch {}
+        wsRef.current = null;
+      }
+      return undefined;
+    }
+
     let cancelled = false;
     let sessionRevoked = false;
     // r250:connect 改为异步等窗口凭证后,等待期间可能再次被调用(如 visibilitychange);只认最后一次调用,旧的放弃建连。
@@ -375,13 +401,6 @@ export function useWebSocket() {
     // 是否已成功连过一次:重连成功(非首连)才发 cgui:ws-reconnected 让各处对账,
     // 首连不发(组件挂载本来就全量拉取,再发一次是浪费)。
     let hadConnected = false;
-
-    function clearPongTimer() {
-      if (pongTimerRef.current) {
-        clearTimeout(pongTimerRef.current);
-        pongTimerRef.current = null;
-      }
-    }
 
     function markInboundActivity() {
       lastMsgRef.current = Date.now();
@@ -469,15 +488,18 @@ export function useWebSocket() {
         void fetchAndReconcileSdkSessionStates();
         // r298: 首连与断线重连均异步水合联网歌词开关态至宿主模块私有通道，实现首载/刷新即同步双端短路。
         // 携带调用前 seq 防止晚回来的初始 GET 覆盖期间发生的本地切换或 WS 广播。
-        const prefSeq = getMediaLyricsPrefSeq();
-        fetch('/api/prefs/media-lyrics', { cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((body) => {
-            if (prefSeq === getMediaLyricsPrefSeq() && typeof body?.enabled === 'boolean') {
-              syncMediaLyricsEnabled(body.enabled);
-            }
-          })
-          .catch(() => {});
+        // r398 M2: readonly-approve 不放行 /api/prefs/media-lyrics，跳过以避免无意义 403。
+        if (useStore.getState().remoteAccessProfile !== 'readonly-approve') {
+          const prefSeq = getMediaLyricsPrefSeq();
+          fetch('/api/prefs/media-lyrics', { cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((body) => {
+              if (prefSeq === getMediaLyricsPrefSeq() && typeof body?.enabled === 'boolean') {
+                syncMediaLyricsEnabled(body.enabled);
+              }
+            })
+            .catch(() => {});
+        }
         // 断线期间的 file-change 等广播已永久丢失(Tailscale 半死连接常态)→ 重连
         // 即广播一次对账事件,SessionDetail/侧栏各自 silent refetch,与权限卡同构。
         if (hadConnected) {
@@ -1031,7 +1053,7 @@ export function useWebSocket() {
         try { wsRef.current.close(); } catch {}
       }
     };
-  }, [setCurrentModel]);
+  }, [setCurrentModel, enabled, authEpoch]);
 
   return wsRef;
 }
