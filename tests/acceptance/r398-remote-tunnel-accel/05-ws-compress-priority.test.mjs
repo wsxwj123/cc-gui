@@ -342,7 +342,7 @@ test('T20 [BH-31] 慢消费连接队列溢出淘汰并收 resync-required；超 
             const ackRes = await srv.api(
               'POST',
               `/api/permissions/respond/${encodeURIComponent(permReq.id)}`,
-              { decision: 'deny' },
+              { decision: 'deny', userConfirmed: true },
               { headers: respHeaders },
             );
             assert.equal(ackRes.status, 200, `放行高优审批帧应返 200，实际 ${ackRes.status}: ${ackRes.text}`);
