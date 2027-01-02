@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -684,6 +685,230 @@ await check('6.6 [重要-3/4 & 加固-1/2] Skill/Bash 展开、finalize/Workflow
 
   const cfCardSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/TurnChangedFilesCard.jsx'), 'utf8');
   assert.ok(cfCardSrc.includes('statsTruncated'), 'TurnChangedFilesCard 须对截断零统计隐藏 +0 -0');
+});
+
+await check('6.7 [R2 重要-1/2 & 加固-1/2] 水合后保留 ExpandContext(onCollapse/touch)、fetchSeqRef 乱序与切键防污染', async () => {
+  // 源码级确认 4 项改动精准落位
+  const turnSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/TurnBubble.jsx'), 'utf8');
+  assert.ok(
+    turnSrc.includes('Boolean(rawTruncated || effectiveCached || isStillTruncated || fetchState.loading || fetchState.error)'),
+    'needsExpandCtx 须包含 rawTruncated || effectiveCached 以便全文水合后保留 ExpandContext',
+  );
+  assert.ok(
+    turnSrc.includes('fetchSeqRef.current += 1;') && turnSrc.includes('seq !== fetchSeqRef.current'),
+    'HydratedToolCall 须在身份变更与请求落地处执行 fetchSeqRef 守卫',
+  );
+  assert.ok(
+    turnSrc.includes('latestResultRef.current = toolCall?.result || null;') && turnSrc.includes('expectedResult: latestResultRef.current'),
+    'triggerFetch 须通过 latestResultRef 读取最新 result 避免无关重算',
+  );
+  assert.ok(
+    turnSrc.includes('localEntry && localEntry.scopeEpoch !== currentScopeEpoch') && turnSrc.includes('setLocalEntry(null)'),
+    '切域后须及时清零 localEntry 释放 >4MiB 引用',
+  );
+
+  // 真打包执行 HydratedToolCall 与 executeHydratedPayloadFetch，验证真实运行行为
+  const requireCjs = createRequire(import.meta.url);
+  const clientDir = path.join(ROOT, 'client');
+  let esbuild;
+  try {
+    esbuild = requireCjs(path.join(clientDir, 'node_modules/esbuild'));
+    requireCjs(path.join(clientDir, 'node_modules/react-dom/server'));
+  } catch {
+    return;
+  }
+
+  // 最小浏览器全局替身（仅支持加载模块与 renderToStaticMarkup，无副作用）
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origLs = globalThis.localStorage;
+  const origSs = globalThis.sessionStorage;
+  const noop = () => {};
+  const mem = new Map();
+  const storage = {
+    get length() { return mem.size; },
+    key: (i) => [...mem.keys()][i] ?? null,
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+    clear: () => mem.clear(),
+  };
+  const fakeEl = () => ({
+    style: {}, classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    setAttribute: noop, removeAttribute: noop, getAttribute: () => null, appendChild: noop, removeChild: noop,
+    addEventListener: noop, removeEventListener: noop, querySelector: () => null, querySelectorAll: () => [],
+  });
+  globalThis.window = globalThis;
+  globalThis.localStorage = storage;
+  globalThis.sessionStorage = storage;
+  globalThis.document = {
+    documentElement: fakeEl(), body: fakeEl(), head: fakeEl(), createElement: fakeEl,
+    getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener: noop, removeEventListener: noop, visibilityState: 'visible', hidden: false, cookie: '', compatMode: 'CSS1Compat',
+  };
+  if (typeof globalThis.addEventListener !== 'function') globalThis.addEventListener = noop;
+  if (typeof globalThis.removeEventListener !== 'function') globalThis.removeEventListener = noop;
+  if (typeof globalThis.matchMedia !== 'function') {
+    globalThis.matchMedia = () => ({ matches: false, addEventListener: noop, removeEventListener: noop, addListener: noop, removeListener: noop });
+  }
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r398-m3-r2-'));
+  try {
+    const entry = path.join(work, 'entry.jsx');
+    const srcPath = (rel) => JSON.stringify(path.join(clientDir, 'src', rel));
+    fs.writeFileSync(entry, [
+      "import React, { useContext } from 'react';",
+      "import { renderToStaticMarkup } from 'react-dom/server';",
+      `import { HydratedToolCall, executeHydratedPayloadFetch } from ${srcPath('components/TurnBubble.jsx')};`,
+      `import { ToolPayloadContext, ToolPayloadExpandContext } from ${srcPath('components/tools/ToolCardShell.jsx')};`,
+      `import { toolPayloadStore, buildCacheEntryFromPayload, createToolPayloadStore } from ${srcPath('utils/toolPayloadStore.js')};`,
+      'export { executeHydratedPayloadFetch, toolPayloadStore, buildCacheEntryFromPayload, createToolPayloadStore };',
+      'export function probeHydrated(loc, toolCall) {',
+      '  let capturedCtx = undefined;',
+      '  let capturedTc = null;',
+      '  function Probe({ tc }) {',
+      '    capturedCtx = useContext(ToolPayloadExpandContext);',
+      '    capturedTc = tc;',
+      '    return React.createElement("span", null, tc?.result?.content || "");',
+      '  }',
+      '  renderToStaticMarkup(',
+      '    React.createElement(ToolPayloadContext.Provider, { value: loc },',
+      '      React.createElement(HydratedToolCall, { toolCall }, (hydratedTc) => React.createElement(Probe, { tc: hydratedTc }))',
+      '    )',
+      '  );',
+      '  return { ctx: capturedCtx, tc: capturedTc };',
+      '}',
+    ].join('\n'));
+    const rawPlugin = {
+      name: 'r398-raw',
+      setup(build) {
+        build.onResolve({ filter: /\?raw$/ }, (a) => ({ path: path.join(a.resolveDir, a.path.replace(/\?raw$/, '')), namespace: 'r398-raw' }));
+        build.onLoad({ filter: /.*/, namespace: 'r398-raw' }, (a) => ({ contents: fs.readFileSync(a.path, 'utf8'), loader: 'text' }));
+      },
+    };
+    await esbuild.build({
+      entryPoints: [entry], bundle: true, format: 'cjs', platform: 'node',
+      outfile: path.join(work, 'bundle.cjs'), jsx: 'automatic',
+      nodePaths: [path.join(clientDir, 'node_modules')], plugins: [rawPlugin], logLevel: 'silent',
+      loader: { '.js': 'jsx', '.css': 'empty', '.woff': 'empty', '.woff2': 'empty', '.ttf': 'empty', '.svg': 'empty', '.png': 'empty', '.md': 'text' },
+    });
+    const mod = requireCjs(path.join(work, 'bundle.cjs'));
+
+    // (a) [重要-1] 普通未截断卡 ctx === null；截断卡全文水合后 ctx 仍保留且 onCollapse/onExpand(touch) 可用
+    mod.toolPayloadStore.clear();
+    const loc = { projectHash: 'p-r2', sessionId: 's-r2' };
+    const plainTc = { id: 't-plain', name: 'Bash', input: { command: 'ls' }, result: { content: 'ok' } };
+    const pPlain = mod.probeHydrated(loc, plainTc);
+    assert.equal(pPlain.ctx, null, '未截断普通卡片 ExpandContext 必须保持 null（零基线变动）');
+
+    const fullOut = 'FULL_OUTPUT_AFTER_HYDRATE_999';
+    const truncTc = {
+      id: 't-hyd',
+      name: 'Bash',
+      _truncated: true,
+      input: { command: 'cat big.log' },
+      result: { toolUseId: 't-hyd', content: 'FULL_OUTPUT', _truncated: true, _fullBytes: utf8ByteLength(fullOut), isError: false },
+    };
+    // 写入全文缓存使卡片进入全文水合态，且通过填满 128 条后测 touch 真实保活
+    mod.toolPayloadStore.put('p-r2', 's-r2', 't-hyd', {
+      ...mod.buildCacheEntryFromPayload('p-r2', 's-r2', 't-hyd', {
+        name: 'Bash',
+        input: { command: 'cat big.log' },
+        result: { toolUseId: 't-hyd', content: fullOut, isError: false },
+      }),
+      scopeEpoch: mod.toolPayloadStore.getScopeEpoch(),
+      keyVersion: 1,
+    });
+    const pHyd = mod.probeHydrated(loc, truncTc);
+    assert.equal(pHyd.tc._truncated, undefined, '水合后展示对象应已清除 _truncated');
+    assert.equal(pHyd.tc.result.content, fullOut);
+    assert.ok(pHyd.ctx !== null, '全文水合后必须保留 ToolPayloadExpandContext');
+    assert.equal(pHyd.ctx.truncated, false);
+    assert.equal(typeof pHyd.ctx.onCollapse, 'function', '水合后收起回调 onCollapse 必须可达');
+    assert.equal(typeof pHyd.ctx.onExpand, 'function', '水合后二次展开回调 onExpand 必须可达');
+
+    // 验证调用水合后的 onExpand() 真实触发 touch() 刷新 LRU 热度（填满 127 条其他项后，t-hyd 不会被下一条驱逐）
+    for (let i = 0; i < 127; i += 1) {
+      mod.toolPayloadStore.put('p-r2', 's-r2', `pad-${i}`, mod.buildCacheEntryFromPayload('p-r2', 's-r2', `pad-${i}`, {
+        name: 'Bash', input: {}, result: { content: `v${i}` },
+      }));
+    }
+    pHyd.ctx.onExpand(); // 二次展开触发 touch('p-r2', 's-r2', 't-hyd') 将其移到 LRU 尾部
+    mod.toolPayloadStore.put('p-r2', 's-r2', 'pad-evict', mod.buildCacheEntryFromPayload('p-r2', 's-r2', 'pad-evict', {
+      name: 'Bash', input: {}, result: { content: 'evict' },
+    }));
+    assert.ok(mod.toolPayloadStore.peek('p-r2', 's-r2', 't-hyd'), '水合后二次展开触发 touch 须将 t-hyd 保留在 LRU 中');
+    assert.equal(mod.toolPayloadStore.peek('p-r2', 's-r2', 'pad-0'), null, '应驱逐未触碰的最老条目 pad-0');
+    mod.toolPayloadStore.clear();
+
+    // (b) [重要-2] executeHydratedPayloadFetch：同键 forceRefresh 乱序 aborted 不覆写新 loading/成功状态
+    const localStore = mod.createToolPayloadStore();
+    const fetchSeqRef = { current: 0 };
+    const mountedRef = { current: true };
+    const state = { loading: false, error: null, payload: null };
+    let abortedCallbacks = 0;
+    let errorCallbacks = 0;
+    let resolveR1;
+    let resolveR2;
+
+    const req1 = mod.executeHydratedPayloadFetch({
+      fetchSeqRef, mountedRef, store: localStore,
+      projectHash: 'p1', sessionId: 's1', toolUseId: 't-seq', needResult: true, forceRefresh: false,
+      fetchImpl: () => new Promise((r) => { resolveR1 = r; }),
+      onStart: () => { state.loading = true; state.error = null; },
+      onSuccess: (res) => { state.loading = false; state.payload = res.entry.result.content; },
+      onAborted: () => { abortedCallbacks += 1; state.loading = false; },
+      onError: (msg) => { errorCallbacks += 1; state.loading = false; state.error = msg; },
+    });
+    const req2 = mod.executeHydratedPayloadFetch({
+      fetchSeqRef, mountedRef, store: localStore,
+      projectHash: 'p1', sessionId: 's1', toolUseId: 't-seq', needResult: true, forceRefresh: true,
+      fetchImpl: () => new Promise((r) => { resolveR2 = r; }),
+      onStart: () => { state.loading = true; state.error = null; },
+      onSuccess: (res) => { state.loading = false; state.payload = res.entry.result.content; },
+      onAborted: () => { abortedCallbacks += 1; state.loading = false; },
+      onError: (msg) => { errorCallbacks += 1; state.loading = false; state.error = msg; },
+    });
+
+    // req1 晚到或被 forceRefresh 中止返回：seq(1) !== fetchSeqRef(2)，不得把 req2 的 loading 清成 false
+    resolveR1({ ok: true, status: 200, json: async () => ({ ok: true, name: 'Bash', input: {}, result: { content: 'OLD_R1' } }) });
+    const out1 = await req1;
+    assert.equal(out1.ignored, true, '旧代际 req1 必须被 fetchSeqRef 丢弃');
+    assert.equal(abortedCallbacks, 0, '旧 req1 被丢弃时不得触发 onAborted 覆写新请求 loading 态');
+    assert.equal(state.loading, true, 'req2 仍在途时 loading 必须保持 true');
+
+    // req2 正常完成
+    resolveR2({ ok: true, status: 200, json: async () => ({ ok: true, name: 'Bash', input: {}, result: { content: 'NEW_R2' } }) });
+    const out2 = await req2;
+    assert.equal(out2.ignored, false);
+    assert.equal(state.loading, false);
+    assert.equal(state.payload, 'NEW_R2');
+
+    // (c) [重要-2] 切键后（身份变更推进 fetchSeqRef）旧请求晚到 500 错误绝不污染新键 error 状态
+    let resolveCross;
+    const reqCross = mod.executeHydratedPayloadFetch({
+      fetchSeqRef, mountedRef, store: localStore,
+      projectHash: 'p1', sessionId: 's1', toolUseId: 't-old-key', needResult: true, forceRefresh: true,
+      fetchImpl: () => new Promise((r) => { resolveCross = r; }),
+      onStart: () => { state.loading = true; state.error = null; },
+      onError: (msg) => { errorCallbacks += 1; state.loading = false; state.error = msg; },
+    });
+    // 模拟切换到新键：useEffect 推进 fetchSeqRef 并复位状态
+    fetchSeqRef.current += 1;
+    state.loading = false;
+    state.error = null;
+    resolveCross({ ok: false, status: 500, json: async () => ({ ok: false, error: 'OLD_KEY_500' }) });
+    const outCross = await reqCross;
+    assert.equal(outCross.ignored, true, '切键后旧键晚到错误必须被 fetchSeqRef 丢弃');
+    assert.equal(errorCallbacks, 0, '旧键晚到 500 严禁写入新键 error 态');
+    assert.equal(state.error, null);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+    if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+    if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+    if (origLs === undefined) delete globalThis.localStorage; else globalThis.localStorage = origLs;
+    if (origSs === undefined) delete globalThis.sessionStorage; else globalThis.sessionStorage = origSs;
+  }
 });
 
 console.log(`\ncheck-r398-m3-compact-history: ${passed} passed, ${failed} failed`);

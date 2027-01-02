@@ -169,13 +169,56 @@ function ToolCallWithRetry({ toolCall, onRetryTool, hoverOnly = false, children 
 
 // r398 M3: 远程历史单工具截断态按需展开与字段级条件保活包装器。
 // 对未截断普通工具卡不注入额外 DOM 且 ToolPayloadExpandContext 为 null（零基线差异、零额外订阅）。
-function HydratedToolCall({ toolCall, children }) {
+export async function executeHydratedPayloadFetch({
+  fetchSeqRef,
+  mountedRef,
+  projectHash,
+  sessionId,
+  toolUseId,
+  needInput = false,
+  needResult = false,
+  expectedResult = null,
+  forceRefresh = false,
+  store = toolPayloadStore,
+  fetchImpl = undefined,
+  onStart = null,
+  onSuccess = null,
+  onAborted = null,
+  onError = null,
+}) {
+  const seq = fetchSeqRef.current + 1;
+  fetchSeqRef.current = seq;
+  onStart?.();
+  const res = await store.fetch(projectHash, sessionId, toolUseId, {
+    needInput,
+    needResult,
+    expectedResult,
+    forceRefresh,
+    ...(fetchImpl ? { fetchImpl } : null),
+  });
+  if (!mountedRef.current || seq !== fetchSeqRef.current) {
+    return { ignored: true, seq };
+  }
+  if (res?.ok && res.entry) {
+    onSuccess?.(res);
+  } else if (res?.aborted) {
+    onAborted?.(res);
+  } else {
+    onError?.(res?.error || '加载完整内容失败，请重试');
+  }
+  return { ignored: false, seq, res };
+}
+
+export function HydratedToolCall({ toolCall, children }) {
   const payloadLoc = useContext(ToolPayloadContext);
   const [localEntry, setLocalEntry] = useState(null);
   const [fetchState, setFetchState] = useState({ loading: false, error: null });
   const [, setStoreTick] = useState(0);
   const mountedRef = useRef(true);
   const openedRef = useRef(false);
+  const fetchSeqRef = useRef(0);
+  const latestResultRef = useRef(toolCall?.result || null);
+  latestResultRef.current = toolCall?.result || null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -186,8 +229,9 @@ function HydratedToolCall({ toolCall, children }) {
   const projectHash = payloadLoc?.projectHash || null;
   const toolUseId = toolCall?.id || null;
 
-  // 身份变更时复位局部加载态与展开标记，避免跨会话/复用组件残留旧错误或旧旁路条目
+  // 身份变更时推进请求代际并复位局部加载态与展开标记，避免跨会话/复用组件残留旧错误或旧旁路条目
   useEffect(() => {
+    fetchSeqRef.current += 1;
     openedRef.current = false;
     setFetchState({ loading: false, error: null });
     setLocalEntry(null);
@@ -200,6 +244,13 @@ function HydratedToolCall({ toolCall, children }) {
   );
 
   const currentScopeEpoch = getToolPayloadScopeEpoch();
+  // 切域/登出后及时释放本地 >4 MiB 旁路条目大对象引用
+  useEffect(() => {
+    if (localEntry && localEntry.scopeEpoch !== currentScopeEpoch) {
+      setLocalEntry(null);
+    }
+  }, [localEntry, currentScopeEpoch]);
+
   const cachedFromLru = (sessionId && projectHash && toolUseId)
     ? toolPayloadStore.peek(projectHash, sessionId, toolUseId)
     : null;
@@ -233,7 +284,7 @@ function HydratedToolCall({ toolCall, children }) {
     effToolCall?._truncated === true || needInput || needResult,
   );
 
-  const shouldSubscribe = Boolean(rawTruncated || effectiveCached || fetchState.loading || fetchState.error);
+  const shouldSubscribe = Boolean(rawTruncated || effectiveCached || localEntry || fetchState.loading || fetchState.error);
   useEffect(() => {
     if (!shouldSubscribe) return undefined;
     return toolPayloadStore.subscribe(() => {
@@ -244,26 +295,28 @@ function HydratedToolCall({ toolCall, children }) {
   const triggerFetch = useCallback(async (forceRefresh = false) => {
     if (!sessionId || !projectHash || !toolUseId) return;
     if (!forceRefresh && !isStillTruncated) return;
-    setFetchState({ loading: true, error: null });
-    const res = await toolPayloadStore.fetch(projectHash, sessionId, toolUseId, {
+    await executeHydratedPayloadFetch({
+      fetchSeqRef,
+      mountedRef,
+      projectHash,
+      sessionId,
+      toolUseId,
       needInput,
       needResult,
-      expectedResult: toolCall?.result || null,
+      expectedResult: latestResultRef.current,
       forceRefresh,
+      onStart: () => setFetchState({ loading: true, error: null }),
+      onSuccess: (res) => {
+        if (res.bypassedLru) {
+          setLocalEntry(res.entry);
+        }
+        setFetchState({ loading: false, error: null });
+        setStoreTick((t) => t + 1);
+      },
+      onAborted: () => setFetchState({ loading: false, error: null }),
+      onError: (errMsg) => setFetchState({ loading: false, error: errMsg }),
     });
-    if (!mountedRef.current) return;
-    if (res?.ok && res.entry) {
-      if (res.bypassedLru) {
-        setLocalEntry(res.entry);
-      }
-      setFetchState({ loading: false, error: null });
-      setStoreTick((t) => t + 1);
-    } else if (res?.aborted) {
-      setFetchState({ loading: false, error: null });
-    } else {
-      setFetchState({ loading: false, error: res?.error || '加载完整内容失败，请重试' });
-    }
-  }, [sessionId, projectHash, toolUseId, isStillTruncated, needInput, needResult, toolCall?.result]);
+  }, [sessionId, projectHash, toolUseId, isStillTruncated, needInput, needResult]);
 
   // 结果推进检测：当新快照的 result 相对缓存已推进（无->有 或 _fullBytes/_omittedImages/isError 变化），
   // 立即作废缓存中旧 result（展示已使用新快照，绝不覆写）；若卡片正处于展开态且新结果仍截断则穿透重拉最新全文。
@@ -299,7 +352,8 @@ function HydratedToolCall({ toolCall, children }) {
   const omittedImages = Number.isFinite(effToolCall?.result?._omittedImages)
     ? effToolCall.result._omittedImages
     : 0;
-  const needsExpandCtx = Boolean(isStillTruncated || fetchState.loading || fetchState.error);
+  // 全文水合后仍保留 ExpandContext（未截断普通卡恒为 null 零基线差异；已水合卡零额外 DOM，但保活 onCollapse 与二次展开 touch）
+  const needsExpandCtx = Boolean(rawTruncated || effectiveCached || isStillTruncated || fetchState.loading || fetchState.error);
   const expandCtxValue = useMemo(
     () => (needsExpandCtx ? {
       truncated: isStillTruncated,
