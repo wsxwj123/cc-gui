@@ -293,7 +293,8 @@ test('T23 [BH-14/15] 远程表单登录零整页 reload()、跳过 5 项本机�
     await logoutBtn.click();
     const logoutResp = await logoutRespPromise;
     expect(logoutResp.status(), 'POST /api/logout 须返 200').toBe(200);
-    expect(String(logoutResp.headers()['clear-site-data'] || ''), 'POST /api/logout 响应须含 Clear-Site-Data: "cache"').toMatch(/"cache"/i);
+    const logoutAllHeaders = await logoutResp.allHeaders();
+    expect(String(logoutAllHeaders['clear-site-data'] || ''), 'POST /api/logout 响应须含 Clear-Site-Data: "cache"').toMatch(/"cache"/i);
 
     // 登出后立即回退登录页且旧工作区/会话正文彻底清空
     await expect(page.locator('input[type="password"]').first(), '登出后须切回密码登录页').toBeVisible({ timeout: 12_000 });
