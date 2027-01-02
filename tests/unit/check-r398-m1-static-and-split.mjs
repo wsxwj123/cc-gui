@@ -2,6 +2,7 @@
 // r398 M1 白盒单测：首屏拆包懒加载、线性按需 KaTeX、构建期预压缩与静态预压直传安全门卫。
 // 运行：node tests/unit/check-r398-m1-static-and-split.mjs
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -11,7 +12,7 @@ import zlib from 'node:zlib';
 import express from 'express';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { precompressDist } from '../../scripts/precompress-dist.mjs';
+import { isDirectCliInvocation, precompressDist } from '../../scripts/precompress-dist.mjs';
 import {
   createPrecompressedStaticMiddleware,
   matchesWeakIfNoneMatch,
@@ -441,6 +442,70 @@ await check('6. splitStableStreamBlocks / hasLinkRefDefLine 跨行对抗输入�
   const elapsed = performance.now() - t0;
   assert.ok(Array.isArray(split.blocks), 'splitStableStreamBlocks 应正常返回切分结构');
   assert.ok(elapsed < 100, `hasLinkRefDefLine / splitStableStreamBlocks 跨行对抗耗时过长 (${elapsed.toFixed(1)}ms)`);
+});
+
+// 7) precompress-dist.mjs CLI 入口 realpathSync 与 Windows 盘符大小写归一化（W-B6 / X-B4）
+await check('7. isDirectCliInvocation 兼容真实软链调用与模拟 Windows 小写盘符路径', () => {
+  const scriptReal = path.join(ROOT, 'scripts', 'precompress-dist.mjs');
+  const scriptUrl = new URL('../../scripts/precompress-dist.mjs', import.meta.url).href;
+
+  // 7a. 模拟 Windows 小写盘符 vs 大写盘符（含混合斜杠与 .. 折叠）
+  assert.equal(
+    isDirectCliInvocation(
+      'c:\\Users\\Alice\\repo\\scripts\\precompress-dist.mjs',
+      'file:///C:/Users/Alice/repo/scripts/precompress-dist.mjs',
+      { platform: 'win32', realpath: (p) => p },
+    ),
+    true,
+    'Windows 下小写盘符 c:\\ 与大写盘符 file:///C:/ 须归一匹配',
+  );
+  assert.equal(
+    isDirectCliInvocation(
+      'c:\\Users\\Alice\\repo\\scripts\\..\\scripts\\PRECOMPRESS-DIST.MJS',
+      'file:///C:/Users/Alice/repo/scripts/precompress-dist.mjs',
+      { platform: 'win32', realpath: (p) => p },
+    ),
+    true,
+    'Windows 路径大小写与相对段归一后须返回 true',
+  );
+  assert.equal(
+    isDirectCliInvocation(
+      'c:\\Users\\Alice\\repo\\scripts\\other.mjs',
+      'file:///C:/Users/Alice/repo/scripts/precompress-dist.mjs',
+      { platform: 'win32', realpath: (p) => p },
+    ),
+    false,
+    '不同脚本文件须返回 false',
+  );
+  assert.equal(
+    isDirectCliInvocation('', scriptUrl),
+    false,
+    '空 argv1 须返回 false',
+  );
+
+  // 7b. 真实软链路径：isDirectCliInvocation 返回 true 且经软链直接运行 CLI 正常产出 .br
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r398-m1-cli-link-'));
+  try {
+    const symlinkScript = path.join(tmp, 'precompress-link.mjs');
+    fs.symlinkSync(scriptReal, symlinkScript);
+    assert.equal(
+      isDirectCliInvocation(symlinkScript, scriptUrl),
+      true,
+      '经符号链接传入的脚本路径须通过 realpathSync 识别为直调 CLI',
+    );
+
+    const dist = path.join(tmp, 'dist');
+    fs.mkdirSync(path.join(dist, 'assets'), { recursive: true });
+    const bigJs = Buffer.from(`export const s = "${'symlink-cli-test-'.repeat(200)}";\n`);
+    fs.writeFileSync(path.join(dist, 'assets', 'chunk.js'), bigJs);
+
+    execFileSync(process.execPath, [symlinkScript, dist], { stdio: 'pipe' });
+    const brPath = path.join(dist, 'assets', 'chunk.js.br');
+    assert.equal(fs.existsSync(brPath), true, '通过软链路径执行 precompress-dist.mjs 必须生成 .br');
+    assert.ok(zlib.brotliDecompressSync(fs.readFileSync(brPath)).equals(bigJs));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 console.log(`\ncheck-r398-m1-static-and-split: ${passed} passed, ${failed} failed`);

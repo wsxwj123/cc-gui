@@ -455,17 +455,18 @@ import {
   resetAuthSessionState,
   registerAuthResetCleanup,
 } from './utils/bootstrapClient.js';
-import { clearToolPayloadStore } from './utils/toolPayloadStore.js';
+import { clearToolPayloadStore, registerToolPayloadUnauthorizedHandler } from './utils/toolPayloadStore.js';
 import { ToolPayloadContext } from './components/tools/ToolCardShell.jsx';
-// r398 M3: 认证切域/登出时全清纯内存单工具全文 LRU 与在飞请求。
+// r398 M3: 认证切域/登出时全清纯内存单工具全文 LRU 与在飞请求，HTTP 401 统一汇入全局吊销复位。
 registerAuthResetCleanup(clearToolPayloadStore);
+registerToolPayloadUnauthorizedHandler((res) => handleUnauthorizedResponse(res, { source: 'toolPayload' }));
 // r398 M1: 仅注册懒回调（零首屏加载），命中 builtin-* 对账或打开皮肤面板时才动态加载 registry chunk。
 registerBuiltinSkinsLoader(() => import('./builtin-skins/registry.js'));
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults, UnifiedSidebar } from './utils/sidebarSlot.js';
 import { PendingAttachmentList } from './components/PendingAttachmentList.jsx';
 import { ComposerContextChips } from './components/ComposerContextChips.jsx';
-import { EMPTY_CONTEXT_CHIPS, waitForPendingCanvasRecompose } from './stores/sessionStore.js';
+import { EMPTY_CONTEXT_CHIPS, handleUnauthorizedResponse, waitForPendingCanvasRecompose } from './stores/sessionStore.js';
 import { buildContextAwareMessage, guardPlainTextAgainstEnvelope, unpackMessageForComposerEdit } from './utils/contextChipEnvelope.js';
 import { canSendAnnotatedMessage } from './utils/contextChips.js';
 import { uploadAnnotatedBlob } from './utils/canvasCompose.js';

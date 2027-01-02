@@ -73,6 +73,30 @@ export function canBootstrapInclude(req, subPath) {
   return true;
 }
 
+const AGENT_TASK_TEXT_FIELDS = ['label', 'command', 'summary', 'description', 'promptPreview', 'needs'];
+const AGENT_TASK_PATH_FIELDS = ['outputPath', 'cwd', 'path'];
+
+function maskAgentTaskListForTunnel(list, home, platform) {
+  return list.map((item) => {
+    if (typeof item === 'string') {
+      return item ? maskHomeInMessage(item, home, platform) : item;
+    }
+    if (!item || typeof item !== 'object') return item;
+    const copy = { ...item };
+    for (const k of AGENT_TASK_PATH_FIELDS) {
+      if (typeof copy[k] === 'string' && copy[k]) {
+        copy[k] = maskHomePath(copy[k], home, platform);
+      }
+    }
+    for (const k of AGENT_TASK_TEXT_FIELDS) {
+      if (typeof copy[k] === 'string' && copy[k]) {
+        copy[k] = maskHomeInMessage(copy[k], home, platform);
+      }
+    }
+    return copy;
+  });
+}
+
 /**
  * 公网受限态对 /api/agents/active 返回的条目执行与 maskProjectsForTunnel 同源的家目录脱敏。
  */
@@ -89,6 +113,18 @@ export function maskAgentsActiveForTunnel(payload, { home = homedir(), platform 
     }
     if (typeof next.promptPreview === 'string' && next.promptPreview) {
       next.promptPreview = maskHomeInMessage(next.promptPreview, home, platform);
+    }
+    if (Array.isArray(next.fgTasks)) {
+      next.fgTasks = maskAgentTaskListForTunnel(next.fgTasks, home, platform);
+    }
+    if (Array.isArray(next.movedTasks)) {
+      next.movedTasks = maskAgentTaskListForTunnel(next.movedTasks, home, platform);
+    }
+    if (Array.isArray(next.liveBgTasks)) {
+      next.liveBgTasks = maskAgentTaskListForTunnel(next.liveBgTasks, home, platform);
+    }
+    if (Array.isArray(next.liveSubagents)) {
+      next.liveSubagents = maskAgentTaskListForTunnel(next.liveSubagents, home, platform);
     }
     return next;
   });

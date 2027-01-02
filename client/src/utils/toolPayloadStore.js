@@ -13,6 +13,25 @@ export const COMPACT_INLINE_IMAGE_MAX_CHARS = 65536;
 
 const textEncoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 
+let registeredUnauthorizedHandler = null;
+
+/**
+ * 注册 HTTP 401 未认证吊销处理回调（避免与 sessionStore.js 产生静态循环导入）。
+ * 返回解绑函数，便于测试或卸载时清理。
+ */
+export function registerToolPayloadUnauthorizedHandler(fn) {
+  if (typeof fn !== 'function') {
+    registeredUnauthorizedHandler = null;
+    return () => {};
+  }
+  registeredUnauthorizedHandler = fn;
+  return () => {
+    if (registeredUnauthorizedHandler === fn) {
+      registeredUnauthorizedHandler = null;
+    }
+  };
+}
+
 export function utf8ByteLength(str) {
   if (typeof str !== 'string' || str.length === 0) return 0;
   if (textEncoder) return textEncoder.encode(str).byteLength;
@@ -185,13 +204,26 @@ export function createToolPayloadStore({
   maxEntries = TOOL_PAYLOAD_MAX_ENTRIES,
   maxBytes = TOOL_PAYLOAD_MAX_BYTES,
   singleMaxBytes = TOOL_PAYLOAD_SINGLE_MAX_BYTES,
+  onUnauthorized = null,
 } = {}) {
   const lru = new Map(); // key -> entry
-  const inFlight = new Map(); // key -> { promise, epoch, keyVersion }
+  const inFlight = new Map(); // key -> { promise, epoch, keyVersion, controller }
   const keyVersions = new Map(); // key -> monotonic integer version
   const listeners = new Set();
   let totalBytes = 0;
   let scopeEpoch = 0;
+
+  const abortInFlightEntry = (entry) => {
+    if (!entry?.controller) return;
+    try { entry.controller.abort(); } catch {}
+  };
+
+  const notifyUnauthorized = (res) => {
+    const handler = typeof onUnauthorized === 'function' ? onUnauthorized : registeredUnauthorizedHandler;
+    if (typeof handler === 'function') {
+      try { handler(res); } catch {}
+    }
+  };
 
   const getKeyVersion = (key) => keyVersions.get(key) || 0;
   const bumpKeyVersion = (key) => {
@@ -265,7 +297,9 @@ export function createToolPayloadStore({
     if (!projectHash || !sessionId || !toolUseId) return false;
     const key = buildToolPayloadKey(projectHash, sessionId, toolUseId);
     bumpKeyVersion(key);
+    const pending = inFlight.get(key);
     inFlight.delete(key);
+    abortInFlightEntry(pending);
     const existing = lru.get(key);
     if (!existing) return false;
     totalBytes = Math.max(0, totalBytes - (existing.bytes || 0));
@@ -278,7 +312,9 @@ export function createToolPayloadStore({
     if (!projectHash || !sessionId || !toolUseId) return false;
     const key = buildToolPayloadKey(projectHash, sessionId, toolUseId);
     const nextKeyVer = bumpKeyVersion(key);
+    const pending = inFlight.get(key);
     inFlight.delete(key);
+    abortInFlightEntry(pending);
     const existing = lru.get(key);
     if (!existing || !existing.hasResult) return false;
     totalBytes = Math.max(0, totalBytes - (existing.bytes || 0));
@@ -310,7 +346,9 @@ export function createToolPayloadStore({
     scopeEpoch += 1;
     keyVersions.clear();
     lru.clear();
+    const pendingEntries = Array.from(inFlight.values());
     inFlight.clear();
+    for (const entry of pendingEntries) abortInFlightEntry(entry);
     totalBytes = 0;
     notify();
   };
@@ -349,17 +387,32 @@ export function createToolPayloadStore({
       }
     }
 
+    const prevInFlight = inFlight.get(key);
+    if (prevInFlight) {
+      inFlight.delete(key);
+      abortInFlightEntry(prevInFlight);
+    }
+
     const reqEpoch = scopeEpoch;
     const reqKeyVersion = forceRefresh ? bumpKeyVersion(key) : getKeyVersion(key);
     const url = `/api/sessions/${encodeURIComponent(sessionId)}/tool-payload/${encodeURIComponent(toolUseId)}?projectHash=${encodeURIComponent(projectHash)}`;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const fetchOpts = controller
+      ? { signal: controller.signal, cache: 'no-store' }
+      : { cache: 'no-store' };
+    const flightEntry = { promise: null, epoch: reqEpoch, keyVersion: reqKeyVersion, controller };
+    inFlight.set(key, flightEntry);
 
     const run = (async () => {
       try {
-        const res = await fetchImpl(url);
-        if (reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
+        const res = await fetchImpl(url, fetchOpts);
+        if (controller?.signal?.aborted || reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
           return { ok: false, aborted: true };
         }
         const status = Number(res?.status) || 0;
+        if (status === 401) {
+          notifyUnauthorized(res);
+        }
         if (!res || !res.ok) {
           let errMsg = `加载完整内容失败（HTTP ${status || '网络异常'}），请重试`;
           try {
@@ -372,9 +425,12 @@ export function createToolPayloadStore({
         try {
           data = await res.json();
         } catch {
+          if (controller?.signal?.aborted || reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
+            return { ok: false, aborted: true };
+          }
           return { ok: false, status: 200, error: '完整内容响应解析失败，请重试' };
         }
-        if (reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
+        if (controller?.signal?.aborted || reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
           return { ok: false, aborted: true };
         }
         if (!data || data.ok !== true) {
@@ -387,20 +443,25 @@ export function createToolPayloadStore({
         };
         const { bypassedLru } = put(projectHash, sessionId, toolUseId, entry);
         return { ok: true, entry, fromCache: false, bypassedLru };
-      } catch {
-        if (reqEpoch !== scopeEpoch || getKeyVersion(key) !== reqKeyVersion) {
+      } catch (err) {
+        if (
+          controller?.signal?.aborted
+          || err?.name === 'AbortError'
+          || reqEpoch !== scopeEpoch
+          || getKeyVersion(key) !== reqKeyVersion
+        ) {
           return { ok: false, aborted: true };
         }
         return { ok: false, status: 0, error: '网络请求失败，请点击重试' };
       }
     })().finally(() => {
       const cur = inFlight.get(key);
-      if (cur && cur.promise === run) {
+      if (cur === flightEntry) {
         inFlight.delete(key);
       }
     });
 
-    inFlight.set(key, { promise: run, epoch: reqEpoch, keyVersion: reqKeyVersion });
+    flightEntry.promise = run;
     return run;
   };
 

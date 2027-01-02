@@ -57,6 +57,7 @@ const {
   detectResultStale,
   mergeHydratedToolCall,
   createToolPayloadStore,
+  registerToolPayloadUnauthorizedHandler,
 } = await import('../../client/src/utils/toolPayloadStore.js');
 const { fetchAgentHistory } = await import('../../client/src/utils/agentView.js');
 const { summarizeWorkGroup } = await import('../../client/src/utils/streamStatus.js');
@@ -503,6 +504,7 @@ await check('5.1 fetchAgentHistory 远程态附 compact=1、本机直连不附 c
 await check('6.1 App.jsx 接入 registerAuthResetCleanup(clearToolPayloadStore) 与 ToolPayloadContext', () => {
   const appSrc = fs.readFileSync(path.join(ROOT, 'client/src/App.jsx'), 'utf8');
   assert.ok(appSrc.includes('registerAuthResetCleanup(clearToolPayloadStore)'), 'App.jsx 须注册 clearToolPayloadStore');
+  assert.ok(appSrc.includes('registerToolPayloadUnauthorizedHandler('), 'App.jsx 须注册 toolPayload HTTP 401 全局吊销回调');
   assert.ok(appSrc.includes('<ToolPayloadContext.Provider value={paneToolPayloadCtxValue}>'), 'App.jsx 须挂载主会话 ToolPayloadContext');
 
   const subSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/SubagentView.jsx'), 'utf8');
@@ -908,6 +910,97 @@ await check('6.7 [R2 重要-1/2 & 加固-1/2] 水合后保留 ExpandContext(onCo
     if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
     if (origLs === undefined) delete globalThis.localStorage; else globalThis.localStorage = origLs;
     if (origSs === undefined) delete globalThis.sessionStorage; else globalThis.sessionStorage = origSs;
+  }
+});
+
+await check('6.8 [安全重要-2] toolPayloadStore clear()/invalidate()/invalidateResult() 真实中止 AbortController.signal 且 HTTP 401 触发全局吊销回调', async () => {
+  const store = createToolPayloadStore();
+  const makeAbortAwareFetch = () => {
+    const records = [];
+    const fn = (url, init) => {
+      const rec = { url, init, aborted: false };
+      records.push(rec);
+      return new Promise((_resolve, reject) => {
+        if (init?.signal?.aborted) {
+          rec.aborted = true;
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          reject(e);
+          return;
+        }
+        init?.signal?.addEventListener('abort', () => {
+          rec.aborted = true;
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          reject(e);
+        }, { once: true });
+      });
+    };
+    return { fn, records };
+  };
+
+  // (a) clear() 真实触发在飞 AbortController.signal 中止并返回 { ok: false, aborted: true }
+  const hClear = makeAbortAwareFetch();
+  const pClear = store.fetch('p1', 's1', 't-abort-clear', { needResult: true, fetchImpl: hClear.fn });
+  assert.equal(hClear.records.length, 1);
+  assert.equal(hClear.records[0].init?.cache, 'no-store', 'fetchImpl 须透传 cache: no-store');
+  assert.ok(hClear.records[0].init?.signal instanceof AbortSignal, 'fetchImpl 须透传真实 AbortSignal');
+  assert.equal(hClear.records[0].init.signal.aborted, false);
+  store.clear();
+  assert.equal(hClear.records[0].init.signal.aborted, true, 'clear() 须立即中止在飞 AbortController.signal');
+  const resClear = await pClear;
+  assert.deepEqual(resClear, { ok: false, aborted: true });
+  assert.equal(hClear.records[0].aborted, true);
+
+  // (b) invalidate() 真实触发单键在飞 AbortController.signal 中止
+  const hInv = makeAbortAwareFetch();
+  const pInv = store.fetch('p1', 's1', 't-abort-inv', { needResult: true, fetchImpl: hInv.fn });
+  assert.equal(hInv.records[0].init.signal.aborted, false);
+  store.invalidate('p1', 's1', 't-abort-inv');
+  assert.equal(hInv.records[0].init.signal.aborted, true, 'invalidate() 须立即中止对应在飞 AbortController.signal');
+  const resInv = await pInv;
+  assert.deepEqual(resInv, { ok: false, aborted: true });
+
+  // (c) invalidateResult() 亦须立即中止对应在飞 AbortController.signal
+  const hInvRes = makeAbortAwareFetch();
+  const pInvRes = store.fetch('p1', 's1', 't-abort-invres', { needResult: true, fetchImpl: hInvRes.fn });
+  store.invalidateResult('p1', 's1', 't-abort-invres');
+  assert.equal(hInvRes.records[0].init.signal.aborted, true, 'invalidateResult() 须立即中止对应在飞 AbortController.signal');
+  const resInvRes = await pInvRes;
+  assert.deepEqual(resInvRes, { ok: false, aborted: true });
+
+  // (d) HTTP 401（含非 JSON 空体）真实触发经 registerToolPayloadUnauthorizedHandler 注册的未认证吊销回调
+  const seen401 = [];
+  const unregister = registerToolPayloadUnauthorizedHandler((res) => {
+    seen401.push(Number(res?.status));
+  });
+  try {
+    const res401 = await store.fetch('p1', 's1', 't-401', {
+      needResult: true,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 401,
+        json: async () => { throw new SyntaxError('empty body'); },
+      }),
+    });
+    assert.equal(res401.ok, false);
+    assert.equal(res401.status, 401);
+    assert.deepEqual(seen401, [401], '收到 HTTP 401 须立即触发已注册的未认证吊销回调');
+
+    // 非 401 错误不得误触发吊销回调
+    const res500 = await store.fetch('p1', 's1', 't-500', {
+      needResult: true,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'internal' }),
+      }),
+    });
+    assert.equal(res500.ok, false);
+    assert.equal(res500.status, 500);
+    assert.deepEqual(seen401, [401], '非 401 响应不得误触发吊销回调');
+  } finally {
+    unregister();
   }
 });
 

@@ -1,6 +1,6 @@
 import { createBrotliCompress, createGzip, constants as zlibConstants } from 'node:zlib';
 
-const SENSITIVE_API_PREFIX_RE = /^\/api\/(?:auth|auth-status|tunnel|onboarding|provider|providers|remote-hosts|web-preview|managed-browser)(?:\/|$)/;
+const SENSITIVE_API_PREFIX_RE = /^\/api\/(?:auth|auth-status|bootstrap|tunnel|onboarding|provider|providers|remote-hosts|web-preview|managed-browser)(?:\/|$)/;
 const SENSITIVE_SESSION_PROVIDER_RE = /^\/api\/(?:sessions|drafts)\/[^/]+\/provider(?:\/|$)/;
 
 function normalizeCandidatePath(rawValue) {

@@ -1,5 +1,6 @@
 // r398 M1: 构建期文本静态资源预压缩（默认仅生成 .br q11，CGUI_PRECOMPRESS_GZIP=1 时同步生成 .gz l9）。
 // 零第三方依赖，跳过符号链接、根 index.html、已压缩资源与 <1024 B 小文件，原子写盘且仅保留严格缩小产物。
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -206,10 +207,50 @@ export async function precompressDist(distDir, options = {}) {
   return summary;
 }
 
-const isDirectCli = process.argv[1]
-  && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+export function isDirectCliInvocation(
+  argv1,
+  metaUrl,
+  { platform = process.platform, realpath = realpathSync } = {},
+) {
+  if (typeof argv1 !== 'string' || !argv1 || typeof metaUrl !== 'string' || !metaUrl) {
+    return false;
+  }
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  let scriptPath;
+  try {
+    if (metaUrl.startsWith('file:')) {
+      try {
+        scriptPath = fileURLToPath(metaUrl, { windows: platform === 'win32' });
+      } catch {
+        scriptPath = fileURLToPath(metaUrl);
+      }
+      if (platform === 'win32' && /^\/[a-zA-Z]:[\\/]/.test(scriptPath)) {
+        scriptPath = scriptPath.slice(1).replace(/\//g, '\\');
+      }
+    } else {
+      scriptPath = metaUrl;
+    }
+  } catch {
+    return false;
+  }
+  const resolveCanonical = (raw) => {
+    const resolved = pathMod.resolve(raw);
+    try {
+      const real = typeof realpath === 'function' ? realpath(resolved) : resolved;
+      return typeof real === 'string' && real ? pathMod.resolve(real) : resolved;
+    } catch {
+      return resolved;
+    }
+  };
+  const left = resolveCanonical(argv1);
+  const right = resolveCanonical(scriptPath);
+  if (platform === 'win32') {
+    return left.toLowerCase() === right.toLowerCase();
+  }
+  return left === right;
+}
 
-if (isDirectCli) {
+if (isDirectCliInvocation(process.argv[1], import.meta.url)) {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const targetDir = process.argv[2]
     ? path.resolve(process.argv[2])

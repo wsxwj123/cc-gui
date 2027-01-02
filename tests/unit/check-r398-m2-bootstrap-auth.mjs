@@ -8,8 +8,10 @@
 // Run: node tests/unit/check-r398-m2-bootstrap-auth.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import express from 'express';
 
 // ── 浏览器最小内存替身（供前端模块在纯 Node 下导入执行） ──────────────────────
 {
@@ -69,6 +71,10 @@ import {
   createBootstrapRouter,
   maskAgentsActiveForTunnel,
 } from '../../server/routes/bootstrap.js';
+import {
+  createHttpCompressionMiddleware,
+  isSensitiveBreachRequest,
+} from '../../server/utils/http-compression.js';
 
 import {
   abortBootstrapInFlight,
@@ -313,13 +319,37 @@ await test('2.2 /api/bootstrap 分档裁剪（readonly-approve vs standard）、
   const fakeHome = '/Users/secretuser';
   const maskedAgents = maskAgentsActiveForTunnel({
     agents: [
-      { kind: 'chat-process', pid: '1', cwd: `${fakeHome}/work/app`, promptPreview: `open ${fakeHome}/a.txt` },
+      {
+        kind: 'chat-process',
+        pid: '1',
+        cwd: `${fakeHome}/work/app`,
+        promptPreview: `open ${fakeHome}/a.txt`,
+        fgTasks: [
+          { toolUseId: 'fg-1', label: `tail ${fakeHome}/logs/fg.log`, command: `cat ${fakeHome}/.ssh/config`, summary: `reading ${fakeHome}/work/a.js` },
+        ],
+        movedTasks: [
+          { toolUseId: 'mv-1', taskId: 't-mv', outputPath: `${fakeHome}/.claude/tasks/out.log`, description: `build ${fakeHome}/work/app`, summary: `cmd ${fakeHome}/bin/run` },
+        ],
+        liveBgTasks: [
+          { toolUseId: 'bg-1', taskId: 't-bg', outputPath: `${fakeHome}/tmp/bg.out`, label: `watch ${fakeHome}/src`, command: `node ${fakeHome}/src/server.js`, description: `serve ${fakeHome}/src` },
+        ],
+        liveSubagents: [
+          { taskId: 'sub-1', toolUseId: 'tu-sub', description: `inspect ${fakeHome}/secret.txt` },
+        ],
+      },
       { kind: 'cli-session', pid: '2', cwd: `${fakeHome}/proj`, needs: `approve Write: ${fakeHome}/.env` },
     ],
     sources: { chatProcesses: 1, cliSessions: 1 },
   }, { home: fakeHome, platform: 'darwin' });
-  assert.equal(JSON.stringify(maskedAgents).includes(fakeHome), false, '受限态 agentsActive 不得残留宿主机家目录');
+  assert.equal(JSON.stringify(maskedAgents).includes(fakeHome), false, '受限态 agentsActive（含 fgTasks/movedTasks/liveBgTasks/liveSubagents）不得残留宿主机家目录');
   assert.equal(maskedAgents.agents[0].cwd, '~/work/app');
+  assert.equal(maskedAgents.agents[0].fgTasks[0].label, 'tail ~/logs/fg.log');
+  assert.equal(maskedAgents.agents[0].fgTasks[0].command, 'cat ~/.ssh/config');
+  assert.equal(maskedAgents.agents[0].fgTasks[0].summary, 'reading ~/work/a.js');
+  assert.equal(maskedAgents.agents[0].movedTasks[0].outputPath, '~/.claude/tasks/out.log');
+  assert.equal(maskedAgents.agents[0].liveBgTasks[0].outputPath, '~/tmp/bg.out');
+  assert.equal(maskedAgents.agents[0].liveBgTasks[0].command, 'node ~/src/server.js');
+  assert.equal(maskedAgents.agents[0].liveSubagents[0].description, 'inspect ~/secret.txt');
 
   // readonly-approve 档位裁剪校验
   setActiveManagedTunnel({ hostname: 'ro.example.com', accessProfile: 'readonly-approve' });
@@ -957,6 +987,74 @@ await test('9. App.jsx 门控回归: 聚焦项目同步与自动导览严格受 
     revokedSlice.includes("bootStateRef.current === 'unauthed' && authLockedRef.current === true"),
     'App.jsx onRevoked 须包含已锁定未登录态幂等早退，与 WS 4001/HTTP 401 同源去重',
   );
+});
+
+// ── 10. BREACH 防护：GET /api/bootstrap（大载荷 >1024B 及斜杠/query 变体）严禁压缩 ──
+await test('10. BREACH 防护: /api/bootstrap 携带 Accept-Encoding: br, gzip 返回大载荷绝不压缩', async () => {
+  for (const variant of ['/api/bootstrap', '/api/bootstrap/', '/api/bootstrap?ignored=1', '/API/BOOTSTRAP', '/api//bootstrap']) {
+    assert.equal(isSensitiveBreachRequest({ originalUrl: variant }), true, `${variant} 须命中 BREACH 敏感禁压缩白名单`);
+  }
+
+  const bigProjects = Array.from({ length: 40 }, (_, i) => ({
+    hash: `proj-hash-${i}`,
+    name: `project-alpha-${i}`,
+    path: `~/workspace/project-alpha-${i}-${'x'.repeat(32)}`,
+    sessionCount: i + 1,
+  }));
+  const app = express();
+  app.use(createHttpCompressionMiddleware({ thresholdBytes: 1024 }));
+  app.use('/api', createBootstrapRouter({
+    getHealthMeta: () => ({ port: 6899, version: '0.2.525', localBuild: true, serverEpoch: 'ep-breach' }),
+    getAuthDetailsFn: () => ({ isLocal: true, viaTunnel: false, required: false, authed: true }),
+    hasPasswordFn: () => false,
+    isTauriHostFn: () => false,
+    isTunnelRestrictedFn: () => false,
+    listProjectsFn: async () => bigProjects,
+    loadPrefsFn: async () => ({ displayName: 'BreachTester' }),
+    readModelFn: async () => ({ model: 'claude-sonnet-4-6', available: [], provider: 'Anthropic', defaultEffort: '', modelMeta: null }),
+    readProviderFn: async () => ({ baseUrl: '', providerHint: 'anthropic', model: null, protocol: 'anthropic', hasAuthKey: false, providerFp: 'fp-b' }),
+    listSideBranchesFn: async () => ({}),
+    readAgentsActiveFn: async () => ({ agents: [], sources: { chatProcesses: 0, cliSessions: 0 } }),
+    readPermissionsPendingFn: async () => ({ items: [] }),
+  }));
+  // 对照路由：非敏感大 JSON 正常压缩，证明压缩中间件本身已生效
+  app.get('/api/projects', (_req, res) => {
+    res.json({ projects: bigProjects });
+  });
+
+  const srv = http.createServer(app);
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  const reqRaw = (reqPath) => new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, method: 'GET', path: reqPath, headers: { 'Accept-Encoding': 'br, gzip' } },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+
+  try {
+    for (const reqPath of ['/api/bootstrap', '/api/bootstrap/', '/api/bootstrap?ignored=1']) {
+      const r = await reqRaw(reqPath);
+      assert.equal(r.status, 200, `${reqPath} 须返 200`);
+      assert.ok(r.body.length > 1024, `${reqPath} 载荷(${r.body.length}B)须 > 1024B 以真实检验 BREACH 绕过`);
+      assert.equal(r.headers['content-encoding'], undefined, `${reqPath} 绝不得返回 Content-Encoding`);
+      const parsed = JSON.parse(r.body.toString('utf8'));
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.projects.length, 40);
+    }
+
+    const rCtrl = await reqRaw('/api/projects');
+    assert.equal(rCtrl.status, 200);
+    assert.equal(rCtrl.headers['content-encoding'], 'br', '对照路由 /api/projects 须正常触发 br 压缩');
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
 });
 
 console.log(`\ncheck-r398-m2-bootstrap-auth: ${passed} passed, 0 failed`);
