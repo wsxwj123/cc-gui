@@ -1707,23 +1707,20 @@ function verifyOnly(opts) {
     }
   }
 
-  // 检查目录内是否混入未登记多余文件（排除 manifest.json 与 node_modules/npm/）
+  const hasManagedGit = [...managedPaths].some((p) => p.startsWith('git/'));
+  const hasManagedNode = [...managedPaths].some((p) => p === 'bin/node' || p === 'bin/node.exe');
+  // 检查目录内是否混入未登记多余文件（排除 manifest.json 与受管工具对应的附属目录）
   const checkUnexpectedFiles = (dir, relBase = '') => {
     for (const entry of fs.readdirSync(dir)) {
       const rel = relBase ? `${relBase}/${entry}` : entry;
       if (rel === 'manifest.json') continue;
-      // Windows 随包还包含整棵 PortableGit 目录（git/**；manifest 只登记 git/cmd/git.exe 与 git/bin/bash.exe，
-      // 不逐个哈希整个发行树），该子树不属未登记残留。
-      if (targetPlatform === 'win32' && (rel === 'git' || rel.startsWith('git/'))) continue;
-      if (
-        rel === 'node_modules/npm'
-        || rel.startsWith('node_modules/npm/')
-        || rel.endsWith('/node_modules/npm')
-        || rel.includes('/node_modules/npm/')
-      ) continue;
       const full = path.join(dir, entry);
       const st = fs.lstatSync(full);
       if (st.isDirectory()) {
+        // Windows 随包且清单已登记 git/ 时放行真实 PortableGit 目录（不放行同名普通文件或符号链，且全树仍过符号链越界扫描）
+        if (targetPlatform === 'win32' && hasManagedGit && rel === 'git') continue;
+        // 仅放行随包 Node 对应的真实 npm 附属目录（排除任意路径下的同名文件或无关子目录）
+        if (hasManagedNode && (rel === 'node_modules/npm' || rel === 'bin/node_modules/npm' || rel === 'lib/node_modules/npm')) continue;
         checkUnexpectedFiles(full, rel);
       } else if (st.isFile() && !managedPaths.has(rel)) {
         throw new FatalContractError(`输出目录包含未登记多余文件: ${rel}`);

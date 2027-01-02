@@ -349,7 +349,48 @@ withTmp('r394-win-verify-', (tmp) => {
   fs.writeFileSync(path.join(dir, 'bin', 'CHANGELOG.md'), 'extra');
   const badRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', dir], { encoding: 'utf8' });
   assert.notEqual(badRes.status, 0, 'bin/CHANGELOG.md 未登记应被 --verify-only 拒绝');
+  fs.rmSync(path.join(dir, 'bin', 'CHANGELOG.md'));
+
+  // 伪造普通文件冒充 node_modules/npm 必须被拒绝
+  fs.mkdirSync(path.join(dir, 'evil', 'node_modules'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'evil', 'node_modules', 'npm'), 'not-a-dir');
+  const fakeNpmFileRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', dir], { encoding: 'utf8' });
+  assert.notEqual(fakeNpmFileRes.status, 0, '冒充 node_modules/npm 的普通文件应被 --verify-only 拒绝');
+  fs.rmSync(path.join(dir, 'evil'), { recursive: true, force: true });
 });
-ok('prepare-bundled-runtime: win32 verify-only allows PortableGit tree extras but rejects unregistered bin files');
+ok('prepare-bundled-runtime: win32 verify-only allows PortableGit tree extras but rejects unregistered bin/spoofed files');
+
+withTmp('r394-win-verify-nogit-', (tmp) => {
+  const dir = path.join(tmp, 'rt');
+  const mkPe = (machine) => {
+    const b = Buffer.alloc(128);
+    b.write('MZ', 0, 'ascii');
+    b.writeUInt32LE(64, 0x3c);
+    b.write('PE\0\0', 64, 'ascii');
+    b.writeUInt16LE(machine, 68);
+    return b;
+  };
+  const pe = mkPe(0x8664);
+  const fullNode = path.join(dir, 'bin', 'node.exe');
+  fs.mkdirSync(path.dirname(fullNode), { recursive: true });
+  fs.writeFileSync(fullNode, pe);
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    target: 'win32-x64',
+    generatedAt: '2026-12-31T00:00:00.000Z',
+    signatureMode: 'none',
+    files: [{ path: 'bin/node.exe', size: pe.length, sha256: crypto.createHash('sha256').update(pe).digest('hex'), executable: true }],
+  }));
+  // 清单未声明 git 时，顶层 git 普通文件或 git/ 目录均必须被拒绝
+  fs.writeFileSync(path.join(dir, 'git'), 'rogue-git-file');
+  const fileRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', dir], { encoding: 'utf8' });
+  assert.notEqual(fileRes.status, 0, '顶层普通文件 git 应被 --verify-only 拒绝');
+  fs.rmSync(path.join(dir, 'git'));
+  fs.mkdirSync(path.join(dir, 'git'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'git', 'rogue.txt'), 'rogue');
+  const dirRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', dir], { encoding: 'utf8' });
+  assert.notEqual(dirRes.status, 0, '清单未声明 git 时的 git/ 目录应被 --verify-only 拒绝');
+});
+ok('prepare-bundled-runtime: win32 verify-only rejects spoofed git file or undeclared git/ tree');
 
 console.log(`\nALL ${passed} WHITEBOX CHECKS PASSED`);
