@@ -471,6 +471,14 @@ test('T24 [BH-21] 远程历史带 compact=1、主/子代理工具卡按需拉取
       await expect(drawer).toBeVisible({ timeout: 8_000 });
       const subGroup = drawer.getByTestId('session-monitor-group-subagents').first();
       if ((await subGroup.getAttribute('aria-expanded')) !== 'true') await subGroup.click();
+      const finishedToggle = drawer.getByTestId('session-monitor-subagents-finished-toggle').first();
+      await finishedToggle.waitFor({ state: 'visible', timeout: 2_000 }).catch(() => {});
+      if (
+        (await finishedToggle.isVisible().catch(() => false))
+        && (await finishedToggle.getAttribute('aria-expanded')) !== 'true'
+      ) {
+        await finishedToggle.click();
+      }
       const detailBtn = drawer.getByRole('button', { name: '详情', exact: true }).first();
       await expect(detailBtn).toBeVisible({ timeout: 8_000 });
       await detailBtn.click();
