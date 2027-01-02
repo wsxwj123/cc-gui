@@ -296,6 +296,31 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b>v0.2.526</b>(2027-01-02)· 优化 1 条 · 修复 1 条</summary>
+
+**优化**
+
+<details><summary>公网隧道远程访问全链路加速（r398）</summary>
+
+- 构建期为静态资源自动生成 Brotli/Gzip 预压伴生文件（首屏同步 JS 体积净减 46.8%），数学公式、终端、设置中心、生图等重型模块改为按需懒加载，服务端零实时压缩开销直传预压文件。
+  - 远程首屏合并为单次 `/api/bootstrap` 聚合请求（未登录零 401 抢跑、零无效 WebSocket 握手，且严格执行 BREACH 禁压缩与 `no-store`），登出与鉴权失效统一清空客户端内存缓存。
+  - 远程历史消息启用精简载荷模式（`compact=1`）与 ETag/304 协商，长工具输入/输出与大段载荷按需点击展开懒加载，大幅压缩首屏与切会话传输流量。
+  - 远程消息内联图片自动按需生成缩略图（支持 EXIF 方向矫正、像素防爆、并发限流与 304 缓存），默认画廊轻快秒开、点击灯箱再按需加载原图。
+  - WebSocket 启用 `permessage-deflate` 压缩、高优先级控制帧/心跳队列与 8 MiB 背压门禁，提升弱网与公网隧道下的实时同步流畅度。
+
+</details>
+
+**修复**
+
+<details><summary>发送新消息后在 AI 回复前短暂双渲染修复（r399）</summary>
+
+统一渲染层、流式截断层与落盘对账层的 `messageUuid`（含 `mergedUuids`）一等主键与归一化去重口径，移除旧末条门控并补齐异 UUID 防误杀、跨端时钟偏移与旧轮次时序保护，同时豁免同会话/同草稿对象引用刷新引发的误断流，消除发消息后在 AI 开始输出正文或调用命令前出现两条相同用户气泡的问题。
+
+</details>
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.525">v0.2.525</a></b>(2027-01-02)· 新增 3 条 · 优化 2 条 · 修复 4 条</summary>
 
 **新增**
