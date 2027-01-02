@@ -58,6 +58,7 @@ export function createAgentsActivePoller({
   let inFlight = false;
   let flightSeq = 0;        // 在飞的那次请求的序号(0 = 没有);只认它的结果
   let flightTimeout = null; // 在飞请求的超时计时
+  let flightAbort = null;   // 在飞请求的 AbortController（供切域/登出复位中止）
   let wantAnother = false;  // 在飞期间又有人要新鲜数据 → 回来后立刻补发
   let kickQueued = false;   // 同一个同步任务里的多次请求并成一次
   let timer = null;
@@ -68,6 +69,7 @@ export function createAgentsActivePoller({
   const settle = (seq, data, err, meta) => {
     if (seq !== flightSeq) return;                          // 已经超时放弃的那次:晚到的结果不认
     flightSeq = 0;
+    flightAbort = null;
     if (flightTimeout !== null) { clearTimeoutFn(flightTimeout); flightTimeout = null; }
     inFlight = false;
     const due = waiters.filter((w) => w.since < seq);
@@ -94,6 +96,7 @@ export function createAgentsActivePoller({
       try { meta = beforeFetch(); } catch {}
     }
     const abort = typeof AbortController === 'function' ? new AbortController() : null;
+    flightAbort = abort;
     if (timeoutMs > 0) {
       flightTimeout = setTimeoutFn(() => {
         flightTimeout = null;
@@ -152,6 +155,22 @@ export function createAgentsActivePoller({
         kick();
       });
     },
+    reset() {
+      sentSeq += 1;
+      flightSeq = 0;
+      inFlight = false;
+      wantAnother = false;
+      if (flightTimeout !== null) { clearTimeoutFn(flightTimeout); flightTimeout = null; }
+      if (flightAbort) {
+        try { flightAbort.abort(); } catch {}
+        flightAbort = null;
+      }
+      const pendingWaiters = waiters;
+      waiters = [];
+      for (const w of pendingWaiters) {
+        try { w.reject(new Error('agents/active reset')); } catch {}
+      }
+    },
   };
 }
 
@@ -170,3 +189,5 @@ const appPoller = createAgentsActivePoller({
 export const subscribeAgentsActive = (cb) => appPoller.subscribe(cb);
 /** 取一份调用之后才发出的结果(与轮询共用请求)。 */
 export const fetchAgentsActiveFresh = () => appPoller.fetchFresh();
+/** r398 M2: 认证切域或登出时中止在途轮询并推进请求代次，阻止旧域晚到响应回写。 */
+export const resetAgentsActivePoller = () => appPoller.reset();

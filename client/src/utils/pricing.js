@@ -315,6 +315,28 @@ for (const [id, entry] of Object.entries(PRICES)) {
 let REMOTE = {};
 try { REMOTE = JSON.parse(localStorage.getItem('cgui-litellm-prices') || 'null') || {}; } catch {}
 
+// r398 M2: 真实浏览器 / Tauri WebView 须等待 bootstrap 认证通过后再发起启动期定价与订阅探测
+// （未登录态零 401；readonly-approve 档仅放行白名单只读端点 /api/subscription-usage）。
+// 非 http/https/tauri 协议上下文（无浏览器 location.protocol）保持模块加载自探测语义。
+function isBrowserHttpRuntime() {
+  if (typeof window === 'undefined') return false;
+  const proto = typeof window.location?.protocol === 'string' ? window.location.protocol : '';
+  return /^(?:https?|tauri):$/i.test(proto);
+}
+
+function canAutoFetchPricing(endpoint) {
+  if (typeof window === 'undefined') return false;
+  if (!isBrowserHttpRuntime()) return true;
+  const auth = window.__cguiRemoteAuth;
+  if (!auth || typeof auth !== 'object' || auth.resolved !== true || auth.authed !== true) {
+    return false;
+  }
+  if (endpoint !== 'subscription-usage' && auth.accessProfile === 'readonly-approve') {
+    return false;
+  }
+  return true;
+}
+
 async function hydrateRemotePrices() {
   try {
     const r = await fetch('/api/pricing');
@@ -328,7 +350,11 @@ async function hydrateRemotePrices() {
     }
   } catch { /* 离线/失败 → 沿用缓存或内置表 */ }
 }
-if (typeof window !== 'undefined') setTimeout(hydrateRemotePrices, 3000);
+if (canAutoFetchPricing('pricing')) {
+  setTimeout(() => {
+    if (canAutoFetchPricing('pricing')) hydrateRemotePrices();
+  }, 3000);
+}
 
 // 兼容视图 prices 的来源 = GET /api/pricing 的 `prices`(现行三键视图)。运行时有两条路把
 // 它装进来:①客户端 catalog 缓存(setPricingCatalog/loadPricingCatalog,与 quotes 同一份响应);
@@ -550,19 +576,22 @@ export function userModelPrice(model) {
     || USER_ACTIVE.get(norm) || USER_ANY.get(norm) || null;
 }
 
-async function hydrateUserPrices() {
+export async function hydrateUserPrices() {
   try {
     const r = await fetch('/api/providers');
+    if (!r.ok) return;
     const j = await r.json();
     if (j && Array.isArray(j.customProviders)) setUserPrices(j.customProviders);
   } catch { /* 拉不到 → 沿用 localStorage 缓存 */ }
 }
 if (typeof window !== 'undefined') {
   try { setUserPrices(JSON.parse(localStorage.getItem(UP_KEY) || '[]'), false); } catch { /* 缓存损坏 */ }
-  // 自 hydrate 兜底:不依赖任何组件的挂载顺序。provider 增删改/切换后 App 会广播
-  // cgui:provider-change,顺带重拉一次,改完价格立即生效不用刷新。
-  hydrateUserPrices();
-  window.addEventListener('cgui:provider-change', hydrateUserPrices);
+  // 自 hydrate 兜底:浏览器态由 bootstrap 认证通过后在 App 触发，避免未登录 401；
+  // provider 增删改/切换后 App 会广播 cgui:provider-change,顺带重拉一次,改完价格立即生效不用刷新。
+  if (canAutoFetchPricing('providers')) hydrateUserPrices();
+  window.addEventListener('cgui:provider-change', () => {
+    if (canAutoFetchPricing('providers')) hydrateUserPrices();
+  });
 }
 
 // Common aliases the CLI may emit.
@@ -1109,7 +1138,7 @@ export function probeOfficialBilling() {
   })().finally(() => { probing = null; });
   return probing;
 }
-if (typeof window !== 'undefined') probeOfficialBilling();
+if (canAutoFetchPricing('subscription-usage')) probeOfficialBilling();
 
 /**
  * 套餐包月档:按 token 单价算出来的金额没有意义(用户付的是月费,不是 token 费)→ 不显示。

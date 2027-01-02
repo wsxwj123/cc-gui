@@ -63,6 +63,7 @@ import controlFeedRoutes from './routes/control-feed.js';
 import { bootControlFeed, stopControlFeed } from './services/control-feed.js';
 import homeWeatherRoutes from './routes/home-weather.js';
 import mediaRoutes, { mediaBodyErrorHandler } from './routes/media.js';
+import { createBootstrapRouter } from './routes/bootstrap.js';
 import cliCheckRoutes from './routes/cli-check.js';
 import diagnosticsRoutes from './routes/diagnostics.js';
 import permissionCheckRoutes from './routes/permission-check.js';
@@ -654,6 +655,7 @@ app.use((req, res, next) => {
     return next();
   }
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Clear-Site-Data', '"cache"');
   revokeCurrentRequestSession(req);
   const secure = isAnyTunnelReq(req) ? '; Secure' : '';
   res.setHeader('Set-Cookie', `cgui_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${secure}`);
@@ -964,6 +966,20 @@ app.post('/api/restart', (req, res) => {
 });
 
 // API routes
+// r398 M2: GET/HEAD /api/bootstrap 首屏聚合引导接口（四层 Fail-Closed + 5 档同源脱敏）
+app.use('/api', createBootstrapRouter({
+  getHealthMeta: () => ({
+    app: 'claude-gui',
+    port: PORT,
+    version: APP_VERSION,
+    localBuild: IS_LOCAL_BUILD,
+    serverEpoch: SERVER_EPOCH,
+    managedByShell: MANAGED_BY_SHELL,
+    instanceFingerprint: INSTANCE_FINGERPRINT,
+  }),
+  agentsRouter: agentsRoutes,
+  permissionsRouter: permissionsRoutes,
+}));
 // r376: 会话级服务商隔离路由（静态 /sessions/provider-bindings/reset 先于动态 :sessionId；全路径 !isLocalReq 双检）
 app.use('/api', sessionProvidersRoutes);
 app.use('/api', sessionProvidersBodyErrorHandler);

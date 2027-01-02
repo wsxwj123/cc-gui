@@ -1232,3 +1232,31 @@ export const useXsInboundError = (sid) => useXsStore((s) => (s.enabled && sid ? 
 export const useXsSessionPending = (sid) => useXsStore((s) => (s.enabled && sid ? s.pendingBySession[sid] || 0 : 0));
 export const useXsProjectPendingMap = () => useXsStore((s) => (s.enabled ? s.pendingByProject : EMPTY_MAP));
 export const xsProjectPending = (map, path) => (map && map[normProjectPath(path)]) || 0;
+
+/** r398 M2: 认证切域/登出全量清理跨会话内存态与待处理定时器。 */
+export function resetXsessionState() {
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
+  }
+  pendingSeq += 1;
+  sentSettingsKey = null;
+  heldClaims.clear();
+  setXsDockExtra(0);
+  useXsStore.setState({
+    enabled: false,
+    guardFailureAt: null,
+    storedUnfinished: 0,
+    pendingTotal: 0,
+    pendingBySession: EMPTY_MAP,
+    pendingByProject: EMPTY_MAP,
+    inbox: EMPTY_MAP,
+    busy: EMPTY_MAP,
+    autoPaused: false,
+    autoUsed: 0,
+    autoLimit: 20,
+    inboundBySession: EMPTY_MAP,
+    inboundError: EMPTY_MAP,
+    sendReceipts: EMPTY_MAP,
+  });
+}

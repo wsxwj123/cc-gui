@@ -333,11 +333,27 @@ export function createSwrCache({
     };
   }
 
+  function resetAll() {
+    scopeEpoch += 1;
+    for (const entry of cache.values()) {
+      entry.epoch += 1;
+      try { entry.inflight?.controller?.abort(); } catch {}
+      try { entry.forceInflight?.controller?.abort(); } catch {}
+      entry.inflight = null;
+      entry.forceInflight = null;
+      entry.hasValue = false;
+      entry.value = undefined;
+      entry.updatedAt = 0;
+    }
+    cache.clear();
+  }
+
   return {
     peek,
     setValue,
     fetch: fetchValue,
     invalidate,
+    resetAll,
     setScope,
     getScope,
     size,
@@ -377,3 +393,4 @@ export const setSwrScope = (nextScope) => {
 };
 export const getSwrScope = () => defaultSwr.getScope();
 export const clearSwrCache = () => defaultSwr.invalidate();
+export const resetSwrCache = () => defaultSwr.resetAll();

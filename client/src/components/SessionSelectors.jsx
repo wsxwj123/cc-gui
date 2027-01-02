@@ -388,25 +388,29 @@ export function loadModelCatalog(force = false) {
       _emitModelCatalog();
     }).catch(() => {});
 
-    const pProv = Promise.all([
-      fetchProviderList(),
-      fetch('/api/provider-models').then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      }),
-    ]).then(([d, pm]) => {
-      if (seq !== _modelCatalogSeq) return;
-      provOk = true;
-      const raw = d || {};
-      const cur = resolveCurrentProvider(raw);
-      const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
-      _modelCatalogState.curProv = cur;
-      _modelCatalogState.hasSelection = !!(cur?.selectionKey && Array.isArray(selections[cur.selectionKey]) && selections[cur.selectionKey].length);
-      _modelCatalogState.rawProviders = raw;
-      _modelCatalogState.selections = selections;
-      useStore.setState({ providerCatalogRaw: raw, providerModelSelections: selections });
-      _emitModelCatalog();
-    }).catch(() => {});
+    const remoteAuthNow = useStore.getState().remoteAuth;
+    const isReadonlyApprove = remoteAuthNow?.resolved === true && remoteAuthNow?.accessProfile === 'readonly-approve';
+    const pProv = isReadonlyApprove
+      ? Promise.resolve().then(() => { provOk = true; })
+      : Promise.all([
+          fetchProviderList(),
+          fetch('/api/provider-models').then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+          }),
+        ]).then(([d, pm]) => {
+          if (seq !== _modelCatalogSeq) return;
+          provOk = true;
+          const raw = d || {};
+          const cur = resolveCurrentProvider(raw);
+          const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
+          _modelCatalogState.curProv = cur;
+          _modelCatalogState.hasSelection = !!(cur?.selectionKey && Array.isArray(selections[cur.selectionKey]) && selections[cur.selectionKey].length);
+          _modelCatalogState.rawProviders = raw;
+          _modelCatalogState.selections = selections;
+          useStore.setState({ providerCatalogRaw: raw, providerModelSelections: selections });
+          _emitModelCatalog();
+        }).catch(() => {});
 
     await Promise.all([pModel, pProv]);
     if (seq === _modelCatalogSeq && modelOk && provOk) {
@@ -414,7 +418,9 @@ export function loadModelCatalog(force = false) {
     }
     if (seq === _modelCatalogSeq && modelOk) {
       const prov = _modelCatalogState.provider;
-      if (prov && !useStore.getState().fetchedByProvider[prov]) {
+      const latestAuth = useStore.getState().remoteAuth;
+      const isLocalNow = latestAuth?.resolved === true && latestAuth?.isLocal === true;
+      if (isLocalNow && prov && !useStore.getState().fetchedByProvider[prov]) {
         const curId = _modelCatalogState.curProv?.id;
         fetch('/api/provider/fetch-models', {
           method: 'POST',
@@ -667,7 +673,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
       {/* r16-2:低额度红点(按钮的兄弟节点,不嵌套在 button 里) */}
       {quotaLow && <QuotaLowDot className="absolute -top-0.5 -right-0.5" />}
       <AnchoredPopover anchorRef={wrapRef} open={open} onRequestClose={() => setOpen(false)} drop={drop}
-        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
+        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(calc(var(--app-h,100dvh)*0.6),calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
         {/* data-testid="provider-switch-list":INTERFACE-r125 §D 切换列表根(头 + 列表一起,即浮层里
             "同时罩住当前 provider 标题与「管理 Provider」的最深容器")。 */}
         <div data-testid="provider-switch-list">

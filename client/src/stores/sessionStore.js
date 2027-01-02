@@ -2312,12 +2312,12 @@ export const useStore = create((set, get) => ({
   // r344 / r352: 响应式远端/公网访问态（Fail-Closed：未落定前 resolved=false, isLocal=false），
   // 由 App.jsx 与 SettingsPanel.jsx 的 /api/auth-status 同步写入，消除首帧 Fail-Open 与静态 window 读滞后。
   remoteAccessProfile: null,
-  remoteAuth: { resolved: false, isLocal: false, viaTunnel: false, accessProfile: null },
+  remoteAuth: { resolved: false, authed: false, isLocal: false, viaTunnel: false, accessProfile: null },
   setRemoteAccessProfile: (profile) => set((s) => {
     const nextProfile = typeof profile === 'string' && profile ? profile : null;
     const nextAuth = s.remoteAuth
       ? { ...s.remoteAuth, accessProfile: nextProfile }
-      : { resolved: false, isLocal: false, viaTunnel: false, accessProfile: nextProfile };
+      : { resolved: false, authed: false, isLocal: false, viaTunnel: false, accessProfile: nextProfile };
     if (typeof window !== 'undefined') window.__cguiRemoteAuth = nextAuth;
     return {
       remoteAccessProfile: nextProfile,
@@ -2326,9 +2326,11 @@ export const useStore = create((set, get) => ({
   }),
   setRemoteAuth: (next) => set(() => {
     const resolved = next?.resolved === true;
+    const authed = resolved ? (typeof next?.authed === 'boolean' ? next.authed : true) : false;
     const profile = typeof next?.accessProfile === 'string' && next.accessProfile ? next.accessProfile : null;
     const auth = {
       resolved,
+      authed,
       isLocal: resolved ? next?.isLocal === true : false,
       viaTunnel: next?.viaTunnel === true,
       accessProfile: profile,
@@ -6563,6 +6565,7 @@ export const useStore = create((set, get) => ({
     return next ? { pinnedSessionMeta: next } : s;
   }),
   hydratePinned: async ({ includeMeta = true, projectHash = '' } = {}) => {
+    if (get().remoteAccessProfile === 'readonly-approve') return;
     const targetHash = typeof projectHash === 'string' ? projectHash : '';
     const qs = includeMeta
       ? `?includeMeta=1${targetHash ? `&projectHash=${encodeURIComponent(targetHash)}` : ''}`
@@ -6858,6 +6861,7 @@ export const useStore = create((set, get) => ({
     set({ hiddenProjects: clean, hiddenProjectsError: null, hiddenProjectsLoading: false });
   },
   hydrateHiddenProjects: async (force = false) => {
+    if (get().remoteAccessProfile === 'readonly-approve') return null;
     const st = get();
     if (!force && st.hiddenProjects !== null) return st.hiddenProjects;
     if (!force && st.hiddenProjectsLoading && _hiddenProjectsInFlight) return _hiddenProjectsInFlight;
@@ -7805,6 +7809,7 @@ export const useStore = create((set, get) => ({
   // ~/.claude/settings.json env. Used by pricing.js so cost is computed
   // against the real upstream, not the Claude-shaped display name.
   fetchProvider: async () => {
+    if (get().remoteAccessProfile === 'readonly-approve') return;
     try {
       const res = await fetch('/api/provider');
       const data = await res.json();
@@ -9107,6 +9112,275 @@ export const useStore = create((set, get) => ({
     } catch (err) {
       return { ok: false, error: err?.message || '网络异常' };
     }
+  },
+
+  /**
+   * r398 M2: 消费 GET /api/bootstrap 已授权聚合载荷，一次性水合核心首屏状态，避免首帧扇出重复 GET。
+   * 仅在 payload?.ok === true && payload.authed === true 时生效；严格尊重分档省略字段（如 readonly-approve）。
+   */
+  applyBootstrapSnapshot: (payload) => {
+    if (!payload || typeof payload !== 'object' || payload.ok !== true || payload.authed !== true) {
+      return false;
+    }
+
+    const authRaw = payload.auth && typeof payload.auth === 'object' ? payload.auth : {};
+    const remoteAuthInfo = {
+      resolved: true,
+      authed: true,
+      isLocal: authRaw.isLocal === true,
+      viaTunnel: Boolean(authRaw.viaTunnel),
+      required: Boolean(authRaw.required),
+      accessProfile: typeof authRaw.accessProfile === 'string' && authRaw.accessProfile ? authRaw.accessProfile : null,
+    };
+    get().setRemoteAuth(remoteAuthInfo);
+
+    const patch = {};
+
+    // 1. projects / projectsError
+    if (Array.isArray(payload.projects)) {
+      patch.projects = payload.projects;
+      patch.projectsAccessError = null;
+      patch.listLoading = false;
+    } else if (payload.projects === null && payload.projectsError?.code === 'no-disk-access') {
+      patch.projects = [];
+      patch.projectsAccessError = {
+        hint: payload.projectsError.hint || '',
+        canOpenSettings: Boolean(payload.projectsError.canOpenSettings),
+      };
+      patch.listLoading = false;
+    }
+
+    // 2. model
+    const model = payload.model;
+    if (model && typeof model === 'object' && !Array.isArray(model)) {
+      if (model.model) patch.currentModel = model.model;
+      if (Array.isArray(model.available)) patch.availableModels = model.available;
+      patch.modelEffortMeta = (model.modelMeta && typeof model.modelMeta === 'object' && !Array.isArray(model.modelMeta))
+        ? model.modelMeta
+        : null;
+      if (model.provider != null) patch.providerName = model.provider;
+      try {
+        const defEffort = sanitizeGlobalEffort(model.defaultEffort);
+        if (!readGlobalEffort() && defEffort) patch.effort = defEffort;
+        patch.defaultEffort = defEffort;
+      } catch {}
+    }
+
+    // 3. provider（readonly-approve 下合法返回 null，不覆写为坏结构）
+    const provider = payload.provider;
+    if (provider && typeof provider === 'object' && !Array.isArray(provider) && provider.providerHint) {
+      patch.currentProvider = provider;
+    }
+
+    // 4. sideBranches（兼容数组契约与对象字典）
+    if (Array.isArray(payload.sideBranches) || (payload.sideBranches && typeof payload.sideBranches === 'object')) {
+      const poisonKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      const map = {};
+      const entries = Array.isArray(payload.sideBranches)
+        ? payload.sideBranches
+        : Object.values(payload.sideBranches);
+      for (const item of entries) {
+        if (!item || typeof item !== 'object') continue;
+        const sid = String(item.sessionId || '').toLowerCase();
+        if (!sid || poisonKeys.has(sid)) continue;
+        const pid = String(item.parentSessionId || '').toLowerCase();
+        map[sid] = {
+          ...item,
+          sessionId: sid,
+          parentSessionId: poisonKeys.has(pid) ? '' : pid,
+        };
+      }
+      patch.sideBranchesById = map;
+    }
+
+    // 5. permissionsPending
+    if (Array.isArray(payload.permissionsPending)) {
+      const now = Date.now();
+      const seen = new Set();
+      const nextPerms = [];
+      for (const item of payload.permissionsPending) {
+        if (!item || typeof item !== 'object' || !item.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        nextPerms.push({ ...item, receivedAt: item.receivedAt || now });
+      }
+      patch.pendingPermissions = nextPerms;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      set(patch);
+    }
+
+    // 6. prefs（按实际存在键逐项水合，不触碰 readonly-approve 合法省略项）
+    const prefs = payload.prefs && typeof payload.prefs === 'object' && !Array.isArray(payload.prefs)
+      ? payload.prefs
+      : null;
+    if (prefs) {
+      if (Array.isArray(prefs.hiddenProjects)) {
+        get().applyHiddenProjects(prefs.hiddenProjects);
+      }
+      if (prefs.customTitles && typeof prefs.customTitles === 'object' && !Array.isArray(prefs.customTitles)) {
+        get().applyRemoteTitles(prefs.customTitles);
+      }
+      if (prefs.autoTitles && typeof prefs.autoTitles === 'object' && !Array.isArray(prefs.autoTitles)) {
+        get().applyRemoteAutoTitles(prefs.autoTitles);
+      }
+      if (prefs.context1m && typeof prefs.context1m === 'object' && !Array.isArray(prefs.context1m)) {
+        get().applyRemoteContext1m(prefs.context1m);
+      }
+      if (prefs.sessionSync && typeof prefs.sessionSync === 'object' && !Array.isArray(prefs.sessionSync)) {
+        get().applyRemoteSessionSync(prefs.sessionSync, { pushLocalOnly: false });
+      }
+      if (typeof prefs.displayName === 'string') {
+        get().applyRemoteDisplayName(prefs.displayName);
+      }
+      if (prefs.sidebarView && typeof prefs.sidebarView === 'object' && !Array.isArray(prefs.sidebarView)) {
+        get().applyRemoteSidebarView(prefs.sidebarView);
+      }
+      if (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) {
+        get().applyPinned(prefs.pinned);
+      }
+      if (typeof prefs.busySendMode === 'string') {
+        get().applyRemoteBusySendMode(prefs.busySendMode);
+      }
+    }
+
+    // 7. agentsActive
+    if (payload.agentsActive && Array.isArray(payload.agentsActive.agents)) {
+      const agents = payload.agentsActive.agents;
+      const reqSeq = get().wsSeq || 0;
+      get().reconcileSdkSessionStates?.(agents, reqSeq);
+      const stAfter = get();
+      const running = agents.filter((a) => (
+        a
+        && a.kind === 'chat-process'
+        && a.stoppable === true
+        && a.status !== 'idle'
+        && a.status !== 'done'
+        && a.status !== 'error'
+        && a.sdkSessionState !== 'idle'
+      ));
+      stAfter.setRunningStatus?.(
+        new Set(running.map((a) => a.sessionId).filter(Boolean)),
+        new Set(running.map((a) => a.cwd).filter(Boolean)),
+      );
+      stAfter.reconcileLiveTurns?.(agents);
+    }
+
+    return true;
+  },
+
+  /**
+   * r398 M2: 认证态全量复位（登出、401、WS 4001/session_revoked、无刷新登录切域共用）。
+   * 原子清空历史缓存、在途请求、lastWsSeqBySid、全部业务/流式/草稿/权限/支线/Provider 内存态。
+   */
+  resetAuthSessionState: ({ keepRemoteAuth = false } = {}) => {
+    sessionHistoryCache.revokeAll();
+    lastWsSeqBySid.clear();
+    inflightReqs.clear();
+    _hiddenProjectsInFlight = null;
+    inFlightSessionPinOps.clear();
+    inFlightProjectPinOps.clear();
+    inFlightSidebarViewFields.clear();
+    pendingCanvasRecomposes.clear();
+    reconcileHolds.clear();
+
+    const st = get();
+    let reqSeqs = st.historyReqSeqByTab;
+    let jumpSeqs = st.historyJumpSeqByTab;
+    for (let i = 0; i < HISTORY_PANE_SLOTS; i += 1) {
+      reqSeqs = invalidateHistoryRequests(reqSeqs, i);
+      jumpSeqs = resetHistoryJumpSeq(jumpSeqs, i);
+    }
+
+    const nextResetPatch = {
+      projects: [],
+      projectsAccessError: null,
+      sessions: [],
+      sessionsByProject: {},
+      sessionsAccessErrorByProject: {},
+      messages: [],
+      selectedProject: null,
+      selectedSession: null,
+      paneSessions: [null, null, null, null, null, null],
+      paneMessages: [[], [], [], [], [], []],
+      paneMessagesSid: [null, null, null, null, null, null],
+      historyPagingByTab: [null, null, null, null, null, null],
+      historyLoadByTab: [null, null, null, null, null, null],
+      historyReqSeqByTab: reqSeqs,
+      paneTurnIndexByTab: [null, null, null, null, null, null],
+      historyJumpSeqByTab: jumpSeqs,
+      historyJumpStateByTab: [null, null, null, null, null, null],
+      paneGenerations: Array.from({ length: 6 }, freshGeneration),
+      usageTotalsBySession: {},
+      historyStatsBySession: {},
+      inheritanceSummaryBySession: {},
+      ephemeralPaneWeights: null,
+      pendingPermissions: [],
+      activeAgents: {},
+      viewingAgentByTab: {},
+      subagentSplitPaneIds: {},
+      resumingWorkflowRuns: {},
+      stoppingWfAgents: {},
+      subagentDrafts: {},
+      liveSubUsage: {},
+      bgTasks: {},
+      backgroundSessions: {},
+      runningSessionIds: new Set(),
+      runningCwds: new Set(),
+      sdkSessionStateBySid: {},
+      sdkIdleExplicitBySid: {},
+      completionToasts: [],
+      attachmentRecoveryNotice: null,
+      worktreeNotice: null,
+      sideBranchesById: {},
+      creatingBranchByParent: {},
+      sideBranchNotice: null,
+      subsessionProposalsByParent: {},
+      subsessionProposalsAuthBlockedByParent: {},
+      sessionProviderByKey: {},
+      providerCatalogRaw: null,
+      providerModelSelections: {},
+      sessionProviderAlert: null,
+      providerRows: [],
+      currentProvider: { providerHint: 'anthropic', baseUrl: '', model: null },
+      currentModel: null,
+      availableModels: [],
+      modelEffortMeta: null,
+      autoAuditStatus: null,
+      ctxMeasuredBySession: {},
+      ctxBreakdownBySession: {},
+      remoteControlled: {},
+      draftAttachments: {},
+      draftContextChips: {},
+      draftCanvasSnapshots: {},
+      contextChipNotice: null,
+      messageQueue: {},
+      hiddenProjects: null,
+      hiddenProjectsLoading: false,
+      hiddenProjectsError: null,
+      pinnedProjects: [],
+      pinnedSessions: [],
+      pinnedSessionMeta: {},
+      customTitles: {},
+      autoTitles: {},
+      context1mBySession: {},
+      displayName: '',
+      sidebarView: { groupMode: 'project', sortMode: 'recent', projectOrder: [], showAutomationSessions: true },
+      sidebarFilters: { ...DEFAULT_SIDEBAR_FILTERS },
+      artifactDock: null,
+      loading: false,
+      listLoading: false,
+      error: null,
+    };
+
+    if (!keepRemoteAuth) {
+      const resetAuth = { resolved: false, authed: false, isLocal: false, viaTunnel: false, accessProfile: null };
+      if (typeof window !== 'undefined') window.__cguiRemoteAuth = resetAuth;
+      nextResetPatch.remoteAuth = resetAuth;
+      nextResetPatch.remoteAccessProfile = null;
+    }
+
+    set(nextResetPatch);
   },
 }));
 

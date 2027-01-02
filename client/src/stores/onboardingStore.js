@@ -545,6 +545,29 @@ export const useOnboardingStore = create((set, get) => {
       } catch {}
       return true;
     },
+
+    /** r398 M2: 认证切域/登出时关闭 SSE 进度流并复位开箱向导与安装器内存态。 */
+    reset: () => {
+      closeActiveEventSource();
+      set({
+        wizardOpen: false,
+        manualReopen: false,
+        step: 1,
+        statusLoaded: false,
+        onboardingStatus: null,
+        installerStatus: null,
+        mirrorsData: null,
+        probing: false,
+        selectedSource: 'auto',
+        job: DEFAULT_JOB,
+        fallbackNotice: null,
+        streamConnected: false,
+        bgNotice: false,
+        actionError: null,
+        activating: false,
+        uninstalling: false,
+      });
+    },
   };
 });
 

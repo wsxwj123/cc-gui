@@ -417,6 +417,7 @@ const TUNNEL_RESTRICTED_NO_QUERY_EXACT = new Set([
   '/api/about',
   '/api/control-feed',
   '/api/prefs/control-feed',
+  '/api/bootstrap',
 ]);
 
 /**
@@ -499,6 +500,7 @@ const SIDE_BRANCH_SUMMARIZE_RE = /^\/api\/side-branches\/[^/]+\/summarize$/;
 const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/health',
   '/api/auth-status',
+  '/api/bootstrap',
   '/api/about',
   '/api/model',
   '/api/slash-commands',
