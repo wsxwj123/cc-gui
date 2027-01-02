@@ -376,15 +376,54 @@ await check('6. splitStableStreamBlocks / hasLinkRefDefLine 跨行对抗输入�
   const requireCjs = createRequire(import.meta.url);
   const esbuild = requireCjs(path.join(ROOT, 'client/node_modules/esbuild'));
   const mdSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/MarkdownRenderer.jsx'), 'utf8');
-  const start = mdSrc.indexOf('// 线性无回溯判定是否存在链接引用定义行');
-  const end = mdSrc.indexOf('function buildRehypePluginsFor(');
-  assert.ok(start > 0 && end > start, '应定位到 hasLinkRefDefLine 与 splitStableStreamBlocks 定义');
-  const snippet = `${mdSrc.slice(start, end)}\nexport { hasLinkRefDefLine };\n`;
-  const compiled = esbuild.transformSync(snippet, { loader: 'js', format: 'cjs' }).code;
-  const mod = { exports: {} };
-  // eslint-disable-next-line no-new-func
-  new Function('exports', 'module', compiled)(mod.exports, mod);
-  const { hasLinkRefDefLine, splitStableStreamBlocks } = mod.exports;
+  const extractFnSource = (source, signaturePrefix) => {
+    const start = source.indexOf(signaturePrefix);
+    assert.ok(start >= 0, `应定位到函数定义: ${signaturePrefix}`);
+    const openBrace = source.indexOf('{', start);
+    assert.ok(openBrace > start, `函数缺少起始花括号: ${signaturePrefix}`);
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let inTemplate = false;
+    let inLineComment = false;
+    let inBlockComment = false;
+    let escaped = false;
+    for (let i = openBrace; i < source.length; i += 1) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (inLineComment) { if (ch === '\n') inLineComment = false; continue; }
+      if (inBlockComment) { if (ch === '*' && next === '/') { inBlockComment = false; i += 1; } continue; }
+      if (escaped) { escaped = false; continue; }
+      if (inSingle) { if (ch === '\\') escaped = true; else if (ch === "'") inSingle = false; continue; }
+      if (inDouble) { if (ch === '\\') escaped = true; else if (ch === '"') inDouble = false; continue; }
+      if (inTemplate) { if (ch === '\\') escaped = true; else if (ch === '`') inTemplate = false; continue; }
+      if (ch === '/' && next === '/') { inLineComment = true; i += 1; continue; }
+      if (ch === '/' && next === '*') { inBlockComment = true; i += 1; continue; }
+      if (ch === "'") { inSingle = true; continue; }
+      if (ch === '"') { inDouble = true; continue; }
+      if (ch === '`') { inTemplate = true; continue; }
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(start, i + 1);
+      }
+    }
+    assert.fail(`未找到函数闭合花括号: ${signaturePrefix}`);
+  };
+
+  // splitStableStreamBlocks 必须完全自包含（r393 契约要求单函数提取即可独立执行）
+  const splitSrc = extractFnSource(mdSrc, 'export function splitStableStreamBlocks(text)');
+  const helperSrc = extractFnSource(splitSrc, 'function hasLinkRefDefLine(');
+
+  const loadExport = (snippet, key) => {
+    const compiled = esbuild.transformSync(snippet, { loader: 'js', format: 'cjs' }).code;
+    const mod = { exports: {} };
+    // eslint-disable-next-line no-new-func
+    new Function('exports', 'module', compiled)(mod.exports, mod);
+    return mod.exports[key];
+  };
+  const splitStableStreamBlocks = loadExport(splitSrc, 'splitStableStreamBlocks');
+  const hasLinkRefDefLine = loadExport(`${helperSrc}\nexport { hasLinkRefDefLine };\n`, 'hasLinkRefDefLine');
 
   // 语义边界验证
   assert.equal(hasLinkRefDefLine('[a]: https://example.com'), true);

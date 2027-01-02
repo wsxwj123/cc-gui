@@ -413,7 +413,11 @@ await check('10. 源码锚点核对：server/index.js 配置 + 敏感直发禁�
   assert.match(indexSrc, /msg\?\.type === 'ping'[\s\S]{0,80}sendToClient\(ws,\s*\{\s*type:\s*'pong'\s*\}\)/, '应用层 ping 响应须经 sendToClient 走高优与背压断连门禁');
 
   const hookSrc = readFileSync(new URL('../../client/src/hooks/useWebSocket.js', import.meta.url), 'utf8');
-  assert.match(hookSrc, /export function useWebSocket\(\)/, 'M5 严禁改动 useWebSocket() 函数签名');
+  assert.match(
+    hookSrc,
+    /export function useWebSocket\((?:\{\s*enabled\s*=\s*true\s*,\s*authEpoch\s*=\s*0\s*\}\s*=\s*\{\})?\)/,
+    'useWebSocket() 须保持无参或 M2 合法可选参数签名',
+  );
   assert.match(hookSrc, /WS_PONG_FAST_CHECK_MS\s*=\s*8_000/, '须配置 8000ms pong 快检');
   assert.match(hookSrc, /WS_HEALTHY_LAST_MSG_MS\s*=\s*35_000/, '须配置 35000ms 健康入站窗口');
   assert.match(hookSrc, /WS_RESYNC_THROTTLE_MS\s*=\s*3_000/, '须配置 >=3000ms resync-required 节流');

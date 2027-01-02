@@ -998,6 +998,6 @@ export function authMiddleware(req, res, next) {
     return next();
   }
   if (isAuthorized(req)) return next();
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader?.('Cache-Control', 'no-store');
   return res.status(401).json({ error: 'unauthorized', authRequired: true });
 }

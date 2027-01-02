@@ -552,72 +552,71 @@ const markdownComponents = {
 
 
 
-// 线性无回溯判定是否存在链接引用定义行（含嵌套在引用块 `>` 或列表项 `-`/`*`/`+`/`1.`/`1)` 内的 `[label]:`）。
-function hasLinkRefDefLine(text) {
-  if (!text.includes(']:')) return false;
-  const len = text.length;
-  let lineStart = 0;
-  while (lineStart < len) {
-    let lineEnd = text.indexOf('\n', lineStart);
-    if (lineEnd === -1) lineEnd = len;
-
-    let i = lineStart;
-    while (i < lineEnd && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i += 1;
-
-    while (i < lineEnd) {
-      const c = text.charCodeAt(i);
-      if (c === 62) { // '>' followed by [ \t]*
-        i += 1;
-        while (i < lineEnd && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i += 1;
-        continue;
-      }
-      if (c === 45 || c === 42 || c === 43) { // '-', '*', '+' followed by [ \t]+
-        let j = i + 1;
-        while (j < lineEnd && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) j += 1;
-        if (j > i + 1) {
-          i = j;
-          continue;
-        }
-        break;
-      }
-      if (c >= 48 && c <= 57) { // \d{1,9}[.)][ \t]+
-        let j = i;
-        while (j < lineEnd && j - i < 9 && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j += 1;
-        if (j < lineEnd && (text.charCodeAt(j) === 46 || text.charCodeAt(j) === 41)) {
-          let k = j + 1;
-          while (k < lineEnd && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k += 1;
-          if (k > j + 1) {
-            i = k;
-            continue;
-          }
-        }
-        break;
-      }
-      break;
-    }
-
-    if (i < lineEnd && text.charCodeAt(i) === 91) { // '['
-      for (let j = i + 1; j < lineEnd; j += 1) {
-        if (text.charCodeAt(j) === 93) { // ']'
-          if (j > i + 1 && j + 1 < lineEnd && text.charCodeAt(j + 1) === 58) { // ']:'
-            return true;
-          }
-          break;
-        }
-      }
-    }
-
-    lineStart = lineEnd + 1;
-  }
-  return false;
-}
-
 // r388: 流式正文增量解析 —— 按「空行分隔的顶层块」切分，已完成块只解析一次并缓存 React 元素，
 // 每帧只解析仍在增长的尾块；整段累计正文的逐帧重解析（O(n²)）变为每帧 O(新增块)。
 // 语义与整段解析一致的前提：块边界只取围栏代码块之外的顶层空行，且下一非空行不是缩进/列表/引用续行；
 // 含有跨块语义的数学块($$)或链接引用定义时回退到整段解析。流式结束(isStreaming=false)仍走整段解析。
 export function splitStableStreamBlocks(text) {
   if (!text) return { blocks: [], blockOffsets: [], tail: '', tailOffset: 0 };
+  // 线性无回溯判定是否存在链接引用定义行（含嵌套在引用块 `>` 或列表项 `-`/`*`/`+`/`1.`/`1)` 内的 `[label]:`）。
+  function hasLinkRefDefLine(src) {
+    if (!src.includes(']:')) return false;
+    const srcLen = src.length;
+    let lineStart = 0;
+    while (lineStart < srcLen) {
+      let lineEnd = src.indexOf('\n', lineStart);
+      if (lineEnd === -1) lineEnd = srcLen;
+
+      let i = lineStart;
+      while (i < lineEnd && (src.charCodeAt(i) === 32 || src.charCodeAt(i) === 9)) i += 1;
+
+      while (i < lineEnd) {
+        const c = src.charCodeAt(i);
+        if (c === 62) { // '>' followed by [ \t]*
+          i += 1;
+          while (i < lineEnd && (src.charCodeAt(i) === 32 || src.charCodeAt(i) === 9)) i += 1;
+          continue;
+        }
+        if (c === 45 || c === 42 || c === 43) { // '-', '*', '+' followed by [ \t]+
+          let j = i + 1;
+          while (j < lineEnd && (src.charCodeAt(j) === 32 || src.charCodeAt(j) === 9)) j += 1;
+          if (j > i + 1) {
+            i = j;
+            continue;
+          }
+          break;
+        }
+        if (c >= 48 && c <= 57) { // \d{1,9}[.)][ \t]+
+          let j = i;
+          while (j < lineEnd && j - i < 9 && src.charCodeAt(j) >= 48 && src.charCodeAt(j) <= 57) j += 1;
+          if (j < lineEnd && (src.charCodeAt(j) === 46 || src.charCodeAt(j) === 41)) {
+            let k = j + 1;
+            while (k < lineEnd && (src.charCodeAt(k) === 32 || src.charCodeAt(k) === 9)) k += 1;
+            if (k > j + 1) {
+              i = k;
+              continue;
+            }
+          }
+          break;
+        }
+        break;
+      }
+
+      if (i < lineEnd && src.charCodeAt(i) === 91) { // '['
+        for (let j = i + 1; j < lineEnd; j += 1) {
+          if (src.charCodeAt(j) === 93) { // ']'
+            if (j > i + 1 && j + 1 < lineEnd && src.charCodeAt(j + 1) === 58) { // ']:'
+              return true;
+            }
+            break;
+          }
+        }
+      }
+
+      lineStart = lineEnd + 1;
+    }
+    return false;
+  }
   // HTML 块类型 1–5（<pre>/<script>/<style>/<textarea>、<!-- -->、<? ?>、<!>、<![CDATA[]]>）可跨空行；
   // 行首出现这些标记时保守回退整段解析，避免把同一 HTML 块从空行处切开。
   const htmlBlockStart = /^ {0,3}(?:<(?:pre|script|style|textarea)(?:[\s>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/im;

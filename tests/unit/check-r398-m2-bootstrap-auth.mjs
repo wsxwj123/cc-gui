@@ -168,6 +168,8 @@ await test('1.1 authMiddleware 豁免 /api/bootstrap 且拦截 %2e%2e 折叠穿�
   };
   const resStub = {
     statusCode: 200,
+    headers: {},
+    setHeader(k, v) { this.headers[String(k).toLowerCase()] = v; return this; },
     status(c) { this.statusCode = c; return this; },
     json(b) { this.body = b; return this; },
   };
@@ -185,6 +187,8 @@ await test('1.1 authMiddleware 豁免 /api/bootstrap 且拦截 %2e%2e 折叠穿�
   };
   const resDot = {
     statusCode: 200,
+    headers: {},
+    setHeader(k, v) { this.headers[String(k).toLowerCase()] = v; return this; },
     status(c) { this.statusCode = c; return this; },
     json(b) { this.body = b; return this; },
   };
@@ -195,6 +199,17 @@ await test('1.1 authMiddleware 豁免 /api/bootstrap 且拦截 %2e%2e 折叠穿�
     authMiddleware(reqDot, resDot, () => { dotNext = true; });
     assert.equal(dotNext, false, '含 .. 折叠段不得命中豁免');
     assert.equal(resDot.statusCode, 401);
+    assert.equal(resDot.headers['cache-control'], 'no-store', '401 响应须设置 Cache-Control: no-store');
+
+    // 极简 mock（无 setHeader）亦须安全返回 401 不抛 TypeError
+    const resBare = {
+      statusCode: 200,
+      status(c) { this.statusCode = c; return this; },
+      json(b) { this.body = b; return this; },
+    };
+    authMiddleware(reqDot, resBare, () => { dotNext = true; });
+    assert.equal(dotNext, false);
+    assert.equal(resBare.statusCode, 401);
   } finally {
     clearActiveManagedTunnel();
   }
