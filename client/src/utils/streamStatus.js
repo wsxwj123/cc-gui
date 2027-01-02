@@ -425,6 +425,10 @@ function calcToolDiffDelta(toolCall) {
   const name = typeof toolCall.name === 'string' ? toolCall.name : '';
   const input = toolCall.input && typeof toolCall.input === 'object' ? toolCall.input : null;
   if (!input) return { additions: 0, deletions: 0 };
+  // r398 M3: 远程 compact=1 输入截断态跳过残缺片段假行数统计
+  if (toolCall._inputTruncated === true || (toolCall._truncated === true && typeof input._preview === 'string')) {
+    return { additions: 0, deletions: 0 };
+  }
   if (name === 'Write') {
     return { additions: countTextLinesSimple(input.content), deletions: 0 };
   }

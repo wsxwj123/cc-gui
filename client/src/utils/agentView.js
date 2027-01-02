@@ -506,8 +506,16 @@ export const AGENT_HISTORY_TIMEOUT_MS = 15_000;
  *   · 其他读取失败 →「加载失败，可重试」
  *   · 被取消(切换目标/关面板,调用方传 signal)→ aborted:true,【不出文案】(只取消了这次读取)
  */
-export async function fetchAgentHistory({ agentSessionId, projectHash, signal = null, timeoutMs = AGENT_HISTORY_TIMEOUT_MS }) {
+export async function fetchAgentHistory({ agentSessionId, projectHash, signal = null, timeoutMs = AGENT_HISTORY_TIMEOUT_MS, compact = undefined }) {
   if (!agentSessionId || !projectHash) return { ok: false, message: '无法确定母会话', code: 'AGENT_IDENTITY_INCOMPLETE' };
+  const useCompact = typeof compact === 'boolean'
+    ? compact
+    : Boolean(
+      typeof window !== 'undefined'
+      && window.__cguiRemoteAuth?.resolved === true
+      && window.__cguiRemoteAuth?.isLocal === false,
+    );
+  const compactParam = useCompact ? '&compact=1' : '';
   const ctl = new AbortController();
   let timedOut = false;
   const onAbort = () => ctl.abort();
@@ -518,7 +526,7 @@ export async function fetchAgentHistory({ agentSessionId, projectHash, signal = 
   const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
   try {
     const r = await fetch(
-      `/api/sessions/${encodeURIComponent(agentSessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&includeTurnIndex=0`,
+      `/api/sessions/${encodeURIComponent(agentSessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&includeTurnIndex=0${compactParam}`,
       { signal: ctl.signal, cache: 'no-store' },
     );
     const body = await r.json().catch(() => null);

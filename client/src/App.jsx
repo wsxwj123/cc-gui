@@ -453,7 +453,12 @@ import {
   isBootstrapWindowRestricted,
   extractRemoteAuthFromBootstrap,
   resetAuthSessionState,
+  registerAuthResetCleanup,
 } from './utils/bootstrapClient.js';
+import { clearToolPayloadStore } from './utils/toolPayloadStore.js';
+import { ToolPayloadContext } from './components/tools/ToolCardShell.jsx';
+// r398 M3: 认证切域/登出时全清纯内存单工具全文 LRU 与在飞请求。
+registerAuthResetCleanup(clearToolPayloadStore);
 // r398 M1: 仅注册懒回调（零首屏加载），命中 builtin-* 对账或打开皮肤面板时才动态加载 registry chunk。
 registerBuiltinSkinsLoader(() => import('./builtin-skins/registry.js'));
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
@@ -6696,6 +6701,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const paneChatWorkspaceValue = useMemo(
     () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
     [sessionWorkspaceRoot],
+  );
+  // r398 M3: 主会话单工具全文按需展开上下文（严格位于所有早返回之前，稳定引用不打穿 MessageList.memo）。
+  const paneToolPayloadCtxValue = useMemo(
+    () => ({
+      sessionId: selectedSession?.sessionId || null,
+      projectHash: selectedSession?.projectHash || selectedProject?.hash || null,
+    }),
+    [selectedSession?.sessionId, selectedSession?.projectHash, selectedProject?.hash],
   );
   // r352/r354 M2: 仅保护 1–6 分屏当前活跃工作区不被 LRU 驱逐；
   // 已确认本机态（resolved === true && isLocal === true）下预热当前窗格与活跃项目索引，未确认/受限态严格零请求。
@@ -17865,6 +17878,7 @@ ${statsScopeLabel}`;
 
   return (
     <ChatWorkspaceProvider workspaceRoot={paneChatWorkspaceValue.workspaceRoot} baseDir={paneChatWorkspaceValue.baseDir}>
+    <ToolPayloadContext.Provider value={paneToolPayloadCtxValue}>
     <MediaSessionIdContext.Provider value={isUuidString(selectedSession?.sessionId) ? selectedSession.sessionId : null}>
     <SessionProviderBindingSync
       session={selectedSession}
@@ -18698,6 +18712,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       />
     </div>
     </MediaSessionIdContext.Provider>
+    </ToolPayloadContext.Provider>
     </ChatWorkspaceProvider>
   );
 });

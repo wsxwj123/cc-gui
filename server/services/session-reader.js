@@ -21,6 +21,7 @@ import { parseJsonl, readJsonlEdges, scanJsonlRange, leadingRecordType } from '.
 import { readSessionSubagentUsage, attachSubagentUsage, readAgentToolUseId, realModelName, listSubagentTranscripts } from './subagent-usage.js';
 export { readSubagentUsageForToolUse } from './subagent-usage.js';
 import { sliceMessagesForPage, HISTORY_ANCHOR_DEFAULT_LIMIT } from '../utils/history-pagination.js';
+import { compactMessages } from '../utils/compact-history.js';
 import { buildTurnIndex, estimateValueBytes, isRoundPrompt } from '../utils/turn-index.js';
 import { buildHistoryStats } from '../utils/history-stats.js';
 import {
@@ -2389,11 +2390,18 @@ export function computeHistoryVersion(contentSig, paging = {}) {
   const untilUuid = typeof paging?.untilUuid === 'string' ? paging.untilUuid : '';
   const anchorUuid = hasAnchor ? paging.anchorUuid : '';
   const includeTurnIndex = paging?.includeTurnIndex === false ? '0' : '1';
-  const payload = [
-    HISTORY_FORMAT_VERSION,
-    contentSig,
-    [effectiveLimit, effectiveBefore, untilUuid, anchorUuid, includeTurnIndex],
-  ];
+  const compact = paging?.compact === true ? '1' : '0';
+  const payload = compact === '1'
+    ? [
+        HISTORY_FORMAT_VERSION,
+        contentSig,
+        [effectiveLimit, effectiveBefore, untilUuid, anchorUuid, includeTurnIndex, compact],
+      ]
+    : [
+        HISTORY_FORMAT_VERSION,
+        contentSig,
+        [effectiveLimit, effectiveBefore, untilUuid, anchorUuid, includeTurnIndex],
+      ];
   return createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 24);
 }
 
@@ -2661,13 +2669,18 @@ function formatHistoryResponse({
   const includeTurnIndex = paging?.includeTurnIndex !== false;
   const hasAnchor = typeof paging?.anchorUuid === 'string' && paging.anchorUuid.length > 0;
   const hasUntil = typeof paging?.untilUuid === 'string' && paging.untilUuid.length > 0;
+  const isCompact = paging?.compact === true;
+  const outMessages = isCompact ? compactMessages(page.messages) : page.messages;
+  const outView = isCompact && view?.kind === 'agent'
+    ? { ...view, blocks: agentViewBlocks(outMessages) }
+    : view;
 
   const response = {
-    messages: page.messages,
+    messages: outMessages,
     usageTotals,
     historyStats,
     owner,
-    view,
+    view: outView,
     hasMore: page.hasMore,
     beforeCursor: page.beforeCursor,
     total: page.total,
@@ -2675,6 +2688,10 @@ function formatHistoryResponse({
     hasNewer: page.hasNewer === true,
     anchorMode: page.anchorMode === true,
   };
+
+  if (isCompact) {
+    response.compacted = true;
+  }
 
   if (inheritanceSummary && view?.kind !== 'agent') {
     response.inheritanceSummary = inheritanceSummary;
@@ -3495,6 +3512,75 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     historyVersion,
     paging,
   });
+}
+
+/**
+ * r398 M3: 构造单工具全文端点的弱 ETag，同时绑定会话内容指纹与 toolUseId。
+ */
+export function buildToolPayloadEtag(contentSig, toolUseId) {
+  const sig = String(contentSig || '').slice(0, 16);
+  return `W/"tp-${sig}-${toolUseId}"`;
+}
+
+function findToolCallInMessages(messages, toolUseId) {
+  for (const m of (Array.isArray(messages) ? messages : [])) {
+    if (!m || m.type !== 'turn') continue;
+    if (Array.isArray(m.toolCalls)) {
+      for (const tc of m.toolCalls) {
+        if (tc && tc.id === toolUseId) return tc;
+      }
+    }
+    if (Array.isArray(m.blocks)) {
+      for (const b of m.blocks) {
+        if (b && b.type === 'tool_use' && b.toolCall && b.toolCall.id === toolUseId) {
+          return b.toolCall;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * r398 M3: 读取指定会话（兼容主会话与子代理）中单条工具调用的完整未投影 input 与 result。
+ * 复用 prepareSessionHistory 与 getSessionMessages（命中 parsedSessionCache 零重复读盘）。
+ */
+export async function getSessionToolPayload(sessionId, projectHash, toolUseId, options = {}) {
+  const signal = options?.signal;
+  const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null;
+  const prepared = options?._prepared || await prepareSessionHistory(sessionId, projectHash, {
+    includeTurnIndex: false,
+    compact: false,
+    signal,
+    onProgress,
+  });
+  if (prepared?.notFound) return { notFound: true };
+  if (prepared?.conflict) return { conflict: true };
+
+  const history = await getSessionMessages(sessionId, projectHash, {
+    includeTurnIndex: false,
+    compact: false,
+    _prepared: prepared,
+    signal,
+    onProgress,
+  });
+  if (history?.notFound) return { notFound: true };
+  if (history?.conflict) return { conflict: true };
+
+  const hit = findToolCallInMessages(history?.messages, toolUseId);
+  if (!hit) return { toolNotFound: true };
+
+  return {
+    ok: true,
+    sessionId,
+    projectHash,
+    toolUseId: hit.id,
+    name: typeof hit.name === 'string' ? hit.name : '',
+    input: hit.input ?? {},
+    result: hit.result ?? null,
+    contentSig: prepared.contentSig,
+    etag: buildToolPayloadEtag(prepared.contentSig, hit.id),
+  };
 }
 
 // R12:子代理的终态词汇(与 SDK 的 task_notification.status 及 GUI 的终态判据同一套)。
