@@ -47,9 +47,17 @@ import {
 } from '../utils/artifact-id.js';
 import {
   buildFileValidators,
+  matchesIfNoneMatch,
   matchesIfRange,
   parseByteRange,
 } from '../utils/byte-range.js';
+import {
+  getOrCreateThumbnail,
+  isThumbCandidateExt,
+  isThumbSourceSizeEligible,
+  parseThumbQueryParams,
+  peekThumbnailCache,
+} from '../services/image-thumbnail.js';
 import {
   isPathInside,
   PATH_GATE_TIMEOUT_MS,
@@ -73,18 +81,28 @@ function parsePositiveInt(val) {
   return Number.isSafeInteger(n) && n >= 1 ? n : null;
 }
 
-function validateRouteSessionQuery(req, res, { allowDiffParams = false } = {}) {
+function validateRouteSessionQuery(req, res, { allowDiffParams = false, allowMediaThumbParams = false } = {}) {
   const m = String(req?.method || 'GET').toUpperCase();
-  if ((m === 'GET' || m === 'HEAD') && rejectTunnelRestrictedReadQuery(req, res, { allowDiffParams })) {
+  if ((m === 'GET' || m === 'HEAD') && rejectTunnelRestrictedReadQuery(req, res, { allowDiffParams, allowMediaThumbParams })) {
     return null;
   }
   const { projectHash } = req.query;
   if (typeof projectHash !== 'string' || !ARTIFACT_PROJECT_HASH_RE.test(projectHash)) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (m === 'HEAD') {
+      res.status(400).end();
+      return null;
+    }
     res.status(400).json({ ok: false, code: 'ARTIFACT_INVALID_PARAM', error: '缺少或非法的必填参数 projectHash' });
     return null;
   }
   const sessionId = req.params.sessionId;
   if (typeof sessionId !== 'string' || !isSessionIdShape(sessionId)) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (m === 'HEAD') {
+      res.status(400).end();
+      return null;
+    }
     res.status(400).json({ ok: false, code: 'ARTIFACT_INVALID_PARAM', error: 'sessionId 格式无效' });
     return null;
   }
@@ -107,12 +125,15 @@ function sendArtifactError(req, res, err, fallbackCode, fallbackMsg, reqSignal =
   if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
     if (req?.aborted || reqSignal?.aborted) return;
   }
+  res.setHeader('Cache-Control', 'no-store');
+  const isHead = String(req?.method || 'GET').toUpperCase() === 'HEAD';
   if (err instanceof ArtifactStoreError) {
     if (err.headers && typeof err.headers === 'object') {
       for (const [k, v] of Object.entries(err.headers)) {
         res.setHeader(k, v);
       }
     }
+    if (isHead) return res.status(err.status).end();
     return res.status(err.status).json({
       ok: false,
       code: err.code,
@@ -121,6 +142,7 @@ function sendArtifactError(req, res, err, fallbackCode, fallbackMsg, reqSignal =
     });
   }
   if (err instanceof ArtifactServiceError) {
+    if (isHead) return res.status(err.status).end();
     return res.status(err.status).json({
       ok: false,
       code: err.code,
@@ -129,6 +151,7 @@ function sendArtifactError(req, res, err, fallbackCode, fallbackMsg, reqSignal =
   }
   // r243 零路径回显原则：500 统一固定中文错误与稳定错误码，仅后台记录脱敏错误类型
   console.error(`[artifacts] ${fallbackCode}:`, sanitizeLogToken(err?.code || err?.name || 'Error'));
+  if (isHead) return res.status(500).end();
   return res.status(500).json({
     ok: false,
     code: fallbackCode,
@@ -404,14 +427,26 @@ export function createArtifactsRouter({
     }
   });
 
-  // 1.5 GET/HEAD /api/sessions/:sessionId/artifacts/media/:fileName?projectHash=...
+  // 1.5 GET/HEAD /api/sessions/:sessionId/artifacts/media/:fileName?projectHash=...[&thumb=1&w=...]
   router.get('/sessions/:sessionId/artifacts/media/:fileName', async (req, res) => {
-    const parsed = validateRouteSessionQuery(req, res);
+    const parsed = validateRouteSessionQuery(req, res, { allowMediaThumbParams: true });
     if (!parsed) return;
 
+    const isHead = req.method === 'HEAD';
+    const thumbParam = parseThumbQueryParams(req);
+    if (!thumbParam.ok) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (isHead) return res.status(400).end();
+      return res.status(400).json({
+        ok: false,
+        code: 'ARTIFACT_INVALID_PARAM',
+        error: thumbParam.error,
+      });
+    }
+
+    const home = getHome();
     let opened = null;
     try {
-      const home = getHome();
       const rawEncodedSegment = extractRawMediaSegment(req);
       opened = await openStoredMediaForRead(parsed.projectHash, parsed.sessionId, req.params.fileName, {
         rawEncodedSegment,
@@ -421,23 +456,207 @@ export function createArtifactsRouter({
       return sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '读取媒体产物失败，请稍后重试');
     }
 
-    const { fh, stat: st, size, spec, headerValid } = opened;
-    const isHead = req.method === 'HEAD';
+    const { fh, stat: st, size, spec, fileNameLower, headerValid } = opened;
+    let handedOff = false;
 
-    // 文件头魔数复核不符：降级 application/octet-stream、忽略 Range 返 200 并叠加三项隔离头
-    if (!headerValid) {
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-      res.setHeader('Content-Disposition', 'attachment');
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Length', String(size));
+    try {
+      // 文件头魔数复核不符：降级 application/octet-stream、忽略 thumb 与 Range 返 200 并叠加三项隔离头
+      if (!headerValid) {
+        const applyDegradedHeaders = () => {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+          res.setHeader('Content-Disposition', 'attachment');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Content-Length', String(size));
+        };
+        if (isHead || size === 0) {
+          applyDegradedHeaders();
+          return res.status(200).end();
+        }
+        let stream;
+        try {
+          stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
+          handedOff = true;
+        } catch (streamErr) {
+          return sendArtifactError(req, res, streamErr, 'ARTIFACT_LOAD_FAILED', '读取媒体产物失败，请稍后重试');
+        }
+        applyDegradedHeaders();
+        res.status(200);
+        const cleanup = () => {
+          stream.destroy();
+          fh.close().catch(() => {});
+        };
+        res.once('close', cleanup);
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      // 正常媒体响应：private 协商缓存 + 304 + 按需缩略图
+      const validators = buildFileValidators(st);
+      const defaultVariant = (thumbParam.requested || spec.subtype === 'image') ? 'original' : null;
+      const mediaCachePath = join(home, '.claude-gui', 'artifacts', parsed.projectHash, parsed.sessionId, fileNameLower);
+
+      const applyNormalHeaders = ({
+        contentType = spec.mime,
+        etag = validators.etag,
+        variant = defaultVariant,
+        allowRanges = spec.rangeSupport,
+      } = {}) => {
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+        res.removeHeader('Pragma');
+        res.setHeader('ETag', etag);
+        res.setHeader('Last-Modified', validators.lastModified);
+        if (allowRanges) {
+          res.setHeader('Accept-Ranges', 'bytes');
+        }
+        if (variant) {
+          res.setHeader('X-CGUI-Image-Variant', variant);
+        }
+      };
+
+      const hasRangeHeader = req.headers.range !== undefined;
+      const ifRangeOk = !hasRangeHeader || matchesIfRange(req.headers['if-range'], validators);
+      const parsedRange = hasRangeHeader
+        ? (ifRangeOk ? parseByteRange(req.headers.range, size) : { kind: 'ignore' })
+        : { kind: 'none' };
+
+      if (spec.rangeSupport && parsedRange.kind === 'unsatisfiable') {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Range', `bytes */${size}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        return res.status(416).end();
+      }
+
+      const isPartial = spec.rangeSupport && parsedRange.kind === 'partial';
+      const hasValidRange = parsedRange.kind === 'partial';
+
+      if (isPartial) {
+        if (isHead) {
+          applyNormalHeaders({ etag: validators.etag, variant: defaultVariant, allowRanges: true });
+          res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${size}`);
+          res.setHeader('Content-Length', String(parsedRange.length));
+          return res.status(206).end();
+        }
+        let stream;
+        try {
+          stream = fh.createReadStream({ start: parsedRange.start, end: parsedRange.end, autoClose: true });
+          handedOff = true;
+        } catch (streamErr) {
+          return sendArtifactError(req, res, streamErr, 'ARTIFACT_LOAD_FAILED', '读取媒体产物失败，请稍后重试');
+        }
+        applyNormalHeaders({ etag: validators.etag, variant: defaultVariant, allowRanges: true });
+        res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${size}`);
+        res.setHeader('Content-Length', String(parsedRange.length));
+        res.status(206);
+        const cleanup = () => {
+          stream.destroy();
+          fh.close().catch(() => {});
+        };
+        res.once('close', cleanup);
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      // 缩略图分支：仅对无有效 Range、平台支持位图且大小在 (64 KiB, 25 MiB] 内的图片生效
+      const canTryThumb = thumbParam.requested
+        && !hasValidRange
+        && spec.subtype === 'image'
+        && isThumbCandidateExt(spec.ext)
+        && isThumbSourceSizeEligible(size);
+
+      if (canTryThumb) {
+        const cached = peekThumbnailCache(mediaCachePath, st, thumbParam.width);
+        if (cached?.kind === 'thumb') {
+          applyNormalHeaders({
+            contentType: cached.contentType,
+            etag: cached.etag,
+            variant: 'thumb',
+            allowRanges: false,
+          });
+          if (matchesIfNoneMatch(req.headers['if-none-match'], cached.etag)) {
+            return res.status(304).end();
+          }
+          res.setHeader('Content-Length', String(cached.buffer.length));
+          if (isHead) {
+            return res.status(200).end();
+          }
+          return res.status(200).end(cached.buffer);
+        }
+
+        if (isHead) {
+          // HEAD + thumb=1 冷态不启动外部转码，即时返回原图元信息
+          applyNormalHeaders({ etag: validators.etag, variant: 'original', allowRanges: false });
+          if (matchesIfNoneMatch(req.headers['if-none-match'], validators.etag)) {
+            return res.status(304).end();
+          }
+          res.setHeader('Content-Length', String(size));
+          return res.status(200).end();
+        }
+
+        if (!cached) {
+          if (req.destroyed || res.destroyed || res.writableEnded) {
+            return undefined;
+          }
+          const thumbRes = await getOrCreateThumbnail({
+            realPath: mediaCachePath,
+            fh,
+            stat: st,
+            ext: spec.ext,
+            totalSize: size,
+            width: thumbParam.width,
+          });
+          if (req.destroyed || res.destroyed || res.writableEnded) {
+            return undefined;
+          }
+          if (thumbRes.kind === 'thumb') {
+            applyNormalHeaders({
+              contentType: thumbRes.contentType,
+              etag: thumbRes.etag,
+              variant: 'thumb',
+              allowRanges: false,
+            });
+            if (matchesIfNoneMatch(req.headers['if-none-match'], thumbRes.etag)) {
+              return res.status(304).end();
+            }
+            res.setHeader('Content-Length', String(thumbRes.buffer.length));
+            return res.status(200).end(thumbRes.buffer);
+          }
+        }
+      }
+
+      // 原图 / 确定直通原图 / 缩略图回退原图路径：304 协商校验
+      if (!hasValidRange && matchesIfNoneMatch(req.headers['if-none-match'], validators.etag)) {
+        applyNormalHeaders({ etag: validators.etag, variant: defaultVariant });
+        return res.status(304).end();
+      }
+
       if (isHead || size === 0) {
-        await fh.close().catch(() => {});
+        applyNormalHeaders({ etag: validators.etag, variant: defaultVariant });
+        res.setHeader('Content-Length', String(size));
         return res.status(200).end();
       }
+      let stream;
+      try {
+        stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
+        handedOff = true;
+      } catch (streamErr) {
+        return sendArtifactError(req, res, streamErr, 'ARTIFACT_LOAD_FAILED', '读取媒体产物失败，请稍后重试');
+      }
+      applyNormalHeaders({ etag: validators.etag, variant: defaultVariant });
+      res.setHeader('Content-Length', String(size));
       res.status(200);
-      const stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
       const cleanup = () => {
         stream.destroy();
         fh.close().catch(() => {});
@@ -448,69 +667,11 @@ export function createArtifactsRouter({
         else res.destroy();
       });
       stream.pipe(res);
-      return;
-    }
-
-    // 正常媒体流响应
-    const validators = buildFileValidators(st);
-    res.setHeader('Content-Type', spec.mime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('ETag', validators.etag);
-    res.setHeader('Last-Modified', validators.lastModified);
-
-    if (spec.rangeSupport) {
-      res.setHeader('Accept-Ranges', 'bytes');
-      const rangeHeader = req.headers.range;
-      if (rangeHeader !== undefined && matchesIfRange(req.headers['if-range'], validators)) {
-        const rangeRes = parseByteRange(rangeHeader, size);
-        if (rangeRes.kind === 'unsatisfiable') {
-          await fh.close().catch(() => {});
-          res.setHeader('Content-Range', `bytes */${size}`);
-          return res.status(416).end();
-        }
-        if (rangeRes.kind === 'partial') {
-          res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${size}`);
-          res.setHeader('Content-Length', String(rangeRes.length));
-          if (isHead) {
-            await fh.close().catch(() => {});
-            return res.status(206).end();
-          }
-          res.status(206);
-          const stream = fh.createReadStream({ start: rangeRes.start, end: rangeRes.end, autoClose: true });
-          const cleanup = () => {
-            stream.destroy();
-            fh.close().catch(() => {});
-          };
-          res.once('close', cleanup);
-          stream.on('error', () => {
-            if (!res.headersSent) res.status(500).end();
-            else res.destroy();
-          });
-          stream.pipe(res);
-          return;
-        }
+    } finally {
+      if (!handedOff) {
+        await fh.close().catch(() => {});
       }
     }
-
-    res.setHeader('Content-Length', String(size));
-    if (isHead || size === 0) {
-      await fh.close().catch(() => {});
-      return res.status(200).end();
-    }
-    res.status(200);
-    const stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
-    const cleanup = () => {
-      stream.destroy();
-      fh.close().catch(() => {});
-    };
-    res.once('close', cleanup);
-    stream.on('error', () => {
-      if (!res.headersSent) res.status(500).end();
-      else res.destroy();
-    });
-    stream.pipe(res);
   });
 
   // 多段嵌套路径访问 /media/a/b.png 一律拦截为 403 ARTIFACT_FORBIDDEN
