@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -227,6 +228,70 @@ await checkAsync('http-compression streams chunked br/gzip and removes Content-L
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
   }
+});
+
+// 2b. r396 审核回归：背压下不重复叠加 drain 监听器；客户端中途断连后继续 write/end 零异常零泄漏
+await checkAsync('http-compression cleans drain/close listeners on premature disconnect and guards post-close writes', async () => {
+  const mw = createHttpCompressionMiddleware({ thresholdBytes: 128 });
+  const createMockRes = ({ backpressure = false } = {}) => {
+    const res = new EventEmitter();
+    res.statusCode = 200;
+    res.destroyed = false;
+    res.writableEnded = false;
+    const headers = new Map();
+    res.setHeader = (k, v) => headers.set(String(k).toLowerCase(), v);
+    res.getHeader = (k) => headers.get(String(k).toLowerCase());
+    res.removeHeader = (k) => headers.delete(String(k).toLowerCase());
+    res.writeHead = (code, h) => {
+      res.statusCode = code;
+      if (h && typeof h === 'object') {
+        for (const [k, v] of Object.entries(h)) headers.set(k.toLowerCase(), v);
+      }
+      return res;
+    };
+    res.write = () => !backpressure;
+    res.end = () => { res.writableEnded = true; res.emit('finish'); return res; };
+    res.destroy = () => { res.destroyed = true; res.emit('close'); return res; };
+    return res;
+  };
+
+  // (a) 压缩中触发 socket 背压 → 仅挂 1 个 drain 监听；提前 close → drain/close 监听器全清且后续 write/end 不抛错
+  const res1 = createMockRes({ backpressure: true });
+  mw({ method: 'GET', url: '/assets/app.js', headers: { 'accept-encoding': 'gzip' } }, res1, () => {});
+  res1.setHeader('Content-Type', 'application/javascript');
+  // 写入足够多的高熵不可压缩数据，促使 gzip 产出多个压缩块触发背压
+  const payload = Buffer.alloc(64 * 1024);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31 + (i >> 3)) & 0xff;
+  res1.write(payload);
+  res1.write(payload);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(res1.listenerCount('drain') <= 1, `socket 背压下 drain 监听器不得重复堆叠 (got ${res1.listenerCount('drain')})`);
+
+  // 客户端中途断连
+  res1.destroyed = true;
+  res1.emit('close');
+  assert.equal(res1.listenerCount('drain'), 0, '断连后必须摘除 res 上的 drain 监听器');
+  assert.equal(res1.listenerCount('close'), 0, '断连后必须摘除 res 上的 close 监听器');
+
+  // 断连后上游继续 write / end 不得抛出 ERR_STREAM_DESTROYED，且 write 回调仍正常触发
+  let cbCalled = false;
+  const writeOk = res1.write(Buffer.from('late chunk'), () => { cbCalled = true; });
+  assert.equal(writeOk, false);
+  res1.end(Buffer.from('late end'));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cbCalled, true, '断连后补写应安全触发 callback 防上游挂死');
+  assert.equal(res1.listenerCount('finish'), 0, '断连后 res.end 不得残留永不触发的 finish 监听');
+
+  // (b) pending 态（未达阈值）提前断连同样清理 close 监听且忽略后续 end
+  const res2 = createMockRes({ backpressure: false });
+  mw({ method: 'GET', url: '/assets/small.js', headers: { 'accept-encoding': 'br' } }, res2, () => {});
+  res2.setHeader('Content-Type', 'application/javascript');
+  res2.write('const a = 1;');
+  assert.equal(res2.listenerCount('close'), 1);
+  res2.destroyed = true;
+  res2.emit('close');
+  assert.equal(res2.listenerCount('close'), 0);
+  res2.end('const b = 2;');
 });
 
 // 3. static-cache-headers.js

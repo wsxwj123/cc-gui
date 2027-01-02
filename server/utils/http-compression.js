@@ -193,9 +193,58 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
     let bufferedChunks = [];
     let bufferedBytes = 0;
     let pendingWriteHead = null;
-    // r394 背压加固：同一轮 zlib 可写背压只挂一个 drain 桥接；rawWrite 触发真实 Socket 背压期间不手动 emit drain
+    // r394/r396 背压与断连加固：同一轮 zlib 可写背压只挂一个 drain 桥接；
+    // rawWrite 触发真实 Socket 背压期间仅挂一个 onSocketDrain 且不手动 emit drain；
+    // 客户端中途断连/销毁时统一摘除所有监听器并清空待写缓冲，防 ERR_STREAM_DESTROYED 与监听器泄漏。
     let zlibDrainBridged = false;
     let socketDrainPending = false;
+    let cleanedUp = false;
+
+    const onSocketDrain = () => {
+      socketDrainPending = false;
+      if (cleanedUp || res.destroyed || res.writableEnded) return;
+      if (zlibStream && !zlibStream.destroyed) zlibStream.resume();
+    };
+
+    const onZlibDrain = () => {
+      zlibDrainBridged = false;
+      if (cleanedUp || res.destroyed || res.writableEnded) return;
+      // 真实 Socket 正在背压排空（已挂 res.once('drain', onSocketDrain)）：
+      // 此时手动 emit('drain') 会提前唤醒 zlibStream，把更多压缩数据灌进尚未排空的 socket；
+      // 交由真实 Socket 的 drain 自然触发，它会同时唤醒上游 pipe 与 zlibStream。
+      if (socketDrainPending) return;
+      res.emit('drain');
+    };
+
+    const detachCompressionListeners = () => {
+      res.off('close', onResClose);
+      res.off('drain', onSocketDrain);
+      socketDrainPending = false;
+      if (zlibStream) {
+        zlibStream.off('drain', onZlibDrain);
+      }
+      zlibDrainBridged = false;
+    };
+
+    const cleanupZlib = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      bufferedChunks = [];
+      bufferedBytes = 0;
+      detachCompressionListeners();
+      if (zlibStream && !zlibStream.destroyed) {
+        zlibStream.destroy();
+      }
+    };
+
+    function onResClose() {
+      if (!res.writableEnded) {
+        cleanupZlib();
+      } else {
+        detachCompressionListeners();
+      }
+    }
+    res.on('close', onResClose);
 
     const getEffectiveHeader = (name, extraHeaders) => {
       if (extraHeaders) {
@@ -246,39 +295,33 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
 
     const switchToPassthrough = (extraHeaders, shouldVary) => {
       state = 'passthrough';
+      res.off('close', onResClose);
       if (shouldVary) {
         appendVaryAcceptEncoding(res, extraHeaders || pendingWriteHead?.headers);
       }
       flushWriteHeadPassthrough();
-      for (const buf of bufferedChunks) {
-        rawWrite(buf);
-      }
+      const chunksToFlush = bufferedChunks;
       bufferedChunks = [];
       bufferedBytes = 0;
-    };
-
-    const cleanupZlib = () => {
-      if (zlibStream && !zlibStream.destroyed) {
-        zlibStream.destroy();
+      for (const buf of chunksToFlush) {
+        if (res.destroyed || res.writableEnded) break;
+        rawWrite(buf);
       }
     };
 
     const bridgeZlibDrainToRes = () => {
-      if (zlibDrainBridged || !zlibStream || zlibStream.destroyed) return;
+      if (cleanedUp || zlibDrainBridged || !zlibStream || zlibStream.destroyed) return;
       zlibDrainBridged = true;
-      zlibStream.once('drain', () => {
-        zlibDrainBridged = false;
-        if (res.destroyed || res.writableEnded) return;
-        // 真实 Socket 正在背压排空（已挂 res.once('drain', () => zlibStream.resume())）：
-        // 此时手动 emit('drain') 会提前唤醒 zlibStream，把更多压缩数据灌进尚未排空的 socket；
-        // 交由真实 Socket 的 drain 自然触发，它会同时唤醒上游 pipe 与 zlibStream。
-        if (socketDrainPending) return;
-        res.emit('drain');
-      });
+      zlibStream.once('drain', onZlibDrain);
     };
 
     const startCompression = () => {
       state = 'compressing';
+      if (cleanedUp || res.destroyed || res.writableEnded) {
+        bufferedChunks = [];
+        bufferedBytes = 0;
+        return false;
+      }
       const headHeaders = pendingWriteHead?.headers || null;
       res.removeHeader('Content-Length');
       if (headHeaders) {
@@ -293,45 +336,45 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
           })
         : createGzip({ level: 6 });
 
-      res.on('close', cleanupZlib);
-
       zlibStream.on('data', (compressedChunk) => {
-        if (res.destroyed || res.writableEnded) {
+        if (cleanedUp || res.destroyed || res.writableEnded) {
           cleanupZlib();
           return;
         }
         const ok = rawWrite(compressedChunk);
-        if (!ok && zlibStream && !zlibStream.destroyed) {
+        if (!ok && zlibStream && !zlibStream.destroyed && !socketDrainPending) {
           socketDrainPending = true;
           zlibStream.pause();
-          res.once('drain', () => {
-            socketDrainPending = false;
-            if (zlibStream && !zlibStream.destroyed) zlibStream.resume();
-          });
+          res.once('drain', onSocketDrain);
         }
       });
 
       zlibStream.on('end', () => {
-        res.off('close', cleanupZlib);
+        detachCompressionListeners();
         if (!res.destroyed && !res.writableEnded) {
           rawEnd();
         }
       });
 
       zlibStream.on('error', () => {
-        res.off('close', cleanupZlib);
+        cleanupZlib();
         if (!res.destroyed && !res.writableEnded) {
           res.destroy();
         }
       });
 
       flushWriteHeadPassthrough();
-      let allAccepted = true;
-      for (const buf of bufferedChunks) {
-        if (!zlibStream.write(buf)) allAccepted = false;
-      }
+      const chunksToFlush = bufferedChunks;
       bufferedChunks = [];
       bufferedBytes = 0;
+      let allAccepted = true;
+      for (const buf of chunksToFlush) {
+        if (cleanedUp || res.destroyed || !zlibStream || zlibStream.destroyed) {
+          allAccepted = false;
+          break;
+        }
+        if (!zlibStream.write(buf)) allAccepted = false;
+      }
       return allAccepted;
     };
 
@@ -354,6 +397,7 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
       const { bypass, compressible } = inspectResponse(statusCode, clonedHeaders);
       if (bypass) {
         state = 'passthrough';
+        res.off('close', onResClose);
         if (msg !== undefined) {
           return clonedHeaders !== null ? rawWriteHead(statusCode, msg, clonedHeaders) : rawWriteHead(statusCode, msg);
         }
@@ -375,16 +419,25 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
       if (state === 'passthrough') {
         return rawWrite(chunk, enc, cb);
       }
+      const callback = typeof enc === 'function' ? enc : cb;
+      if (cleanedUp || res.destroyed || res.writableEnded) {
+        if (typeof callback === 'function') process.nextTick(callback);
+        return false;
+      }
       if (state === 'compressing') {
+        if (!zlibStream || zlibStream.destroyed) {
+          if (typeof callback === 'function') process.nextTick(callback);
+          return false;
+        }
         const buf = toBuffer(chunk, enc);
         if (!buf) {
-          if (typeof cb === 'function') cb();
+          if (typeof callback === 'function') callback();
           return true;
         }
         // 背压桥接：上层（fs 流 pipe 等）只监听 res 的 drain 来恢复写入；
         // 这里返回 zlibStream.write 的 false 时必须把 zlibStream 的 drain 转回 res，
         // 否则源流等待一个永不触发的 res drain，响应会写到一半永久停住（大静态资源 br/gzip 挂死）。
-        const ok = zlibStream.write(buf, typeof enc === 'function' ? enc : cb);
+        const ok = zlibStream.write(buf, callback);
         if (!ok) bridgeZlibDrainToRes();
         return ok;
       }
@@ -404,7 +457,6 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
         bufferedBytes += buf.length;
       }
 
-      const callback = typeof enc === 'function' ? enc : cb;
       let ok = true;
       if (bufferedBytes >= minBytes) {
         // startCompression 首波写入 bufferedChunks 时也可能触发 zlib 背压：同样透传 false 并桥接 drain
@@ -433,7 +485,15 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
       if (state === 'passthrough') {
         return rawEnd(data, chunkEnc, callback);
       }
+      if (cleanedUp || res.destroyed || res.writableEnded) {
+        bufferedChunks = [];
+        bufferedBytes = 0;
+        return res;
+      }
       if (state === 'compressing') {
+        if (!zlibStream || zlibStream.destroyed) {
+          return res;
+        }
         if (typeof callback === 'function') {
           res.once('finish', callback);
         }
@@ -466,11 +526,13 @@ export function createHttpCompressionMiddleware({ thresholdBytes = 1024, shouldS
         bufferedChunks.push(buf);
         bufferedBytes += buf.length;
       }
-      if (typeof callback === 'function') {
-        res.once('finish', callback);
-      }
       startCompression();
-      zlibStream.end();
+      if (!cleanedUp && zlibStream && !zlibStream.destroyed) {
+        if (typeof callback === 'function') {
+          res.once('finish', callback);
+        }
+        zlibStream.end();
+      }
       return res;
     };
 
