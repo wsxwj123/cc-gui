@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import express from 'express';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { precompressDist } from '../../scripts/precompress-dist.mjs';
 import {
@@ -107,12 +108,33 @@ await check('1. containsMathSyntax 12 个负样本 0% 误报，9 个正样本 10
   const plain = 'plain text without slash delimiters';
   assert.equal(normalizeLatexDelimiters(plain), plain, '无 \\( / \\[ 时零拷贝返回原串');
 
-  // 对抗性未闭合超长输入线性耗时检验
+  // 对抗性未闭合超长输入线性耗时检验（含偶数反斜杠转义、空行阻断与高水位后续正例）
   const hostile = '\\( '.repeat(25_000) + '\\[ '.repeat(25_000) + '$a '.repeat(25_000) + '` '.repeat(25_000);
   const t0 = performance.now();
   assert.equal(containsMathSyntax(hostile), false);
   const elapsed = performance.now() - t0;
-  assert.ok(elapsed < 300, `对抗性长输入耗时过长 (${elapsed.toFixed(1)}ms)，疑有二次退化`);
+  assert.ok(elapsed < 100, `对抗性长输入耗时过长 (${elapsed.toFixed(1)}ms)，疑有二次退化`);
+
+  const hostileEscBracket = '\\['.repeat(20_000) + '\\\\]';
+  const t1 = performance.now();
+  assert.equal(containsMathSyntax(hostileEscBracket), false);
+  assert.equal(normalizeLatexDelimiters(hostileEscBracket), hostileEscBracket);
+  const elapsedEscBracket = performance.now() - t1;
+  assert.ok(elapsedEscBracket < 50, `\\[ 重复 + 偶数反斜杠转义耗时过长 (${elapsedEscBracket.toFixed(1)}ms)`);
+
+  const hostileBlankParen = '\\('.repeat(10_000) + '\n\n\\)';
+  const t2 = performance.now();
+  assert.equal(containsMathSyntax(hostileBlankParen), false);
+  assert.equal(normalizeLatexDelimiters(hostileBlankParen), hostileBlankParen);
+  const elapsedBlankParen = performance.now() - t2;
+  assert.ok(elapsedBlankParen < 50, `\\( 重复 + 空行阻断耗时过长 (${elapsedBlankParen.toFixed(1)}ms)`);
+
+  // 高水位不漏判空行后与空定界符后的合法公式
+  const afterBlankValid = `${'\\('.repeat(1000)}\n\n\\(a + b\\)`;
+  assert.equal(containsMathSyntax(afterBlankValid), true);
+  assert.ok(normalizeLatexDelimiters(afterBlankValid).endsWith('$a + b$'));
+  assert.equal(containsMathSyntax('\\(\\)\\(x\\)'), true);
+  assert.equal(normalizeLatexDelimiters('\\(\\)\\(x\\)'), '\\(\\)$x$');
 });
 
 // 2) precompressDist 白盒验证
@@ -177,6 +199,24 @@ await check('3. precompressed-static 门卫、协商直传、no-transform、过�
   assert.equal(validateAndDecodeStaticPath({ originalUrl: '/assets/%ZZ.js' }).ok, false);
   assert.equal(validateAndDecodeStaticPath({ originalUrl: '/assets/a%00.js' }).ok, false);
   assert.equal(validateAndDecodeStaticPath({ originalUrl: '/assets/../package.json' }).ok, false);
+  // Windows 尾随点 / 尾随空格 / NTFS ADS 伴生文件绕过拦截（返 404）
+  for (const winBypass of [
+    '/assets/app.js.br.',
+    '/assets/app.js.br%20',
+    '/assets/app.js.br::$DATA',
+    '/assets/app.js.gz.',
+    '/assets/app.js.gz%20',
+    '/assets/app.js:stream',
+  ]) {
+    const r = validateAndDecodeStaticPath({ originalUrl: winBypass });
+    assert.equal(r.ok, false, `Windows 变体 ${winBypass} 必须拒绝`);
+    assert.equal(r.status, 404, `Windows 变体 ${winBypass} 须返 404`);
+  }
+  // 合法 /api 路由中的冒号（例如第三方网关 toolUseId）不得误伤
+  assert.equal(validateAndDecodeStaticPath({ originalUrl: '/api/sessions/sid/tool-payload/call:123' }).ok, true);
+  // 尾随斜杠标记检测
+  assert.equal(validateAndDecodeStaticPath({ originalUrl: '/assets/app.js/' }).hasTrailingSlash, true);
+  assert.equal(validateAndDecodeStaticPath({ originalUrl: '/assets/app.js' }).hasTrailingSlash, false);
 
   assert.equal(matchesWeakIfNoneMatch('W/"abc-br"', 'W/"abc-br"'), true);
   assert.equal(matchesWeakIfNoneMatch('"abc-br"', 'W/"abc-br"'), true);
@@ -248,11 +288,25 @@ await check('3. precompressed-static 门卫、协商直传、no-transform、过�
     assert.match(String(rNoT.headers.vary || ''), /accept-encoding/i);
     assert.ok(rNoT.body.equals(payload));
 
-    // 直访 .br/.gz -> 404
-    const rDirectBr = await httpReq(port, { reqPath: '/assets/bundle.js.br', headers: { 'Accept-Encoding': 'br' } });
-    assert.equal(rDirectBr.status, 404);
-    const rDirectGz = await httpReq(port, { reqPath: '/assets/bundle.js.GZ', headers: { 'Accept-Encoding': 'gzip' } });
-    assert.equal(rDirectGz.status, 404);
+    // 直访 .br/.gz 及 Windows 尾随点/尾随空格/NTFS ADS 绕过变体 -> 全部 404（绝不裸传伴生文件也不落 SPA）
+    for (const badComp of [
+      '/assets/bundle.js.br',
+      '/assets/bundle.js.GZ',
+      '/assets/bundle.js.br.',
+      '/assets/bundle.js.br%20',
+      '/assets/bundle.js.br::$DATA',
+      '/assets/bundle.js.gz.',
+    ]) {
+      const rBad = await httpReq(port, { reqPath: badComp, headers: { 'Accept-Encoding': 'br' } });
+      assert.equal(rBad.status, 404, `直访 ${badComp} 须返 404，实际 ${rBad.status}`);
+      assert.equal(rBad.text.includes('SPA'), false, `直访 ${badComp} 不得落入 SPA`);
+    }
+
+    // 普通文件带尾随斜杠：br 与 identity 行为一致（均不走预压直传 Content-Encoding: br）
+    const rSlashBr = await httpReq(port, { reqPath: '/assets/bundle.js/', headers: { 'Accept-Encoding': 'br' } });
+    const rSlashId = await httpReq(port, { reqPath: '/assets/bundle.js/', headers: { 'Accept-Encoding': 'identity' } });
+    assert.equal(rSlashBr.status, rSlashId.status, '尾随斜杠普通文件在 br 与 identity 下状态码须一致');
+    assert.equal(rSlashBr.headers['content-encoding'], undefined, '尾随斜杠普通文件不得走预压直传');
 
     // 目录级与文件级软链在 HEAD / identity / Range 下全 403
     for (const target of ['/assets/evil-file.js', '/assets/evil-dir/secret.js']) {
@@ -315,6 +369,39 @@ await check('5. App.jsx / MarkdownRenderer.jsx / SkinPanel.jsx 静态导入解�
     const html = fs.readFileSync(distIndex, 'utf8');
     assert.equal(/vendor-xterm|vendor-katex|SettingsPanel|ImagePanel|TerminalPanel/i.test(html), false, 'dist/index.html 首屏预加载标签不得包含重型懒加载 chunk');
   }
+});
+
+// 6) MarkdownRenderer.jsx hasLinkRefDefLine / splitStableStreamBlocks 跨行 O(n) 回归
+await check('6. splitStableStreamBlocks / hasLinkRefDefLine 跨行对抗输入严格 O(n) 且语义准确', async () => {
+  const requireCjs = createRequire(import.meta.url);
+  const esbuild = requireCjs(path.join(ROOT, 'client/node_modules/esbuild'));
+  const mdSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/MarkdownRenderer.jsx'), 'utf8');
+  const start = mdSrc.indexOf('// 线性无回溯判定是否存在链接引用定义行');
+  const end = mdSrc.indexOf('function buildRehypePluginsFor(');
+  assert.ok(start > 0 && end > start, '应定位到 hasLinkRefDefLine 与 splitStableStreamBlocks 定义');
+  const snippet = `${mdSrc.slice(start, end)}\nexport { hasLinkRefDefLine };\n`;
+  const compiled = esbuild.transformSync(snippet, { loader: 'js', format: 'cjs' }).code;
+  const mod = { exports: {} };
+  // eslint-disable-next-line no-new-func
+  new Function('exports', 'module', compiled)(mod.exports, mod);
+  const { hasLinkRefDefLine, splitStableStreamBlocks } = mod.exports;
+
+  // 语义边界验证
+  assert.equal(hasLinkRefDefLine('[a]: https://example.com'), true);
+  assert.equal(hasLinkRefDefLine('  > > - 1. [ref]: https://example.com'), true);
+  assert.equal(hasLinkRefDefLine('>[a]: url'), true);
+  assert.equal(hasLinkRefDefLine('[]: url'), false);
+  assert.equal(hasLinkRefDefLine('-[a]: url'), false);
+  assert.equal(hasLinkRefDefLine('1234567890. [a]: url'), false);
+
+  // 跨行对抗输入 O(n) 计时回归：'[a\n'.repeat(40000) + ']:'
+  const hostileLines = `${'[a\n'.repeat(40_000)}]:`;
+  const t0 = performance.now();
+  assert.equal(hasLinkRefDefLine(hostileLines), false);
+  const split = splitStableStreamBlocks(hostileLines);
+  const elapsed = performance.now() - t0;
+  assert.ok(Array.isArray(split.blocks), 'splitStableStreamBlocks 应正常返回切分结构');
+  assert.ok(elapsed < 100, `hasLinkRefDefLine / splitStableStreamBlocks 跨行对抗耗时过长 (${elapsed.toFixed(1)}ms)`);
 });
 
 console.log(`\ncheck-r398-m1-static-and-split: ${passed} passed, ${failed} failed`);

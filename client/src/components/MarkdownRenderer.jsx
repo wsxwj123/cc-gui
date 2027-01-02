@@ -597,9 +597,13 @@ function hasLinkRefDefLine(text) {
     }
 
     if (i < lineEnd && text.charCodeAt(i) === 91) { // '['
-      const closeIdx = text.indexOf(']', i + 1);
-      if (closeIdx > i + 1 && closeIdx + 1 < lineEnd && text.charCodeAt(closeIdx + 1) === 58) { // ']:'
-        return true;
+      for (let j = i + 1; j < lineEnd; j += 1) {
+        if (text.charCodeAt(j) === 93) { // ']'
+          if (j > i + 1 && j + 1 < lineEnd && text.charCodeAt(j + 1) === 58) { // ']:'
+            return true;
+          }
+          break;
+        }
       }
     }
 

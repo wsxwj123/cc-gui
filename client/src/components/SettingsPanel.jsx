@@ -545,7 +545,16 @@ export function SettingsPanel({
 
   // 「已保存」提示与滚动高亮环的短定时器统一登记,卸载 cleanup 全清
   const timersRef = useRef(new Set());
-  useEffect(() => () => { for (const t of timersRef.current) clearTimeout(t); timersRef.current.clear(); }, []);
+  const jumpTokenRef = useRef(0);
+  const jumpRetryTimerRef = useRef(null);
+  useEffect(() => () => {
+    for (const t of timersRef.current) clearTimeout(t);
+    timersRef.current.clear();
+    if (jumpRetryTimerRef.current) {
+      clearTimeout(jumpRetryTimerRef.current);
+      jumpRetryTimerRef.current = null;
+    }
+  }, []);
   const later = (fn, ms) => {
     const t = setTimeout(() => { timersRef.current.delete(t); fn(); }, ms);
     timersRef.current.add(t);
@@ -599,13 +608,28 @@ export function SettingsPanel({
         setExtensionsSubTab(inferredSub);
       }
       if (!section) return;
-      later(() => {
+      const token = ++jumpTokenRef.current;
+      if (jumpRetryTimerRef.current) {
+        clearTimeout(jumpRetryTimerRef.current);
+        jumpRetryTimerRef.current = null;
+      }
+      const startedAt = Date.now();
+      const maxWaitMs = 1500;
+      const tryLocate = () => {
+        jumpRetryTimerRef.current = null;
+        if (token !== jumpTokenRef.current) return;
         const el = document.getElementById(section);
-        if (!el) return;
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        el.classList.add('ring-2', 'ring-accent', 'ring-offset-2', 'rounded-lg');
-        later(() => el.classList.remove('ring-2', 'ring-accent', 'ring-offset-2'), 2000);
-      }, 80);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.classList.add('ring-2', 'ring-accent', 'ring-offset-2', 'rounded-lg');
+          later(() => el.classList.remove('ring-2', 'ring-accent', 'ring-offset-2'), 2000);
+          return;
+        }
+        if (Date.now() - startedAt < maxWaitMs) {
+          jumpRetryTimerRef.current = setTimeout(tryLocate, 60);
+        }
+      };
+      jumpRetryTimerRef.current = setTimeout(tryLocate, 80);
     };
     if (!bypassGuard && typeof beforeTabChange === 'function' && targetTab && normalizeSettingsTab(targetTab) !== tab) {
       void beforeTabChange(execJump);

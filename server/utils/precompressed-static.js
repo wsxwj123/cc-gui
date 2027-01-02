@@ -24,6 +24,7 @@ const NEGOTIABLE_MIME_BY_EXT = Object.freeze({
 const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i;
 const COMP_EXT_RE = /\.(?:br|gz)$/i;
+const WIN_TRAILING_DOT_OR_SPACE_RE = /[. ]$/;
 const NO_TRANSFORM_RE = /(?:^|,)\s*no-transform(?:\s*=|\s*,|\s*$)/i;
 
 function stripQueryAndFragment(rawTarget) {
@@ -176,7 +177,19 @@ export function validateAndDecodeStaticPath(req) {
   }
 
   const decodedPath = segments.length ? `/${segments.join('/')}` : '/';
-  return { ok: true, segments, decodedPath };
+  const hasTrailingSlash = rawPath.length > 1 && rawPath.endsWith('/');
+
+  // 非 /api 静态路径额外拦截 Windows NTFS ADS（含 ':'）及 NTFS 自动剥离的尾随点/尾随空格，
+  // 杜绝 `.js.br.` / `.js.br%20` / `.js.br::$DATA` 绕过伴生文件 404 门禁。
+  if (!isApiDecodedPath(decodedPath)) {
+    for (const seg of segments) {
+      if (seg.includes(':') || WIN_TRAILING_DOT_OR_SPACE_RE.test(seg)) {
+        return { ok: false, status: 404, code: 'NOT_FOUND' };
+      }
+    }
+  }
+
+  return { ok: true, segments, decodedPath, hasTrailingSlash };
 }
 
 function isApiDecodedPath(decodedPath) {
@@ -220,7 +233,7 @@ export function createPrecompressedStaticMiddleware(clientDist, options = {}) {
       return sendStaticReject(res, checked.status, checked.code, '非法静态资源路径');
     }
 
-    const { segments, decodedPath } = checked;
+    const { segments, decodedPath, hasTrailingSlash } = checked;
 
     // 合法 /api 或 /api/* 放行交给下游 API 404 JSON 处理
     if (isApiDecodedPath(decodedPath)) {
@@ -289,6 +302,15 @@ export function createPrecompressedStaticMiddleware(clientDist, options = {}) {
     }
     if (!isPathInside(realOrig, realDist)) {
       return sendStaticReject(res, 403, 'STATIC_PATH_FORBIDDEN', '禁止访问发布目录外路径');
+    }
+    // 双保险：realpath 解析后的最终真实路径同样严禁裸暴露 .br/.gz 伴生文件（防 Windows NTFS 别名绕过）
+    if (COMP_EXT_RE.test(realOrig)) {
+      return sendStaticReject(res, 404, 'NOT_FOUND', 'Not found');
+    }
+
+    // 普通文件带尾随斜杠时不走预压直传，统一回退 express.static 保持 br 与 identity 行为一致
+    if (hasTrailingSlash) {
+      return next();
     }
 
     // ── 第二步：可协商文本静态资源绕过判断与 Vary: Accept-Encoding 补齐 ──

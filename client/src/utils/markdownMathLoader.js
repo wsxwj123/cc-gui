@@ -160,7 +160,7 @@ function findInlineDollarClose(text, openPos) {
   return -1;
 }
 
-/** 扫描成对 `$$...$$`，返回闭合 `$$` 第二个 `$` 的下标，未闭合或纯空返回 -1。 */
+/** 扫描成对 `$$...$$`，返回 `{ closeEnd, scannedTo }`（未闭合或纯空时 `closeEnd = -1`）。 */
 function findDisplayDollarClose(text, openPos) {
   const len = text.length;
   let hasNonSpace = false;
@@ -172,26 +172,31 @@ function findDisplayDollarClose(text, openPos) {
       continue;
     }
     if (c === 36 && i + 1 < len && text.charCodeAt(i + 1) === 36) {
-      return hasNonSpace ? i + 1 : -1;
+      return hasNonSpace ? { closeEnd: i + 1, scannedTo: i + 1 } : { closeEnd: -1, scannedTo: i };
     }
     if (!isWhitespaceCode(c)) hasNonSpace = true;
   }
-  return -1;
+  return { closeEnd: -1, scannedTo: len };
 }
 
-/** 扫描成对 `\(...\)` 或 `\[...\]`，返回闭合反斜杠后的终止符下标，未闭合或纯空返回 -1。 */
+/**
+ * 扫描成对 `\(...\)` 或 `\[...\]`，返回 `{ closeEnd, scannedTo }`：
+ * - 命中时 `closeEnd` 为闭合反斜杠后的终止符下标；
+ * - 未命中（空内容、遇空行阻断或扫到文末）时 `closeEnd = -1`，`scannedTo` 为高水位停止位置，
+ *   调用方跳过 `i < failUntil` 的同类型开定界符，保证严格 O(n) 线性复杂度。
+ */
 function findSlashDelimClose(text, openPos, closeCharCode, disallowBlankLine) {
   const len = text.length;
   let hasNonSpace = false;
   for (let i = openPos + 2; i < len; i += 1) {
     const c = text.charCodeAt(i);
     if (disallowBlankLine && c === 10 && isBlankLineAt(text, i)) {
-      return -1;
+      return { closeEnd: -1, scannedTo: i };
     }
     if (c === 92 && i + 1 < len) {
       const next = text.charCodeAt(i + 1);
       if (next === closeCharCode) {
-        return hasNonSpace ? i + 1 : -1;
+        return hasNonSpace ? { closeEnd: i + 1, scannedTo: i + 1 } : { closeEnd: -1, scannedTo: i };
       }
       hasNonSpace = true;
       i += 1;
@@ -199,7 +204,7 @@ function findSlashDelimClose(text, openPos, closeCharCode, disallowBlankLine) {
     }
     if (!isWhitespaceCode(c)) hasNonSpace = true;
   }
-  return -1;
+  return { closeEnd: -1, scannedTo: len };
 }
 
 /**
@@ -219,6 +224,9 @@ export function containsMathSyntax(text) {
   const lastCloseParen = text.lastIndexOf('\\)');
   const lastCloseBracket = text.lastIndexOf('\\]');
   const lastDollar = text.lastIndexOf('$');
+  let parenFailUntil = -1;
+  let bracketFailUntil = -1;
+  let displayDollarFailUntil = -1;
 
   while (i < len) {
     if (atLineStart) {
@@ -270,12 +278,14 @@ export function containsMathSyntax(text) {
     // 反斜杠：识别 \(...\) / \[...\] 或跳过转义字符（如 \$、\\）
     if (c === 92 && i + 1 < len) {
       const next = text.charCodeAt(i + 1);
-      if (next === 40 && i < lastCloseParen) { // \(
-        const closeEnd = findSlashDelimClose(text, i, 41, true); // \)
-        if (closeEnd !== -1) return true;
-      } else if (next === 91 && i < lastCloseBracket) { // \[
-        const closeEnd = findSlashDelimClose(text, i, 93, false); // \]
-        if (closeEnd !== -1) return true;
+      if (next === 40 && i < lastCloseParen && i >= parenFailUntil) { // \(
+        const res = findSlashDelimClose(text, i, 41, true); // \)
+        if (res.closeEnd !== -1) return true;
+        if (res.scannedTo > parenFailUntil) parenFailUntil = res.scannedTo;
+      } else if (next === 91 && i < lastCloseBracket && i >= bracketFailUntil) { // \[
+        const res = findSlashDelimClose(text, i, 93, false); // \]
+        if (res.closeEnd !== -1) return true;
+        if (res.scannedTo > bracketFailUntil) bracketFailUntil = res.scannedTo;
       }
       i += 2;
       continue;
@@ -288,8 +298,11 @@ export function containsMathSyntax(text) {
         continue;
       }
       if (i + 1 < len && text.charCodeAt(i + 1) === 36) {
-        const closeEnd = findDisplayDollarClose(text, i);
-        if (closeEnd !== -1) return true;
+        if (i >= displayDollarFailUntil) {
+          const res = findDisplayDollarClose(text, i);
+          if (res.closeEnd !== -1) return true;
+          if (res.scannedTo > displayDollarFailUntil) displayDollarFailUntil = res.scannedTo;
+        }
         i += 2;
         continue;
       }
@@ -324,6 +337,8 @@ export function normalizeLatexDelimiters(text) {
   const unclosedTicks = new Set();
   const lastCloseParen = text.lastIndexOf('\\)');
   const lastCloseBracket = text.lastIndexOf('\\]');
+  let parenFailUntil = -1;
+  let bracketFailUntil = -1;
 
   while (i < len) {
     if (atLineStart) {
@@ -373,24 +388,26 @@ export function normalizeLatexDelimiters(text) {
 
     if (c === 92 && i + 1 < len) {
       const next = text.charCodeAt(i + 1);
-      if (next === 40 && i < lastCloseParen) { // \(
-        const closeEnd = findSlashDelimClose(text, i, 41, true);
-        if (closeEnd !== -1) {
-          const inner = text.slice(i + 2, closeEnd - 1).trim();
+      if (next === 40 && i < lastCloseParen && i >= parenFailUntil) { // \(
+        const res = findSlashDelimClose(text, i, 41, true);
+        if (res.closeEnd !== -1) {
+          const inner = text.slice(i + 2, res.closeEnd - 1).trim();
           out += `${text.slice(lastCopy, i)}$${inner}$`;
-          i = closeEnd + 1;
+          i = res.closeEnd + 1;
           lastCopy = i;
           continue;
         }
-      } else if (next === 91 && i < lastCloseBracket) { // \[
-        const closeEnd = findSlashDelimClose(text, i, 93, false);
-        if (closeEnd !== -1) {
-          const inner = text.slice(i + 2, closeEnd - 1).trim();
+        if (res.scannedTo > parenFailUntil) parenFailUntil = res.scannedTo;
+      } else if (next === 91 && i < lastCloseBracket && i >= bracketFailUntil) { // \[
+        const res = findSlashDelimClose(text, i, 93, false);
+        if (res.closeEnd !== -1) {
+          const inner = text.slice(i + 2, res.closeEnd - 1).trim();
           out += `${text.slice(lastCopy, i)}$$\n${inner}\n$$`;
-          i = closeEnd + 1;
+          i = res.closeEnd + 1;
           lastCopy = i;
           continue;
         }
+        if (res.scannedTo > bracketFailUntil) bracketFailUntil = res.scannedTo;
       }
       i += 2;
       continue;
