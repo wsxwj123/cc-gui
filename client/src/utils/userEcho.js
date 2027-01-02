@@ -31,9 +31,9 @@ export function userEchoMessageUuids(m) {
 
 export function isSameSessionSelection(prev, curr) {
   if (!prev || !curr || typeof prev !== 'object' || typeof curr !== 'object') return false;
-  if (typeof prev.projectHash !== 'string' || !prev.projectHash || prev.projectHash !== curr.projectHash) {
-    return false;
-  }
+  const prevPh = typeof prev.projectHash === 'string' ? prev.projectHash.trim() : '';
+  const currPh = typeof curr.projectHash === 'string' ? curr.projectHash.trim() : '';
+  if (!prevPh || prevPh !== currPh) return false;
   if (Boolean(prev.sideBranchDraft) !== Boolean(curr.sideBranchDraft)) return false;
   const prevSid = typeof prev.sessionId === 'string' ? prev.sessionId.trim().toLowerCase() : '';
   const currSid = typeof curr.sessionId === 'string' ? curr.sessionId.trim().toLowerCase() : '';
@@ -41,7 +41,9 @@ export function isSameSessionSelection(prev, curr) {
     return prevSid === currSid;
   }
   if (!prevSid && !currSid) {
-    return typeof prev.draftId === 'string' && !!prev.draftId && prev.draftId === curr.draftId;
+    const prevDraft = typeof prev.draftId === 'string' ? prev.draftId.trim() : '';
+    const currDraft = typeof curr.draftId === 'string' ? curr.draftId.trim() : '';
+    return !!prevDraft && prevDraft === currDraft;
   }
   return false;
 }

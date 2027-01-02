@@ -8022,44 +8022,54 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
         return out;
       };
+    const makeTextMatcher = () => {
+      const rawSet = new Set();
+      const normSet = new Set();
+      const sqSet = new Set();
+      return {
+        add(raw) {
+          const norm = normEcho(raw);
+          if (norm) {
+            rawSet.add(raw);
+            normSet.add(norm);
+          }
+          const sq = squashEcho(raw);
+          if (sq) sqSet.add(sq);
+        },
+        has(raw) {
+          const norm = normEcho(raw);
+          if (!norm) return false;
+          if (rawSet.has(raw) || normSet.has(norm)) return true;
+          const sq = squashEcho(raw);
+          return !!(sq && sqSet.has(sq));
+        },
+      };
+    };
     const localUserUuids = new Set();
-    const localUserRawTexts = new Set();
-    const localUserNormTexts = new Set();
-    const localUserSquashedTexts = new Set();
+    const localUserTexts = makeTextMatcher();
+    // 仅收纳无真实 UUID 的本地气泡文本：当历史条带真实 UUID 但未命中 localUserUuids 时，
+    // 严禁拿异 UUID 的本地气泡文本把上轮历史藏到归 0，只能与无真实 UUID 的本地气泡对照。
+    const localUntrackedTexts = makeTextMatcher();
     for (const lm of visibleChat) {
       if (lm?.type !== 'user') continue;
-      for (const uid of echoUuidsOf(lm)) localUserUuids.add(uid);
+      const lmIds = echoUuidsOf(lm);
+      for (const uid of lmIds) localUserUuids.add(uid);
       const raw = msgTextOf(lm);
-      const norm = normEcho(raw);
-      if (norm) {
-        localUserRawTexts.add(raw);
-        localUserNormTexts.add(norm);
-      }
-      const sq = squashEcho(raw);
-      if (sq) localUserSquashedTexts.add(sq);
+      localUserTexts.add(raw);
+      if (lmIds.length === 0) localUntrackedTexts.add(raw);
     }
-    const localUserTexts = {
-      has(raw) {
-        const norm = normEcho(raw);
-        if (!norm) return false;
-        if (localUserRawTexts.has(raw) || localUserNormTexts.has(norm)) return true;
-        const sq = squashEcho(raw);
-        return !!(sq && localUserSquashedTexts.has(sq));
-      },
-    };
-    const hasLocalUuid = (item) => {
-      if (localUserUuids.size === 0) return false;
-      for (const uid of echoUuidsOf(item)) {
-        if (localUserUuids.has(uid)) return true;
-      }
-      return false;
-    };
-    // 本轮尾部界线：位于其后的历史记录中不再有 turn 或更晚的非 steered user。
-    // 跨 sinceTs 的 UUID 隐藏仅允许作用于尾部本轮，绝不抽走旧轮次历史（避免残留旧本地气泡打乱时序）。
+    // 本轮尾部界线：不可越过 turn、非 steered user 或任意 isPreCut 保留条目（compact / task-notice / 旧轮 steered 等），
+    // 仅跳过 ts >= cut.sinceTs 的本轮截断非用户/本轮 steered。跨 sinceTs 的 UUID 隐藏严格限于尾部本轮，不抽走旧轮历史。
     let tailUserBoundaryIdx = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const item = messages[i];
-      if (item?.type === 'turn' || (item?.type === 'user' && !item.steered)) {
+      const itemTs = item?.timestamp ? Date.parse(item.timestamp) : NaN;
+      if (
+        item?.type === 'turn'
+        || (item?.type === 'user' && !item.steered)
+        || !Number.isFinite(itemTs)
+        || itemTs < cut.sinceTs
+      ) {
         tailUserBoundaryIdx = i;
         break;
       }
@@ -8067,8 +8077,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const next = messages.filter((m, idx) => {
       const ts = m?.timestamp ? Date.parse(m.timestamp) : NaN;
       const isPreCut = !Number.isFinite(ts) || ts < cut.sinceTs;
-      if (!m?.steered && m?.type === 'user' && hasLocalUuid(m)) {
-        if (!isPreCut || idx >= tailUserBoundaryIdx) return false;
+      if (!m?.steered && m?.type === 'user') {
+        const histIds = echoUuidsOf(m);
+        if (histIds.length > 0) {
+          let matchedUuid = false;
+          if (localUserUuids.size > 0) {
+            for (let j = 0; j < histIds.length; j += 1) {
+              if (localUserUuids.has(histIds[j])) {
+                matchedUuid = true;
+                break;
+              }
+            }
+          }
+          if (matchedUuid) {
+            if (!isPreCut || idx >= tailUserBoundaryIdx) return false;
+          } else if (!isPreCut) {
+            return !localUntrackedTexts.has(msgTextOf(m));
+          }
+        }
       }
       return !Number.isFinite(ts) || ts < cut.sinceTs
         || (!m.steered && m.type === 'user' && !localUserTexts.has(msgTextOf(m)));

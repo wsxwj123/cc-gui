@@ -204,6 +204,21 @@ const base = '2026-10-21T11:48:50.000Z';
     '双方 projectHash 为空串必须返回 false',
   );
   assert.equal(
+    isSameSessionSelection({ sessionId: 's1', projectHash: '   ' }, { sessionId: 's1', projectHash: '   ' }),
+    false,
+    '双方 projectHash 为纯空白串必须返回 false',
+  );
+  assert.equal(
+    isSameSessionSelection({ projectHash: 'p1', draftId: '   ' }, { projectHash: 'p1', draftId: '   ' }),
+    false,
+    '双方 draftId 为纯空白串必须返回 false',
+  );
+  assert.equal(
+    isSameSessionSelection({ projectHash: ' p1 ', draftId: ' d1 ' }, { projectHash: 'p1', draftId: 'd1' }),
+    true,
+    '合法 projectHash 与 draftId 首尾空白规范化后一致返回 true',
+  );
+  assert.equal(
     isSameSessionSelection(
       { projectHash: 'p1', draftId: 'd1', sideBranchDraft: false },
       { projectHash: 'p1', draftId: 'd1', sideBranchDraft: true },
@@ -381,6 +396,182 @@ const base = '2026-10-21T11:48:50.000Z';
     assert.equal(idx.has(u('chat-user-newer', '继续', iso(10_001))), false, '严格保持 latest >= ts 零容差防 R37 误删');
     // 空串永不误匹配
     assert.equal(idx.has(u('chat-user-blank', '   ', iso(0))), false, '空串不误判为已落盘');
+  }
+
+  // 12e 重要 #1 回归：客户端慢 5s 连发同文本（H1.ts >= cut.sinceTs），visibleMessages 不得拿异 UUID 的 L2 文本藏掉 H1
+  {
+    const h1 = u(u1, '继续', iso(5_000));
+    const h2 = u(u2, '继续', iso(7_000));
+    const l2 = u('chat-user-2', '继续', iso(2_000), { messageUuid: u2 });
+    const cut = { sinceTs: Date.parse(iso(2_000)), keepUser: true };
+
+    // 情况 A：H2 已落盘
+    const visWithH2 = evalVisibleMessages({
+      messages: [h1, h2],
+      streamHistCutoff: cut,
+      streamOwnerKey: 'sid-1',
+      sessionQueueKey: 'sid-1',
+      visibleChat: [l2],
+    });
+    assert.deepEqual(visWithH2.map((m) => m.uuid), [u1], '客户端慢 5s 且 H2 已落盘：H1 保留，仅藏 H2');
+    assert.deepEqual(
+      [...visWithH2, ...dropStaleUserEchoes([l2], visWithH2, textOf)].map((m) => m.uuid),
+      [u1, 'chat-user-2'],
+      '客户端慢 5s 且 H2 已落盘：联合结果 H1 与 L2 各恰 1 份，绝不归 0',
+    );
+
+    // 情况 B：H2 尚未落盘
+    const visWithoutH2 = evalVisibleMessages({
+      messages: [h1],
+      streamHistCutoff: cut,
+      streamOwnerKey: 'sid-1',
+      sessionQueueKey: 'sid-1',
+      visibleChat: [l2],
+    });
+    assert.deepEqual(visWithoutH2.map((m) => m.uuid), [u1], '客户端慢 5s 且 H2 未落盘：H1 仍保留不被 L2 误藏');
+    assert.deepEqual(
+      [...visWithoutH2, ...dropStaleUserEchoes([l2], visWithoutH2, textOf)].map((m) => m.uuid),
+      [u1, 'chat-user-2'],
+      '客户端慢 5s 且 H2 未落盘：联合结果 H1 与 L2 各恰 1 份',
+    );
+  }
+
+  // 12f 重要 #2 回归：tailUserBoundaryIdx 不得越过 compact / task-notice 等 isPreCut 保留条目，防历史倒挂
+  {
+    const h1 = u(u1, '第一问', iso(0));
+    const l1Stale = u('chat-user-1', '第一问', iso(0), { messageUuid: u1 });
+    const l2Fresh = u('chat-user-2', '第二问', iso(10_000), { messageUuid: u2 });
+    const cut = { sinceTs: Date.parse(iso(9_500)), keepUser: true };
+
+    for (const mid of [
+      { uuid: 'compact-1', type: 'compact', timestamp: iso(5_000) },
+      { uuid: 'notice-1', type: 'task-notice', text: '<task-notification>ok</task-notification>', timestamp: iso(5_000) },
+    ]) {
+      const vis = evalVisibleMessages({
+        messages: [h1, mid],
+        streamHistCutoff: cut,
+        streamOwnerKey: 'sid-1',
+        sessionQueueKey: 'sid-1',
+        visibleChat: [l1Stale, l2Fresh],
+      });
+      assert.deepEqual(
+        vis.map((m) => m.uuid),
+        [u1, mid.uuid],
+        `isPreCut 保留项 ${mid.type} 之前的 H1 绝不被抽走`,
+      );
+      const rendered = [...vis, ...dropStaleUserEchoes([l1Stale, l2Fresh], vis, textOf)];
+      assert.deepEqual(
+        rendered.map((m) => m.uuid),
+        [u1, mid.uuid, 'chat-user-2'],
+        `最终渲染顺序严格保持 [H1, ${mid.uuid}, L2]，不发生时序倒挂`,
+      );
+    }
+
+    // 反面验证：跨端慢时钟的本轮末尾 [H0, t0, H1(u1, ts=8000)]（其后无任何保留项）仍可正常由本地 L1 单源画
+    const h0 = u('00000000-0000-4000-8000-000000000000', '旧问', iso(0));
+    const t0 = t('turn-0', '旧答', iso(1_000));
+    const hTailSlow = u(u1, '新问', iso(8_000));
+    const lTail = u('chat-user-tail', '新问', iso(10_000), { messageUuid: u1 });
+    const visTail = evalVisibleMessages({
+      messages: [h0, t0, hTailSlow],
+      streamHistCutoff: cut,
+      streamOwnerKey: 'sid-1',
+      sessionQueueKey: 'sid-1',
+      visibleChat: [lTail],
+    });
+    assert.deepEqual(visTail.map((m) => m.uuid), [h0.uuid, 'turn-0'], '本轮末尾慢时钟 user 正常由本地气泡单源渲染');
+  }
+
+  // 12g 空文本仅附件同 messageUuid 与异 messageUuid 在三处完全对称
+  {
+    const att = [{ kind: 'image', name: 'pic.png' }];
+    const hAtt = u(u1, '', iso(10_200), { attachments: att });
+    const lSame = u('chat-user-att1', '', iso(10_000), { messageUuid: u1, attachments: att });
+    const lDiff = u('chat-user-att2', '', iso(10_000), { messageUuid: u2, attachments: att });
+    const cut = { sinceTs: Date.parse(iso(10_000)), keepUser: true };
+
+    // 同 messageUuid：三处一致认领
+    const idx = makePersistedIndex([hAtt]);
+    assert.equal(idx.has(lSame), true, '空文本仅附件同 messageUuid 在 makePersistedIndex 命中');
+    assert.equal(idx.has(lDiff), false, '空文本仅附件异 messageUuid 在 makePersistedIndex 不误判');
+    assert.deepEqual(
+      evalVisibleMessages({ messages: [hAtt], streamHistCutoff: cut, streamOwnerKey: 's', sessionQueueKey: 's', visibleChat: [lSame] }),
+      [],
+      '空文本仅附件同 messageUuid 在 visibleMessages 由本地气泡单源渲染',
+    );
+    assert.deepEqual(
+      evalVisibleMessages({ messages: [hAtt], streamHistCutoff: cut, streamOwnerKey: 's', sessionQueueKey: 's', visibleChat: [lDiff] }).map((m) => m.uuid),
+      [u1],
+      '空文本仅附件异 messageUuid 在 visibleMessages 互不误藏',
+    );
+    assert.deepEqual(dropStaleUserEchoes([lSame], [hAtt], textOf), [], '空文本仅附件同 messageUuid 在 dropStaleUserEchoes 消重');
+    assert.deepEqual(dropStaleUserEchoes([lDiff], [hAtt], textOf), [lDiff], '空文本仅附件异 messageUuid 在 dropStaleUserEchoes 保留');
+  }
+
+  // 12h 原型链敏感键（__proto__ / constructor / toString）安全无污染
+  {
+    for (const key of ['__proto__', 'constructor', 'toString']) {
+      const hProto = u(key, key, iso(10_100));
+      const lProtoSame = u('chat-user-p1', key, iso(10_000), { messageUuid: key });
+      const lProtoDiff = u('chat-user-p2', key, iso(10_000), { messageUuid: `${key}-other` });
+      const idx = makePersistedIndex([hProto]);
+      assert.equal(idx.has(lProtoSame), true, `原型键 ${key} 同 ID 正常命中`);
+      assert.equal(idx.has(lProtoDiff), false, `原型键 ${key} 异 ID 不误判`);
+      assert.deepEqual(dropStaleUserEchoes([lProtoSame, lProtoDiff], [hProto], textOf), [lProtoDiff]);
+      const vis = evalVisibleMessages({
+        messages: [hProto],
+        streamHistCutoff: { sinceTs: Date.parse(iso(10_000)), keepUser: true },
+        streamOwnerKey: 's',
+        sessionQueueKey: 's',
+        visibleChat: [lProtoDiff],
+      });
+      assert.deepEqual(vis.map((m) => m.uuid), [key], `原型键 ${key} 异 ID 在 visibleMessages 不误藏`);
+    }
+  }
+
+  // 12i visibleMessages 无注入内联回退与注入 userEcho.js 导出实现行为完全一致
+  {
+    const evalVisibleFallback = new Function(
+      `${msgTextMatch[0]}\n`
+      + `return function evalVisibleMessages({ messages, streamHistCutoff, streamOwnerKey, sessionQueueKey, visibleChat = [] }) {\n`
+      + `${appSrc.slice(vmStart + vmStartMarker.length, vmEnd)}\n`
+      + `};`,
+    )();
+    const scenarios = [
+      // mergedUuids + 跨端慢时钟尾部
+      {
+        messages: [
+          u(u1, '合批前', iso(1_000)),
+          t('t-fb', '答', iso(2_000)),
+          u(u2, '合批\n正文', iso(8_000), { mergedUuids: [u2, u3] }),
+        ],
+        streamHistCutoff: { sinceTs: Date.parse(iso(9_500)), keepUser: true },
+        streamOwnerKey: 's',
+        sessionQueueKey: 's',
+        visibleChat: [u('chat-user-fb', '不同文案', iso(10_000), { messageUuid: u3.toUpperCase() })],
+      },
+      // 慢时钟异 UUID 同文本 + CRLF
+      {
+        messages: [u(u1, '第一行\n第二行', iso(5_000)), u(u2, '第一行\n第二行', iso(7_000))],
+        streamHistCutoff: { sinceTs: Date.parse(iso(2_000)), keepUser: true },
+        streamOwnerKey: 's',
+        sessionQueueKey: 's',
+        visibleChat: [u('chat-user-fb2', '第一行\r\n第二行', iso(2_000), { messageUuid: u2 })],
+      },
+      // isPreCut compact 之前的旧轮次
+      {
+        messages: [u(u1, '旧问', iso(0)), { uuid: 'c-fb', type: 'compact', timestamp: iso(5_000) }],
+        streamHistCutoff: { sinceTs: Date.parse(iso(9_500)), keepUser: true },
+        streamOwnerKey: 's',
+        sessionQueueKey: 's',
+        visibleChat: [u('chat-user-fb3', '旧问', iso(0), { messageUuid: u1 })],
+      },
+    ];
+    for (let i = 0; i < scenarios.length; i += 1) {
+      const injectedOut = evalVisibleMessages(scenarios[i]).map((m) => m.uuid);
+      const fallbackOut = evalVisibleFallback(scenarios[i]).map((m) => m.uuid);
+      assert.deepEqual(fallbackOut, injectedOut, `visibleMessages 内联回退与模块导入行为必须一致 (case #${i})`);
+    }
   }
 }
 
