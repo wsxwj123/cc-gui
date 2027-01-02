@@ -1221,7 +1221,7 @@ fn find_system_node() -> Option<PathBuf> {
         const NO_WINDOW: u32 = 0x08000000; // CREATE_NO_WINDOW:GUI 进程下不闪黑窗
         if let Ok(out) = std::process::Command::new("powershell")
             .args([
-                "-NoProfile", "-NonInteractive", "-Command",
+                "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
                 "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User')",
             ])
             .creation_flags(NO_WINDOW)
@@ -1237,7 +1237,7 @@ fn find_system_node() -> Option<PathBuf> {
             }
         }
         if let Ok(out) = std::process::Command::new("cmd")
-            .args(["/c", "chcp 65001 >nul && where node"])
+            .args(["/d", "/c", "chcp 65001 >nul 2>&1 & where.exe node"])
             .creation_flags(NO_WINDOW)
             .output()
         {

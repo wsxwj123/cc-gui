@@ -424,7 +424,12 @@ async function httpGetText(url, headers = {}, opts = {}) {
     const proxy = await detectLocalProxy().catch(() => null);
     if (!proxy) throw err;
     const maxTimeSec = Math.max(1, Math.min(15, Math.ceil(timeoutMs / 1000)));
-    const { stdout } = await execFileP('curl', ['-fsSL', '--max-time', String(maxTimeSec), '-x', proxy, url], { timeout: maxTimeSec * 1000 + 5000 });
+    const ua = mergedHeaders['User-Agent'] || mergedHeaders['user-agent'] || 'claude-gui-version-check';
+    const { stdout } = await execFileP(
+      'curl',
+      ['-fsSL', '-A', ua, '--max-time', String(maxTimeSec), '-x', proxy, url],
+      { timeout: maxTimeSec * 1000 + 5000, windowsHide: true },
+    );
     return stdout;
   }
 }
