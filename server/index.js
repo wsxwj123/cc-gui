@@ -149,7 +149,7 @@ import {
 } from './services/auth.js';
 import { setupFileWatcher } from './services/file-watcher.js';
 import { readStats as readSessionIndexStats } from './services/session-index.js';
-import { clients, broadcast, broadcastLocalOnly } from './broadcast.js';
+import { clients, broadcast, broadcastLocalOnly, sendToClient } from './broadcast.js';
 import { getDefaultModel, getAvailableModels, setDefaultModel } from './services/model-resolver.js';
 import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.js';
 import { readdir } from 'fs/promises';
@@ -1506,6 +1506,14 @@ void sweepOrphanTmpSettings().catch(() => {});
 // r338: 主 /ws 与 /ws/managed-browser 统一使用 noServer: true，经单一 server.on('upgrade') 路由。
 const wss = new WebSocketServer({
   noServer: true,
+  maxPayload: 2 * 1024 * 1024,
+  perMessageDeflate: {
+    threshold: 1024,
+    concurrencyLimit: 10,
+    zlibDeflateOptions: { level: 3 },
+    clientNoContextTakeover: true,
+    serverNoContextTakeover: true,
+  },
 });
 
 function writeUpgradeReject(socket, status, reason) {
@@ -1795,11 +1803,11 @@ wss.on('connection', (ws, req) => {
   if (!isTauriHost() && wsCtx.browserProposalAuthed) {
     if (wsCtx.isLocal) {
       try {
-        ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
+        ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), { compress: false }, () => {});
       } catch { /* 连接已不可写:无其他副作用 */ }
     } else if (!wsCtx.isTunnelRestricted) {
       try {
-        ws.send(JSON.stringify({ type: 'subsession-proposals:token', token: getProposalToken() }), () => {});
+        ws.send(JSON.stringify({ type: 'subsession-proposals:token', token: getProposalToken() }), { compress: false }, () => {});
       } catch { /* 连接已不可写:无其他副作用 */ }
     }
   }
@@ -1853,7 +1861,7 @@ wss.on('connection', (ws, req) => {
         wsCtx.tauriAuthed = true;
         registerAuthedWs();
         if (ws.readyState === 1) {
-          try { ws.send(JSON.stringify({ type: 'auth:ok' })); } catch {}
+          try { ws.send(JSON.stringify({ type: 'auth:ok' }), { compress: false }); } catch {}
         }
         sendInitialModelFrame();
         return;
@@ -1879,7 +1887,7 @@ wss.on('connection', (ws, req) => {
       return;
     }
     if (msg?.type === 'ping' && ws.readyState === 1) {
-      ws.send('{"type":"pong"}');
+      sendToClient(ws, { type: 'pong' });
       return;
     }
     // 动态托管隧道正向白名单：除 ping 与 session-focus 外，其余任意控制帧一律拒绝并记审计

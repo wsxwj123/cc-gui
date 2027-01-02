@@ -336,9 +336,31 @@ export function sendSessionFocus(sessionIds) {
   }
 }
 
+const WS_HEALTHY_LAST_MSG_MS = 35_000;
+const WS_PONG_FAST_CHECK_MS = 8_000;
+const WS_RESYNC_THROTTLE_MS = 3_000;
+
+export function isWsConnectionHealthy({
+  readyState,
+  tauriAuthPending = false,
+  pongTimedOut = false,
+  lastMsgAt = 0,
+  now = Date.now(),
+}) {
+  return Boolean(
+    readyState === 1
+    && !tauriAuthPending
+    && !pongTimedOut
+    && (now - lastMsgAt <= WS_HEALTHY_LAST_MSG_MS),
+  );
+}
+
 export function useWebSocket() {
   const wsRef = useRef(null);
   const reconnectRef = useRef(null);
+  const pongTimerRef = useRef(null);
+  const pongTimedOutRef = useRef(false);
+  const lastResyncAtRef = useRef(0);
   // 最近一次收到任何入站消息(含 pong)的时间。心跳据此判定"半死连接":
   // Tailscale/手机网络下 TCP 常名存实亡却不触发 onclose,旧实现永远不重连 →
   // 卡片推不到、点了也发不出(手机端"卡片不出来/没反应"的根因)。
@@ -353,6 +375,50 @@ export function useWebSocket() {
     // 是否已成功连过一次:重连成功(非首连)才发 cgui:ws-reconnected 让各处对账,
     // 首连不发(组件挂载本来就全量拉取,再发一次是浪费)。
     let hadConnected = false;
+
+    function clearPongTimer() {
+      if (pongTimerRef.current) {
+        clearTimeout(pongTimerRef.current);
+        pongTimerRef.current = null;
+      }
+    }
+
+    function markInboundActivity() {
+      lastMsgRef.current = Date.now();
+      pongTimedOutRef.current = false;
+      clearPongTimer();
+    }
+
+    function runSilentResync() {
+      window.dispatchEvent(new CustomEvent('cgui:ws-reconnected'));
+      void useAutomationStore.getState().reconcileOnReconnect();
+      void useStore.getState().hydratePinned?.({ includeMeta: true });
+      void useStore.getState().hydrateSidebarView?.();
+      void useStore.getState().hydrateSideBranches?.();
+      void useStore.getState().hydrateBusySendMode?.();
+      const openSids = new Set();
+      for (const p of (useStore.getState().paneSessions || [])) {
+        if (p?.sessionId && !p.draft) openSids.add(p.sessionId);
+      }
+      for (const sid of openSids) {
+        void useStore.getState().fetchSubsessionProposals?.(sid, { silent: true });
+      }
+    }
+
+    function sendPingWithPongCheck(ws) {
+      clearPongTimer();
+      try {
+        ws.send('{"type":"ping"}');
+      } catch {
+        return;
+      }
+      pongTimerRef.current = setTimeout(() => {
+        pongTimerRef.current = null;
+        if (cancelled || wsRef.current !== ws || ws.readyState !== 1) return;
+        pongTimedOutRef.current = true;
+        refetchPendingPermissions();
+      }, WS_PONG_FAST_CHECK_MS);
+    }
 
     async function connect() {
       if (cancelled) return;
@@ -371,7 +437,7 @@ export function useWebSocket() {
           clearTimeout(reconnectRef.current);
           reconnectRef.current = null;
         }
-        lastMsgRef.current = Date.now();
+        markInboundActivity();
         // r250:原生 Tauri 外壳宿主经原生命令取面板凭证(非 Tauri 立即返回空串,WS 帧路径保留在下方 switch)。
         const tokenReady = loadCuGrantTokenFromTauri();
         const sendFocusNow = () => {
@@ -415,28 +481,24 @@ export function useWebSocket() {
         // 断线期间的 file-change 等广播已永久丢失(Tailscale 半死连接常态)→ 重连
         // 即广播一次对账事件,SessionDetail/侧栏各自 silent refetch,与权限卡同构。
         if (hadConnected) {
-          window.dispatchEvent(new CustomEvent('cgui:ws-reconnected'));
-          void useAutomationStore.getState().reconcileOnReconnect();
-          void useStore.getState().hydratePinned?.({ includeMeta: true });
-          void useStore.getState().hydrateSidebarView?.();
-          void useStore.getState().hydrateSideBranches?.();
-          void useStore.getState().hydrateBusySendMode?.();
-          const openSids = new Set();
-          for (const p of (useStore.getState().paneSessions || [])) {
-            if (p?.sessionId && !p.draft) openSids.add(p.sessionId);
-          }
-          for (const sid of openSids) {
-            void useStore.getState().fetchSubsessionProposals?.(sid, { silent: true });
-          }
+          runSilentResync();
         }
         hadConnected = true;
       };
 
       ws.onmessage = (event) => {
-        lastMsgRef.current = Date.now();
+        markInboundActivity();
         try {
           const data = JSON.parse(event.data);
           switch (data.type) {
+            case 'resync-required': {
+              // r398 M5: 慢连接 normal 队列溢出后服务端在排空时发出的增量对齐信号（≥3s 节流，不重建 WS、不中断流式）
+              const now = Date.now();
+              if (now - lastResyncAtRef.current < WS_RESYNC_THROTTLE_MS) break;
+              lastResyncAtRef.current = now;
+              runSilentResync();
+              break;
+            }
             case 'model':
               setCurrentModel(data.model);
               break;
@@ -850,6 +912,7 @@ export function useWebSocket() {
       };
 
       ws.onclose = (ev) => {
+        clearPongTimer();
         if (activeWsForFocus === ws) {
           activeWsForFocus = null;
           clearSessionPeersCache();
@@ -872,6 +935,7 @@ export function useWebSocket() {
       };
 
       ws.onerror = () => {
+        clearPongTimer();
         try { ws.close(); } catch {}
       };
     }
@@ -885,19 +949,33 @@ export function useWebSocket() {
     // ping 都没发过,"40s 无消息"必然成立 → 误杀健康连接。记录 lastTickAt,本次
     // tick 距上次实际间隔 >35s(被节流的实锤)则本轮跳过判死、仍照常 ping+对账;
     // 只有本轮间隔正常(说明 ping 确实按周期发过)且仍 >40s 无入站才判死。
+    // r398 M5: 主 /ws 健康存活（OPEN、非待 Tauri 认证、最近 35s 有入站且无 8s pong 超时）时
+    // 跳过 25s 周期内的 /api/permissions/pending 冗余轮询；发 ping 后 8s 内无入站则立即快检兜底。
     let lastTickAt = Date.now();
     const hb = setInterval(() => {
       if (cancelled) return;
-      const tickGap = Date.now() - lastTickAt;
-      lastTickAt = Date.now();
-      // 每个心跳 tick 顺带对账 —— 不看 WS 死活:WS 看似活着(readyState=1)但
-      // 半死时广播已经丢了,正是对账在兜底;WS 真死时重连间隙也不留盲区。
-      refetchPendingPermissions();
+      const now = Date.now();
+      const tickGap = now - lastTickAt;
+      lastTickAt = now;
       const ws = wsRef.current;
+      const wsHealthy = isWsConnectionHealthy({
+        readyState: ws?.readyState,
+        tauriAuthPending: Boolean(ws?._cguiTauriAuthPending),
+        pongTimedOut: pongTimedOutRef.current,
+        lastMsgAt: lastMsgRef.current,
+        now,
+      });
+      if (!wsHealthy) {
+        refetchPendingPermissions();
+      }
       if (!ws || ws.readyState !== 1) return;
       if (ws._cguiTauriAuthPending) return;
-      if (tickGap <= 35_000 && Date.now() - lastMsgRef.current > 40_000) { try { ws.close(); } catch {} return; }
-      try { ws.send('{"type":"ping"}'); } catch {}
+      if (tickGap <= 35_000 && now - lastMsgRef.current > 40_000) {
+        clearPongTimer();
+        try { ws.close(); } catch {}
+        return;
+      }
+      sendPingWithPongCheck(ws);
     }, 25_000);
 
     // 手机切回前台:后台期间 WS 多被系统冻结/掐死且无事件,interval 也被暂停。
@@ -910,6 +988,7 @@ export function useWebSocket() {
         // 判官建议1:先摘掉老 socket 的 onclose 再重连 —— 否则切前台时老 socket 的
         // onclose 事件可能在 connect() 之后补触发、再排一个 3s 重连定时器;弱网下新
         // 连接握手 >3s 时定时器先响 → 双连接(重复广播/toast)。摘掉后彻底无竞态。
+        clearPongTimer();
         if (ws) {
           if (activeWsForFocus === ws) {
             activeWsForFocus = null;
@@ -922,7 +1001,7 @@ export function useWebSocket() {
         connect();
       } else if (ws.readyState === 1) {
         if (ws._cguiTauriAuthPending) return;
-        try { ws.send('{"type":"ping"}'); } catch {}
+        sendPingWithPongCheck(ws);
         refetchPendingPermissions();
       }
     };
@@ -931,6 +1010,7 @@ export function useWebSocket() {
     return () => {
       cancelled = true;
       clearInterval(hb);
+      clearPongTimer();
       document.removeEventListener('visibilitychange', onVisible);
       if (reconnectRef.current) {
         clearTimeout(reconnectRef.current);
