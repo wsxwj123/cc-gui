@@ -265,6 +265,8 @@ function triggerBlobDownload(blob, fileName) {
 // r343 缩放控制(50%-300% / 双击 / Ctrl+滚轮)与独立 Blob 30s 延时释放安全下载。
 export function ImageLightbox({
   src,
+  previewSrc = '',
+  originalSrc = '',
   name,
   path,
   onClose,
@@ -282,7 +284,10 @@ export function ImageLightbox({
   onReveal = null,
   allowReveal = true,
 }) {
-  const open = !!src;
+  const displaySrc = src || previewSrc || '';
+  const actionSrc = src || originalSrc || previewSrc || '';
+  const resetKey = originalSrc || src || previewSrc || '';
+  const open = !!displaySrc;
   const nav = !!(onPrev || onNext); // 这个调用方接了导航吗 —— 方向键是否归本模态所有的唯一判据
   const remoteAuth = useStore((s) => s.remoteAuth);
   const effectiveRestricted = Boolean(isRestricted || !isRevealAllowed(remoteAuth));
@@ -290,6 +295,7 @@ export function ImageLightbox({
   const [zoomScale, setZoomScale] = useState(1);
   const [localActualSize, setLocalActualSize] = useState(false);
   const [naturalDim, setNaturalDim] = useState(null);
+  const [fullLoaded, setFullLoaded] = useState(false);
   const [copiedImg, setCopiedImg] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState('');
   const noticeTimerRef = useRef(0);
@@ -297,14 +303,15 @@ export function ImageLightbox({
   const effectiveActualSize = actualSize !== undefined ? Boolean(actualSize) : localActualSize;
   const toggleActualSize = onToggleActualSize || (() => setLocalActualSize((v) => !v));
 
-  // 切图或关闭时自动复位缩放比例、像素尺寸与轻提示
+  // 切图或关闭时自动复位缩放比例、像素尺寸与轻提示（同图从缩略图预览无缝切原图时保持用户缩放）
   useEffect(() => {
     setZoomScale(1);
     setLocalActualSize(false);
     setNaturalDim(null);
+    setFullLoaded(false);
     setCopiedImg(false);
     setDownloadNotice('');
-  }, [src, open]);
+  }, [resetKey, open]);
 
   useEffect(() => () => {
     clearTimeout(noticeTimerRef.current);
@@ -344,19 +351,20 @@ export function ImageLightbox({
 
   const handleDownload = useCallback(async (e) => {
     e.stopPropagation();
-    if (!src) return;
-    const fileName = sanitizeDownloadFileName(name, path, src, isSvg);
-    const remote = Boolean(isRemote || isCrossOriginUrl(src));
+    const targetSrc = actionSrc;
+    if (!targetSrc) return;
+    const fileName = sanitizeDownloadFileName(name, path, targetSrc, isSvg);
+    const remote = Boolean(isRemote || isCrossOriginUrl(targetSrc));
 
     try {
-      if (src.startsWith('data:')) {
-        const blob = dataUrlToBlob(src);
+      if (targetSrc.startsWith('data:')) {
+        const blob = dataUrlToBlob(targetSrc);
         if (!blob || blob.size === 0) throw new Error('empty');
         triggerBlobDownload(blob, fileName);
         return;
       }
       if (remote) {
-        const resp = await fetch(src, {
+        const resp = await fetch(targetSrc, {
           mode: 'cors',
           referrerPolicy: 'no-referrer',
           credentials: 'omit',
@@ -368,7 +376,7 @@ export function ImageLightbox({
         return;
       }
       // blob: 或同源 /api/files/inline-media / /api/files/read 均转为独立下载专用 Blob + 30s 延时释放
-      const resp = await fetch(src);
+      const resp = await fetch(targetSrc);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const blob = await resp.blob();
       if (!blob || blob.size === 0) throw new Error('empty');
@@ -377,7 +385,7 @@ export function ImageLightbox({
       if (remote) {
         let opened = false;
         try {
-          const u = new URL(String(src).trim(), window.location.href);
+          const u = new URL(String(targetSrc).trim(), window.location.href);
           if (u.protocol === 'http:' || u.protocol === 'https:') {
             openExternalUrl(u.href);
             opened = true;
@@ -388,7 +396,7 @@ export function ImageLightbox({
         flashNotice('下载图片失败，请稍后重试');
       }
     }
-  }, [src, name, path, isSvg, isRemote, flashNotice]);
+  }, [actionSrc, name, path, isSvg, isRemote, flashNotice]);
 
   const handleWheel = useCallback((e) => {
     if (!e.ctrlKey && !e.metaKey) return;
@@ -420,7 +428,7 @@ export function ImageLightbox({
     void triggerReveal();
   }, [triggerReveal]);
 
-  if (!src) return null;
+  if (!displaySrc) return null;
   const navBtnCls = 'absolute top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors';
   const zoomPct = `${Math.round(zoomScale * 100)}%`;
   const effectiveMeta = meta || (naturalDim ? `${naturalDim.w} × ${naturalDim.h}` : '');
@@ -428,9 +436,9 @@ export function ImageLightbox({
   const handleCopyImage = (e) => {
     e.stopPropagation();
     copyImageToClipboardSync({
-      src,
+      src: actionSrc,
       isSvg,
-      isRemote: Boolean(isRemote || isCrossOriginUrl(src)),
+      isRemote: Boolean(isRemote || isCrossOriginUrl(actionSrc)),
       onSuccess: () => {
         setCopiedImg(true);
         flashNotice('已复制图片到剪贴板');
@@ -444,6 +452,12 @@ export function ImageLightbox({
       onError: (msg) => flashNotice(msg || '复制图片失败'),
     });
   };
+
+  const safePreviewBackdrop = (
+    typeof previewSrc === 'string'
+    && (previewSrc.startsWith('blob:') || previewSrc.startsWith('data:image/'))
+    && !/["'\\\r\n)]/.test(previewSrc)
+  ) ? previewSrc : '';
 
   return createPortal(
     <div
@@ -539,7 +553,7 @@ export function ImageLightbox({
             onClick={(e) => {
               e.stopPropagation();
               if (!canQuote || isRestricted) return;
-              onQuoteToComposer({ src, name, path, isSvg, isRemote });
+              onQuoteToComposer({ src: actionSrc, name, path, isSvg, isRemote });
               flashNotice('已引用到输入框');
             }}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed text-white text-[0.8125rem] font-body transition-colors"
@@ -631,22 +645,43 @@ export function ImageLightbox({
           <ChevronRight size={18} />
         </button>
       )}
-      {/* 点图片本身不关闭;点背景才关。双击在 100% 与 200% 之间切换。 */}
+      {/* 点图片本身不关闭;点背景才关。双击在 100% 与 200% 之间切换。
+          远程缩略图打开灯箱时：原图就绪前通过背景层秒显已缓存缩略图，主 <img> 始终只解码原图，避免 naturalWidth 与尺寸标牌先报缩略图尺寸。 */}
+      {safePreviewBackdrop && !fullLoaded && (
+        <div
+          aria-hidden="true"
+          data-testid="lightbox-thumb-backdrop"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            backgroundImage: `url("${safePreviewBackdrop}")`,
+            backgroundPosition: 'center',
+            backgroundRepeat: 'no-repeat',
+            backgroundSize: 'contain',
+          }}
+          className="pointer-events-none fixed inset-6 m-auto max-w-[calc(var(--app-w,100%)*0.92)] max-h-[calc(var(--app-h,100%)*0.92)] rounded-lg"
+        />
+      )}
       <img
-        src={src}
+        src={src || undefined}
         alt={name || ''}
         referrerPolicy="no-referrer"
+        data-image-variant={src ? 'original' : 'loading-original'}
         data-zoom-scale={String(zoomScale)}
         data-actual-size={effectiveActualSize ? '1' : '0'}
         onLoad={(e) => {
           const nw = e.currentTarget.naturalWidth;
           const nh = e.currentTarget.naturalHeight;
-          if (nw > 0 && nh > 0) setNaturalDim({ w: nw, h: nh });
+          if (nw > 0 && nh > 0) {
+            setNaturalDim({ w: nw, h: nh });
+            setFullLoaded(true);
+          }
         }}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={handleDoubleClick}
         style={zoomScale !== 1 ? { transform: `scale(${zoomScale})`, transformOrigin: 'center center' } : undefined}
-        className={`transition-transform duration-150 rounded-lg shadow-popover ${
+        className={`relative z-[1] transition-transform duration-150 rounded-lg shadow-popover ${
+          !fullLoaded && safePreviewBackdrop ? 'opacity-0' : 'opacity-100'
+        } ${
           effectiveActualSize
             ? 'shrink-0 max-w-none max-h-none m-auto'
             : 'max-w-[calc(var(--app-w,100%)*0.92)] max-h-[calc(var(--app-h,100%)*0.92)] object-contain m-auto'

@@ -1027,6 +1027,9 @@ export const useUpdateStore = create((set, get) => {
       }
       set({ ...initialState });
     },
+    reset: () => {
+      get().resetForTests();
+    },
   };
 });
 

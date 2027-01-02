@@ -133,6 +133,11 @@ export function dropStreamSnapshot(sessionId) {
   if (sessionId) streamSnapshots.delete(sessionId);
 }
 
+/** r398 M2: 认证切域/登出幂等清空全部模块级直播快照，防止跨会话/跨安全域正文残留。 */
+export function resetReattachSnapshots() {
+  streamSnapshots.clear();
+}
+
 /**
  * reattach 期间是否该刷一次历史。用 SSE 事件当心跳做节流触发,不依赖 file watcher
  * —— 打包版的 jsonl watcher 是关掉的(server/index.js "file-watcher disabled for

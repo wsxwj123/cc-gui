@@ -1,9 +1,13 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import 'katex/dist/katex.min.css'; // CJ-3:KaTeX 样式(katex 本体经 mermaid 已在依赖里)
+import {
+  containsMathSyntax,
+  getLoadedMarkdownMath,
+  loadMarkdownMath,
+  normalizeLatexDelimiters,
+  subscribeMarkdownMath,
+} from '../utils/markdownMathLoader.js';
 import { preprocessImages } from '../utils/markdownImages.js';
 import { preprocessChatInlineMedia } from '../utils/chatInlineMedia.js';
 import { createRehypeTocPlugin } from '../utils/markdownToc.js';
@@ -357,7 +361,8 @@ function renderCode({ children, className, node, dockKeyPrefix, isStreaming, bas
   return <InlineCodeGate codeProps={props}>{children}</InlineCodeGate>;
 }
 
-const DEFAULT_REHYPE_PLUGINS = [rehypeKatex];
+const DEFAULT_REMARK_PLUGINS = [remarkGfm];
+const EMPTY_REHYPE_PLUGINS = [];
 
 function MdListItem({ children, node }) {
   const ctx = useContext(MarkdownBlockCommentContext);
@@ -553,12 +558,70 @@ const markdownComponents = {
 // 含有跨块语义的数学块($$)或链接引用定义时回退到整段解析。流式结束(isStreaming=false)仍走整段解析。
 export function splitStableStreamBlocks(text) {
   if (!text) return { blocks: [], blockOffsets: [], tail: '', tailOffset: 0 };
+  // 线性无回溯判定是否存在链接引用定义行（含嵌套在引用块 `>` 或列表项 `-`/`*`/`+`/`1.`/`1)` 内的 `[label]:`）。
+  function hasLinkRefDefLine(src) {
+    if (!src.includes(']:')) return false;
+    const srcLen = src.length;
+    let lineStart = 0;
+    while (lineStart < srcLen) {
+      let lineEnd = src.indexOf('\n', lineStart);
+      if (lineEnd === -1) lineEnd = srcLen;
+
+      let i = lineStart;
+      while (i < lineEnd && (src.charCodeAt(i) === 32 || src.charCodeAt(i) === 9)) i += 1;
+
+      while (i < lineEnd) {
+        const c = src.charCodeAt(i);
+        if (c === 62) { // '>' followed by [ \t]*
+          i += 1;
+          while (i < lineEnd && (src.charCodeAt(i) === 32 || src.charCodeAt(i) === 9)) i += 1;
+          continue;
+        }
+        if (c === 45 || c === 42 || c === 43) { // '-', '*', '+' followed by [ \t]+
+          let j = i + 1;
+          while (j < lineEnd && (src.charCodeAt(j) === 32 || src.charCodeAt(j) === 9)) j += 1;
+          if (j > i + 1) {
+            i = j;
+            continue;
+          }
+          break;
+        }
+        if (c >= 48 && c <= 57) { // \d{1,9}[.)][ \t]+
+          let j = i;
+          while (j < lineEnd && j - i < 9 && src.charCodeAt(j) >= 48 && src.charCodeAt(j) <= 57) j += 1;
+          if (j < lineEnd && (src.charCodeAt(j) === 46 || src.charCodeAt(j) === 41)) {
+            let k = j + 1;
+            while (k < lineEnd && (src.charCodeAt(k) === 32 || src.charCodeAt(k) === 9)) k += 1;
+            if (k > j + 1) {
+              i = k;
+              continue;
+            }
+          }
+          break;
+        }
+        break;
+      }
+
+      if (i < lineEnd && src.charCodeAt(i) === 91) { // '['
+        for (let j = i + 1; j < lineEnd; j += 1) {
+          if (src.charCodeAt(j) === 93) { // ']'
+            if (j > i + 1 && j + 1 < lineEnd && src.charCodeAt(j + 1) === 58) { // ']:'
+              return true;
+            }
+            break;
+          }
+        }
+      }
+
+      lineStart = lineEnd + 1;
+    }
+    return false;
+  }
   // HTML 块类型 1–5（<pre>/<script>/<style>/<textarea>、<!-- -->、<? ?>、<!>、<![CDATA[]]>）可跨空行；
   // 行首出现这些标记时保守回退整段解析，避免把同一 HTML 块从空行处切开。
   const htmlBlockStart = /^ {0,3}(?:<(?:pre|script|style|textarea)(?:[\s>]|$)|<!--|<\?|<![A-Z]|<!\[CDATA\[)/im;
   // 链接引用定义可嵌在引用块/列表项里（`> [a]: url`、`- [a]: url`）：逐层剥掉行首引用/列表标记后仍以 `[label]:` 开头即回退。
-  const linkRefDefStart = /^[ \t]*(?:(?:>[ \t]*)|(?:(?:[-*+]|\d{1,9}[.)])[ \t]+))*\[[^\]\n]+\]:/m;
-  if (text.includes('$$') || linkRefDefStart.test(text) || htmlBlockStart.test(text)) {
+  if (text.includes('$$') || text.includes('\\[') || hasLinkRefDefLine(text) || htmlBlockStart.test(text)) {
     return { blocks: [], blockOffsets: [], tail: text, tailOffset: 0 };
   }
   const blocks = [];
@@ -629,14 +692,14 @@ export function splitStableStreamBlocks(text) {
   return { blocks, blockOffsets, tail, tailOffset: tail ? tailOffset : text.length };
 }
 
-function buildRehypePluginsFor({ text, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming }) {
+function buildRehypePluginsFor({ text, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming, rehypeKatexPlugin }) {
   const canScanBare = !isRestricted && Boolean(workspaceRoot);
-  if (!normalizedHeadingPrefix && !canScanBare) {
-    return DEFAULT_REHYPE_PLUGINS;
+  if (!normalizedHeadingPrefix && !canScanBare && !rehypeKatexPlugin) {
+    return EMPTY_REHYPE_PLUGINS;
   }
   const list = [];
   if (normalizedHeadingPrefix) list.push(createRehypeTocPlugin(normalizedHeadingPrefix));
-  list.push(rehypeKatex);
+  if (rehypeKatexPlugin) list.push(rehypeKatexPlugin);
   if (canScanBare) {
     list.push(createRehypeAnnotateBareFileRefs({
       text,
@@ -652,7 +715,7 @@ function buildRehypePluginsFor({ text, normalizedHeadingPrefix, workspaceRoot, w
 
 // 流式块解析单元：props 稳定时跳过重解析。已完成块以 isStreaming=false 定稿解析，仅尾块按流式处理。
 const MarkdownStreamBlock = React.memo(function MarkdownStreamBlock({
-  content, basePath, dockKeyPrefix, isStreaming, baseOffset = 0, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted,
+  content, basePath, dockKeyPrefix, isStreaming, baseOffset = 0, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, mathPlugins = null,
 }) {
   const components = useMemo(() => ({
     ...markdownComponents,
@@ -670,23 +733,34 @@ const MarkdownStreamBlock = React.memo(function MarkdownStreamBlock({
       />
     ),
   }), [basePath, dockKeyPrefix, isStreaming, baseOffset]);
+  const blockHasMath = useMemo(() => containsMathSyntax(content), [content]);
+  const activeMath = blockHasMath ? mathPlugins : null;
+  const renderContent = useMemo(
+    () => (activeMath ? normalizeLatexDelimiters(content) : content),
+    [activeMath, content],
+  );
+  const remarkPlugins = useMemo(
+    () => (activeMath?.remarkMath ? [remarkGfm, activeMath.remarkMath] : DEFAULT_REMARK_PLUGINS),
+    [activeMath],
+  );
   const rehypePlugins = useMemo(() => buildRehypePluginsFor({
-    text: content,
+    text: renderContent,
     normalizedHeadingPrefix,
     workspaceRoot,
     workspaceIndex,
     turnTouchedFiles,
     isRestricted,
     isStreaming,
-  }), [content, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming]);
+    rehypeKatexPlugin: activeMath?.rehypeKatex || null,
+  }), [renderContent, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming, activeMath]);
   const md = (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkMath]}
+      remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
       components={components}
       urlTransform={(u) => u}
     >
-      {content}
+      {renderContent}
     </ReactMarkdown>
   );
   return baseOffset > 0
@@ -749,18 +823,55 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
   const normalizedHeadingPrefix = typeof headingIdPrefix === 'string' ? headingIdPrefix.trim() : '';
 
+  // r398 M1: 纯 O(n) 状态机按需加载 KaTeX / remark-math，无公式文本零下载且 HTML 输出 0 字节变化。
+  const hasMath = useMemo(() => containsMathSyntax(text), [text]);
+  const [mathPlugins, setMathPlugins] = useState(() => getLoadedMarkdownMath());
+
+  useEffect(() => {
+    if (!hasMath) return undefined;
+    const cached = getLoadedMarkdownMath();
+    if (cached) {
+      if (mathPlugins !== cached) setMathPlugins(cached);
+      return undefined;
+    }
+    let alive = true;
+    const unsubscribe = subscribeMarkdownMath((loaded) => {
+      if (alive && loaded) setMathPlugins(loaded);
+    });
+    loadMarkdownMath()
+      .then((loaded) => {
+        if (alive && loaded) setMathPlugins(loaded);
+      })
+      .catch(() => { /* 按需加载失败保持原文回退，不阻断对话渲染 */ });
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, [hasMath, mathPlugins]);
+
+  const activeMath = hasMath ? mathPlugins : null;
+  const renderText = useMemo(
+    () => (activeMath ? normalizeLatexDelimiters(text) : text),
+    [activeMath, text],
+  );
+  const remarkPlugins = useMemo(
+    () => (activeMath?.remarkMath ? [remarkGfm, activeMath.remarkMath] : DEFAULT_REMARK_PLUGINS),
+    [activeMath],
+  );
+
   // r354 M2: 在 rehypeKatex 之后挂入纯函数 rehypeAnnotateBareFileRefs，
-  // 随 [text, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming] 确定性记忆化；
-  // 受限态或无工作区时复用 DEFAULT_REHYPE_PLUGINS（零额外开销，SSR 基线 0 字节变动）。
+  // 随 [renderText, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming, activeMath] 确定性记忆化；
+  // 受限态、无工作区且无公式时复用 EMPTY_REHYPE_PLUGINS（零额外开销，SSR 基线 0 字节变动）。
   const rehypePlugins = useMemo(() => buildRehypePluginsFor({
-    text,
+    text: renderText,
     normalizedHeadingPrefix,
     workspaceRoot,
     workspaceIndex,
     turnTouchedFiles,
     isRestricted,
     isStreaming,
-  }), [normalizedHeadingPrefix, text, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming]);
+    rehypeKatexPlugin: activeMath?.rehypeKatex || null,
+  }), [normalizedHeadingPrefix, renderText, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, isStreaming, activeMath]);
 
   // r388: 流式期按块增量渲染；已完成块只解析一次并缓存元素身份，每帧仅解析新增块与尾块。
   const streamCacheRef = useRef(null);
@@ -780,9 +891,10 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
       && cache.workspaceRoot === workspaceRoot
       && cache.workspaceIndex === workspaceIndex
       && cache.touchedSig === touchedSig
-      && cache.isRestricted === isRestricted;
+      && cache.isRestricted === isRestricted
+      && cache.mathPlugins === activeMath;
     if (!sameSig) {
-      cache = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, touchedSig, isRestricted, blocks: [], blockOffsets: [], elems: [] };
+      cache = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, touchedSig, isRestricted, mathPlugins: activeMath, blocks: [], blockOffsets: [], elems: [] };
       streamCacheRef.current = cache;
     }
     let reusable = split.blocks.length >= cache.blocks.length;
@@ -792,7 +904,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
       }
     }
     if (!reusable) { cache.blocks = []; cache.blockOffsets = []; cache.elems = []; }
-    const blockProps = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted };
+    const blockProps = { basePath, dockKeyPrefix, normalizedHeadingPrefix, workspaceRoot, workspaceIndex, turnTouchedFiles, isRestricted, mathPlugins: activeMath };
     for (let i = cache.blocks.length; i < split.blocks.length; i += 1) {
       cache.blocks.push(split.blocks[i]);
       cache.blockOffsets.push(split.blockOffsets[i]);
@@ -815,17 +927,15 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
           src 删成空(聊天气泡 data: 图片"明明写了却不显示"的根因之一)。关掉过滤让
           本地路径/data URL 原样进 img 组件;安全兜底:a 组件 href 白名单照旧生效,
           img 的 src 在浏览器里不执行脚本,data:/blob: 均为惰性资源。 */}
-      {/* CJ-3:remarkMath 解析 $...$ / $$...$$,rehypeKatex 渲染成公式。rehype-katex 默认
-          throwOnError:false → 错误公式标红不崩。注:不处理 \(..\) / \[..\](Claude 多用 $),
-          如需可后续加预处理转换。 */}
+      {/* CJ-3 / r398 M1: 仅当 containsMathSyntax 命中时动态载入 remark-math + rehype-katex + katex CSS。 */}
       {streamNodes !== null ? streamNodes : (
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkMath]}
+          remarkPlugins={remarkPlugins}
           rehypePlugins={rehypePlugins}
           components={components}
           urlTransform={(u) => u}
         >
-          {text}
+          {renderText}
         </ReactMarkdown>
       )}
     </div>

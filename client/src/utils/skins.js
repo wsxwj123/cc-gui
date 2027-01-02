@@ -572,6 +572,11 @@ export function bootReplaySkin() {
  *  查无且 builtin- 前缀才进本地 gallery 分支(命中 BUILTIN_SKINS → 本地激活,
  *  r28 起由 registry.js 自注册填充、带 t2Texts;未命中 → deactivate)。 */
 export async function reconcileSkinOnBoot() {
+  // r398 M2: 非本机远程态短路跳过 /api/skins 并立即清理 T2 开发者脚本，消除未授权/远端冗余请求
+  if (isRemoteSkinSession()) {
+    disposeT2();
+    return;
+  }
   let id = null;
   try { id = localStorage.getItem(LS_ID); } catch {}
   if (!id) return;
@@ -583,6 +588,9 @@ export async function reconcileSkinOnBoot() {
     // 服务端查无:builtin- 前缀进本地 gallery 分支(注册表命中 → activateSkin,
     // 内置皮肤永不在服务端列表里,绝不能误判成「失效皮肤」清掉),否则失效静默清
     if (id.startsWith('builtin-')) {
+      if (BUILTIN_SKINS.length === 0) {
+        await ensureBuiltinSkinsLoaded();
+      }
       const b = BUILTIN_SKINS.find((s) => s.id === id);
       if (b) { await activateSkin(b); return; }
     }
@@ -595,13 +603,42 @@ export async function reconcileSkinOnBoot() {
 // r277: 替换为 5 套原创带特效真 T2 皮肤（grand-line / nerv-eva / black-myth / ghibli-sky / manga-pop）
 // 内置 gallery —— 数据唯一真相源 = client/src/builtin-skins/registry.js(vite ?raw
 // 收四件套文本进 bundle)。skins.js 须保持 node 单测可 import 的纯模块(?raw 在 node
-// 下不可执行),故不正向 import registry,改由 registry 反向调 registerBuiltinSkins
-// 注入;面板/对账/FOUC/明暗联动一律只读本数组,导出形状不变(数组,元素 = activateSkin
-// 的 row 契约 { id, name, source:'builtin', manifest, t2Texts })。
+// 下不可执行),故不正向静态 import registry,改由 ensureBuiltinSkinsLoaded() 在运行态
+// 按需动态加载 registry.js 并经 registerBuiltinSkins 注入；首屏未用内置皮肤时零下载。
 export const BUILTIN_SKINS = [];
+let builtinSkinsLoadPromise = null;
+let builtinSkinsLoader = null;
+
 /** registry.js 自注册入口:原地填充 BUILTIN_SKINS(保持引用不变,消费点零改动)。 */
 export function registerBuiltinSkins(rows) {
   BUILTIN_SKINS.splice(0, BUILTIN_SKINS.length, ...(Array.isArray(rows) ? rows : []));
+}
+
+/** r398 M1: 依赖反转注册按需加载器（使 skins.js 保持零 ?raw 依赖，兼容纯 Node/esbuild 单测）。 */
+export function registerBuiltinSkinsLoader(loader) {
+  if (typeof loader === 'function') builtinSkinsLoader = loader;
+}
+
+/** r398 M1: 按需异步加载内置皮肤注册表（单飞去重；未注册 loader 时静默返回当前列表）。 */
+export async function ensureBuiltinSkinsLoaded(fallbackLoader = null) {
+  if (BUILTIN_SKINS.length > 0) return BUILTIN_SKINS;
+  const loader = builtinSkinsLoader || (typeof fallbackLoader === 'function' ? fallbackLoader : null);
+  if (!loader) return BUILTIN_SKINS;
+  if (!builtinSkinsLoadPromise) {
+    builtinSkinsLoadPromise = Promise.resolve()
+      .then(() => loader())
+      .then((mod) => {
+        if (BUILTIN_SKINS.length === 0 && Array.isArray(mod?.BUILTIN_GALLERY)) {
+          registerBuiltinSkins(mod.BUILTIN_GALLERY);
+        }
+        return BUILTIN_SKINS;
+      })
+      .catch(() => {
+        builtinSkinsLoadPromise = null;
+        return BUILTIN_SKINS;
+      });
+  }
+  return builtinSkinsLoadPromise;
 }
 
 // ── 明暗联动:data-theme / data-theme-system 变化 → 重跑应用循环 ──

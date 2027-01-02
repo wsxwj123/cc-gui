@@ -79,10 +79,18 @@ import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
 import {
   buildFileValidators,
+  matchesIfNoneMatch,
   matchesIfRange,
   openRegularFileHandle,
   parseByteRange,
 } from '../utils/byte-range.js';
+import {
+  getOrCreateThumbnail,
+  isThumbCandidateExt,
+  isThumbSourceSizeEligible,
+  parseThumbQueryParams,
+  peekThumbnailCache,
+} from '../services/image-thumbnail.js';
 import {
   ALLOWED_OFFICE_IMAGE_EXTS,
   MAX_OFFICE_ASSET_BYTES,
@@ -413,6 +421,7 @@ const EXPLICIT_UNC_OR_DEVICE_PREFIX_RE = /^(?:[\\/]{2}|\\\\\.\\|\\\\\?\\|\\\?\?\
 const MAX_WITHIN_SYMLINK_HOPS = 40;
 
 function sendFileReadError(req, res, status, code, error) {
+  res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-CGUI-Error-Code', code);
   if (req.method === 'HEAD') {
     return res.status(status).end();
@@ -1249,7 +1258,11 @@ async function handleFilesRead(req, res) {
       const applyCommonHeaders = () => {
         res.setHeader('Content-Type', contentType);
         res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Cache-Control', 'no-cache');
+        // 本机直连维持 no-cache（保 r330 锁定断言），非本机远程下发 private 协商缓存并清除全局 Pragma
+        res.setHeader('Cache-Control', isLocal ? 'no-cache' : 'private, max-age=0, must-revalidate');
+        if (!isLocal) {
+          res.removeHeader('Pragma');
+        }
         res.setHeader('ETag', validators.etag);
         res.setHeader('Last-Modified', validators.lastModified);
         for (const [name, value] of Object.entries(secHeaders)) {
@@ -1276,6 +1289,16 @@ async function handleFilesRead(req, res) {
 
       const isPartial = rangeRes.kind === 'partial';
       const expectedBytes = isPartial ? rangeRes.length : totalSize;
+
+      // r398 M4: 非分片请求执行 RFC 9110 If-None-Match 弱比较 304 短路（不占并发桶）
+      if (!isPartial && matchesIfNoneMatch(req.headers['if-none-match'], validators.etag)) {
+        try {
+          applyCommonHeaders();
+          return res.status(304).end();
+        } finally {
+          await fh.close().catch(() => {});
+        }
+      }
 
       // HEAD 短路：不创建流、不占任何并发桶，严格 try/finally 释放句柄
       if (req.method === 'HEAD') {
@@ -2608,6 +2631,11 @@ export async function resolveInlineMediaRequest(rawPath, {
 
 async function handleInlineMedia(req, res) {
   try {
+    const thumbParam = parseThumbQueryParams(req);
+    if (!thumbParam.ok) {
+      return sendInlineMediaError(req, res, 400, 'MEDIA_INVALID_PARAM', thumbParam.error);
+    }
+
     const isLocal = isLocalReq(req);
     const hasWithin = Object.prototype.hasOwnProperty.call(req.query, 'within');
     const rawSessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
@@ -2659,16 +2687,41 @@ async function handleInlineMedia(req, res) {
         return sendInlineMediaError(req, res, 415, 'MEDIA_CONTENT_MISMATCH', '文件内容与声明的媒体格式不匹配');
       }
 
-      // ── 阶段 5：Range 206 / If-Range / HEAD / 安全响应头 / 8+8 独立并发桶 ──
+      // ── 阶段 5：304 协商缓存 / 缩略图变体 / Range 206 / If-Range / HEAD / 安全响应头 ──
       const validators = buildFileValidators(stBig);
       const secHeaders = inlineMediaSecurityHeaders(spec);
-      const applyHeaders = () => {
+      // 本机无 thumb=1 维持 no-store（保 r343/r361b 锁定断言）；非本机远程或缩略图使用 private 协商缓存且不发 Pragma
+      const useRevalidateCache = !isLocal || thumbParam.requested;
+
+      const applyHeaders = ({
+        contentType = null,
+        etag = validators.etag,
+        variant = null,
+        allowRanges = true,
+      } = {}) => {
         for (const [k, v] of Object.entries(secHeaders)) {
+          if (useRevalidateCache && k === 'Pragma') continue;
+          if (useRevalidateCache && k === 'Cache-Control') {
+            res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+            continue;
+          }
           res.setHeader(k, v);
         }
-        res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('ETag', validators.etag);
+        if (useRevalidateCache) {
+          // 清除外层 /api 中间件预设的 Pragma: no-cache，避免远程与缩略图响应破坏协商缓存
+          res.removeHeader('Pragma');
+        }
+        if (contentType) {
+          res.setHeader('Content-Type', contentType);
+        }
+        if (allowRanges) {
+          res.setHeader('Accept-Ranges', 'bytes');
+        }
+        res.setHeader('ETag', etag);
         res.setHeader('Last-Modified', validators.lastModified);
+        if (variant) {
+          res.setHeader('X-CGUI-Image-Variant', variant);
+        }
       };
 
       const hasRangeHeader = req.headers.range !== undefined;
@@ -2692,11 +2745,86 @@ async function handleInlineMedia(req, res) {
       }
 
       const isPartial = rangeRes.kind === 'partial';
+      const defaultVariant = (thumbParam.requested || spec.kind === 'image') ? 'original' : null;
+
+      // 缩略图分支：仅对非 Range、非 SVG、平台支持位图且大小在 (64 KiB, 25 MiB] 内的请求生效
+      const canTryThumb = thumbParam.requested
+        && !isPartial
+        && spec.kind === 'image'
+        && isThumbCandidateExt(spec.ext)
+        && isThumbSourceSizeEligible(totalSize);
+
+      if (canTryThumb) {
+        const cached = peekThumbnailCache(real, stBig, thumbParam.width);
+        if (cached?.kind === 'thumb') {
+          applyHeaders({
+            contentType: cached.contentType,
+            etag: cached.etag,
+            variant: 'thumb',
+            allowRanges: false,
+          });
+          if (matchesIfNoneMatch(req.headers['if-none-match'], cached.etag)) {
+            return res.status(304).end();
+          }
+          res.setHeader('Content-Length', cached.buffer.length);
+          if (req.method === 'HEAD') {
+            return res.status(200).end();
+          }
+          return res.status(200).end(cached.buffer);
+        }
+
+        if (req.method === 'HEAD') {
+          // HEAD + thumb=1 冷态绝不启动转码子进程，即时返回原图元信息
+          applyHeaders({ etag: validators.etag, variant: 'original' });
+          if (matchesIfNoneMatch(req.headers['if-none-match'], validators.etag)) {
+            return res.status(304).end();
+          }
+          res.setHeader('Content-Length', totalSize);
+          return res.status(200).end();
+        }
+
+        if (!cached) {
+          if (req.destroyed || res.destroyed || res.writableEnded) {
+            return undefined;
+          }
+          const thumbRes = await getOrCreateThumbnail({
+            realPath: real,
+            fh,
+            stat: stBig,
+            ext: spec.ext,
+            totalSize,
+            width: thumbParam.width,
+          });
+          if (req.destroyed || res.destroyed || res.writableEnded) {
+            return undefined;
+          }
+          if (thumbRes.kind === 'thumb') {
+            applyHeaders({
+              contentType: thumbRes.contentType,
+              etag: thumbRes.etag,
+              variant: 'thumb',
+              allowRanges: false,
+            });
+            if (matchesIfNoneMatch(req.headers['if-none-match'], thumbRes.etag)) {
+              return res.status(304).end();
+            }
+            res.setHeader('Content-Length', thumbRes.buffer.length);
+            return res.status(200).end(thumbRes.buffer);
+          }
+        }
+      }
+
+      // 原图 / 确定直通原图 / 缩略图回退原图路径：非 Range 时执行 304 校验
+      if (!isPartial && matchesIfNoneMatch(req.headers['if-none-match'], validators.etag)) {
+        applyHeaders({ etag: validators.etag, variant: defaultVariant });
+        return res.status(304).end();
+      }
+
       const expectedBytes = isPartial ? rangeRes.length : totalSize;
 
       // HEAD 短路：不占并发桶，保留精确 Content-Length 与全部安全头
       if (req.method === 'HEAD') {
-        applyHeaders();
+        applyHeaders({ etag: validators.etag, variant: defaultVariant });
         res.setHeader('Content-Length', expectedBytes);
         if (isPartial) {
           res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);
@@ -2783,7 +2911,7 @@ async function handleInlineMedia(req, res) {
       });
 
       res.status(isPartial ? 206 : 200);
-      applyHeaders();
+      applyHeaders({ etag: validators.etag, variant: defaultVariant });
       res.setHeader('Content-Length', expectedBytes);
       if (isPartial) {
         res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useContext, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useContext, useMemo, useCallback } from 'react';
 import {
   Copy, Check, CornerLeftUp,
   Wrench, BookOpen, Pencil, Terminal, FileText, Search,
@@ -23,7 +23,17 @@ import { WorkflowCard } from './tools/WorkflowCard.jsx';
 import { GrepGlobCard } from './tools/GrepGlobCard.jsx';
 import { WebCard } from './tools/WebCard.jsx';
 import { SkillCard } from './tools/SkillCard.jsx';
-import { ToolCardShell, ToolTimelineVariantContext } from './tools/ToolCardShell.jsx';
+import {
+  ToolCardShell,
+  ToolTimelineVariantContext,
+  ToolPayloadContext,
+  ToolPayloadExpandContext,
+} from './tools/ToolCardShell.jsx';
+import {
+  toolPayloadStore,
+  getToolPayloadScopeEpoch,
+  mergeHydratedToolCall,
+} from '../utils/toolPayloadStore.js';
 import {
   computeCostForMessage, costUnavailableReason, costSourceLabel, costUnknownNote, COST_REASON_TEXT,
   formatCost, displayUsd, isPlanBilling, costTitle,
@@ -157,17 +167,230 @@ function ToolCallWithRetry({ toolCall, onRetryTool, hoverOnly = false, children 
   );
 }
 
+// r398 M3: 远程历史单工具截断态按需展开与字段级条件保活包装器。
+// 对未截断普通工具卡不注入额外 DOM 且 ToolPayloadExpandContext 为 null（零基线差异、零额外订阅）。
+export async function executeHydratedPayloadFetch({
+  fetchSeqRef,
+  mountedRef,
+  projectHash,
+  sessionId,
+  toolUseId,
+  needInput = false,
+  needResult = false,
+  expectedResult = null,
+  forceRefresh = false,
+  store = toolPayloadStore,
+  fetchImpl = undefined,
+  onStart = null,
+  onSuccess = null,
+  onAborted = null,
+  onError = null,
+}) {
+  const seq = fetchSeqRef.current + 1;
+  fetchSeqRef.current = seq;
+  onStart?.();
+  const res = await store.fetch(projectHash, sessionId, toolUseId, {
+    needInput,
+    needResult,
+    expectedResult,
+    forceRefresh,
+    ...(fetchImpl ? { fetchImpl } : null),
+  });
+  if (!mountedRef.current || seq !== fetchSeqRef.current) {
+    return { ignored: true, seq };
+  }
+  if (res?.ok && res.entry) {
+    onSuccess?.(res);
+  } else if (res?.aborted) {
+    onAborted?.(res);
+  } else {
+    onError?.(res?.error || '加载完整内容失败，请重试');
+  }
+  return { ignored: false, seq, res };
+}
+
+export function HydratedToolCall({ toolCall, children }) {
+  const payloadLoc = useContext(ToolPayloadContext);
+  const [localEntry, setLocalEntry] = useState(null);
+  const [fetchState, setFetchState] = useState({ loading: false, error: null });
+  const [, setStoreTick] = useState(0);
+  const mountedRef = useRef(true);
+  const openedRef = useRef(false);
+  const fetchSeqRef = useRef(0);
+  const latestResultRef = useRef(toolCall?.result || null);
+  latestResultRef.current = toolCall?.result || null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const sessionId = payloadLoc?.sessionId || null;
+  const projectHash = payloadLoc?.projectHash || null;
+  const toolUseId = toolCall?.id || null;
+
+  // 身份变更时推进请求代际并复位局部加载态与展开标记，避免跨会话/复用组件残留旧错误或旧旁路条目
+  useEffect(() => {
+    fetchSeqRef.current += 1;
+    openedRef.current = false;
+    setFetchState({ loading: false, error: null });
+    setLocalEntry(null);
+  }, [projectHash, sessionId, toolUseId]);
+
+  const rawTruncated = Boolean(
+    toolCall?._truncated === true
+    || toolCall?._inputTruncated === true
+    || toolCall?.result?._truncated === true,
+  );
+
+  const currentScopeEpoch = getToolPayloadScopeEpoch();
+  // 切域/登出后及时释放本地 >4 MiB 旁路条目大对象引用
+  useEffect(() => {
+    if (localEntry && localEntry.scopeEpoch !== currentScopeEpoch) {
+      setLocalEntry(null);
+    }
+  }, [localEntry, currentScopeEpoch]);
+
+  const cachedFromLru = (sessionId && projectHash && toolUseId)
+    ? toolPayloadStore.peek(projectHash, sessionId, toolUseId)
+    : null;
+  const matchingLocal = (localEntry
+    && localEntry.projectHash === projectHash
+    && localEntry.sessionId === sessionId
+    && localEntry.toolUseId === toolUseId
+    && localEntry.scopeEpoch === currentScopeEpoch)
+    ? localEntry
+    : null;
+  // 防同键旧降级 LRU 条目遮蔽更新的 >4 MiB 旁路条目
+  const effectiveCached = (() => {
+    if (cachedFromLru && matchingLocal) {
+      const lruVer = Number.isFinite(cachedFromLru.keyVersion) ? cachedFromLru.keyVersion : 0;
+      const locVer = Number.isFinite(matchingLocal.keyVersion) ? matchingLocal.keyVersion : 0;
+      if (locVer >= lruVer) return matchingLocal;
+      if (!cachedFromLru.hasResult && matchingLocal.hasResult) return matchingLocal;
+      return cachedFromLru;
+    }
+    return cachedFromLru || matchingLocal;
+  })();
+
+  const merged = useMemo(
+    () => mergeHydratedToolCall(toolCall, effectiveCached),
+    [toolCall, effectiveCached],
+  );
+  const effToolCall = merged.toolCall;
+  const needInput = effToolCall?._inputTruncated === true;
+  const needResult = effToolCall?.result?._truncated === true;
+  const isStillTruncated = Boolean(
+    effToolCall?._truncated === true || needInput || needResult,
+  );
+
+  const shouldSubscribe = Boolean(rawTruncated || effectiveCached || localEntry || fetchState.loading || fetchState.error);
+  useEffect(() => {
+    if (!shouldSubscribe) return undefined;
+    return toolPayloadStore.subscribe(() => {
+      if (mountedRef.current) setStoreTick((t) => t + 1);
+    });
+  }, [shouldSubscribe]);
+
+  const triggerFetch = useCallback(async (forceRefresh = false) => {
+    if (!sessionId || !projectHash || !toolUseId) return;
+    if (!forceRefresh && !isStillTruncated) return;
+    await executeHydratedPayloadFetch({
+      fetchSeqRef,
+      mountedRef,
+      projectHash,
+      sessionId,
+      toolUseId,
+      needInput,
+      needResult,
+      expectedResult: latestResultRef.current,
+      forceRefresh,
+      onStart: () => setFetchState({ loading: true, error: null }),
+      onSuccess: (res) => {
+        if (res.bypassedLru) {
+          setLocalEntry(res.entry);
+        }
+        setFetchState({ loading: false, error: null });
+        setStoreTick((t) => t + 1);
+      },
+      onAborted: () => setFetchState({ loading: false, error: null }),
+      onError: (errMsg) => setFetchState({ loading: false, error: errMsg }),
+    });
+  }, [sessionId, projectHash, toolUseId, isStillTruncated, needInput, needResult]);
+
+  // 结果推进检测：当新快照的 result 相对缓存已推进（无->有 或 _fullBytes/_omittedImages/isError 变化），
+  // 立即作废缓存中旧 result（展示已使用新快照，绝不覆写）；若卡片正处于展开态且新结果仍截断则穿透重拉最新全文。
+  useEffect(() => {
+    if (!merged.staleResult || !projectHash || !sessionId || !toolUseId) return;
+    toolPayloadStore.invalidateResult(projectHash, sessionId, toolUseId);
+    if (matchingLocal) setLocalEntry(null);
+    setStoreTick((t) => t + 1);
+    if (openedRef.current && needResult) {
+      void triggerFetch(true);
+    }
+  }, [merged.staleResult, projectHash, sessionId, toolUseId, matchingLocal, needResult, triggerFetch]);
+
+  const handleExpand = useCallback(() => {
+    openedRef.current = true;
+    if (sessionId && projectHash && toolUseId) {
+      toolPayloadStore.touch(projectHash, sessionId, toolUseId);
+    }
+    if (isStillTruncated) {
+      void triggerFetch(false);
+    }
+  }, [sessionId, projectHash, toolUseId, isStillTruncated, triggerFetch]);
+
+  const handleCollapse = useCallback(() => {
+    openedRef.current = false;
+  }, []);
+
+  const handleRetry = useCallback(() => {
+    openedRef.current = true;
+    void triggerFetch(true);
+  }, [triggerFetch]);
+
+  const omittedImages = Number.isFinite(effToolCall?.result?._omittedImages)
+    ? effToolCall.result._omittedImages
+    : 0;
+  // 全文水合后仍保留 ExpandContext（未截断普通卡恒为 null 零基线差异；已水合卡零额外 DOM，但保活 onCollapse 与二次展开 touch）
+  const needsExpandCtx = Boolean(rawTruncated || effectiveCached || isStillTruncated || fetchState.loading || fetchState.error);
+  const expandCtxValue = useMemo(
+    () => (needsExpandCtx ? {
+      truncated: isStillTruncated,
+      inputTruncated: needInput,
+      resultTruncated: needResult,
+      omittedImages,
+      loading: fetchState.loading,
+      error: fetchState.error,
+      onExpand: handleExpand,
+      onCollapse: handleCollapse,
+      onRetry: handleRetry,
+    } : null),
+    [needsExpandCtx, isStillTruncated, needInput, needResult, omittedImages, fetchState.loading, fetchState.error, handleExpand, handleCollapse, handleRetry],
+  );
+
+  return (
+    <ToolPayloadExpandContext.Provider value={expandCtxValue}>
+      {children(effToolCall)}
+    </ToolPayloadExpandContext.Provider>
+  );
+}
+
 function InlineToolCard({ toolCall, onRetryTool }) {
   return (
-    <ToolCallWithRetry toolCall={toolCall} onRetryTool={onRetryTool}>
-      {renderRichToolCard(toolCall)}
-    </ToolCallWithRetry>
+    <HydratedToolCall toolCall={toolCall}>
+      {(hydratedTc) => (
+        <ToolCallWithRetry toolCall={hydratedTc} onRetryTool={onRetryTool}>
+          {renderRichToolCard(hydratedTc)}
+        </ToolCallWithRetry>
+      )}
+    </HydratedToolCall>
   );
 }
 
 // 给 SubagentView 复用:子代理工具调用本应与母会话同样式(用户报告)。
 // CoworkBlocks:母/子共用的有序 blocks 渲染(§1.5 硬约束,单一渲染路径)。
-export { InlineToolCard, renderRichToolCard, ToolCallsGroup };
+export { InlineToolCard, renderRichToolCard, ToolCallsGroup, ToolPayloadContext };
 
 // r158:卡头标题的参数预览。认得的字段(命令 / 文件名 / pattern / query)走 formatInputPreview;
 // 认不得的工具(NotebookEdit 等)退回紧凑 JSON,卡头不再是一片空白。只截前 200 字,标题本身单行省略。
@@ -213,7 +436,9 @@ function InterruptedToolCard({ toolCall }) {
 // MCP 工具通用卡:输入参数(折叠) + 文本输出(Linkify,裸 URL 可点) + 图像块 <img>。
 // 图像块来源见 utils/toolResult.js 的 extractToolResultImages(computer-use 截图主用例)。
 function McpToolCard({ toolCall }) {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(
+    () => !toolCall?._truncated && !toolCall?._inputTruncated && !toolCall?.result?._truncated,
+  );
   // 点卡片截图放大 = 共享图片组件里的应用灯箱(与聊天图片同一组件;Esc 相位与"关大图不停回复"
   // 的约定都在那边,见 ToolResultImages / ImageLightbox)。
   const result = toolCall.result;
@@ -554,19 +779,23 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
                   </span>
                 </div>
                 <div className="space-y-1">
-                  {items.map((tc, i) => {
-                    // Use the rich specialty card (BashCard/EditDiffCard/...)
-                    // when one exists — each is independently collapsible.
-                    // Falls back to generic ToolCallRow for unknown tools.
-                    const rich = renderRichToolCard(tc);
-                    return rich
-                      ? (
-                        <ToolCallWithRetry key={tc.id || i} toolCall={tc} onRetryTool={onRetryTool}>
-                          {rich}
-                        </ToolCallWithRetry>
-                      )
-                      : <ToolCallRow key={tc.id || i} toolCall={tc} onRetryTool={onRetryTool} />;
-                  })}
+                  {items.map((tc, i) => (
+                    <HydratedToolCall key={tc.id || i} toolCall={tc}>
+                      {(hydratedTc) => {
+                        // Use the rich specialty card (BashCard/EditDiffCard/...)
+                        // when one exists — each is independently collapsible.
+                        // Falls back to generic ToolCallRow for unknown tools.
+                        const rich = renderRichToolCard(hydratedTc);
+                        return rich
+                          ? (
+                            <ToolCallWithRetry toolCall={hydratedTc} onRetryTool={onRetryTool}>
+                              {rich}
+                            </ToolCallWithRetry>
+                          )
+                          : <ToolCallRow toolCall={hydratedTc} onRetryTool={onRetryTool} />;
+                      }}
+                    </HydratedToolCall>
+                  ))}
                 </div>
               </div>
             );
@@ -679,13 +908,19 @@ export function WorkTimelineItems({ items, liveBlock = null, onRetryTool = null 
           }
           const tc = b.toolCall;
           if (!tc) return null;
-          const rich = renderRichToolCard(tc);
           return (
-            <div key={tc.id || `t-${i}`} data-entry-state={entryStateOf(tc)}>
-              {rich
-                ? <ToolCallWithRetry toolCall={tc} onRetryTool={onRetryTool} hoverOnly>{rich}</ToolCallWithRetry>
-                : <ToolCallRow toolCall={tc} onRetryTool={onRetryTool} hoverOnly />}
-            </div>
+            <HydratedToolCall key={tc.id || `t-${i}`} toolCall={tc}>
+              {(hydratedTc) => {
+                const rich = renderRichToolCard(hydratedTc);
+                return (
+                  <div data-entry-state={entryStateOf(hydratedTc)}>
+                    {rich
+                      ? <ToolCallWithRetry toolCall={hydratedTc} onRetryTool={onRetryTool} hoverOnly>{rich}</ToolCallWithRetry>
+                      : <ToolCallRow toolCall={hydratedTc} onRetryTool={onRetryTool} hoverOnly />}
+                  </div>
+                );
+              }}
+            </HydratedToolCall>
           );
         })}
       </div>
@@ -962,16 +1197,29 @@ export function CoworkBlocks({
         case 'skill': {
           const latest = seg.calls[seg.calls.length - 1];
           return (
-            <ToolCallWithRetry toolCall={latest} onRetryTool={onRetryTool} hoverOnly>
-              <SkillCard toolCall={latest} calls={seg.calls} />
-            </ToolCallWithRetry>
+            <HydratedToolCall toolCall={latest}>
+              {(hydratedTc) => {
+                const nextCalls = seg.calls.length > 1
+                  ? seg.calls.map((c) => (c === latest || (c?.id && c.id === hydratedTc?.id) ? hydratedTc : c))
+                  : [hydratedTc];
+                return (
+                  <ToolCallWithRetry toolCall={hydratedTc} onRetryTool={onRetryTool} hoverOnly>
+                    <SkillCard toolCall={hydratedTc} calls={nextCalls} />
+                  </ToolCallWithRetry>
+                );
+              }}
+            </HydratedToolCall>
           );
         }
         case 'skilldoc':
           return (
-            <ToolCallWithRetry toolCall={seg.toolCall} onRetryTool={onRetryTool} hoverOnly>
-              <SkillCard toolCall={seg.toolCall} nameOverride={seg.name} subLabel="读取技能文档" />
-            </ToolCallWithRetry>
+            <HydratedToolCall toolCall={seg.toolCall}>
+              {(hydratedTc) => (
+                <ToolCallWithRetry toolCall={hydratedTc} onRetryTool={onRetryTool} hoverOnly>
+                  <SkillCard toolCall={hydratedTc} nameOverride={seg.name} subLabel="读取技能文档" />
+                </ToolCallWithRetry>
+              )}
+            </HydratedToolCall>
           );
         case 'group': {
           // r396 (BUG-05): 解耦转后台命令与外层 WorkGroup 自动展开，避免消息排队触发转后台时误弹开折叠条。

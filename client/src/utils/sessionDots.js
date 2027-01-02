@@ -130,6 +130,20 @@ export function createCompletionTracker(onChange) {
       if (lastFocusedSessionId === sessionId) lastFocusedSessionId = null;
       if (had) emit();
     },
+    /** r398 M2: 认证切域/登出幂等清空旧域全部未读会话与项目归属记录。 */
+    reset() {
+      const hadAny = unread.size > 0
+        || prevRunning.size > 0
+        || manualHoldWhileSelected.size > 0
+        || projectBySession.size > 0
+        || lastFocusedSessionId !== null;
+      unread.clear();
+      manualHoldWhileSelected.clear();
+      prevRunning.clear();
+      projectBySession.clear();
+      lastFocusedSessionId = null;
+      if (hadAny) emit();
+    },
     _size: () => unread.size,
   };
 }
@@ -143,6 +157,11 @@ export const completionTracker = createCompletionTracker(() => {
   version++;
   for (const fn of subs) fn();
 });
+
+/** r398 M2: 认证切域/登出幂等清空全局完成未读追踪器单例。 */
+export function resetCompletionTracker() {
+  completionTracker.reset();
+}
 
 /** 运行中点阵的 8 格坐标(dsh 逆向:3×3 网格顺时针,2×2 格,viewBox 0 0 10 10)。 */
 export const RUN_MATRIX_CELLS = [[0, 0], [4, 0], [8, 0], [8, 4], [8, 8], [4, 8], [0, 8], [0, 4]];

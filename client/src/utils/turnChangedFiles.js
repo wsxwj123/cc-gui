@@ -228,24 +228,35 @@ export function extractTurnChangedFiles(turn, cwd = '') {
     let add = 0;
     let del = 0;
     let opKind = 'edit';
+    // r398 M3: 远程 compact=1 输入截断态跳过残缺片段假行数统计，仍保留更改文件条目
+    const isInputTruncated = Boolean(
+      tc._inputTruncated === true
+      || (tc._truncated === true && typeof tc.input?._preview === 'string'),
+    );
 
     if (tc.name === 'Write') {
       opKind = 'write';
-      add = countLines(tc.input.content ?? '');
-      del = 0;
+      if (!isInputTruncated) {
+        add = countLines(tc.input.content ?? '');
+        del = 0;
+      }
     } else if (tc.name === 'MultiEdit' && Array.isArray(tc.input.edits)) {
       opKind = 'edit';
-      for (const ed of tc.input.edits) {
-        if (!ed || typeof ed !== 'object') continue;
-        const st = calcEditStats(ed.old_string ?? '', ed.new_string ?? '');
-        add += st.additions;
-        del += st.deletions;
+      if (!isInputTruncated) {
+        for (const ed of tc.input.edits) {
+          if (!ed || typeof ed !== 'object') continue;
+          const st = calcEditStats(ed.old_string ?? '', ed.new_string ?? '');
+          add += st.additions;
+          del += st.deletions;
+        }
       }
     } else if (tc.name === 'Edit') {
       opKind = 'edit';
-      const st = calcEditStats(tc.input.old_string ?? '', tc.input.new_string ?? '');
-      add = st.additions;
-      del = st.deletions;
+      if (!isInputTruncated) {
+        const st = calcEditStats(tc.input.old_string ?? '', tc.input.new_string ?? '');
+        add = st.additions;
+        del = st.deletions;
+      }
     }
 
     let rec = byKey.get(key);
@@ -270,6 +281,9 @@ export function extractTurnChangedFiles(turn, cwd = '') {
     rec.deletions += del;
     rec.editCount += 1;
     rec.lastOp = opKind;
+    if (isInputTruncated) {
+      rec.statsTruncated = true;
+    }
   }
 
   return order;

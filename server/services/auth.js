@@ -961,7 +961,7 @@ export function isAuthorized(req) {
   return getRequestAuthDetails(req, { touch: true }).authed;
 }
 
-const AUTH_EXEMPT_SUBPATHS = new Set(['/login', '/auth-status', '/health', '/logout']);
+const AUTH_EXEMPT_SUBPATHS = new Set(['/login', '/auth-status', '/health', '/logout', '/bootstrap']);
 
 function extractApiSubPath(p) {
   if (typeof p !== 'string' || !p) return null;
@@ -998,5 +998,6 @@ export function authMiddleware(req, res, next) {
     return next();
   }
   if (isAuthorized(req)) return next();
+  res.setHeader?.('Cache-Control', 'no-store');
   return res.status(401).json({ error: 'unauthorized', authRequired: true });
 }

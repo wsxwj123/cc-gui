@@ -280,6 +280,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
     if (!entry?.agentId || typeof onOpenAgent !== 'function') return;
     const key = 'agent-' + entry.agentId;
     const prev = useStore.getState().activeAgents[key];
+    const hash = ref?.projectHash;
     // 每次点开都按当前进度表刷新派生字段:全仓没有别的写入方(内层助手不流经父流),
     // 只在条目不存在时写一次 = 在跑时点开过的助手,跑完再点仍显示"工作中"并一直计时。
     useStore.getState().upsertAgent(key, {
@@ -288,6 +289,8 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
       wfInner: true,
       wfParentToolUseId: toolUseId,
       wfAgentId: entry.agentId,
+      agentSessionId: key,
+      ...(hash ? { agentProjectHash: hash } : null),
       name: clip(entry.label, 80) || entry.agentId,
       agentType: entry.agentType || null,
       model: entry.model || null,
@@ -299,9 +302,10 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
     // 转写只在还没取到内容时取:已经取到就不重复请求;此前没取到(含 projectHash 缺失
     // 导致压根没发过)则允许再取一次。
     const hasContent = !!(prev?.blocks?.length || prev?.text?.length || prev?.toolCalls?.length);
-    const hash = ref?.projectHash;
     if (!hasContent && hash) {
-      fetch(`/api/sessions/${encodeURIComponent(key)}/messages?projectHash=${encodeURIComponent(hash)}`)
+      const ra = useStore.getState().remoteAuth;
+      const compactParam = (ra?.resolved === true && ra?.isLocal === false) ? '&compact=1' : '';
+      fetch(`/api/sessions/${encodeURIComponent(key)}/messages?projectHash=${encodeURIComponent(hash)}&includeTurnIndex=0${compactParam}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           const msgs = Array.isArray(d) ? d : (d?.messages || []);
@@ -319,6 +323,8 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
           const historyMessages = Array.isArray(d) || !Array.isArray(d?.messages) ? null : d.messages;
           if (text.length || thinking.length || toolCalls.length || blocks.length || historyMessages?.length) {
             useStore.getState().upsertAgent(key, {
+              agentSessionId: key,
+              agentProjectHash: hash,
               text, thinking, toolCalls, blocks,
               ...(historyMessages ? { historyMessages, historyBlockCount: blocks.length } : null),
             });

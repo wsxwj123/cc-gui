@@ -63,6 +63,7 @@ import controlFeedRoutes from './routes/control-feed.js';
 import { bootControlFeed, stopControlFeed } from './services/control-feed.js';
 import homeWeatherRoutes from './routes/home-weather.js';
 import mediaRoutes, { mediaBodyErrorHandler } from './routes/media.js';
+import { createBootstrapRouter } from './routes/bootstrap.js';
 import cliCheckRoutes from './routes/cli-check.js';
 import diagnosticsRoutes from './routes/diagnostics.js';
 import permissionCheckRoutes from './routes/permission-check.js';
@@ -118,6 +119,7 @@ import {
 import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import { createHttpCompressionMiddleware } from './utils/http-compression.js';
+import { createPrecompressedStaticMiddleware } from './utils/precompressed-static.js';
 import { applyStaticAssetCacheHeaders } from './utils/static-cache-headers.js';
 import {
   isSessionProviderEndpoint,
@@ -149,7 +151,7 @@ import {
 } from './services/auth.js';
 import { setupFileWatcher } from './services/file-watcher.js';
 import { readStats as readSessionIndexStats } from './services/session-index.js';
-import { clients, broadcast, broadcastLocalOnly } from './broadcast.js';
+import { clients, broadcast, broadcastLocalOnly, sendToClient } from './broadcast.js';
 import { getDefaultModel, getAvailableModels, setDefaultModel } from './services/model-resolver.js';
 import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.js';
 import { readdir } from 'fs/promises';
@@ -653,6 +655,7 @@ app.use((req, res, next) => {
     return next();
   }
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Clear-Site-Data', '"cache"');
   revokeCurrentRequestSession(req);
   const secure = isAnyTunnelReq(req) ? '; Secure' : '';
   res.setHeader('Set-Cookie', `cgui_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${secure}`);
@@ -963,6 +966,20 @@ app.post('/api/restart', (req, res) => {
 });
 
 // API routes
+// r398 M2: GET/HEAD /api/bootstrap 首屏聚合引导接口（四层 Fail-Closed + 5 档同源脱敏）
+app.use('/api', createBootstrapRouter({
+  getHealthMeta: () => ({
+    app: 'claude-gui',
+    port: PORT,
+    version: APP_VERSION,
+    localBuild: IS_LOCAL_BUILD,
+    serverEpoch: SERVER_EPOCH,
+    managedByShell: MANAGED_BY_SHELL,
+    instanceFingerprint: INSTANCE_FINGERPRINT,
+  }),
+  agentsRouter: agentsRoutes,
+  permissionsRouter: permissionsRoutes,
+}));
 // r376: 会话级服务商隔离路由（静态 /sessions/provider-bindings/reset 先于动态 :sessionId；全路径 !isLocalReq 双检）
 app.use('/api', sessionProvidersRoutes);
 app.use('/api', sessionProvidersBodyErrorHandler);
@@ -1447,6 +1464,8 @@ app.use((err, req, res, next) => {
 // busts the cache on change).
 const clientDist = join(__dirname, '..', 'client', 'dist');
 if (existsSync(clientDist)) {
+  // r398 M1: 预压缩静态直传 + 最前置全路径安全门卫（早于 express.static 与 SPA fallback）
+  app.use(createPrecompressedStaticMiddleware(clientDist));
   app.use(express.static(clientDist, {
     // index: false → don't auto-serve index.html for "/" — that path must
     // hit our app.get('/{*splat}') handler below so we can inject the
@@ -1506,6 +1525,14 @@ void sweepOrphanTmpSettings().catch(() => {});
 // r338: 主 /ws 与 /ws/managed-browser 统一使用 noServer: true，经单一 server.on('upgrade') 路由。
 const wss = new WebSocketServer({
   noServer: true,
+  maxPayload: 2 * 1024 * 1024,
+  perMessageDeflate: {
+    threshold: 1024,
+    concurrencyLimit: 10,
+    zlibDeflateOptions: { level: 3 },
+    clientNoContextTakeover: true,
+    serverNoContextTakeover: true,
+  },
 });
 
 function writeUpgradeReject(socket, status, reason) {
@@ -1795,11 +1822,11 @@ wss.on('connection', (ws, req) => {
   if (!isTauriHost() && wsCtx.browserProposalAuthed) {
     if (wsCtx.isLocal) {
       try {
-        ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
+        ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), { compress: false }, () => {});
       } catch { /* 连接已不可写:无其他副作用 */ }
     } else if (!wsCtx.isTunnelRestricted) {
       try {
-        ws.send(JSON.stringify({ type: 'subsession-proposals:token', token: getProposalToken() }), () => {});
+        ws.send(JSON.stringify({ type: 'subsession-proposals:token', token: getProposalToken() }), { compress: false }, () => {});
       } catch { /* 连接已不可写:无其他副作用 */ }
     }
   }
@@ -1853,7 +1880,7 @@ wss.on('connection', (ws, req) => {
         wsCtx.tauriAuthed = true;
         registerAuthedWs();
         if (ws.readyState === 1) {
-          try { ws.send(JSON.stringify({ type: 'auth:ok' })); } catch {}
+          try { ws.send(JSON.stringify({ type: 'auth:ok' }), { compress: false }); } catch {}
         }
         sendInitialModelFrame();
         return;
@@ -1879,7 +1906,7 @@ wss.on('connection', (ws, req) => {
       return;
     }
     if (msg?.type === 'ping' && ws.readyState === 1) {
-      ws.send('{"type":"pong"}');
+      sendToClient(ws, { type: 'pong' });
       return;
     }
     // 动态托管隧道正向白名单：除 ping 与 session-focus 外，其余任意控制帧一律拒绝并记审计

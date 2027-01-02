@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { getCuGrantToken } from '../utils/cuGrantToken.js';
+import { useStore } from '../stores/sessionStore.js';
 
 // r250 T5:电脑操控确认卡(模型调 request_access 时在该会话对话区底部弹出)。
 // 数据来源:WS 事件 cu:access-request / cu:access-resolved + 挂载/重连时 GET /computer-use/access/pending。
@@ -25,6 +26,8 @@ export function CuAccessCard({ sessionId = null }) {
   const [card, setCard] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isLocalCu = remoteAuth?.resolved === true && remoteAuth?.isLocal === true;
   const sid = typeof sessionId === 'string' ? sessionId : '';
 
   useEffect(() => {
@@ -32,7 +35,7 @@ export function CuAccessCard({ sessionId = null }) {
     setCard(null);
     setErr('');
     setBusy(false);
-    if (!sid) return undefined;
+    if (!sid || !isLocalCu) return undefined;
     const load = () => {
       const headers = {};
       const token = getCuGrantToken();
@@ -70,7 +73,7 @@ export function CuAccessCard({ sessionId = null }) {
       window.removeEventListener('cgui:ws-reconnected', onReconnect);
       window.removeEventListener('cgui:cu-grant-token', onReconnect);
     };
-  }, [sid]);
+  }, [sid, isLocalCu]);
 
   const respond = useCallback(async (decision) => {
     if (!card || busy) return;

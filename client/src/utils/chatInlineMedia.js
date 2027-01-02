@@ -17,6 +17,11 @@ import { isWindowsReservedPathSegment } from '../../../server/utils/win-reserved
 export const IMAGE_MEDIA_EXTS = Object.freeze(new Set([
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg',
 ]));
+// r398 M4: 远程气泡支持按需缩略图的位图扩展名（SVG、GIF、AVIF 与音视频始终直通原图）
+export const THUMBNAILABLE_IMAGE_EXTS = Object.freeze(new Set([
+  'png', 'jpg', 'jpeg', 'webp', 'bmp',
+]));
+export const REMOTE_BUBBLE_THUMB_WIDTH = 640;
 export const VIDEO_MEDIA_EXTS = Object.freeze(new Set([
   'mp4', 'webm', 'mov', 'm4v', 'ogv',
 ]));
@@ -173,6 +178,10 @@ export function mediaKindOfPath(filePath) {
 
 export function isSvgPath(filePath) {
   return mediaExtOfPath(filePath) === 'svg';
+}
+
+export function isThumbnailableImagePath(filePath) {
+  return THUMBNAILABLE_IMAGE_EXTS.has(mediaExtOfPath(filePath));
 }
 
 export function fileBaseName(filePath) {
@@ -392,6 +401,36 @@ export function buildInlineMediaUrl(absPath, withinRoot = '', sessionId = '') {
   if (withinRoot) url += `&within=${encodeURIComponent(withinRoot)}`;
   if (isUuidString(sessionId)) url += `&sessionId=${encodeURIComponent(sessionId.trim())}`;
   return url;
+}
+
+/** 剥离同源媒体 URL 上的缩略图参数（thumb / w），还原不含缩略图查询键的原图 URL。 */
+export function stripInlineMediaThumbParams(streamUrl) {
+  if (typeof streamUrl !== 'string' || !streamUrl) return '';
+  const qIdx = streamUrl.indexOf('?');
+  if (qIdx < 0) return streamUrl;
+  const base = streamUrl.slice(0, qIdx);
+  const hashIdx = streamUrl.indexOf('#', qIdx + 1);
+  const rawQuery = hashIdx >= 0 ? streamUrl.slice(qIdx + 1, hashIdx) : streamUrl.slice(qIdx + 1);
+  const hash = hashIdx >= 0 ? streamUrl.slice(hashIdx) : '';
+  const params = new URLSearchParams(rawQuery);
+  params.delete('thumb');
+  params.delete('w');
+  const nextQ = params.toString();
+  return `${base}${nextQ ? `?${nextQ}` : ''}${hash}`;
+}
+
+/** 为远程位图气泡追加按需缩略图查询参数（thumb=1&w=<width>）。 */
+export function appendInlineMediaThumbParams(streamUrl, width = REMOTE_BUBBLE_THUMB_WIDTH) {
+  if (typeof streamUrl !== 'string' || !streamUrl) return '';
+  if (!streamUrl.includes('/api/files/inline-media') && !streamUrl.includes('/artifacts/media/')) {
+    return streamUrl;
+  }
+  const stripped = stripInlineMediaThumbParams(streamUrl);
+  const hashIdx = stripped.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? stripped.slice(0, hashIdx) : stripped;
+  const hash = hashIdx >= 0 ? stripped.slice(hashIdx) : '';
+  const sep = beforeHash.includes('?') ? '&' : '?';
+  return `${beforeHash}${sep}thumb=1&w=${encodeURIComponent(String(width))}${hash}`;
 }
 
 /** 跨平台路径去重键（统一斜杠、折叠 `.`/`..`、macOS /private/tmp↔/tmp & /private/var↔/var 与 Windows 大小写归一）。 */

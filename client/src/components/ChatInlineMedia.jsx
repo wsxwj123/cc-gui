@@ -46,7 +46,9 @@ import { buildStaticSvgDataUrl } from '../utils/svgSanitize.js';
 import {
   ADAPTIVE_ROW_HEIGHT_DEFAULT,
   DEFAULT_VISIBLE_GALLERY_ITEMS,
+  REMOTE_BUBBLE_THUMB_WIDTH,
   acquireInlineMediaBlob,
+  appendInlineMediaThumbParams,
   appendMediaVersionParam,
   collectMarkdownBodyMediaCandidates,
   collectMarkdownInlineMediaKeys,
@@ -56,6 +58,7 @@ import {
   getCachedNaturalDim,
   invalidateInlineMediaCache,
   isPathStrictlyInside,
+  isThumbnailableImagePath,
   isUuidString,
   normalizeMediaDedupeKey,
   parseChatMediaTarget,
@@ -68,6 +71,7 @@ import {
   setCachedNaturalDim,
   shouldDisplayReadMediaCandidate,
   shouldTriggerLiveMediaInvalidation,
+  stripInlineMediaThumbParams,
   subscribeInlineMediaKey,
   syncInlineMediaAuthScope,
 } from '../utils/chatInlineMedia.js';
@@ -474,6 +478,7 @@ const DEFAULT_CHAT_INLINE_MEDIA_CTX = Object.freeze({
   shouldProbe: false,
   canQuote: false,
   isRestricted: true,
+  useRemoteThumb: false,
   promotedMediaKeys: new Set(),
   groupMediaByKey: new Map(),
   onQuoteToComposer: null,
@@ -949,6 +954,7 @@ function ImageCardFooterBar({
   workspaceRoot,
   sessionId = '',
   src,
+  originalSrc = '',
   isSvg = false,
   usedFallback = false,
   canQuote = true,
@@ -976,7 +982,7 @@ function ImageCardFooterBar({
   const handleCardCopy = (e) => {
     e.stopPropagation();
     copyImageToClipboardSync({
-      src,
+      src: originalSrc || src,
       isSvg,
       isRemote: false,
       onSuccess: () => { setCopiedImg(true); setTimeout(() => setCopiedImg(false), 1600); },
@@ -1081,6 +1087,7 @@ function LoadedLocalImageCard({
   onOpenLightbox,
   canQuote = true,
   isRestricted = false,
+  useRemoteThumb = false,
   onQuoteToComposer = null,
 }) {
   const [verNonce, setVerNonce] = useState(probeVer || '');
@@ -1102,8 +1109,14 @@ function LoadedLocalImageCard({
     });
   }, [dedupeKey, streamUrl, authScopeKey]);
 
-  const effectiveUrl = verNonce ? appendMediaVersionParam(streamUrl, verNonce) : streamUrl;
-  const blobState = useAcquiredInlineMedia(effectiveUrl, { isSvg, enabled: true, authScopeKey });
+  const originalUrl = stripInlineMediaThumbParams(
+    verNonce ? appendMediaVersionParam(streamUrl, verNonce) : streamUrl,
+  );
+  const shouldUseThumb = Boolean(useRemoteThumb && !isSvg && isThumbnailableImagePath(path || fileName));
+  const displayUrl = shouldUseThumb
+    ? appendInlineMediaThumbParams(originalUrl, REMOTE_BUBBLE_THUMB_WIDTH)
+    : originalUrl;
+  const blobState = useAcquiredInlineMedia(displayUrl, { isSvg, enabled: true, authScopeKey });
 
   const resolvedSrc = blobState.status === 'ok'
     ? blobState.src
@@ -1114,7 +1127,8 @@ function LoadedLocalImageCard({
     if (resolvedSrc) {
       onSrcReady?.(lightboxKey, {
         src: resolvedSrc,
-        streamUrl: usedFallback ? '' : effectiveUrl,
+        streamUrl: usedFallback ? '' : originalUrl,
+        hasThumbPreview: Boolean(shouldUseThumb && !usedFallback),
         srcKind: usedFallback ? 'data' : 'local',
         dataUrl: usedFallback ? resolvedSrc : (isSvg ? resolvedSrc : ''),
         dedupeKey: dedupeKey || '',
@@ -1130,7 +1144,7 @@ function LoadedLocalImageCard({
     return () => {
       onSrcReady?.(lightboxKey, null);
     };
-  }, [resolvedSrc, usedFallback, effectiveUrl, dedupeKey, fileName, alt, path, isSvg, authScopeKey, lightboxKey, blobState.status, onSrcReady]);
+  }, [resolvedSrc, usedFallback, originalUrl, shouldUseThumb, dedupeKey, fileName, alt, path, isSvg, authScopeKey, lightboxKey, blobState.status, onSrcReady]);
 
   const handleImgLoad = useCallback((e) => {
     const nw = e.currentTarget?.naturalWidth || 0;
@@ -1199,6 +1213,7 @@ function LoadedLocalImageCard({
         workspaceRoot={workspaceRoot}
         sessionId={sessionId}
         src={resolvedSrc}
+        originalSrc={shouldUseThumb && !usedFallback ? originalUrl : ''}
         isSvg={isSvg}
         usedFallback={usedFallback}
         canQuote={canQuote}
@@ -1632,6 +1647,7 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
         onOpenLightbox={ctx.openLightboxByKey}
         canQuote={ctx.canQuote !== false}
         isRestricted={Boolean(ctx.isRestricted)}
+        useRemoteThumb={Boolean(ctx.useRemoteThumb)}
         onQuoteToComposer={ctx.onQuoteToComposer}
       />
     );
@@ -1694,16 +1710,21 @@ function WorkGroupThumbItem({
   item,
   wideOnly = false,
   authScopeKey,
+  useRemoteThumb = false,
   onClick,
   onHoverStart,
   onHoverEnd,
   onReadySrc,
 }) {
   const isLocal = item.kind === 'local';
-  const effectiveUrl = isLocal
-    ? (item.probeVer ? appendMediaVersionParam(item.streamUrl, item.probeVer) : item.streamUrl)
+  const originalUrl = isLocal
+    ? stripInlineMediaThumbParams(item.probeVer ? appendMediaVersionParam(item.streamUrl, item.probeVer) : item.streamUrl)
     : '';
-  const blobState = useAcquiredInlineMedia(effectiveUrl, {
+  const shouldUseThumb = Boolean(isLocal && useRemoteThumb && !item.isSvg && isThumbnailableImagePath(item.path || item.name));
+  const displayUrl = shouldUseThumb
+    ? appendInlineMediaThumbParams(originalUrl, REMOTE_BUBBLE_THUMB_WIDTH)
+    : originalUrl;
+  const blobState = useAcquiredInlineMedia(displayUrl, {
     isSvg: Boolean(item.isSvg),
     enabled: isLocal,
     authScopeKey,
@@ -1718,7 +1739,8 @@ function WorkGroupThumbItem({
       onReadySrc?.(item.key, {
         key: item.key,
         src,
-        streamUrl: isLocal && blobState.status === 'ok' ? effectiveUrl : '',
+        streamUrl: isLocal && blobState.status === 'ok' ? originalUrl : '',
+        hasThumbPreview: Boolean(shouldUseThumb && blobState.status === 'ok'),
         srcKind: isLocal && blobState.status === 'ok' ? 'local' : 'data',
         dataUrl: (!isLocal || item.isSvg || blobState.status === 'failed') ? src : '',
         dedupeKey: item.dedupeKey || item.key,
@@ -1729,7 +1751,7 @@ function WorkGroupThumbItem({
         authScopeKey,
       });
     }
-  }, [src, isLocal, blobState.status, effectiveUrl, item, authScopeKey, onReadySrc]);
+  }, [src, isLocal, blobState.status, originalUrl, shouldUseThumb, item, authScopeKey, onReadySrc]);
 
   if (!src) {
     return (
@@ -1770,12 +1792,16 @@ function WorkGroupThumbItem({
 }
 
 /** 隐藏挂载的完整分组加载探针，确保点开灯箱时不可见的前序图片也能无缝提供已就绪列表。 */
-function WorkGroupHiddenLoader({ item, authScopeKey, onReadySrc }) {
+function WorkGroupHiddenLoader({ item, authScopeKey, useRemoteThumb = false, onReadySrc }) {
   const isLocal = item.kind === 'local';
-  const effectiveUrl = isLocal
-    ? (item.probeVer ? appendMediaVersionParam(item.streamUrl, item.probeVer) : item.streamUrl)
+  const originalUrl = isLocal
+    ? stripInlineMediaThumbParams(item.probeVer ? appendMediaVersionParam(item.streamUrl, item.probeVer) : item.streamUrl)
     : '';
-  const blobState = useAcquiredInlineMedia(effectiveUrl, {
+  const shouldUseThumb = Boolean(isLocal && useRemoteThumb && !item.isSvg && isThumbnailableImagePath(item.path || item.name));
+  const displayUrl = shouldUseThumb
+    ? appendInlineMediaThumbParams(originalUrl, REMOTE_BUBBLE_THUMB_WIDTH)
+    : originalUrl;
+  const blobState = useAcquiredInlineMedia(displayUrl, {
     isSvg: Boolean(item.isSvg),
     enabled: isLocal,
     authScopeKey,
@@ -1789,7 +1815,8 @@ function WorkGroupHiddenLoader({ item, authScopeKey, onReadySrc }) {
       onReadySrc?.(item.key, {
         key: item.key,
         src,
-        streamUrl: isLocal && blobState.status === 'ok' ? effectiveUrl : '',
+        streamUrl: isLocal && blobState.status === 'ok' ? originalUrl : '',
+        hasThumbPreview: Boolean(shouldUseThumb && blobState.status === 'ok'),
         srcKind: isLocal && blobState.status === 'ok' ? 'local' : 'data',
         dataUrl: (!isLocal || item.isSvg || blobState.status === 'failed') ? src : '',
         dedupeKey: item.dedupeKey || item.key,
@@ -1800,7 +1827,7 @@ function WorkGroupHiddenLoader({ item, authScopeKey, onReadySrc }) {
         authScopeKey,
       });
     }
-  }, [src, isLocal, blobState.status, effectiveUrl, item, authScopeKey, onReadySrc]);
+  }, [src, isLocal, blobState.status, originalUrl, shouldUseThumb, item, authScopeKey, onReadySrc]);
 
   return null;
 }
@@ -2059,6 +2086,7 @@ export function WorkGroupMediaStrip({ groupKey, expanded = false }) {
           key={it.key}
           item={it}
           authScopeKey={ctx.authScopeKey}
+          useRemoteThumb={Boolean(ctx.useRemoteThumb)}
           onReadySrc={handleReadySrc}
         />
       ))}
@@ -2100,6 +2128,7 @@ export function WorkGroupMediaStrip({ groupKey, expanded = false }) {
             item={it}
             wideOnly={!isNewest}
             authScopeKey={ctx.authScopeKey}
+            useRemoteThumb={Boolean(ctx.useRemoteThumb)}
             onClick={handleOpenGroup}
             onHoverStart={handleHoverStart}
             onHoverEnd={cancelHover}
@@ -2161,6 +2190,7 @@ export function ChatInlineMediaGallery({
   hasValidBodyDelivery = false,
   canQuote = true,
   isRestricted = false,
+  useRemoteThumb = false,
   onQuoteToComposer = null,
   onGalleryImagesChange,
   onPromotedKeysChange,
@@ -2552,6 +2582,7 @@ export function ChatInlineMediaGallery({
                 onOpenLightbox={onOpenLightbox}
                 canQuote={canQuote}
                 isRestricted={isRestricted}
+                useRemoteThumb={useRemoteThumb}
                 onQuoteToComposer={onQuoteToComposer}
               />
             )
@@ -2610,7 +2641,7 @@ export function ChatInlineMediaGallery({
   );
 }
 
-// ── 灯箱图片解析器：复用引用计数池平滑渲染本地图/托底快照，绝不因卸载提前 revoke 破图 ──
+// ── 灯箱图片解析器：复用引用计数池平滑渲染本地图/托底快照，远程缩略图秒显并无缝切原图 ──
 function ManagedTurnLightbox({
   activeImg,
   fallbackSnapshot = null,
@@ -2623,23 +2654,60 @@ function ManagedTurnLightbox({
   onClose,
 }) {
   const effective = activeImg || fallbackSnapshot;
+  const originalUrl = effective?.streamUrl ? stripInlineMediaThumbParams(effective.streamUrl) : '';
+  const wantFullOriginal = Boolean(
+    effective
+    && effective.hasThumbPreview
+    && effective.srcKind === 'local'
+    && originalUrl
+    && !effective.isSvg,
+  );
   const needLocalAcquire = Boolean(
     effective
     && !effective.src
     && effective.srcKind === 'local'
-    && effective.streamUrl,
+    && originalUrl,
   );
-  const acquired = useAcquiredInlineMedia(effective?.streamUrl || '', {
+  const acquireUrl = (wantFullOriginal || needLocalAcquire) ? originalUrl : '';
+  const acquired = useAcquiredInlineMedia(acquireUrl, {
     isSvg: Boolean(effective?.isSvg),
-    enabled: needLocalAcquire,
+    enabled: Boolean(acquireUrl),
     authScopeKey: effective?.authScopeKey,
   });
 
-  const resolvedSrc = effective
-    ? (effective.src || (effective.srcKind === 'data' || effective.srcKind === 'remote' ? effective.dataUrl : acquired.src) || '')
-    : '';
+  if (!effective) return null;
 
-  if (!effective || !resolvedSrc) return null;
+  if (wantFullOriginal) {
+    const previewSrc = effective.src || '';
+    const fullSrc = acquired.status === 'ok'
+      ? acquired.src
+      : (acquired.status === 'failed' ? previewSrc : '');
+    if (!fullSrc && !previewSrc) return null;
+    return (
+      <ImageLightbox
+        src={fullSrc}
+        previewSrc={previewSrc}
+        originalSrc={originalUrl}
+        name={effective.name || '图片'}
+        path={effective.path || ''}
+        isSvg={false}
+        isRemote={Boolean(effective.isRemote)}
+        canQuote={canQuote}
+        isRestricted={isRestricted}
+        onQuoteToComposer={onQuoteToComposer}
+        counter={counter}
+        onPrev={onPrev}
+        onNext={onNext}
+        onClose={onClose}
+      />
+    );
+  }
+
+  const resolvedSrc = effective.src
+    || (effective.srcKind === 'data' || effective.srcKind === 'remote' ? effective.dataUrl : acquired.src)
+    || '';
+
+  if (!resolvedSrc) return null;
 
   return (
     <ImageLightbox
@@ -2672,6 +2740,7 @@ function TurnInlineMediaScopeInner({
   effSessionId,
   authScopeKey,
   isRestricted,
+  useRemoteThumb,
   canQuote,
   lightboxTransferKey,
   children,
@@ -2927,7 +2996,8 @@ function TurnInlineMediaScopeInner({
     const serializeItem = (it) => ({
       key: it.key || nextState.activeKey,
       src: it.srcKind === 'local' ? '' : (it.src || it.dataUrl || ''),
-      streamUrl: it.streamUrl || '',
+      streamUrl: stripInlineMediaThumbParams(it.streamUrl || ''),
+      hasThumbPreview: Boolean(it.hasThumbPreview),
       srcKind: it.srcKind || (it.streamUrl ? 'local' : 'data'),
       dataUrl: it.dataUrl || (it.srcKind !== 'local' ? it.src : ''),
       dedupeKey: it.dedupeKey || '',
@@ -3082,6 +3152,7 @@ function TurnInlineMediaScopeInner({
       shouldProbe: revealed,
       canQuote,
       isRestricted,
+      useRemoteThumb,
       promotedMediaKeys,
       groupMediaByKey,
       onQuoteToComposer: handleQuoteToComposer,
@@ -3101,6 +3172,7 @@ function TurnInlineMediaScopeInner({
       revealed,
       canQuote,
       isRestricted,
+      useRemoteThumb,
       promotedMediaKeys,
       groupMediaByKey,
       handleQuoteToComposer,
@@ -3129,6 +3201,7 @@ function TurnInlineMediaScopeInner({
       hasValidBodyDelivery={bodyDeliverySummary.hasValid}
       canQuote={canQuote}
       isRestricted={isRestricted}
+      useRemoteThumb={useRemoteThumb}
       onQuoteToComposer={handleQuoteToComposer}
       onGalleryImagesChange={setGalleryImages}
       onPromotedKeysChange={setGalleryPromotedKeys}
@@ -3193,6 +3266,8 @@ export function TurnInlineMediaHost({
   const authProfile = remoteAuth?.accessProfile ?? '';
   // 响应式 Fail-Closed：/api/auth-status 未落定或非本机时一律受限
   const isRestricted = !authResolved || !authIsLocal;
+  // 非本机远程已落定时，对话位图气泡自动启用按需缩略图（SVG 保持原图直通）
+  const useRemoteThumb = Boolean(authResolved && !authIsLocal);
   const authScopeKey = `${authResolved ? '1' : '0'}:${authIsLocal ? '1' : '0'}:${authViaTunnel ? '1' : '0'}:${authProfile}`;
 
   useLayoutEffect(() => {
@@ -3228,6 +3303,7 @@ export function TurnInlineMediaHost({
       effSessionId={effSessionId}
       authScopeKey={authScopeKey}
       isRestricted={isRestricted}
+      useRemoteThumb={useRemoteThumb}
       canQuote={canQuote}
       lightboxTransferKey={effTransferKey}
     >
