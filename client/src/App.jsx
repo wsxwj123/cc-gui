@@ -7683,6 +7683,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           }
         }
       }
+      const iReconcile = paneIndexNow();
+      const stReconcile = useStore.getState();
+      if (
+        iReconcile < 0
+        || stReconcile.paneSessions?.[iReconcile]?.sessionId !== selectedSession.sessionId
+        || stReconcile.paneMessagesSid?.[iReconcile] !== selectedSession.sessionId
+      ) {
+        return;
+      }
+      const pagingNow = stReconcile.historyPagingByTab?.[iReconcile];
+      const isPagingTruncatedNow = Boolean(
+        pagingNow && pagingNow.sessionId === selectedSession.sessionId && (pagingNow.hasMore || pagingNow.capped),
+      );
       // After re-fetch, if any chatMessages entry shares timestamp+text with
       // a freshly-pulled message, the persisted copy now owns it — drop the
       // local one to avoid double rendering.
@@ -7711,7 +7724,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         return pruneRewoundDenials(
           anchorTurnDenials(prev, persistedNow, null, { fallbackToLatestTurn: false, ownerKeys }),
           persistedNow,
-          { isPagingTruncated: false, ownerKeys },
+          { isPagingTruncated: isPagingTruncatedNow, ownerKeys },
         );
       });
     };
@@ -12863,12 +12876,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         turnAborted,
       });
       const reattachTailSettleUuid = `reattach-tail:${streamOwnerKeyRef.current || streamSid || initialWorkBucketKey}`;
+      const reattachActiveUuidOwned = paneStillOn(sessionQueueKey, streamSid) ? reattachTargetUuidRef.current : null;
       if (canSettleWorkGroups && !(accumulatedText || accumulatedThinking || currentToolCalls.length > 0)) {
         const emptySettleUuids = collectRoundTurnUuidsForSettle({
           streamOwnUuids,
           resultAssistantUuids,
           roundUuids: roundUuidsRef.current,
-          reattachActiveUuid: reattachTargetUuidRef.current,
+          reattachActiveUuid: reattachActiveUuidOwned,
           reattachTailUuid: reattachTailSettleUuid,
         });
         settleLiveWorkGroupBucket(streamSid || initialWorkBucketKey, emptySettleUuids);
@@ -12906,7 +12920,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           streamOwnUuids,
           resultAssistantUuids,
           roundUuids: roundUuidsRef.current,
-          reattachActiveUuid: reattachTargetUuidRef.current,
+          reattachActiveUuid: reattachActiveUuidOwned,
           reattachTailUuid: reattachTailSettleUuid,
         });
         if (canSettleWorkGroups) {
@@ -13442,20 +13456,22 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // 孪生 —— CLI 不把 permission_denied 写进转写),整清会让它们在回合结束时
             // 凭空消失(拒绝原因只闪现几秒);保留,切会话/刷新时自然清掉。
             try { await fetchMessagesForTab(finalizeSid, finalizePh, { silent: true }); } catch {}
+            const stillSameTabAndTurn = getLocalSession()?.sessionId === finalizeSid && isCurrentTurn();
             // r396 (BUG-03): 历史刷新完成后补结算本轮全部已落盘回合（含重接前历史首条 turn uuid 与尾巴键）。
+            // 仅在 await 期间未切会话且未开新回合时才读窗格历史与重接目标，防跨会话别名表污染。
             if (shouldSettleWorkGroupsOnStreamEnd({ sawDoneEvent: streamSawDone, sawTopResult, endedClean, turnAborted })) {
               const postFetchSettleUuids = collectRoundTurnUuidsForSettle({
                 streamOwnUuids,
                 resultAssistantUuids,
                 roundUuids: roundUuidsRef.current,
-                reattachActiveUuid: reattachTargetUuidRef.current,
+                reattachActiveUuid: stillSameTabAndTurn ? reattachTargetUuidRef.current : null,
                 reattachTailUuid: `reattach-tail:${streamOwnerKeyRef.current || streamSid || initialWorkBucketKey}`,
-                persistedMessages: getLocalMessages(),
+                persistedMessages: stillSameTabAndTurn ? getLocalMessages() : [],
                 roundStartTs: turnStreamStart || 0,
               });
               settleLiveWorkGroupBucket(streamSid || initialWorkBucketKey, postFetchSettleUuids);
               linkWorkGroupTurnAliases(postFetchSettleUuids);
-              reattachTargetUuidRef.current = null;
+              if (stillSameTabAndTurn) reattachTargetUuidRef.current = null;
             }
             localCopiesCleared = true; // r119:见声明处 —— 之后不许再补本地副本
             setChatMessages((prev) => {
