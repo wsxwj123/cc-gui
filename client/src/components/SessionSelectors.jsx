@@ -16,6 +16,7 @@ import { nativeContextWindow } from '../utils/contextWindow.js';
 import { notifyOauthMissing } from '../utils/officialAuth.js';
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickModal.jsx';
 import { fetchProviderList, getCachedProviderList } from '../utils/providerListFetch.js';
+import { registerAuthResetCleanup } from '../utils/bootstrapClient.js';
 import ProviderListWarning from './ProviderListWarning.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { EFFORT_LEVELS, effortCapsFor, effortAllowed, effortMemoryKey, resolveEffortOnModelChange, useEffortFallback, sanitizeGlobalEffort, readGlobalEffort, readOwnEffort, sanitizeCustomModels } from '../utils/effortCaps.js';
@@ -342,6 +343,7 @@ export function ProviderSwitchList({ onSwitched }) {
 const _modelCatalogState = { provider: '', curProv: null, hasSelection: false, rawProviders: null, selections: {}, loaded: false };
 const _modelCatalogListeners = new Set();
 let _modelCatalogInflight = null;
+let _modelCatalogCtrl = null;
 let _modelCatalogListening = false;
 let _modelCatalogSeq = 0;
 
@@ -361,15 +363,42 @@ function _patchModelCatalog(partial) {
   _emitModelCatalog();
 }
 
+/** r398 M2: 认证切域/登出幂等清空共享模型目录模块缓存并中止/作废在飞 loadModelCatalog。 */
+export function resetModelCatalogCache() {
+  _modelCatalogSeq += 1;
+  const ctrl = _modelCatalogCtrl;
+  _modelCatalogCtrl = null;
+  _modelCatalogInflight = null;
+  _modelCatalogState.provider = '';
+  _modelCatalogState.curProv = null;
+  _modelCatalogState.hasSelection = false;
+  _modelCatalogState.rawProviders = null;
+  _modelCatalogState.selections = {};
+  _modelCatalogState.loaded = false;
+  if (ctrl) {
+    try { ctrl.abort(); } catch {}
+  }
+  _emitModelCatalog();
+}
+
+registerAuthResetCleanup(resetModelCatalogCache);
+
 export function loadModelCatalog(force = false) {
   if (!force && _modelCatalogInflight) return _modelCatalogInflight;
   if (!force && _modelCatalogState.loaded) return Promise.resolve(_modelCatalogState);
   const seq = ++_modelCatalogSeq;
+  const prevCtrl = _modelCatalogCtrl;
+  if (prevCtrl) {
+    try { prevCtrl.abort(); } catch {}
+  }
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  _modelCatalogCtrl = ctrl;
+  const signal = ctrl?.signal;
   const job = (async () => {
     let modelOk = false;
     let provOk = false;
 
-    const pModel = fetch('/api/model').then((r) => {
+    const pModel = fetch('/api/model', signal ? { signal } : undefined).then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
     }).then((data) => {
@@ -394,7 +423,7 @@ export function loadModelCatalog(force = false) {
       ? Promise.resolve().then(() => { provOk = true; })
       : Promise.all([
           fetchProviderList(),
-          fetch('/api/provider-models').then((r) => {
+          fetch('/api/provider-models', signal ? { signal } : undefined).then((r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             return r.json();
           }),
@@ -426,6 +455,7 @@ export function loadModelCatalog(force = false) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(curId ? { id: curId } : {}),
+          ...(signal ? { signal } : null),
         })
           .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
@@ -438,6 +468,7 @@ export function loadModelCatalog(force = false) {
     return _modelCatalogState;
   })().finally(() => {
     if (_modelCatalogInflight === job) _modelCatalogInflight = null;
+    if (_modelCatalogCtrl === ctrl) _modelCatalogCtrl = null;
   });
   _modelCatalogInflight = job;
   return job;

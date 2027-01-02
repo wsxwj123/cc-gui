@@ -12,6 +12,8 @@
 const PROVIDER_LIST_TIMEOUT_MS = 15_000;
 
 let inflight = null;
+let inflightCtrl = null;
+let reqSeq = 0;
 let lastGood = null;
 let lastWarning = '';
 
@@ -23,6 +25,19 @@ export function getCachedProviderList() {
 /** 作废在途复用(下一次 fetchProviderList 一定发新请求)。cgui:provider-change 自动调用;单测也用。 */
 export function invalidateProviderList() {
   inflight = null;
+}
+
+/** r398 M2: 认证切域/登出幂等复位——递增代次、中止在飞请求、清零缓存与在途句柄，防跨安全域残留。 */
+export function resetProviderListFetch() {
+  reqSeq += 1;
+  const ctrl = inflightCtrl;
+  inflightCtrl = null;
+  inflight = null;
+  lastGood = null;
+  lastWarning = '';
+  if (ctrl) {
+    try { ctrl.abort(); } catch {}
+  }
 }
 
 // r126:服务端 warnings[] 里要让用户看见的两类 —— config-corrupt(某份 GUI 配置 json 损坏,首读已备份、写入已锁)
@@ -51,20 +66,21 @@ export function providerWarningText(w) {
 
 /** 只给单测:清空缓存与在途状态。 */
 export function _resetProviderListForTests() {
-  inflight = null;
-  lastGood = null;
-  lastWarning = '';
+  resetProviderListFetch();
 }
 
 export function fetchProviderList() {
   if (inflight) return inflight;
+  const seq = ++reqSeq;
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), PROVIDER_LIST_TIMEOUT_MS) : null;
+  inflightCtrl = ctrl;
   const p = fetch('/api/providers', ctrl ? { signal: ctrl.signal } : undefined)
     .then(async (r) => {
       const d = await r.json().catch(() => null);
       if (!r.ok) throw new Error((d && typeof d.error === 'string' && d.error) || `HTTP ${r.status}`);
       if (!d || typeof d !== 'object' || !Array.isArray(d.providers)) throw new Error('返回体格式不对（缺 providers 数组）');
+      if (seq !== reqSeq) return d;
       if (typeof d.warning === 'string' && d.warning && d.warning !== lastWarning) {
         lastWarning = d.warning;
         try { console.debug('[providers] 部分来源未读到：', d.warning); } catch { /* 无 console 的环境 */ }
@@ -73,11 +89,15 @@ export function fetchProviderList() {
       return d;
     })
     .catch((e) => {
-      throw new Error(e && e.name === 'AbortError' ? `请求超时（${PROVIDER_LIST_TIMEOUT_MS / 1000}s）` : (e && e.message) || String(e));
+      if (e && e.name === 'AbortError') {
+        throw new Error(seq !== reqSeq ? '请求已取消' : `请求超时（${PROVIDER_LIST_TIMEOUT_MS / 1000}s）`);
+      }
+      throw new Error((e && e.message) || String(e));
     })
     .finally(() => {
       if (timer) clearTimeout(timer);
       if (inflight === p) inflight = null;
+      if (inflightCtrl === ctrl) inflightCtrl = null;
     });
   inflight = p;
   return p;

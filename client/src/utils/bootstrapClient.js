@@ -12,6 +12,9 @@ import { useAutomationStore } from '../stores/automationStore.js';
 import { useOnboardingStore } from '../stores/onboardingStore.js';
 import { useUpdateStore } from '../stores/updateStore.js';
 import { resetXsessionState } from './xsession.js';
+import { resetProviderListFetch } from './providerListFetch.js';
+import { resetReattachSnapshots } from './reattach.js';
+import { resetCompletionTracker } from './sessionDots.js';
 
 export const DEFAULT_BOOTSTRAP_RETRY_DELAYS_MS = Object.freeze([300, 900, 1800]);
 
@@ -239,6 +242,9 @@ export function resetAuthSessionState({ keepRemoteAuth = false, extraCleanup = n
   try { useOnboardingStore.getState().reset?.(); } catch {}
   try { useUpdateStore.getState().reset?.(); } catch {}
   try { resetXsessionState(); } catch {}
+  try { resetProviderListFetch(); } catch {}
+  try { resetReattachSnapshots(); } catch {}
+  try { resetCompletionTracker(); } catch {}
   try { useStore.getState().resetAuthSessionState?.({ keepRemoteAuth }); } catch {}
   for (const fn of [...registeredResetCleanups]) {
     try { fn(); } catch {}

@@ -22771,6 +22771,7 @@ export default function App() {
 
   useEffect(() => {
     const onRevoked = () => {
+      if (bootStateRef.current === 'unauthed' && authLockedRef.current === true) return;
       performFullAuthReset();
       setAuthNotice('当前远程会话已被关闭、踢下线或已过期，请重新输入访问密码登录。');
       setBootState('unauthed');
@@ -23841,7 +23842,9 @@ export default function App() {
   // 【另一个项目】→ 左侧列表莫名跳走(用户实报)。窗格空(null)时 activeProjectHash
   // 为 undefined,effect 早退,selectedProject 留在原项目不动。非分屏仍用 selectedSession。
   // r388: 根组件不订阅 activeTabIndex（切换聚焦不重渲 App 根）；聚焦会话/项目同步改由 store 订阅驱动。
+  // r398 M2: 未通过 bootstrap 认证前不得执行聚焦项目同步与 fetchSessions（防残留 cgui-selected-session 首帧 401 抢跑）。
   useEffect(() => {
+    if (!bootAuthReady) return undefined;
     const readFocused = (s) => {
       const idx = s.activeTabIndex || 0;
       const pane = s.paneSessions && s.paneSessions[idx];
@@ -23873,7 +23876,7 @@ export default function App() {
     };
     apply(useStore.getState());
     return useStore.subscribe(apply);
-  }, []);
+  }, [bootAuthReady, authSessionEpoch]);
 
   // Apply persisted UI font scale on mount. Use document.documentElement.style
   // .zoom so even text-[0.8125rem]-style hardcoded sizes scale (not just rem).
@@ -23911,7 +23914,7 @@ export default function App() {
   // 被盖灰的顶栏,看着就是一堆灰框(用户实测:更新弹窗关掉后手动点问号即正常)。deps 含这些
   // 弹窗态 → 它们关闭后 effect 重跑,届时界面干净才弹。手动点问号不受此 gate 限制。
   useEffect(() => {
-    if (isMobile || tourOpen) return;
+    if (!bootAuthReady || isMobile || tourOpen) return;
     try { if (localStorage.getItem('cgui-tour-seen')) return; } catch { return; }
     const envBlocking = (!cliInstalled && !cliCheckDismissed && !onboardingHandledEnv) || onboardingOpen;
     const updateBlocking = !!updateNotice && !updateModalDismissed; // 更新大弹窗在显示
@@ -23919,7 +23922,7 @@ export default function App() {
     const t = setTimeout(() => { setTourModal(false); setTourOpen(true); }, 600);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isMobile, tourOpen, cliInstalled, cliCheckDismissed, onboardingHandledEnv, onboardingOpen, updateNotice, updateModalDismissed, releaseNotesOpen]);
+  }, [bootAuthReady, isMobile, tourOpen, cliInstalled, cliCheckDismissed, onboardingHandledEnv, onboardingOpen, updateNotice, updateModalDismissed, releaseNotesOpen]);
   const closeTour = useCallback(() => {
     setTourOpen(false);
     setTourModal(true);

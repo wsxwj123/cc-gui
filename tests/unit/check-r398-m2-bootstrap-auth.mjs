@@ -7,6 +7,9 @@
 //   5. client/src/utils/skins.js 非本机态 reconcileSkinOnBoot 短路跳过 /api/skins
 // Run: node tests/unit/check-r398-m2-bootstrap-auth.mjs
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // ── 浏览器最小内存替身（供前端模块在纯 Node 下导入执行） ──────────────────────
 {
@@ -79,7 +82,11 @@ import {
   registerAuthResetCleanup,
   resetAuthSessionState,
 } from '../../client/src/utils/bootstrapClient.js';
-import { useStore } from '../../client/src/stores/sessionStore.js';
+import {
+  handleUnauthorizedResponse,
+  resetUnauthorizedDispatchCooldown,
+  useStore,
+} from '../../client/src/stores/sessionStore.js';
 import { fetchSwr, peekSwr, setSwrValue } from '../../client/src/utils/swrCache.js';
 import { useStreamProgressStore } from '../../client/src/stores/streamProgressStore.js';
 import { useAutomationStore } from '../../client/src/stores/automationStore.js';
@@ -87,6 +94,20 @@ import { useOnboardingStore } from '../../client/src/stores/onboardingStore.js';
 import { useUpdateStore } from '../../client/src/stores/updateStore.js';
 import { useXsStore } from '../../client/src/utils/xsession.js';
 import { reconcileSkinOnBoot } from '../../client/src/utils/skins.js';
+import {
+  fetchProviderList,
+  getCachedProviderList,
+  resetProviderListFetch,
+} from '../../client/src/utils/providerListFetch.js';
+import {
+  hasStreamSnapshot,
+  putStreamSnapshot,
+  takeStreamSnapshot,
+} from '../../client/src/utils/reattach.js';
+import {
+  completionTracker,
+  getDotsVersion,
+} from '../../client/src/utils/sessionDots.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -633,6 +654,294 @@ await test('6. pricing: 真实浏览器协议下未认证导入零自动请求�
     window.addEventListener = origAdd;
     delete window.__cguiRemoteAuth;
   }
+});
+
+// ── 7. resetAuthSessionState 清零 4 处残留模块缓存（providerListFetch/reattach/sessionDots/modelCatalog）
+await test('7. resetAuthSessionState: 清零 providerListFetch、reattach、sessionDots 与 SessionSelectors 模型目录缓存', async () => {
+  const origFetch = globalThis.fetch;
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const selSrc = fs.readFileSync(path.join(repoRoot, 'client/src/components/SessionSelectors.jsx'), 'utf8');
+
+  // 7.1 providerListFetch: 缓存旧域 + 在飞请求被 reset 中止且不污染缓存
+  resetProviderListFetch();
+  let provCalls = 0;
+  let provInflightAborted = false;
+  let releasePendingProv = null;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === '/api/providers') {
+      provCalls += 1;
+      if (provCalls <= 2) {
+        return { ok: true, status: 200, json: async () => ({ providers: [{ id: 'old-p', name: 'Old Provider', isCurrent: true }], openaiProviders: [], customProviders: [] }) };
+      }
+      if (provCalls === 3) {
+        return await new Promise((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            provInflightAborted = true;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+          releasePendingProv = () => resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ providers: [{ id: 'stale-p', name: 'Stale', isCurrent: true }], openaiProviders: [], customProviders: [] }),
+          });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ providers: [{ id: 'new-p', name: 'New Provider', isCurrent: true }], openaiProviders: [], customProviders: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const pFirst = await fetchProviderList();
+    assert.equal(pFirst.providers[0].id, 'old-p');
+    assert.equal(getCachedProviderList()?.providers?.[0]?.id, 'old-p');
+
+    // 7.2 reattach streamSnapshots + 7.3 sessionDots completionTracker
+    assert.equal(putStreamSnapshot('sid-old-domain', { text: 'sensitive-stream-body', thinking: '' }), true);
+    assert.equal(hasStreamSnapshot('sid-old-domain'), true);
+
+    const dotsVerBefore = getDotsVersion();
+    completionTracker.markCompletedUnread('sid-old-domain', 'hash-old-domain');
+    assert.equal(completionTracker.has('sid-old-domain'), true);
+    assert.equal(completionTracker.getProjectHash('sid-old-domain'), 'hash-old-domain');
+    assert.equal(completionTracker.getUnreadSessionEntries().length, 1);
+
+    // 7.4 SessionSelectors _modelCatalogState 真实运行态切片验证（零 JSX）
+    const startIdx = selSrc.indexOf('const _modelCatalogState =');
+    const endIdx = selSrc.indexOf('function _ensureProviderChangeBridge()');
+    assert.ok(startIdx > 0 && endIdx > startIdx, 'SessionSelectors.jsx 须包含 _modelCatalogState 至 _ensureProviderChangeBridge 块');
+    assert.ok(selSrc.includes('registerAuthResetCleanup(resetModelCatalogCache);'), 'SessionSelectors.jsx 须注册 resetModelCatalogCache 至统一复位链');
+
+    const catalogBlock = selSrc.slice(startIdx, endIdx)
+      .replace(/\bexport\s+function\s+/g, 'function ');
+    const buildCatalogHarness = new Function(
+      'fetch',
+      'useStore',
+      'fetchProviderList',
+      'resolveCurrentProvider',
+      'sanitizeGlobalEffort',
+      'readGlobalEffort',
+      'registerAuthResetCleanup',
+      `${catalogBlock}\nreturn { loadModelCatalog, resetModelCatalogCache, getState: () => ({ ..._modelCatalogState }) };`,
+    );
+
+    let modelCalls = 0;
+    let modelAbortCount = 0;
+    const catFetch = async (url, init) => {
+      const u = String(url);
+      if (u === '/api/model') {
+        modelCalls += 1;
+        if (modelCalls === 1) {
+          return { ok: true, status: 200, json: async () => ({ provider: 'old-prov', model: 'claude-old', available: ['claude-old'] }) };
+        }
+        if (modelCalls === 2) {
+          return await new Promise((resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              modelAbortCount += 1;
+              const e = new Error('Aborted');
+              e.name = 'AbortError';
+              reject(e);
+            }, { once: true });
+          });
+        }
+        return { ok: true, status: 200, json: async () => ({ provider: 'new-prov', model: 'claude-new', available: ['claude-new'] }) };
+      }
+      if (u === '/api/provider-models') {
+        return { ok: true, status: 200, json: async () => ({ selections: { 'old-p': ['claude-old'] } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    const resolveCurr = (d) => (Array.isArray(d?.providers) && d.providers[0] ? { kind: 'claude', id: d.providers[0].id, name: d.providers[0].name, selectionKey: d.providers[0].id } : null);
+    useStore.setState({ remoteAuth: { resolved: true, authed: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' } });
+
+    const catalogHarness = buildCatalogHarness(
+      catFetch,
+      useStore,
+      fetchProviderList,
+      resolveCurr,
+      (v) => v || 'medium',
+      () => '',
+      registerAuthResetCleanup,
+    );
+
+    // 首次填充旧域 modelCatalog
+    await catalogHarness.loadModelCatalog(false);
+    const filled = catalogHarness.getState();
+    assert.equal(filled.loaded, true);
+    assert.equal(filled.provider, 'old-prov');
+    assert.equal(filled.curProv?.id, 'old-p');
+    assert.deepEqual(filled.selections, { 'old-p': ['claude-old'] });
+    // 命中缓存不重发
+    await catalogHarness.loadModelCatalog(false);
+    assert.equal(modelCalls, 1, '复位前 loadModelCatalog(false) 应命中已加载缓存');
+
+    // 启动在飞 providerList 与 modelCatalog 请求，再执行统一复位
+    const pendingProv = fetchProviderList().catch(() => 'aborted');
+    const pendingCatalog = catalogHarness.loadModelCatalog(true);
+
+    resetAuthSessionState();
+    await Promise.all([pendingProv, pendingCatalog]);
+    if (releasePendingProv) releasePendingProv();
+
+    assert.equal(provInflightAborted, true, 'resetAuthSessionState 须中止在飞 fetchProviderList');
+    assert.equal(getCachedProviderList(), null, 'resetAuthSessionState 须清零 providerListFetch 缓存');
+    assert.equal(hasStreamSnapshot('sid-old-domain'), false, 'resetAuthSessionState 须清空 reattach 直播快照');
+    assert.equal(takeStreamSnapshot('sid-old-domain'), null);
+    assert.equal(completionTracker.has('sid-old-domain'), false, 'resetAuthSessionState 须清空 sessionDots 未读状态');
+    assert.equal(completionTracker.getProjectHash('sid-old-domain'), null, 'resetAuthSessionState 须清空 sessionDots 旧域 projectHash');
+    assert.deepEqual(completionTracker.getUnreadSessionEntries(), []);
+    assert.ok(getDotsVersion() > dotsVerBefore, '清空非空 sessionDots 须推进版本号通知订阅方');
+
+    assert.equal(modelAbortCount, 1, 'resetAuthSessionState 须中止在飞 loadModelCatalog');
+    const cleared = catalogHarness.getState();
+    assert.equal(cleared.loaded, false, '复位后 _modelCatalogState.loaded 须为 false');
+    assert.equal(cleared.provider, '');
+    assert.equal(cleared.curProv, null);
+    assert.equal(cleared.rawProviders, null);
+    assert.deepEqual(cleared.selections, {});
+
+    // 复位后再次 loadModelCatalog(false) 必须发新请求，绝不沿用旧域数据
+    useStore.setState({ remoteAuth: { resolved: true, authed: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' } });
+    await catalogHarness.loadModelCatalog(false);
+    const reloaded = catalogHarness.getState();
+    assert.equal(modelCalls, 3, '复位后 loadModelCatalog(false) 须发起新请求');
+    assert.equal(reloaded.provider, 'new-prov');
+    assert.equal(reloaded.curProv?.id, 'new-p');
+  } finally {
+    globalThis.fetch = origFetch;
+    resetAuthSessionState();
+  }
+});
+
+// ── 8. 业务 HTTP 401 统一派发 cgui:session-revoked 触发全量复位与去重防风暴 ──
+await test('8. HTTP 401: fetchProjects/fetchSessions/fetchMessages 遇 401 派发 cgui:session-revoked 复位且去重防风暴', async () => {
+  const origFetch = globalThis.fetch;
+  const origDispatch = window.dispatchEvent;
+  const revokedEvents = [];
+  window.dispatchEvent = (ev) => {
+    if (ev?.type === 'cgui:session-revoked') {
+      revokedEvents.push(ev.detail || {});
+      resetAuthSessionState();
+    }
+    return true;
+  };
+
+  try {
+    resetUnauthorizedDispatchCooldown();
+    useStore.setState({
+      projects: [{ hash: 'h-sec', name: 'sec', path: '~/sec' }],
+      selectedProject: { hash: 'h-sec', name: 'sec', path: '~/sec' },
+      selectedSession: { sessionId: 's-sec', projectHash: 'h-sec' },
+      paneSessions: [{ sessionId: 's-sec', projectHash: 'h-sec' }, null, null, null, null, null],
+      paneMessages: [[{ uuid: 'm-sec', text: 'confidential' }], [], [], [], [], []],
+      paneMessagesSid: ['s-sec', null, null, null, null, null],
+      remoteAuth: { resolved: true, authed: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' },
+    });
+
+    // 非 JSON 的 401 也必须触发统一吊销复位（不被 r.json() 异常吞掉）
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      body: null,
+      json: async () => { throw new SyntaxError('empty body'); },
+    });
+
+    // 并发 3 条核心业务读取同时收 401 -> 500ms 内同源去重仅派发 1 次
+    await Promise.all([
+      useStore.getState().fetchProjects(),
+      useStore.getState().fetchSessions('h-sec', { silent: true }),
+      useStore.getState().fetchMessages('s-sec', 'h-sec', { tab: 0, silent: true, forceReload: true }),
+    ]);
+
+    assert.equal(revokedEvents.length, 1, `并发 HTTP 401 须去重防风暴（仅派发 1 次），实际 ${revokedEvents.length}`);
+    assert.equal(revokedEvents[0].code, 401);
+    const after401 = useStore.getState();
+    assert.deepEqual(after401.projects, [], '401 复位后旧项目列表须清空');
+    assert.deepEqual(after401.paneMessages[0], [], '401 复位后旧会话消息须清空');
+    assert.equal(after401.remoteAuth.resolved, false, '401 复位后 remoteAuth 须归位 Fail-Closed');
+
+    // 重新登录水合后冷却清零，再次收到 fetchMessages 401 须立即再次触发吊销复位
+    useStore.getState().applyBootstrapSnapshot({
+      ok: true,
+      authed: true,
+      auth: { required: true, authed: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' },
+      health: { ok: true, version: '0.2.525' },
+      projects: [{ hash: 'h-new', name: 'new', path: '~/new' }],
+    });
+    useStore.setState({
+      paneSessions: [{ sessionId: 's-new', projectHash: 'h-new' }, null, null, null, null, null],
+      paneMessages: [[{ uuid: 'm-new', text: 'fresh' }], [], [], [], [], []],
+      paneMessagesSid: ['s-new', null, null, null, null, null],
+    });
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      body: null,
+      json: async () => ({ ok: false, error: 'unauthorized' }),
+    });
+    const okMsg = await useStore.getState().fetchMessages('s-new', 'h-new', { tab: 0, silent: true, forceReload: true });
+    assert.equal(okMsg, false);
+    assert.equal(revokedEvents.length, 2, '重新登录后再次收 401 须立即触发第 2 次吊销复位');
+    assert.equal(revokedEvents[1].source, 'fetchMessages');
+    assert.deepEqual(useStore.getState().paneMessages[0], []);
+
+    // 非 401 状态码不触发吊销
+    assert.equal(handleUnauthorizedResponse({ status: 403 }), false);
+    assert.equal(handleUnauthorizedResponse({ status: 500 }), false);
+    assert.equal(revokedEvents.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    window.dispatchEvent = origDispatch;
+    resetUnauthorizedDispatchCooldown();
+    resetAuthSessionState();
+  }
+});
+
+// ── 9. App.jsx 未登录首帧门控回归（聚焦项目同步 + 自动导览 + onRevoked 去重）──
+await test('9. App.jsx 门控回归: 聚焦项目同步与自动导览严格受 bootAuthReady 门控，onRevoked 幂等去重', async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const appSrc = fs.readFileSync(path.join(repoRoot, 'client/src/App.jsx'), 'utf8');
+
+  // 9.1 聚焦项目同步 useEffect（含 completionTracker.syncFocusedSession 与 s.fetchSessions）
+  const syncAnchor = appSrc.indexOf('completionTracker.syncFocusedSession(sid)');
+  assert.ok(syncAnchor > 0, 'App.jsx 须包含聚焦会话同步逻辑');
+  const syncEffectStart = appSrc.lastIndexOf('useEffect(() => {', syncAnchor);
+  const syncEffectEnd = appSrc.indexOf('}, [', syncAnchor);
+  const syncEffectSlice = appSrc.slice(syncEffectStart, syncEffectEnd + 40);
+  assert.ok(
+    syncEffectSlice.includes('if (!bootAuthReady) return undefined;'),
+    '聚焦项目同步 useEffect 必须以 if (!bootAuthReady) return undefined; 门控，防止残留会话首帧 401',
+  );
+  assert.ok(
+    syncEffectSlice.includes('[bootAuthReady, authSessionEpoch]'),
+    '聚焦项目同步 useEffect 依赖须绑定 [bootAuthReady, authSessionEpoch]',
+  );
+
+  // 9.2 自动导览 useEffect（含 cgui-tour-seen）
+  const tourAnchor = appSrc.indexOf("localStorage.getItem('cgui-tour-seen')");
+  assert.ok(tourAnchor > 0, 'App.jsx 须包含自动导览 effect');
+  const tourStart = appSrc.lastIndexOf('useEffect(() => {', tourAnchor);
+  const tourEnd = appSrc.indexOf('const closeTour =', tourAnchor);
+  const tourSlice = appSrc.slice(tourStart, tourEnd);
+  assert.ok(
+    tourSlice.includes('if (!bootAuthReady || isMobile || tourOpen) return;'),
+    '自动导览 useEffect 须检查 !bootAuthReady，防止未登录停留触发导览弹窗',
+  );
+  assert.ok(
+    /\[bootAuthReady,\s*isMobile,\s*tourOpen/.test(tourSlice),
+    '自动导览 useEffect 依赖数组须包含 bootAuthReady',
+  );
+
+  // 9.3 onRevoked 幂等去重
+  const revokedStart = appSrc.indexOf('const onRevoked = () => {');
+  assert.ok(revokedStart > 0);
+  const revokedSlice = appSrc.slice(revokedStart, revokedStart + 260);
+  assert.ok(
+    revokedSlice.includes("bootStateRef.current === 'unauthed' && authLockedRef.current === true"),
+    'App.jsx onRevoked 须包含已锁定未登录态幂等早退，与 WS 4001/HTTP 401 同源去重',
+  );
 });
 
 console.log(`\ncheck-r398-m2-bootstrap-auth: ${passed} passed, 0 failed`);

@@ -544,8 +544,34 @@ function dedupeRequest(key, run) {
 function fetchSessionsResponse(projectHash) {
   return dedupeRequest(`sessions:${projectHash}`, async () => {
     const res = await fetch(`/api/projects/${encodeURIComponent(projectHash)}/sessions`);
-    return { res, data: await res.json() };
+    return { res, data: await res.json().catch(() => null) };
   });
+}
+
+// r398 M2: 统一业务 HTTP 401 认证吊销处理（与 WS 4001/session_revoked 共用 cgui:session-revoked 事件，
+// 500ms 同源去重防并发请求风暴；登录成功后在 applyBootstrapSnapshot 清零冷却）。
+let lastUnauthorizedDispatchAt = 0;
+const UNAUTHORIZED_DISPATCH_COOLDOWN_MS = 500;
+
+export function resetUnauthorizedDispatchCooldown() {
+  lastUnauthorizedDispatchAt = 0;
+}
+
+export function handleUnauthorizedResponse(res, { source = 'http' } = {}) {
+  if (!res || Number(res.status) !== 401) return false;
+  const now = Date.now();
+  if (now - lastUnauthorizedDispatchAt >= UNAUTHORIZED_DISPATCH_COOLDOWN_MS) {
+    lastUnauthorizedDispatchAt = now;
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try {
+        const ev = typeof CustomEvent === 'function'
+          ? new CustomEvent('cgui:session-revoked', { detail: { code: 401, reason: 'http_401', source } })
+          : { type: 'cgui:session-revoked', detail: { code: 401, reason: 'http_401', source } };
+        window.dispatchEvent(ev);
+      } catch {}
+    }
+  }
+  return true;
 }
 
 // Re-exported so existing importers (App.jsx) keep working; the list and its
@@ -6329,8 +6355,12 @@ export const useStore = create((set, get) => ({
       // 启动时侧栏与 App 各拉一次 → 同刻共享同一次往返(服务端因此只走一遍 walk)。
       const { res, data } = await dedupeRequest('projects', async () => {
         const r = await fetch('/api/projects');
-        return { res: r, data: await r.json() };
+        return { res: r, data: await r.json().catch(() => null) };
       });
+      if (handleUnauthorizedResponse(res, { source: 'fetchProjects' })) {
+        set({ listLoading: false });
+        return;
+      }
       // r26-E3(契约 C-E3):顶层 projects 目录被系统拒访 → 403 + no-disk-access。
       // 与单项目会话列表(E2)同契约,但 projects 是顶层单列表,按 hash 存无意义
       // → 单值 projectsAccessError。侧栏项目空态(PKG-11)只读本字段渲染提示。
@@ -6390,6 +6420,7 @@ export const useStore = create((set, get) => ({
     try {
       // 同 hash 同刻的另一个消费者只共用这次往返(见 fetchSessionsResponse)
       const { res, data } = await fetchSessionsResponse(projectHash);
+      if (handleUnauthorizedResponse(res, { source: 'fetchSessionsForPanel' })) return;
       // r17-4:磁盘访问被系统拒绝时,后端回 403 + code:'no-disk-access'。这里必须把它
       // 与"真的没有会话"分开 —— 静默的空列表会让用户以为数据被删了(实测的真实反应)。
       if (res.status === 403 && data?.code === 'no-disk-access') {
@@ -6575,6 +6606,7 @@ export const useStore = create((set, get) => ({
       const seq = ++pinnedFullSeq;
       try {
         const r = await fetch(`/api/prefs/pinned${qs}`);
+        if (handleUnauthorizedResponse(r, { source: 'hydratePinned' })) return;
         if (!r.ok) return;
         const d = await r.json();
         if (seq !== pinnedFullSeq || pinnedWriteGen !== startWriteGen) return;
@@ -6869,6 +6901,10 @@ export const useStore = create((set, get) => ({
     const req = (async () => {
       try {
         const res = await fetch('/api/prefs/hidden-projects');
+        if (handleUnauthorizedResponse(res, { source: 'hydrateHiddenProjects' })) {
+          set({ hiddenProjectsLoading: false });
+          return null;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const list = Array.isArray(data?.hidden)
@@ -6901,6 +6937,10 @@ export const useStore = create((set, get) => ({
     try {
       // 同 hash 同刻的另一个消费者只共用这次往返(见 fetchSessionsResponse)
       const { res, data } = await fetchSessionsResponse(projectHash);
+      if (handleUnauthorizedResponse(res, { source: 'fetchSessions' })) {
+        if (!silent) set({ listLoading: false });
+        return;
+      }
       // r22-①:同一个后端契约(403 + code:'no-disk-access')的第二个消费者。原来这里
       // 静默吞成 [] —— 与 fetchSessionsForPanel 口径不一致,权限被拒时旧槽照样显示成
       // "没有会话"。两个消费者必须同口径:置错误态 + 空列表。
@@ -7065,6 +7105,15 @@ export const useStore = create((set, get) => ({
         if (!silent) set({ loading: false });
         else if (tab === 0 && get().loading) set({ loading: false });
         return true;
+      }
+
+      // r398 M2: 401 认证失效/被踢下线 → 统一派发 cgui:session-revoked 触发全量复位并回退登录页
+      if (res.status === 401) {
+        discardHistoryResponse(res, ctrl);
+        handleUnauthorizedResponse(res, { source: 'fetchMessages' });
+        if (!silent) set({ loading: false });
+        else if (tab === 0 && get().loading) set({ loading: false });
+        return false;
       }
 
       // 403 全局权限撤销（清空全部缓存、递增 scopeEpoch、中止全 6 窗格三线并触发 /api/auth-status 对账）
@@ -7256,6 +7305,11 @@ export const useStore = create((set, get) => ({
       );
       if (!stillCurrent()) {
         discardHistoryResponse(res, ctrl);
+        return fail();
+      }
+      if (res.status === 401) {
+        discardHistoryResponse(res, ctrl);
+        handleUnauthorizedResponse(res, { source: 'loadOlderMessages' });
         return fail();
       }
       if (res.status === 403) {
@@ -7505,6 +7559,11 @@ export const useStore = create((set, get) => ({
         discardHistoryResponse(res, ctrl);
         return null;
       }
+      if (res.status === 401) {
+        discardHistoryResponse(res, ctrl);
+        handleUnauthorizedResponse(res, { source: 'jumpToMessage' });
+        return null;
+      }
       if (res.status === 403) {
         discardHistoryResponse(res, ctrl);
         applyForbiddenRevocationInStore(get, set, tab, sessionId);
@@ -7686,6 +7745,11 @@ export const useStore = create((set, get) => ({
         discardHistoryResponse(res, ctrl);
         return { ok: false, error: '请求已取消' };
       }
+      if (res.status === 401) {
+        discardHistoryResponse(res, ctrl);
+        handleUnauthorizedResponse(res, { source: 'returnToLatest' });
+        return { ok: false, reason: 'unauthorized', error: '登录态已失效，请重新登录' };
+      }
       if (res.status === 403) {
         discardHistoryResponse(res, ctrl);
         applyForbiddenRevocationInStore(get, set, tab, sessionId);
@@ -7784,6 +7848,8 @@ export const useStore = create((set, get) => ({
   fetchModel: async () => {
     try {
       const res = await fetch('/api/model');
+      if (handleUnauthorizedResponse(res, { source: 'fetchModel' })) return;
+      if (!res.ok) return;
       const data = await res.json();
       // 判官4:异常响应(无 model 字段)不把 currentModel 打成 undefined ——
       // 顶栏 ModelSelector 以 !currentModel 早退,会整个消失。
@@ -7812,6 +7878,8 @@ export const useStore = create((set, get) => ({
     if (get().remoteAccessProfile === 'readonly-approve') return;
     try {
       const res = await fetch('/api/provider');
+      if (handleUnauthorizedResponse(res, { source: 'fetchProvider' })) return;
+      if (!res.ok) return;
       const data = await res.json();
       if (data && data.providerHint) {
         set({ currentProvider: data });
@@ -7880,6 +7948,7 @@ export const useStore = create((set, get) => ({
   hydrateSideBranches: async () => {
     try {
       const res = await fetch('/api/side-branches', { cache: 'no-store' });
+      if (handleUnauthorizedResponse(res, { source: 'hydrateSideBranches' })) return null;
       if (!res.ok) return null;
       const data = await res.json();
       if (!data?.ok || !data.branches || typeof data.branches !== 'object') return null;
@@ -8771,6 +8840,9 @@ export const useStore = create((set, get) => ({
     try {
       const url = `/api/subsession-proposals?parentSessionId=${encodeURIComponent(parentSessionId)}`;
       const res = await fetch(url, buildProposalFetchOptions({ method: 'GET' }));
+      if (handleUnauthorizedResponse(res, { source: 'fetchSubsessionProposals' })) {
+        return { ok: false, status: 401, proposals: [] };
+      }
       const data = await res.json().catch(() => null);
       if (
         res.status === 403
@@ -9122,6 +9194,8 @@ export const useStore = create((set, get) => ({
     if (!payload || typeof payload !== 'object' || payload.ok !== true || payload.authed !== true) {
       return false;
     }
+
+    resetUnauthorizedDispatchCooldown();
 
     const authRaw = payload.auth && typeof payload.auth === 'object' ? payload.auth : {};
     const remoteAuthInfo = {
