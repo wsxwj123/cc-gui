@@ -462,18 +462,27 @@ export function createArtifactsRouter({
     try {
       // 文件头魔数复核不符：降级 application/octet-stream、忽略 thumb 与 Range 返 200 并叠加三项隔离头
       if (!headerValid) {
-        res.setHeader('Content-Type', 'application/octet-stream');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-        res.setHeader('Content-Disposition', 'attachment');
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('Content-Length', String(size));
+        const applyDegradedHeaders = () => {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+          res.setHeader('Content-Disposition', 'attachment');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Content-Length', String(size));
+        };
         if (isHead || size === 0) {
+          applyDegradedHeaders();
           return res.status(200).end();
         }
+        let stream;
+        try {
+          stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
+          handedOff = true;
+        } catch (streamErr) {
+          return sendArtifactError(req, res, streamErr, 'ARTIFACT_LOAD_FAILED', '读取媒体产物失败，请稍后重试');
+        }
+        applyDegradedHeaders();
         res.status(200);
-        const stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
-        handedOff = true;
         const cleanup = () => {
           stream.destroy();
           fh.close().catch(() => {});
@@ -530,15 +539,23 @@ export function createArtifactsRouter({
       const hasValidRange = parsedRange.kind === 'partial';
 
       if (isPartial) {
+        if (isHead) {
+          applyNormalHeaders({ etag: validators.etag, variant: defaultVariant, allowRanges: true });
+          res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${size}`);
+          res.setHeader('Content-Length', String(parsedRange.length));
+          return res.status(206).end();
+        }
+        let stream;
+        try {
+          stream = fh.createReadStream({ start: parsedRange.start, end: parsedRange.end, autoClose: true });
+          handedOff = true;
+        } catch (streamErr) {
+          return sendArtifactError(req, res, streamErr, 'ARTIFACT_LOAD_FAILED', '读取媒体产物失败，请稍后重试');
+        }
         applyNormalHeaders({ etag: validators.etag, variant: defaultVariant, allowRanges: true });
         res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${size}`);
         res.setHeader('Content-Length', String(parsedRange.length));
-        if (isHead) {
-          return res.status(206).end();
-        }
         res.status(206);
-        const stream = fh.createReadStream({ start: parsedRange.start, end: parsedRange.end, autoClose: true });
-        handedOff = true;
         const cleanup = () => {
           stream.destroy();
           fh.close().catch(() => {});
@@ -625,14 +642,21 @@ export function createArtifactsRouter({
         return res.status(304).end();
       }
 
-      applyNormalHeaders({ etag: validators.etag, variant: defaultVariant });
-      res.setHeader('Content-Length', String(size));
       if (isHead || size === 0) {
+        applyNormalHeaders({ etag: validators.etag, variant: defaultVariant });
+        res.setHeader('Content-Length', String(size));
         return res.status(200).end();
       }
+      let stream;
+      try {
+        stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
+        handedOff = true;
+      } catch (streamErr) {
+        return sendArtifactError(req, res, streamErr, 'ARTIFACT_LOAD_FAILED', '读取媒体产物失败，请稍后重试');
+      }
+      applyNormalHeaders({ etag: validators.etag, variant: defaultVariant });
+      res.setHeader('Content-Length', String(size));
       res.status(200);
-      const stream = fh.createReadStream({ start: 0, end: size - 1, autoClose: true });
-      handedOff = true;
       const cleanup = () => {
         stream.destroy();
         fh.close().catch(() => {});

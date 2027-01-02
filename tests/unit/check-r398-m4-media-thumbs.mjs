@@ -685,6 +685,352 @@ try {
     // 外部非同源媒体 URL 不追加 thumb
     assert.equal(appendInlineMediaThumbParams('https://example.com/a.png', 640), 'https://example.com/a.png');
   });
+
+  await check('10. [重要-1] 删除 thumbTempDir 时外部 fh 保持打开且临时目录自动重建自愈', async () => {
+    await resetThumbnailServiceForTest();
+    const imgBuf = buildSyntheticPng(400, 300, { colorType: 2, noisy: true });
+    assert.ok(imgBuf.length > 64 * 1024);
+    const fakeSmallJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2048, 0x66)]);
+
+    const p1 = path.join(TMP, 'heal-1.png');
+    const p2 = path.join(TMP, 'heal-2.png');
+    const p3 = path.join(TMP, 'heal-3.png');
+    fs.writeFileSync(p1, imgBuf);
+    fs.writeFileSync(p2, imgBuf);
+    fs.writeFileSync(p3, imgBuf);
+
+    // 10a. 先建出第一个 thumbTempDir
+    const fh1 = await open(p1, 'r');
+    let dir1 = null;
+    try {
+      const st1 = await fh1.stat({ bigint: true });
+      const r1 = await getOrCreateThumbnail({
+        realPath: p1,
+        fh: fh1,
+        stat: st1,
+        ext: 'png',
+        totalSize: imgBuf.length,
+        width: 640,
+        platform: 'darwin',
+        transcodeFn: async ({ outFile }) => {
+          fs.writeFileSync(outFile, fakeSmallJpg);
+          return { ok: true };
+        },
+      });
+      assert.equal(r1.kind, 'thumb');
+      dir1 = getThumbnailRuntimeStats().tempDir;
+      assert.ok(dir1 && fs.existsSync(dir1));
+    } finally {
+      await fh1.close();
+    }
+
+    // 10b. 模拟系统 tmp_cleaner 删除 dir1：新任务遇 ENOENT 自动清零并重建新目录，且外部 fh 完好
+    fs.rmSync(dir1, { recursive: true, force: true });
+    assert.equal(fs.existsSync(dir1), false);
+
+    const fh2 = await open(p2, 'r');
+    try {
+      const st2 = await fh2.stat({ bigint: true });
+      const r2 = await getOrCreateThumbnail({
+        realPath: p2,
+        fh: fh2,
+        stat: st2,
+        ext: 'png',
+        totalSize: imgBuf.length,
+        width: 640,
+        platform: 'darwin',
+        transcodeFn: async ({ outFile }) => {
+          fs.writeFileSync(outFile, fakeSmallJpg);
+          return { ok: true };
+        },
+      });
+      assert.equal(r2.kind, 'thumb', '删除 thumbTempDir 后应立即自愈重建并生成缩略图');
+      const dir2 = getThumbnailRuntimeStats().tempDir;
+      assert.ok(dir2 && dir2 !== dir1 && fs.existsSync(dir2), '应重建新的有效临时目录');
+      assert.ok(fh2.fd >= 0, '外部 fh2 必须保持打开状态');
+      const chunks2 = [];
+      for await (const ch of fh2.createReadStream({ start: 0, end: imgBuf.length - 1, autoClose: false })) {
+        chunks2.push(ch);
+      }
+      assert.equal(Buffer.concat(chunks2).equals(imgBuf), true, '外部 fh2 须仍能完整读取原图全部字节');
+    } finally {
+      await fh2.close();
+    }
+
+    // 10c. 即使拷贝/转码异常回退 original（例如目标目录不可写或转码抛错），外部 fh 仍严禁被关闭
+    const fh3 = await open(p3, 'r');
+    const dir2Now = getThumbnailRuntimeStats().tempDir;
+    try {
+      if (process.platform !== 'win32' && dir2Now) {
+        fs.chmodSync(dir2Now, 0o500); // 触发 inFile 打开 EACCES 拷贝异常
+      }
+      const st3 = await fh3.stat({ bigint: true });
+      const r3 = await getOrCreateThumbnail({
+        realPath: p3,
+        fh: fh3,
+        stat: st3,
+        ext: 'png',
+        totalSize: imgBuf.length,
+        width: 640,
+        platform: 'darwin',
+        transcodeFn: async () => {
+          throw new Error('simulated_copy_or_transcode_fail');
+        },
+      });
+      assert.equal(r3.kind, 'original');
+      assert.equal(r3.transient, true);
+      assert.ok(fh3.fd >= 0, '拷贝异常时绝不能关闭外部 fh');
+      const chunks3 = [];
+      for await (const ch of fh3.createReadStream({ start: 0, end: imgBuf.length - 1, autoClose: false })) {
+        chunks3.push(ch);
+      }
+      assert.equal(Buffer.concat(chunks3).equals(imgBuf), true, '异常回退后路由须仍能经原 fh 完整流回原图');
+    } finally {
+      if (process.platform !== 'win32' && dir2Now && fs.existsSync(dir2Now)) {
+        fs.chmodSync(dir2Now, 0o700);
+      }
+      await fh3.close();
+      await resetThumbnailServiceForTest();
+    }
+  });
+
+  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sips')) {
+    await check('11. [重要-2] macOS sips 四象限非对称色块全覆盖 EXIF Orientation 2..8 像素验证', async () => {
+      await resetThumbnailServiceForTest();
+      // 构造 800x500 四象限色块图（TL=红 R、TR=绿 G、BL=蓝 B、BR=黄 Y，混少量细噪保证 JPEG > 64KiB）
+      const W = 800;
+      const H = 500;
+      const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(W, 0);
+      ihdr.writeUInt32BE(H, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const stride = 1 + W * 3;
+      const raw = Buffer.alloc(stride * H);
+      let seed = 0x2468ace1;
+      for (let y = 0; y < H; y += 1) {
+        const rowOff = y * stride;
+        raw[rowOff] = 0;
+        const top = y < H / 2;
+        for (let x = 0; x < W; x += 1) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          const jitter = (seed >>> 27) & 0x1f; // 0..31 细噪保证 JPEG > 64KiB 同时色块明确可辨
+          const left = x < W / 2;
+          const p = rowOff + 1 + x * 3;
+          if (top && left) {
+            raw[p] = 255 - jitter; raw[p + 1] = jitter; raw[p + 2] = jitter; // R
+          } else if (top && !left) {
+            raw[p] = jitter; raw[p + 1] = 255 - jitter; raw[p + 2] = jitter; // G
+          } else if (!top && left) {
+            raw[p] = jitter; raw[p + 1] = jitter; raw[p + 2] = 255 - jitter; // B
+          } else {
+            raw[p] = 255 - jitter; raw[p + 1] = 255 - jitter; raw[p + 2] = jitter; // Y
+          }
+        }
+      }
+      const quadPng = Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', zlib.deflateSync(raw, { level: 1 })), pngChunk('IEND', Buffer.alloc(0))]);
+      const quadPngPath = path.join(TMP, 'quad-src.png');
+      const quadBaseJpgPath = path.join(TMP, 'quad-base.jpg');
+      fs.writeFileSync(quadPngPath, quadPng);
+      execFileSync('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '95', quadPngPath, '--out', quadBaseJpgPath], { stdio: 'ignore' });
+      const baseJpg = fs.readFileSync(quadBaseJpgPath);
+      assert.ok(baseJpg.length > 64 * 1024, `四象限基准 JPEG 应 > 64KiB，实际=${baseJpg.length}`);
+
+      const classifyColor = (r, g, b) => {
+        if (r > 170 && g < 90 && b < 90) return 'R';
+        if (r < 90 && g > 170 && b < 90) return 'G';
+        if (r < 90 && g < 90 && b > 170) return 'B';
+        if (r > 170 && g > 170 && b < 90) return 'Y';
+        return `(${r},${g},${b})`;
+      };
+
+      const readCornersFromJpeg = (jpgBuf, tag) => {
+        const tmpIn = path.join(TMP, `decode-${tag}.jpg`);
+        const tmpBmp = path.join(TMP, `decode-${tag}.bmp`);
+        fs.writeFileSync(tmpIn, jpgBuf);
+        execFileSync('/usr/bin/sips', ['-s', 'format', 'bmp', tmpIn, '--out', tmpBmp], { stdio: 'ignore' });
+        const b = fs.readFileSync(tmpBmp);
+        const dataOff = b.readUInt32LE(10);
+        const bw = b.readInt32LE(18);
+        const bhSigned = b.readInt32LE(22);
+        const bh = Math.abs(bhSigned);
+        const topDown = bhSigned < 0;
+        const bpp = b.readUInt16LE(28) / 8;
+        const bmpStride = Math.ceil((bw * bpp) / 4) * 4;
+        const px = (x, y) => {
+          const row = topDown ? y : (bh - 1 - y);
+          const off = dataOff + row * bmpStride + x * bpp;
+          return classifyColor(b[off + 2], b[off + 1], b[off]);
+        };
+        const mx = Math.floor(bw / 4);
+        const my = Math.floor(bh / 4);
+        return {
+          w: bw,
+          h: bh,
+          TL: px(mx, my),
+          TR: px(bw - 1 - mx, my),
+          BL: px(mx, bh - 1 - my),
+          BR: px(bw - 1 - mx, bh - 1 - my),
+        };
+      };
+
+      // EXIF 2.32 规范对应的四角期望颜色（原始 TL=R, TR=G, BL=B, BR=Y）
+      const expectedByOri = {
+        2: { portrait: false, TL: 'G', TR: 'R', BL: 'Y', BR: 'B' },
+        3: { portrait: false, TL: 'Y', TR: 'B', BL: 'G', BR: 'R' },
+        4: { portrait: false, TL: 'B', TR: 'Y', BL: 'R', BR: 'G' },
+        5: { portrait: true,  TL: 'R', TR: 'B', BL: 'G', BR: 'Y' },
+        6: { portrait: true,  TL: 'B', TR: 'R', BL: 'Y', BR: 'G' },
+        7: { portrait: true,  TL: 'Y', TR: 'G', BL: 'B', BR: 'R' },
+        8: { portrait: true,  TL: 'G', TR: 'Y', BL: 'R', BR: 'B' },
+      };
+
+      for (const [oriStr, exp] of Object.entries(expectedByOri)) {
+        const ori = Number(oriStr);
+        const withExif = Buffer.concat([
+          baseJpg.subarray(0, 2),
+          buildStandardExifApp1(ori, { littleEndian: ori % 2 === 1 }),
+          baseJpg.subarray(2),
+        ]);
+        const fp = path.join(TMP, `quad-ori-${ori}.jpg`);
+        fs.writeFileSync(fp, withExif);
+        const fh = await open(fp, 'r');
+        try {
+          const st = await fh.stat({ bigint: true });
+          const res = await getOrCreateThumbnail({
+            realPath: fp,
+            fh,
+            stat: st,
+            ext: 'jpg',
+            totalSize: withExif.length,
+            width: 320,
+          });
+          assert.equal(res.kind, 'thumb', `ori=${ori} 必须成功产出缩略图`);
+          const jInfo = parseJpegDimAndOrientation(res.buffer);
+          assert.equal(jInfo.orientation, 1, `ori=${ori} 烘焙后 EXIF Orientation 必须归位为 1`);
+          const corners = readCornersFromJpeg(res.buffer, `ori${ori}`);
+          if (exp.portrait) {
+            assert.ok(corners.w < corners.h, `ori=${ori} 纠偏后应为竖图，实际 ${corners.w}x${corners.h}`);
+          } else {
+            assert.ok(corners.w > corners.h, `ori=${ori} 纠偏后应为横图，实际 ${corners.w}x${corners.h}`);
+          }
+          assert.deepEqual(
+            { TL: corners.TL, TR: corners.TR, BL: corners.BL, BR: corners.BR },
+            { TL: exp.TL, TR: exp.TR, BL: exp.BL, BR: exp.BR },
+            `ori=${ori} 四象限像素不符，实际=${JSON.stringify(corners)}`,
+          );
+        } finally {
+          await fh.close();
+        }
+      }
+      await resetThumbnailServiceForTest();
+    });
+  }
+
+  await check('12. [顺带加固-1] inspectJpegFromHandle 连续 >=64B 0xFF 填充不失步且 200KiB 全 0xFF 封顶 syscall', async () => {
+    const sof0 = Buffer.alloc(11);
+    sof0[0] = 0xff; sof0[1] = 0xc0; sof0.writeUInt16BE(9, 2); sof0[4] = 8;
+    sof0.writeUInt16BE(720, 5); // height
+    sof0.writeUInt16BE(1280, 7); // width
+
+    // 12a. 恰好 64 字节和 130 字节连续 0xFF 填充后紧接 0xC0 均须精准解析不失步
+    for (const padCount of [64, 130]) {
+      const jpg = Buffer.concat([
+        Buffer.from([0xff, 0xd8]),
+        Buffer.alloc(padCount, 0xff),
+        sof0.subarray(1), // 紧接在连续 0xFF 之后的 0xC0...
+        Buffer.from([0xff, 0xd9]),
+      ]);
+      const fp = path.join(TMP, `ff-pad-${padCount}.jpg`);
+      fs.writeFileSync(fp, jpg);
+      const fh = await open(fp, 'r');
+      try {
+        const meta = await inspectImageMetaFromHandle(fh, 'jpg', jpg.length);
+        assert.equal(meta.ok, true, `${padCount}B 连续 0xFF 后接 SOF0 不得失步，实际=${JSON.stringify(meta)}`);
+        assert.equal(meta.width, 1280);
+        assert.equal(meta.height, 720);
+      } finally {
+        await fh.close();
+      }
+    }
+
+    // 12b. 200 KiB 全 0xFF 畸形 JPEG 必须受 segments 上限封顶，防止数万次 syscall 放大
+    const ffFlood = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(200 * 1024, 0xff)]);
+    const floodPath = path.join(TMP, 'ff-flood.jpg');
+    fs.writeFileSync(floodPath, ffFlood);
+    const rawFh = await open(floodPath, 'r');
+    let readCalls = 0;
+    const countingFh = {
+      read: (...args) => {
+        readCalls += 1;
+        return rawFh.read(...args);
+      },
+    };
+    try {
+      const meta = await inspectImageMetaFromHandle(countingFh, 'jpg', ffFlood.length);
+      assert.equal(meta.ok, false);
+      assert.equal(meta.reason, 'jpeg_scan_limit');
+      assert.ok(readCalls <= 130, `200KiB 全 0xFF 读取次数须受 segments 上限封顶，实际=${readCalls}`);
+    } finally {
+      await rawFh.close();
+    }
+  });
+
+  await check('13. [顺带加固-2] 瞬时 read_error 绝不写入 LRU 负缓存，恢复后可正常生成缩略图', async () => {
+    await resetThumbnailServiceForTest();
+    const imgBuf = buildSyntheticPng(400, 300, { colorType: 2, noisy: true });
+    const fp = path.join(TMP, 'transient-read-err.png');
+    fs.writeFileSync(fp, imgBuf);
+    const fakeSmallJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2048, 0x77)]);
+
+    const realFh = await open(fp, 'r');
+    try {
+      const st = await realFh.stat({ bigint: true });
+      const flakyFh = {
+        read: async () => {
+          const e = new Error('transient EIO');
+          e.code = 'EIO';
+          throw e;
+        },
+      };
+      const rErr = await getOrCreateThumbnail({
+        realPath: fp,
+        fh: flakyFh,
+        stat: st,
+        ext: 'png',
+        totalSize: imgBuf.length,
+        width: 640,
+        platform: 'darwin',
+        transcodeFn: async ({ outFile }) => {
+          fs.writeFileSync(outFile, fakeSmallJpg);
+          return { ok: true };
+        },
+      });
+      assert.equal(rErr.kind, 'original');
+      assert.equal(rErr.transient, true);
+      assert.equal(peekThumbnailCache(fp, st, 640, { platform: 'darwin' }), null, '瞬时 read_error 绝不能写入 LRU 负缓存');
+
+      // 恢复正常 fh 后重试应立即生成缩略图
+      const rOk = await getOrCreateThumbnail({
+        realPath: fp,
+        fh: realFh,
+        stat: st,
+        ext: 'png',
+        totalSize: imgBuf.length,
+        width: 640,
+        platform: 'darwin',
+        transcodeFn: async ({ outFile }) => {
+          fs.writeFileSync(outFile, fakeSmallJpg);
+          return { ok: true };
+        },
+      });
+      assert.equal(rOk.kind, 'thumb');
+    } finally {
+      await realFh.close();
+      await resetThumbnailServiceForTest();
+    }
+  });
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

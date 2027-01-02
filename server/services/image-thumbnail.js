@@ -2,18 +2,17 @@
 // - 基于已验证 fh 按段跳读解析 JPEG(SOF0-SOF3)/PNG(IHDR+tRNS)/WebP(含动画直通)/BMP(Math.abs 负高防护)，
 //   严格拦截单边 > 16384 或总像素 > 25MP 的解压炸弹；
 // - SVG、GIF、AVIF、动画 WebP、<=64 KiB、>25 MiB 与转码未变小全部确定性回退原图；
-// - macOS 使用 /usr/bin/sips（透明 PNG/WebP 保留 PNG Alpha，不透明转 JPEG q78，保留 EXIF Orientation）；
+// - macOS 使用 /usr/bin/sips（透明 PNG/WebP 保留 PNG Alpha，不透明转 JPEG q78，物理烘焙 EXIF 2..8 并归位 ori=1）；
 // - Windows 使用 powershellExePath + PowerShell 5.1 兼容 GDI+ 脚本（环境变量传参、EXIF 0x0112 RotateFlip、
 //   显式 Dispose 防 EBUSY、超时异步 taskkillExePath 杀树）；
-// - mkdtemp 随机 0700 临时目录 + pipeline 流式拷贝 0600 文件 + shutdown 停机排空与子进程清理；
-// - 2 并发 / 4 排队、128 条 / 32 MiB 内存 LRU（确定性回退写轻量负缓存，瞬时满载/超时绝不入 LRU）。
+// - mkdtemp 随机 0700 临时目录（ENOENT 自动重建）+ 显式 fh.read 分块拷贝 0600 文件（不销毁外部 fh）+ shutdown 清理；
+// - 2 并发 / 4 排队、128 条 / 32 MiB 内存 LRU（确定性回退写轻量负缓存，瞬时满载/超时/读异常绝不入 LRU）。
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { chmod, mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { chmod, mkdtemp, open, readFile, rm, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { buildScopedMediaEtag } from '../utils/byte-range.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { powershellExePath, taskkillExePath } from '../utils/win-cmd.js';
@@ -336,9 +335,10 @@ async function inspectJpegFromHandle(fh, totalSize) {
     while (idx < probe.length && probe[idx] === 0xff) {
       idx += 1;
     }
-    // 罕见情况：连续超过 64 个 0xFF 填充字节，前进 pos 并在上限内继续跳过
+    // 罕见情况：连续 >= 64 个 0xFF 填充字节，保留末尾 0xFF 衔接后续标记并计入 segments 防 2MiB 全 0xFF 放大 syscall
     if (idx >= probe.length) {
-      pos += probe.length;
+      segments += 1;
+      pos += probe.length - 1;
       continue;
     }
 
@@ -736,14 +736,64 @@ function isValidOutputMagic(buf, outputFormat) {
   return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
 }
 
+const COPY_CHUNK_BYTES = 64 * 1024;
+const OUT_TEMP_FLAGS = fsConstants.O_WRONLY
+  | fsConstants.O_CREAT
+  | fsConstants.O_EXCL
+  | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+
+/**
+ * 显式按偏移分块将外部 fh 拷贝至 0600 临时文件：
+ * 绝不把外部 fh 交给 createReadStream/pipeline，避免写失败/中止时误关调用方句柄。
+ */
+async function copyHandleToTempFile(fh, totalSize, destPath) {
+  const outFh = await open(destPath, OUT_TEMP_FLAGS, 0o600);
+  try {
+    const buf = Buffer.allocUnsafe(Math.min(COPY_CHUNK_BYTES, totalSize));
+    let offset = 0;
+    while (offset < totalSize) {
+      if (shuttingDown) {
+        const err = new Error('shutdown_aborted');
+        err.code = 'ESHUTDOWN';
+        throw err;
+      }
+      const toRead = Math.min(buf.length, totalSize - offset);
+      const { bytesRead } = await fh.read(buf, 0, toRead, offset);
+      if (bytesRead <= 0) {
+        throw new Error('unexpected_eof');
+      }
+      let written = 0;
+      while (written < bytesRead) {
+        const { bytesWritten } = await outFh.write(buf, written, bytesRead - written);
+        if (bytesWritten <= 0) {
+          throw new Error('short_write');
+        }
+        written += bytesWritten;
+      }
+      offset += bytesRead;
+    }
+  } finally {
+    await outFh.close().catch(() => {});
+  }
+}
+
+function invalidateThumbTempDirIfMatch(expectedDir) {
+  if (thumbTempDir && thumbTempDir === expectedDir) {
+    thumbTempDir = null;
+    thumbTempDirPromise = null;
+  }
+}
+
 function sipsOrientationArgs(orientation) {
+  // macOS /usr/bin/sips 单次命令固定先执行 -f 再执行 -r：
+  // Ori 5(主对角转置) = 先 horizontal 再顺时针 270°；Ori 7(反对角转置) = 先 horizontal 再顺时针 90°。
   switch (orientation) {
     case 2: return ['-f', 'horizontal'];
     case 3: return ['-r', '180'];
     case 4: return ['-f', 'vertical'];
-    case 5: return ['-r', '90', '-f', 'horizontal'];
+    case 5: return ['-r', '270', '-f', 'horizontal'];
     case 6: return ['-r', '90'];
-    case 7: return ['-r', '270', '-f', 'horizontal'];
+    case 7: return ['-r', '90', '-f', 'horizontal'];
     case 8: return ['-r', '270'];
     default: return [];
   }
@@ -914,6 +964,10 @@ export async function getOrCreateThumbnail({
   const jobPromise = (async () => {
     // 1. 先按段跳读检查图片宽高、Alpha 与动画标记（防解压炸弹，零整文件加载）
     const meta = await inspectImageMetaFromHandle(fh, normExt, totalSize);
+    if (!meta.ok && meta.reason === 'read_error') {
+      // 瞬时读取异常绝不写入 LRU 负缓存
+      return { kind: 'original', etag: origEtag, transient: true };
+    }
     if (!isImageMetaSafeForThumb(meta)) {
       const neg = { kind: 'original', fallbackOriginal: true, bytes: 0, etag: origEtag };
       lruSet(cacheKey, neg);
@@ -937,7 +991,7 @@ export async function getOrCreateThumbnail({
         return { kind: 'original', etag: origEtag, transient: true };
       }
 
-      const dir = await ensureThumbTempDir();
+      let dir = await ensureThumbTempDir();
       if (!dir || shuttingDown) {
         return { kind: 'original', etag: origEtag, transient: true };
       }
@@ -946,11 +1000,23 @@ export async function getOrCreateThumbnail({
       inFile = path.join(dir, `${token}-in.${normExt}`);
       outFile = path.join(dir, `${token}-out.${outputFormat}`);
 
-      // 流式拷贝至 0600 临时输入文件，autoClose: false 保留调用方 fh 可继续回退原图流
-      await pipeline(
-        fh.createReadStream({ start: 0, end: totalSize - 1, autoClose: false }),
-        createWriteStream(inFile, { mode: 0o600 }),
-      );
+      // 显式分块拷贝至 0600 临时输入文件（不销毁外部 fh）；若系统清理器删除了 thumbTempDir 则清零缓存并立即重建重试一次
+      try {
+        await copyHandleToTempFile(fh, totalSize, inFile);
+      } catch (copyErr) {
+        if (copyErr?.code === 'ENOENT' && !shuttingDown) {
+          invalidateThumbTempDirIfMatch(dir);
+          dir = await ensureThumbTempDir();
+          if (!dir || shuttingDown) {
+            return { kind: 'original', etag: origEtag, transient: true };
+          }
+          inFile = path.join(dir, `${token}-in.${normExt}`);
+          outFile = path.join(dir, `${token}-out.${outputFormat}`);
+          await copyHandleToTempFile(fh, totalSize, inFile);
+        } else {
+          throw copyErr;
+        }
+      }
 
       if (shuttingDown) {
         return { kind: 'original', etag: origEtag, transient: true };
