@@ -183,7 +183,9 @@ import { historyMessageKey, HISTORY_PAGE_SIZE, pagingHasOlder, persistedTurnCoun
 import { isRoundPrompt } from '../../server/utils/turn-index.js';
 import { sessionHistoryCache } from './utils/sessionHistoryCache.js';
 import { HISTORY_COST_ESTIMATE_NOTE, hasFullHistoryStats, historyStatsScopeLabel } from './utils/historyStatsScope.js';
-import { ReleaseNotesModal } from './components/ReleaseNotesModal.jsx';
+const ReleaseNotesModal = React.lazy(() =>
+  import('./components/ReleaseNotesModal.jsx').then((m) => ({ default: m.ReleaseNotesModal })),
+);
 import { shouldShow as shouldShowReleaseNotes, hasReleaseNotes, loadVersionNotes, fetchLastSeen, markSeen } from './utils/releaseNotes.js';
 import TurnScrubber from './components/TurnScrubber.jsx';
 import { extractTurnReplySummary } from './utils/turnWave.js';
@@ -225,14 +227,24 @@ import {
 import { SessionProviderBindingSync, putSessionProviderBinding } from './components/SessionProviderSelector.jsx';
 import { SessionProviderHealthBanner } from './components/SessionProviderHealthBanner.jsx';
 import { mergeProviderLists, rowIsCurrent, parseAvatar, searchMarks } from './utils/providerList.js';
-import { UsagePanel } from './components/UsagePanel.jsx';
 import { HomeUsage } from './components/HomeUsage.jsx';
 import { HomeSeasonalScene } from './components/HomeSeasonalScene.jsx';
 import { HomePoetryBar } from './components/HomePoetryBar.jsx';
 import { detectLocalSeasonAndTod } from './data/homePoetry.js';
-import { ProcessPanel } from './components/ProcessPanel.jsx';
-import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab, inferExtensionsSubTab, tabOf } from './components/SettingsPanel.jsx';
+import { normalizeSettingsTab, inferExtensionsSubTab, tabOf } from './utils/settingsTabs.js';
+import { ChatBackgroundCard } from './components/ChatBackgroundCard.jsx';
 import { SettingsModalShell } from './components/SettingsModalShell.jsx';
+
+// r398 M1: 21 个非首屏按需面板统一经 React.lazy 拆包，彻底从首屏主 chunk 切离重型面板与三方库。
+const SettingsPanel = React.lazy(() =>
+  import('./components/SettingsPanel.jsx').then((m) => ({ default: m.SettingsPanel })),
+);
+const UsagePanel = React.lazy(() =>
+  import('./components/UsagePanel.jsx').then((m) => ({ default: m.UsagePanel })),
+);
+const ProcessPanel = React.lazy(() =>
+  import('./components/ProcessPanel.jsx').then((m) => ({ default: m.ProcessPanel })),
+);
 import { useBoundaryDrag, resetAllLayoutDims, getPaneWeightsDim, setPaneWeightsDim, showDragBadge, hideDragBadge, SplitPane } from './hooks/useBoundaryDrag.js';
 import { SidebarUpdateControl, MobileUpdateModalHost } from './components/SidebarUpdateControl.jsx';
 import { ControlFeedTopBanners } from './components/ControlFeedUpdateCard.jsx';
@@ -278,10 +290,18 @@ import {
 } from './utils/layoutBudget.js';
 import { useUpdateStore, checkGuiUpdate, checkCcUpdate, reconcileCcUpdate } from './stores/updateStore.js';
 import { useAutomationStore } from './stores/automationStore.js';
-import { FileExplorerPanel } from './components/FileExplorerPanel.jsx';
-import { SkillsPanel } from './components/SkillsPanel.jsx';
-import { MarketPanel } from './components/MarketPanel.jsx';
-import { AutomationsPanel } from './components/AutomationsPanel.jsx';
+const FileExplorerPanel = React.lazy(() =>
+  import('./components/FileExplorerPanel.jsx').then((m) => ({ default: m.FileExplorerPanel })),
+);
+const SkillsPanel = React.lazy(() =>
+  import('./components/SkillsPanel.jsx').then((m) => ({ default: m.SkillsPanel })),
+);
+const MarketPanel = React.lazy(() =>
+  import('./components/MarketPanel.jsx').then((m) => ({ default: m.MarketPanel })),
+);
+const AutomationsPanel = React.lazy(() =>
+  import('./components/AutomationsPanel.jsx').then((m) => ({ default: m.AutomationsPanel })),
+);
 import { relativeOffsetTop } from './utils/markdownToc.js';
 
 // r303: 懒加载会话制品抽屉，保证首屏主 chunk 不引入额外预览/沙箱代码。
@@ -309,21 +329,37 @@ import {
 const WorkBrowserPanel = React.lazy(() =>
   import('./components/WorkBrowserPanel.jsx').then((m) => ({ default: m.WorkBrowserPanel })),
 );
-import { GuideTour } from './components/GuideTour.jsx';
+const GuideTour = React.lazy(() =>
+  import('./components/GuideTour.jsx').then((m) => ({ default: m.GuideTour })),
+);
 import { useResizable as useResizableHook, Splitter as SplitterCmp } from './hooks/useResizable.jsx';
 import { useAtomicIconGroup, useAtomicTopbarGroups } from './hooks/useAtomicIconGroup.js';
-import { MCPPanel } from './components/MCPPanel.jsx';
-import { TerminalPanel } from './components/TerminalPanel.jsx';
-import { FileReviewPanel } from './components/FileChangesPanel.jsx';
-import { MemoryPanel } from './components/MemoryPanel.jsx';
-import { AgentsPanel } from './components/AgentsPanel.jsx';
-import { AgentMonitorPanel } from './components/AgentMonitorPanel.jsx';
-import ImagePanel from './components/ImagePanel.jsx';
+const MCPPanel = React.lazy(() =>
+  import('./components/MCPPanel.jsx').then((m) => ({ default: m.MCPPanel })),
+);
+const TerminalPanel = React.lazy(() =>
+  import('./components/TerminalPanel.jsx').then((m) => ({ default: m.TerminalPanel })),
+);
+const FileReviewPanel = React.lazy(() =>
+  import('./components/FileChangesPanel.jsx').then((m) => ({ default: m.FileReviewPanel })),
+);
+const MemoryPanel = React.lazy(() =>
+  import('./components/MemoryPanel.jsx').then((m) => ({ default: m.MemoryPanel })),
+);
+const AgentsPanel = React.lazy(() =>
+  import('./components/AgentsPanel.jsx').then((m) => ({ default: m.AgentsPanel })),
+);
+const AgentMonitorPanel = React.lazy(() =>
+  import('./components/AgentMonitorPanel.jsx').then((m) => ({ default: m.AgentMonitorPanel })),
+);
+const ImagePanel = React.lazy(() => import('./components/ImagePanel.jsx'));
 import { ModelPickModal, replaceModelLines, stripJunkModels } from './components/ModelPickModal.jsx';
 import { fetchProviderList, getCachedProviderList } from './utils/providerListFetch.js';
 import ProviderListWarning from './components/ProviderListWarning.jsx';
-import { SubagentView } from './components/SubagentView.jsx';
-import BtwWindow from './components/BtwWindow.jsx';
+const SubagentView = React.lazy(() =>
+  import('./components/SubagentView.jsx').then((m) => ({ default: m.SubagentView })),
+);
+const BtwWindow = React.lazy(() => import('./components/BtwWindow.jsx'));
 import { contextCanonicalKey, isValidContextResponse, pickBreakdownTier, applyExactResult, relativeAgeLabel } from './utils/contextCache.js';
 import { readCacheUsage, addCacheUsage, formatHitPct, formatHitPctOrDash, EMPTY_CACHE_USAGE } from './utils/cacheStats.js';
 import {
@@ -334,12 +370,55 @@ import { ensurePricingCatalog, subscribePricingVersion, getPricingVersion } from
 import { afterBoot, bootSettled } from './utils/bootDefer.js';
 import { slimInputHistoryOnce } from './utils/inputHistory.js';
 import { queueSaveFailedNotice } from './utils/storageNotice.js';
-import EnvCheckPanel from './components/EnvCheckPanel.jsx';
-import OnboardingWizard from './components/OnboardingWizard.jsx';
+const EnvCheckPanel = React.lazy(() => import('./components/EnvCheckPanel.jsx'));
+const OnboardingWizard = React.lazy(() => import('./components/OnboardingWizard.jsx'));
 import { useOnboardingStore } from './stores/onboardingStore.js';
 import { ArtifactDock } from './components/ArtifactPreview.jsx';
 import { FullDiskAccessModal } from './components/FullDiskAccessModal.jsx';
-import { SkinSection } from './components/SkinPanel.jsx';
+const SkinSection = React.lazy(() =>
+  import('./components/SkinPanel.jsx').then((m) => ({ default: m.SkinSection })),
+);
+
+// r398 M1: 旁问浮窗按需挂载包装（首屏零加载 BtwWindow chunk；首次点击/触发 /btw 时透传增量信号确保展开）
+function LazyBtwRelay({ initialOpenSignal, initialToggleSignal, openSignal, toggleSignal, ...rest }) {
+  const [activated, setActivated] = useState(false);
+  useEffect(() => {
+    setActivated(true);
+  }, []);
+  return (
+    <BtwWindow
+      {...rest}
+      openSignal={activated ? openSignal : initialOpenSignal}
+      toggleSignal={activated ? toggleSignal : initialToggleSignal}
+    />
+  );
+}
+
+function LazyBtwHost(props) {
+  const { thread, openSignal = 0, toggleSignal = 0 } = props;
+  const initOpenRef = useRef(openSignal);
+  const initToggleRef = useRef(toggleSignal);
+  const [shouldLoad, setShouldLoad] = useState(() => Array.isArray(thread) && thread.length > 0);
+  const triggered = shouldLoad
+    || (Array.isArray(thread) && thread.length > 0)
+    || openSignal !== initOpenRef.current
+    || toggleSignal !== initToggleRef.current;
+
+  useEffect(() => {
+    if (triggered && !shouldLoad) setShouldLoad(true);
+  }, [triggered, shouldLoad]);
+
+  if (!triggered) return null;
+  return (
+    <React.Suspense fallback={null}>
+      <LazyBtwRelay
+        {...props}
+        initialOpenSignal={initOpenRef.current}
+        initialToggleSignal={initToggleRef.current}
+      />
+    </React.Suspense>
+  );
+}
 import { ProviderPriceEditor } from './components/ProviderPriceEditor.jsx';
 import { ProviderKeyPoolEditor } from './components/ProviderKeyPoolEditor.jsx';
 import { BUILTIN_PROVIDERS, findBuiltin, presetSuggestion } from './utils/builtinProviders.js';
@@ -366,7 +445,9 @@ import { classifyRepairOutcome, classifyCheckOutcome, upsertRepairHint, removeRe
 import { autoCompactTransition } from './utils/compactStatus.js';
 import { THEME_TABS, readThemeTab, writeThemeTab } from './utils/themeTabs.js';
 import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights, computeOverflowPaneMinWidths, dragOverflowPaneWeights, PANE_MIN_WIDTH_PX } from './utils/home.js';
-import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin, disposeT2 } from './utils/skins.js';
+import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin, disposeT2, registerBuiltinSkinsLoader } from './utils/skins.js';
+// r398 M1: 仅注册懒回调（零首屏加载），命中 builtin-* 对账或打开皮肤面板时才动态加载 registry chunk。
+registerBuiltinSkinsLoader(() => import('./builtin-skins/registry.js'));
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults, UnifiedSidebar } from './utils/sidebarSlot.js';
 import { PendingAttachmentList } from './components/PendingAttachmentList.jsx';
@@ -889,7 +970,18 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
       {tab === 'ui' && <ResetLayoutDimsRow />}
 
       {/* 皮肤页(选择器+导入/生成器入口;对话框独立弹出) */}
-      {tab === 'skin' && <SkinSection />}
+      {tab === 'skin' && (
+        <React.Suspense
+          fallback={(
+            <div className="py-4 flex items-center justify-center gap-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">
+              <Loader2 size={14} className="animate-spin" />
+              <span>加载皮肤面板中…</span>
+            </div>
+          )}
+        >
+          <SkinSection />
+        </React.Suspense>
+      )}
     </div>
   );
 }
@@ -17770,24 +17862,33 @@ ${statsScopeLabel}`;
       {/* #9 子代理对话视图:覆盖在本 pane 之上,单窗格桌面态经 TopbarSessionSlotContext 融合进主区顶栏。 */}
       {showAgentView && (
         <div className="absolute inset-0 z-40 flex flex-col bg-canvas">
-          <SubagentView
-            agentId={viewingAgentId}
-            paneId={paneId}
-            tabIndex={tabIndex}
-            parentSessionId={selectedSession?.sessionId || null}
-            parentTitle={sessionTitle || '母会话'}
-            useTopbarPortal={paneCount === 1 && !mobileChrome}
-            onAutoContinue={handleAutoContinue}
-            onBack={() => {
-              const st = useStore.getState();
-              const curPaneId = st.paneIds?.[tabIndex];
-              if ((st.paneCount || 1) > 1 && curPaneId && st.subagentSplitPaneIds?.[curPaneId]) {
-                void closePaneGuarded(tabIndex);
-              } else {
-                st.setViewingAgent(tabIndex, null);
-              }
-            }}
-          />
+          <React.Suspense
+            fallback={(
+              <div className="flex-1 flex items-center justify-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
+                <Loader2 size={14} className="animate-spin" />
+                <span>加载子代理视图中…</span>
+              </div>
+            )}
+          >
+            <SubagentView
+              agentId={viewingAgentId}
+              paneId={paneId}
+              tabIndex={tabIndex}
+              parentSessionId={selectedSession?.sessionId || null}
+              parentTitle={sessionTitle || '母会话'}
+              useTopbarPortal={paneCount === 1 && !mobileChrome}
+              onAutoContinue={handleAutoContinue}
+              onBack={() => {
+                const st = useStore.getState();
+                const curPaneId = st.paneIds?.[tabIndex];
+                if ((st.paneCount || 1) > 1 && curPaneId && st.subagentSplitPaneIds?.[curPaneId]) {
+                  void closePaneGuarded(tabIndex);
+                } else {
+                  st.setViewingAgent(tabIndex, null);
+                }
+              }}
+            />
+          </React.Suspense>
         </div>
       )}
       {/* 窗内检索浮层(Cmd/Ctrl+F)+ 右侧回合进度条(子代理视图打开时不显示)。 */}
@@ -17813,7 +17914,7 @@ ${statsScopeLabel}`;
       )}
       {/* 旁问浮窗:右下角浮动小窗,把本会话 /btw 线程聚合成连续对话。z-46 高于子代理面板
           (z-40)故与之共存;suppressed=hasPendingInteraction 时让路授权/问题卡(收成浮标)。 */}
-      <BtwWindow
+      <LazyBtwHost
         thread={visibleBtwThread}
         onSend={sendBtw}
         onClearThread={clearBtwThread}
@@ -24065,32 +24166,43 @@ export default function App() {
       onClose={closeSettingsCenter}
       isMobile={isMobile}
     >
-      <SettingsPanel
-        initialTab={settingsModalTab}
-        initialSubTab={settingsModalSubTab}
-        providerEditId={settingsProviderEditId}
-        isMobile={isMobile}
-        renderAppearance={(props) => <ThemeAppearanceBody {...props} />}
-        renderProvider={(props) => <ProviderManager {...props} dirtyGuardRef={settingsDirtyGuardRef} />}
-        onActiveTabChange={(nextTab, nextSection) => {
-          setSettingsModalTab(nextTab);
-          setSettingsModalSection(nextSection || null);
-        }}
-        beforeTabChange={(nextAction) => runWithSettingsDirtyGuard(nextAction)}
-        onOpenGuide={() => {
-          void runWithSettingsDirtyGuard(() => {
-            setSettingsModalOpen(false);
-            setTourModal(true);
-            setTourOpen(true);
-          });
-        }}
-        onOpenAutomationsCanvas={() => {
-          void runWithSettingsDirtyGuard(() => {
-            setSettingsModalOpen(false);
-            setRightPanel('automations');
-          });
-        }}
-      />
+      {settingsModalOpen && (
+        <React.Suspense
+          fallback={(
+            <div className="flex-1 flex items-center justify-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
+              <Loader2 size={15} className="animate-spin" />
+              <span>加载设置中心中…</span>
+            </div>
+          )}
+        >
+          <SettingsPanel
+            initialTab={settingsModalTab}
+            initialSubTab={settingsModalSubTab}
+            providerEditId={settingsProviderEditId}
+            isMobile={isMobile}
+            renderAppearance={(props) => <ThemeAppearanceBody {...props} />}
+            renderProvider={(props) => <ProviderManager {...props} dirtyGuardRef={settingsDirtyGuardRef} />}
+            onActiveTabChange={(nextTab, nextSection) => {
+              setSettingsModalTab(nextTab);
+              setSettingsModalSection(nextSection || null);
+            }}
+            beforeTabChange={(nextAction) => runWithSettingsDirtyGuard(nextAction)}
+            onOpenGuide={() => {
+              void runWithSettingsDirtyGuard(() => {
+                setSettingsModalOpen(false);
+                setTourModal(true);
+                setTourOpen(true);
+              });
+            }}
+            onOpenAutomationsCanvas={() => {
+              void runWithSettingsDirtyGuard(() => {
+                setSettingsModalOpen(false);
+                setRightPanel('automations');
+              });
+            }}
+          />
+        </React.Suspense>
+      )}
     </SettingsModalShell>
   );
 
@@ -24138,7 +24250,11 @@ export default function App() {
         <CompletionToasts />
         <AttachmentRecoveryNotice />
         <SideBranchNoticeBanner />
-        <OnboardingWizard />
+        {onboardingOpen && (
+          <React.Suspense fallback={null}>
+            <OnboardingWizard />
+          </React.Suspense>
+        )}
       <ForkChoiceModalHost />
         <WorktreeNoticeBanner />
         <MobileUpdateModalHost
@@ -24156,7 +24272,9 @@ export default function App() {
           </button>
         )}
         {!cliInstalled && !cliCheckDismissed && !onboardingHandledEnv && (
-          <EnvCheckPanel onRecheck={checkCli} onDismiss={dismissCliCheck} />
+          <React.Suspense fallback={null}>
+            <EnvCheckPanel onRecheck={checkCli} onDismiss={dismissCliCheck} />
+          </React.Suspense>
         )}
       </div>
     );
@@ -24250,7 +24368,11 @@ export default function App() {
         renderDesktopTopbar={renderDesktopTopbar}
       />
       {LocalWidgets()}
-      <GuideTour open={tourOpen} onClose={closeTour} hasProject={!!selectedProject} modal={tourModal} />
+      {tourOpen && (
+        <React.Suspense fallback={null}>
+          <GuideTour open={tourOpen} onClose={closeTour} hasProject={!!selectedProject} modal={tourModal} />
+        </React.Suspense>
+      )}
       <ChatLinkPopoverHost />
       {settingsModalNode}
       {bundleMismatchBanner}
@@ -24283,7 +24405,11 @@ export default function App() {
           </div>
         </div>
       )}
-      <OnboardingWizard />
+      {onboardingOpen && (
+        <React.Suspense fallback={null}>
+          <OnboardingWizard />
+        </React.Suspense>
+      )}
       <ForkChoiceModalHost />
       {onboardingBgNotice && !onboardingOpen && (
         <button
@@ -24296,7 +24422,9 @@ export default function App() {
         </button>
       )}
       {!cliInstalled && !cliCheckDismissed && !onboardingHandledEnv && (
-        <EnvCheckPanel onRecheck={checkCli} onDismiss={dismissCliCheck} />
+        <React.Suspense fallback={null}>
+          <EnvCheckPanel onRecheck={checkCli} onDismiss={dismissCliCheck} />
+        </React.Suspense>
       )}
       {needsFDA && !fdaDismissed && !onboardingOpen && (
         <FullDiskAccessModal onOpenSettings={openFDASettings} onDismiss={dismissFDA} />
@@ -24309,12 +24437,16 @@ export default function App() {
           (g.items || []).map,把爆炸半径收进弹窗自己。 */}
       <ErrorBoundary label="更新说明">
         <HistoryBackupNotice />
-        <ReleaseNotesModal
-          open={releaseNotesOpen && !onboardingOpen}
-          initialVersion={typeof __BUILD_VERSION__ === 'string' ? __BUILD_VERSION__ : undefined}
-          initialNotes={releaseNotes}
-          onClose={() => setReleaseNotesOpen(false)}
-        />
+        {releaseNotesOpen && !onboardingOpen && (
+          <React.Suspense fallback={null}>
+            <ReleaseNotesModal
+              open={releaseNotesOpen && !onboardingOpen}
+              initialVersion={typeof __BUILD_VERSION__ === 'string' ? __BUILD_VERSION__ : undefined}
+              initialNotes={releaseNotes}
+              onClose={() => setReleaseNotesOpen(false)}
+            />
+          </React.Suspense>
+        )}
       </ErrorBoundary>
       {updateNotice && !updateModalDismissed && !releaseNotesOpen && !onboardingOpen && (
         // 更新提示是低优先级通知,不做全屏模态(遮罩会锁死顶栏/会话交互,与导览

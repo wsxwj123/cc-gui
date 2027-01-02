@@ -12,10 +12,9 @@ import { isImeKeydown } from '../utils/imeGuard.js';
 import {
   activateSkin, deactivateSkin, getSkinState, subscribeSkin, getSkinVersion,
   devSkinsEnabled, setDevSkinsEnabled, SKIN_TOKENS_CLIENT, SKIN_TOKENS_REJECTED_CLIENT,
+  BUILTIN_SKINS, ensureBuiltinSkinsLoaded,
 } from '../utils/skins.js';
 import { useStore } from '../stores/sessionStore.js';
-// r28:内置 gallery(注册表自注册进 BUILTIN_SKINS;面板直接读 BUILTIN_GALLERY 渲染)。
-import { BUILTIN_GALLERY } from '../builtin-skins/registry.js';
 import { ICON_SEMANTICS } from '../utils/iconOverrides.js';
 import { SKIN_ANCHORS } from '../utils/skinAnchors.js';
 import { buildSkinPrompt } from '../utils/skinPrompt.js';
@@ -590,6 +589,7 @@ export function SkinSection() {
   const isRemote = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   const showRemoteNotice = remoteAuth?.resolved === true && remoteAuth?.isLocal !== true;
   const [installed, setInstalled] = useState([]);
+  const [builtinRows, setBuiltinRows] = useState(() => [...BUILTIN_SKINS]);
   const [managerOpen, setManagerOpen] = useState(false);
   const [devOn, setDevOn] = useState(() => devSkinsEnabled());
   const activeId = getSkinState().id;
@@ -607,6 +607,13 @@ export function SkinSection() {
   };
   useEffect(() => {
     void refresh();
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    ensureBuiltinSkinsLoaded(() => import('../builtin-skins/registry.js')).then((rows) => {
+      if (alive && Array.isArray(rows)) setBuiltinRows([...rows]);
+    });
+    return () => { alive = false; };
   }, []);
   useEffect(() => {
     setDevOn(devSkinsEnabled());
@@ -645,11 +652,11 @@ export function SkinSection() {
         </div>
       )}
       <div className="space-y-1.5" data-cgui-builtin-gallery>
-        {BUILTIN_GALLERY.length > 0 && (
+        {builtinRows.length > 0 && (
           <div className="text-[0.75rem] text-ink-faint font-body">内置皮肤</div>
         )}
         <div className="grid grid-cols-2 gap-1.5">
-          {BUILTIN_GALLERY.map((row) => (
+          {builtinRows.map((row) => (
             <BuiltinSkinCard key={row.id} row={row} active={activeId === row.id} devOn={!isRemote && devOn} />
           ))}
           {rows.map((row) => (

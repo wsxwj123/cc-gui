@@ -118,6 +118,7 @@ import {
 import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import { createHttpCompressionMiddleware } from './utils/http-compression.js';
+import { createPrecompressedStaticMiddleware } from './utils/precompressed-static.js';
 import { applyStaticAssetCacheHeaders } from './utils/static-cache-headers.js';
 import {
   isSessionProviderEndpoint,
@@ -1447,6 +1448,8 @@ app.use((err, req, res, next) => {
 // busts the cache on change).
 const clientDist = join(__dirname, '..', 'client', 'dist');
 if (existsSync(clientDist)) {
+  // r398 M1: 预压缩静态直传 + 最前置全路径安全门卫（早于 express.static 与 SPA fallback）
+  app.use(createPrecompressedStaticMiddleware(clientDist));
   app.use(express.static(clientDist, {
     // index: false → don't auto-serve index.html for "/" — that path must
     // hit our app.get('/{*splat}') handler below so we can inject the

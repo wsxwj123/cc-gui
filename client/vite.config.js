@@ -2,7 +2,9 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { readFileSync } from 'fs';
+import path from 'path';
 import { fileURLToPath } from 'url';
+import { precompressDist } from '../scripts/precompress-dist.mjs';
 
 const JSX_SANDBOX_VIRTUAL_ID = 'virtual:cgui-jsx-sandbox-runtime';
 const RESOLVED_JSX_SANDBOX_VIRTUAL_ID = `\0${JSX_SANDBOX_VIRTUAL_ID}`;
@@ -86,8 +88,92 @@ const rootPkg = JSON.parse(
   readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf-8'),
 );
 
+// r398 M1: 生产构建结束后自动对 client/dist/ 下 >=1024B 文本资源预生成 .br（可选 .gz）。
+function cguiPrecompressDistPlugin() {
+  let resolvedOutDir = null;
+  let isBuild = false;
+  return {
+    name: 'cgui-precompress-dist',
+    apply: 'build',
+    configResolved(config) {
+      isBuild = config.command === 'build';
+      resolvedOutDir = path.resolve(config.root, config.build.outDir || 'dist');
+    },
+    async closeBundle() {
+      if (!isBuild || !resolvedOutDir) return;
+      await precompressDist(resolvedOutDir);
+    },
+  };
+}
+
+// r398 M1: 稳定第三方 vendor 分包，保证按需懒加载模块（xterm/katex）与首屏依赖彻底解耦且零循环引用。
+function manualVendorChunk(id) {
+  const norm = id.replace(/\\/g, '/');
+  if (!norm.includes('/node_modules/')) return undefined;
+  if (norm.includes('/node_modules/@xterm/')) return 'vendor-xterm';
+  if (
+    norm.includes('/node_modules/katex/')
+    || norm.includes('/node_modules/remark-math/')
+    || norm.includes('/node_modules/rehype-katex/')
+    || norm.includes('/node_modules/micromark-extension-math/')
+    || norm.includes('/node_modules/mdast-util-math/')
+  ) {
+    return 'vendor-katex';
+  }
+  if (norm.includes('/node_modules/lucide-react/')) return 'vendor-icons';
+  if (
+    norm.includes('/node_modules/react/')
+    || norm.includes('/node_modules/react-dom/')
+    || norm.includes('/node_modules/scheduler/')
+    || norm.includes('/node_modules/zustand/')
+    || norm.includes('/node_modules/use-sync-external-store/')
+  ) {
+    return 'vendor-react';
+  }
+  if (
+    norm.includes('/node_modules/react-markdown/')
+    || norm.includes('/node_modules/remark-gfm/')
+    || norm.includes('/node_modules/remark-parse/')
+    || norm.includes('/node_modules/remark-rehype/')
+    || norm.includes('/node_modules/unified/')
+    || norm.includes('/node_modules/micromark')
+    || norm.includes('/node_modules/mdast-')
+    || norm.includes('/node_modules/hast-')
+    || norm.includes('/node_modules/unist-')
+    || norm.includes('/node_modules/vfile')
+    || norm.includes('/node_modules/property-information/')
+    || norm.includes('/node_modules/comma-separated-tokens/')
+    || norm.includes('/node_modules/space-separated-tokens/')
+    || norm.includes('/node_modules/bail/')
+    || norm.includes('/node_modules/trough/')
+    || norm.includes('/node_modules/zwitch/')
+    || norm.includes('/node_modules/ccount/')
+    || norm.includes('/node_modules/devlop/')
+    || norm.includes('/node_modules/decode-named-character-reference/')
+    || norm.includes('/node_modules/character-entities')
+    || norm.includes('/node_modules/parse-entities/')
+    || norm.includes('/node_modules/stringify-entities/')
+    || norm.includes('/node_modules/markdown-table/')
+    || norm.includes('/node_modules/trim-lines/')
+    || norm.includes('/node_modules/is-plain-obj/')
+    || norm.includes('/node_modules/html-url-attributes/')
+    || norm.includes('/node_modules/longest-streak/')
+    || norm.includes('/node_modules/estree-util-is-identifier-name/')
+  ) {
+    return 'vendor-markdown';
+  }
+  return undefined;
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), cguiJsxSandboxRuntimePlugin()],
+  plugins: [react(), tailwindcss(), cguiJsxSandboxRuntimePlugin(), cguiPrecompressDistPlugin()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: manualVendorChunk,
+      },
+    },
+  },
   define: {
     __BUILD_VERSION__: JSON.stringify(rootPkg.version || 'unknown'),
   },
