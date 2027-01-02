@@ -1236,14 +1236,33 @@ fn find_system_node() -> Option<PathBuf> {
                 }
             }
         }
-        if let Ok(out) = std::process::Command::new("cmd").args(["/c", "where", "node"]).creation_flags(NO_WINDOW).output() {
+        if let Ok(out) = std::process::Command::new("cmd")
+            .args(["/c", "chcp 65001 >nul && where node"])
+            .creation_flags(NO_WINDOW)
+            .output()
+        {
             let where_out = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = where_out.lines().next() {
-                let pb = PathBuf::from(line.trim());
-                if pb.is_file() {
+            let mut fallback_hit: Option<PathBuf> = None;
+            for raw_line in where_out.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let pb = PathBuf::from(trimmed);
+                if !pb.is_file() {
+                    continue;
+                }
+                if pb.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false) {
                     log_startup(&format!("[tauri] find_node: hit via `where node` {}", pb.display()));
                     return Some(pb);
                 }
+                if fallback_hit.is_none() {
+                    fallback_hit = Some(pb);
+                }
+            }
+            if let Some(pb) = fallback_hit {
+                log_startup(&format!("[tauri] find_node: hit via `where node` {}", pb.display()));
+                return Some(pb);
             }
         }
     }

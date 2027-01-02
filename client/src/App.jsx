@@ -368,7 +368,7 @@ import { THEME_TABS, readThemeTab, writeThemeTab } from './utils/themeTabs.js';
 import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights, computeOverflowPaneMinWidths, dragOverflowPaneWeights, PANE_MIN_WIDTH_PX } from './utils/home.js';
 import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin, disposeT2 } from './utils/skins.js';
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
-import { seedNewSessionDefaults } from './components/UnifiedSidebar.jsx';
+import { seedNewSessionDefaults, UnifiedSidebar } from './utils/sidebarSlot.js';
 import { PendingAttachmentList } from './components/PendingAttachmentList.jsx';
 import { ComposerContextChips } from './components/ComposerContextChips.jsx';
 import { EMPTY_CONTEXT_CHIPS, waitForPendingCanvasRecompose } from './stores/sessionStore.js';
@@ -394,7 +394,6 @@ import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/c
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort, sanitizeCustomModels } from './utils/effortCaps.js';
 import { stripWorkspaceTrailingSlash, normalizeWorkspacePathForCompare, parentDirectoryOfPath } from './utils/projectPanel.js';
 import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx';
-import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import WorktreeSessionPopover from './components/WorktreeSessionPopover.jsx';
 import { WORKTREE_PATH_RE } from './utils/projectPanel.js';
 import {
@@ -1967,7 +1966,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
         onRequestClose={() => setOpen(false)}
         drop="down"
         align="left"
-        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] flex flex-col overflow-hidden"
+        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(calc(var(--app-h,100dvh)*0.6),calc(var(--app-h,100dvh)-6rem))] flex flex-col overflow-hidden"
       >
         <div className="px-3 py-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep/60 shrink-0">
           切换工作区 / Worktree
@@ -6457,7 +6456,7 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
   return createPortal(
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/30 backdrop-blur-soft animate-fade-in" onClick={onClose}>
       <div
-        className="glass-popover w-[440px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(70vh,calc(var(--app-h,100dvh)-2rem))] flex flex-col py-1 animate-glass-rise"
+        className="glass-popover w-[440px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(calc(var(--app-h,100dvh)*0.7),calc(var(--app-h,100dvh)-2rem))] flex flex-col py-1 animate-glass-rise"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-4 py-2.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between border-b border-canvas-deep shrink-0">

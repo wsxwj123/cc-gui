@@ -220,8 +220,11 @@ const EXPECTED = {
   //   支持默认「排队/并入」一键切换；其余 6 场景（turn-text/turn-tool/tool-group/input-idle/sidebar/sidebar-collapsed）零字节变动。
   // r385 重录：F1 收起态胶囊按钮去掉边框/底色类名（input-idle 5227→5186，sha 7205dcd11f07887e 重录）；
   //   B3 去掉运行中「并入/入队」按钮 → input-streaming 不再有 composer-busy-primary-btn/secondary-btn 与 queue-btn（7010→5050，sha 5e3068cb6f3bd6b9 重录）；其余场景零变动。
-  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5186, sha: '7205dcd11f07887e' },
-  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'stop-btn'], len: 5050, sha: '5e3068cb6f3bd6b9' },
+  // r396 同步（只读渲染，总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效）：
+  //   FEAT-02/FEAT-04：session-monitor-toggle 新增 relative 与 aria-label、胶囊条挂 data-prio-* 退化标记（input-idle 5186→5237，input-streaming 5050→5101）；
+  //   全部 7 场景 testid / data-cgui 集合不变，其余 5 场景零字节变动。
+  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5237, sha: 'accddaa92e6f6e2b' },
+  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'stop-btn'], len: 5101, sha: 'cf8809f5d4f3336b' },
   sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14606, sha: 'f43b7532cef66011' },
   'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8209, sha: '5124257735b1dcc6' },
 };

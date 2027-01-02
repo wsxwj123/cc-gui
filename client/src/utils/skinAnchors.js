@@ -18,6 +18,7 @@ export const SKIN_ANCHORS = [
   { id: 'sidebar-search-clear-hint', desc: '过滤态说明行内的「清空」按钮' },
   { id: 'search-hit', desc: '全局搜索结果行(侧栏搜索结果列表里的命中项,原生 button)' },
   { id: 'panel-dock', desc: '左侧直列快捷导航与收起态顶栏左端「工具」14 面板下拉按钮' },
+  { id: 'pane', desc: '分屏对话窗格容器（含 data-pane-index 与 data-pane-focused 焦点态）' },
   { id: 'artifact-dock', desc: '代码/预览停靠面板根' },
   { id: 'artifacts-drawer', desc: '会话产物（Artifacts）抽屉根' },
   // ── 项目/会话列表 ──

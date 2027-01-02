@@ -3424,8 +3424,8 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   }
 
   .mobile-empty-state > div {
-    transform: translateY(-4vh);
-    max-width: min(280px, 76vw);
+    transform: translateY(calc(var(--app-h, 100dvh) * -0.04));
+    max-width: min(280px, calc(var(--app-w, 100vw) * 0.76));
   }
 
   .mobile-empty-state .glass-thin {
@@ -3474,7 +3474,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   .chat-composer textarea {
     font-size: 16px;
     line-height: 1.45;
-    max-height: 34dvh;
+    max-height: calc(var(--app-h, 100dvh) * 0.34);
   }
 
   .chat-composer .btn-accent,
