@@ -116,6 +116,7 @@ const ARTIFACT_READ_SINGLE_HASH_PATTERNS = [
   /^\/api\/sessions\/[^/]+\/artifacts\/comments$/,
   /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/versions\/[^/]+$/,
   /^\/api\/sessions\/[^/]+\/file-changes$/,
+  /^\/api\/sessions\/[^/]+\/tool-payload\/[^/]+$/,
 ];
 const ARTIFACT_READ_MEDIA_PATTERN = /^\/api\/sessions\/[^/]+\/artifacts\/media\/[^/]+$/;
 const ARTIFACT_READ_DIFF_PATTERN = /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/diff$/;

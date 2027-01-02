@@ -453,7 +453,12 @@ import {
   isBootstrapWindowRestricted,
   extractRemoteAuthFromBootstrap,
   resetAuthSessionState,
+  registerAuthResetCleanup,
 } from './utils/bootstrapClient.js';
+import { clearToolPayloadStore } from './utils/toolPayloadStore.js';
+import { ToolPayloadContext } from './components/tools/ToolCardShell.jsx';
+// r398 M3: 认证切域/登出时全清纯内存单工具全文 LRU 与在飞请求。
+registerAuthResetCleanup(clearToolPayloadStore);
 // r398 M1: 仅注册懒回调（零首屏加载），命中 builtin-* 对账或打开皮肤面板时才动态加载 registry chunk。
 registerBuiltinSkinsLoader(() => import('./builtin-skins/registry.js'));
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
@@ -6696,6 +6701,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const paneChatWorkspaceValue = useMemo(
     () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
     [sessionWorkspaceRoot],
+  );
+  // r398 M3: 主会话单工具全文按需展开上下文（严格位于所有早返回之前，稳定引用不打穿 MessageList.memo）。
+  const paneToolPayloadCtxValue = useMemo(
+    () => ({
+      sessionId: selectedSession?.sessionId || null,
+      projectHash: selectedSession?.projectHash || selectedProject?.hash || null,
+    }),
+    [selectedSession?.sessionId, selectedSession?.projectHash, selectedProject?.hash],
   );
   // r352/r354 M2: 仅保护 1–6 分屏当前活跃工作区不被 LRU 驱逐；
   // 已确认本机态（resolved === true && isLocal === true）下预热当前窗格与活跃项目索引，未确认/受限态严格零请求。
@@ -13521,8 +13534,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           let peeked = [];
           peekedHasMore = false;
           try {
-            // r207 / r364: 带 limit 只取最后一页且传 includeTurnIndex=0 跳过全回合索引载荷 —— 核对只看最后一个回合与本回合的并入条目。
-            const r = await fetch(`/api/sessions/${finalizeSid}/messages?projectHash=${encodeURIComponent(finalizePh)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=0`, { cache: 'no-store' });
+            // r207 / r364 / r398 M3: 带 limit 只取最后一页且传 includeTurnIndex=0 跳过全回合索引载荷；非本机远程态附 compact=1 避免 12 轮轮询重复传未瘦身全量工具输出。
+            const finalizeAuth = useStore.getState().remoteAuth;
+            const finalizeCompactParam = (finalizeAuth?.resolved === true && finalizeAuth?.isLocal === false) ? '&compact=1' : '';
+            const r = await fetch(`/api/sessions/${finalizeSid}/messages?projectHash=${encodeURIComponent(finalizePh)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=0${finalizeCompactParam}`, { cache: 'no-store' });
             // 该端点直接返回数组(res.json(messages)),不是 {messages:[]}。原来取 .messages
             // 永远是 undefined→peeked 恒为 []→roundLanded 恒 false→每轮空跑满 12 次(~2.4s)
             // 才回退,尾部落盘检测形同虚设。兼容两种形态。
@@ -17865,6 +17880,7 @@ ${statsScopeLabel}`;
 
   return (
     <ChatWorkspaceProvider workspaceRoot={paneChatWorkspaceValue.workspaceRoot} baseDir={paneChatWorkspaceValue.baseDir}>
+    <ToolPayloadContext.Provider value={paneToolPayloadCtxValue}>
     <MediaSessionIdContext.Provider value={isUuidString(selectedSession?.sessionId) ? selectedSession.sessionId : null}>
     <SessionProviderBindingSync
       session={selectedSession}
@@ -18698,6 +18714,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       />
     </div>
     </MediaSessionIdContext.Provider>
+    </ToolPayloadContext.Provider>
     </ChatWorkspaceProvider>
   );
 });

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { isTunnelRestrictedRead, rejectTunnelRestrictedReadQuery } from '../services/local-only-gate.js';
 import { maskProjectsForTunnel } from '../utils/diagnostic-bundle.js';
 import { readdir, stat, readFile, writeFile, rename, mkdir, unlink, rm, chmod } from 'fs/promises';
 import { join, dirname, isAbsolute, resolve } from 'path';
@@ -40,6 +40,7 @@ import {
   listProjects,
   listSessions,
   getSessionMessages,
+  getSessionToolPayload,
   prepareSessionHistory,
   matchesIfNoneMatch,
   getSessionMeta,
@@ -612,24 +613,28 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
   res.on('close', onResponseClose);
   if (res.destroyed) onResponseClose();
   try {
+    const sendHistoryErr = (status, code, error) => {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(status).json({ ok: false, code, error });
+    };
     // 禁止任意重复同名查询参数（数组值）
     for (const val of Object.values(req.query || {})) {
       if (Array.isArray(val)) {
-        return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: '不允许重复的查询参数' });
+        return sendHistoryErr(400, 'HISTORY_INVALID_INPUT', '不允许重复的查询参数');
       }
     }
     const { projectHash } = req.query;
     if (!projectHash) {
-      return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: 'projectHash query param required' });
+      return sendHistoryErr(400, 'HISTORY_INVALID_INPUT', 'projectHash query param required');
     }
     const validId = (s) => safeId(s) && s !== '.' && !/[\s\x00-\x1F\x7F]/.test(s);
     if (!validId(projectHash) || !validId(req.params.sessionId)) {
-      return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: 'invalid projectHash or sessionId' });
+      return sendHistoryErr(400, 'HISTORY_INVALID_INPUT', 'invalid projectHash or sessionId');
     }
-    // r151l / r364:分页与定位参数只在这里校验一次(纯函数可单测);非法值在起读盘之前就拒绝。
+    // r151l / r364 / r398: 分页、定位与 compact 投影参数只在这里校验一次(纯函数可单测);非法值在起读盘之前就拒绝。
     const paging = parseHistoryPaging(req.query);
     if (!paging.ok) {
-      return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: paging.error });
+      return sendHistoryErr(400, 'HISTORY_INVALID_INPUT', paging.error);
     }
     // r207 / r364: 将 prepareSessionHistory 与 getSessionMessages 统一纳入断连 signal 与进展超时边界，
     // 防止慢磁盘指纹枚举或非普通文件挂死。先完成目标定位与归属校验（404 / 409），再判定条件请求 304。
@@ -650,13 +655,13 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
     ]);
     if (disconnected) return;
     if (timedOut || prepared?.timedOut) {
-      return res.status(504).json({ ok: false, code: 'HISTORY_READ_TIMEOUT', error: '读取会话历史超时' });
+      return sendHistoryErr(504, 'HISTORY_READ_TIMEOUT', '读取会话历史超时');
     }
     if (prepared?.notFound) {
-      return res.status(404).json({ ok: false, code: 'SESSION_NOT_FOUND', error: '会话不存在' });
+      return sendHistoryErr(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
     if (prepared?.conflict) {
-      return res.status(409).json({ ok: false, code: 'AGENT_OWNER_UNRESOLVED', error: '子代理归属与请求的工作区不一致' });
+      return sendHistoryErr(409, 'AGENT_OWNER_UNRESOLVED', '子代理归属与请求的工作区不一致');
     }
     if (matchesIfNoneMatch(req.headers['if-none-match'], prepared.etag)) {
       res.setHeader('Cache-Control', 'private, no-cache');
@@ -671,6 +676,7 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
         untilUuid: paging.untilUuid,
         anchorUuid: paging.anchorUuid,
         includeTurnIndex: paging.includeTurnIndex,
+        compact: paging.compact,
         _prepared: prepared,
         signal: stopReading.signal,
         onProgress: (event) => deadline?.progress(event),
@@ -680,14 +686,14 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
     // 对方已断开:结果没人收,不序列化写回(截图多的会话光序列化就会停住整个进程几百毫秒)。
     if (disconnected) return;
     if (timedOut) {
-      return res.status(504).json({ ok: false, code: 'HISTORY_READ_TIMEOUT', error: '读取会话历史超时' });
+      return sendHistoryErr(504, 'HISTORY_READ_TIMEOUT', '读取会话历史超时');
     }
     if (result?.notFound) {
-      return res.status(404).json({ ok: false, code: 'SESSION_NOT_FOUND', error: '会话不存在' });
+      return sendHistoryErr(404, 'SESSION_NOT_FOUND', '会话不存在');
     }
     if (result?.conflict) {
       // 子代理转写确实存在,但不在请求给的项目下 —— 归属不可靠,不能拿它当"这个项目的历史"渲染。
-      return res.status(409).json({ ok: false, code: 'AGENT_OWNER_UNRESOLVED', error: '子代理归属与请求的工作区不一致' });
+      return sendHistoryErr(409, 'AGENT_OWNER_UNRESOLVED', '子代理归属与请求的工作区不一致');
     }
     res.setHeader('Cache-Control', 'private, no-cache');
     res.setHeader('ETag', prepared.etag);
@@ -697,11 +703,142 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
     if (disconnected) return;
     // r171:超时引起的中止照旧回 504(一般已由上面的 race 先回,这里兜住读取先拒绝的次序)。
     if (timedOut) {
-      if (!res.headersSent) res.status(504).json({ ok: false, code: 'HISTORY_READ_TIMEOUT', error: '读取会话历史超时' });
+      if (!res.headersSent) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(504).json({ ok: false, code: 'HISTORY_READ_TIMEOUT', error: '读取会话历史超时' });
+      }
       return;
     }
     // 失败信封只给稳定 code 与短句:ENOENT 这类异常曾把服务器绝对路径回给调用方。
+    res.setHeader('Cache-Control', 'no-store');
     res.status(500).json({ ok: false, code: 'HISTORY_READ_FAILED', error: '读取会话历史失败' });
+  } finally {
+    deadline?.clear();
+    res.off('close', onResponseClose);
+  }
+});
+
+// r398 M3: GET/HEAD /api/sessions/:sessionId/tool-payload/:toolUseId?projectHash=...
+// 单工具全文按需读取端点（兼容主会话与子代理；支持第三方网关含 . 与 : 的合法 ID 且禁止 ..）。
+const TOOL_USE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function isValidToolUseId(s) {
+  return typeof s === 'string' && TOOL_USE_ID_RE.test(s) && !s.includes('..');
+}
+
+router.get('/sessions/:sessionId/tool-payload/:toolUseId', async (req, res) => {
+  // 公网受限态单键 projectHash 白名单双检（与 local-only-gate.js 同源）
+  if (rejectTunnelRestrictedReadQuery(req, res)) return;
+
+  let deadline = null;
+  const stopReading = new AbortController();
+  let disconnected = false;
+  let timedOut = false;
+  const onResponseClose = () => {
+    if (!res.writableFinished) {
+      disconnected = true;
+      stopReading.abort();
+    }
+  };
+  res.on('close', onResponseClose);
+  if (res.destroyed) onResponseClose();
+
+  const sendErr = (status, code, error) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'HEAD') return res.status(status).end();
+    return res.status(status).json({ ok: false, code, error });
+  };
+
+  try {
+    // 禁止重复同名查询参数
+    for (const val of Object.values(req.query || {})) {
+      if (Array.isArray(val)) {
+        return sendErr(400, 'HISTORY_INVALID_INPUT', '不允许重复的查询参数');
+      }
+    }
+    const { projectHash } = req.query;
+    const { sessionId, toolUseId } = req.params;
+    const validId = (s) => safeId(s) && s !== '.' && !/[\s\x00-\x1F\x7F]/.test(s);
+    if (!projectHash || !validId(projectHash) || !validId(sessionId) || !isValidToolUseId(toolUseId)) {
+      return sendErr(400, 'HISTORY_INVALID_INPUT', 'invalid projectHash, sessionId or toolUseId');
+    }
+
+    const timeout = new Promise((resolve) => {
+      deadline = startHistoryReadDeadline(() => {
+        timedOut = true;
+        resolve({ timedOut: true });
+        stopReading.abort();
+      });
+    });
+
+    const prepared = await Promise.race([
+      prepareSessionHistory(sessionId, projectHash, {
+        includeTurnIndex: false,
+        compact: false,
+        signal: stopReading.signal,
+        onProgress: (event) => deadline?.progress(event),
+      }),
+      timeout,
+    ]);
+    if (disconnected) return;
+    if (timedOut || prepared?.timedOut) {
+      return sendErr(504, 'HISTORY_READ_TIMEOUT', '读取工具详情超时');
+    }
+    if (prepared?.notFound) {
+      return sendErr(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    if (prepared?.conflict) {
+      return sendErr(409, 'AGENT_OWNER_UNRESOLVED', '子代理归属与请求的工作区不一致');
+    }
+
+    const payload = await Promise.race([
+      getSessionToolPayload(sessionId, projectHash, toolUseId, {
+        _prepared: prepared,
+        signal: stopReading.signal,
+        onProgress: (event) => deadline?.progress(event),
+      }),
+      timeout,
+    ]);
+    if (disconnected) return;
+    if (timedOut || payload?.timedOut) {
+      return sendErr(504, 'HISTORY_READ_TIMEOUT', '读取工具详情超时');
+    }
+    if (payload?.notFound) {
+      return sendErr(404, 'SESSION_NOT_FOUND', '会话不存在');
+    }
+    if (payload?.conflict) {
+      return sendErr(409, 'AGENT_OWNER_UNRESOLVED', '子代理归属与请求的工作区不一致');
+    }
+    if (payload?.toolNotFound) {
+      return sendErr(404, 'TOOL_PAYLOAD_NOT_FOUND', '未在指定会话中找到该工具调用');
+    }
+
+    res.removeHeader('Pragma');
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+    res.setHeader('ETag', payload.etag);
+
+    if (matchesIfNoneMatch(req.headers['if-none-match'], payload.etag)) {
+      return res.status(304).end();
+    }
+    if (req.method === 'HEAD') {
+      return res.status(200).end();
+    }
+    return res.status(200).json({
+      ok: true,
+      sessionId: payload.sessionId,
+      projectHash: payload.projectHash,
+      toolUseId: payload.toolUseId,
+      name: payload.name,
+      input: payload.input,
+      result: payload.result,
+    });
+  } catch {
+    if (disconnected) return;
+    if (timedOut) {
+      if (!res.headersSent) return sendErr(504, 'HISTORY_READ_TIMEOUT', '读取工具详情超时');
+      return;
+    }
+    return sendErr(500, 'HISTORY_READ_FAILED', '读取工具详情失败');
   } finally {
     deadline?.clear();
     res.off('close', onResponseClose);

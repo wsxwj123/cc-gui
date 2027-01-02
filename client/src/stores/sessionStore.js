@@ -7090,8 +7090,9 @@ export const useStore = create((set, get) => ({
       if (useConditionalEtag) {
         fetchInit.headers = { 'If-None-Match': `W/"${cachedHit.tailVersion}"` };
       }
+      const compactParam = (get().remoteAuth?.resolved === true && get().remoteAuth?.isLocal === false) ? '&compact=1' : '';
       const res = await fetch(
-        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${requestLimit}&includeTurnIndex=1`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${requestLimit}&includeTurnIndex=1${compactParam}`,
         fetchInit,
       );
       if (!stillCurrent()) {
@@ -7299,8 +7300,9 @@ export const useStore = create((set, get) => ({
     };
 
     try {
+      const compactParam = (get().remoteAuth?.resolved === true && get().remoteAuth?.isLocal === false) ? '&compact=1' : '';
       const res = await fetch(
-        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&includeTurnIndex=0`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&includeTurnIndex=0${compactParam}`,
         { signal: ctrl.signal, cache: 'no-store' },
       );
       if (!stillCurrent()) {
@@ -7584,8 +7586,9 @@ export const useStore = create((set, get) => ({
     };
 
     const runAnchorFetch = async () => {
+      const compactParam = (get().remoteAuth?.resolved === true && get().remoteAuth?.isLocal === false) ? '&compact=1' : '';
       const data = await fetchJsonWithGuard(
-        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&anchorUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&anchorUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0${compactParam}`,
       );
       if (!data) return { ok: false, reason: 'aborted' };
       return applyAnchorResult(data);
@@ -7593,8 +7596,9 @@ export const useStore = create((set, get) => ({
 
     const runUntilFetch = async (beforeCursor, ownedBase, reqTotal = null) => {
       const reqBefore = beforeCursor;
+      const compactParam = (get().remoteAuth?.resolved === true && get().remoteAuth?.isLocal === false) ? '&compact=1' : '';
       const data = await fetchJsonWithGuard(
-        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&untilUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&untilUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0${compactParam}`,
       );
       if (!data) return { ok: false, reason: 'aborted' };
       if (data.anchorFound === false) {
@@ -7673,8 +7677,9 @@ export const useStore = create((set, get) => ({
 
       // 场景 1：处于 anchorMode 且点击末尾区回合 → 退回常规尾页；若尾页因 8MiB 截断不含目标，同代次接力 untilUuid -> anchorUuid
       if (inAnchorNow && isNearTail) {
+        const compactParam = (get().remoteAuth?.resolved === true && get().remoteAuth?.isLocal === false) ? '&compact=1' : '';
         const tailData = await fetchJsonWithGuard(
-          `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
+          `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1${compactParam}`,
         );
         if (!tailData) return { ok: false, reason: 'aborted' };
         const { msgs: tailMsgs, nextPaging: tailPaging } = applyRegularTailResult(tailData, HISTORY_PAGE_SIZE);
@@ -7737,8 +7742,9 @@ export const useStore = create((set, get) => ({
       && sessionHistoryCache.getScopeEpoch() === reqScopeEpoch;
 
     try {
+      const compactParam = (get().remoteAuth?.resolved === true && get().remoteAuth?.isLocal === false) ? '&compact=1' : '';
       const res = await fetch(
-        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1${compactParam}`,
         { signal: ctrl.signal, cache: 'no-store' },
       );
       if (!stillJumpCurrent()) {

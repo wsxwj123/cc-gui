@@ -45,7 +45,7 @@ export function parseHistoryPaging(query = {}) {
   const result = { ok: true, limit: undefined, before: undefined };
 
   // 拒绝重复同名数组参数
-  for (const key of ['limit', 'before', 'untilUuid', 'anchorUuid', 'includeTurnIndex']) {
+  for (const key of ['limit', 'before', 'untilUuid', 'anchorUuid', 'includeTurnIndex', 'compact']) {
     if (Array.isArray(q[key])) {
       return { ok: false, error: `${key} 不允许重复传参` };
     }
@@ -81,6 +81,12 @@ export function parseHistoryPaging(query = {}) {
       return { ok: false, error: 'includeTurnIndex 仅接受 "0" 或 "1"' };
     }
     result.includeTurnIndex = q.includeTurnIndex === '1';
+  }
+  if (q.compact !== undefined) {
+    if (q.compact !== '0' && q.compact !== '1') {
+      return { ok: false, error: 'compact 仅接受 "0" 或 "1"' };
+    }
+    result.compact = q.compact === '1';
   }
 
   // 互斥与组合约束

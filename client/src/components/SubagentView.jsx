@@ -7,6 +7,7 @@ import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { MessageList } from './MessageList.jsx';
 import { MediaSessionIdContext, SubagentStreamKeyContext } from './ChatInlineMedia.jsx';
 import { TurnStateSessionContext } from './TurnBubble.jsx';
+import { ToolPayloadContext } from './tools/ToolCardShell.jsx';
 import { TodoPanel } from './TodoPanel.jsx';
 import { rebuildTodosFromTaskCalls } from '../utils/todos.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
@@ -142,7 +143,12 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = null, par
   // 去掉已落盘的重复,见 agentLiveBlocks)。打开页面时读一次 —— 读历史水合的条目刚由卡片 / 监控面板读过,跳过;
   // 在跑的子代理结束时再读一次,结束后以历史为准。读不回来就保持原样(只画流);转写位置还不知道时等它出现再读。
   const historySid = agent?.agentSessionId || metaAgent?.sessionId || null;
-  const historyHash = agent?.agentProjectHash || metaAgent?.projectHash || metaSess?.projectHash || null;
+  const fallbackProjectHash = useStore((s) => s.paneSessions?.[tabIndex]?.projectHash || s.selectedProject?.hash || null);
+  const historyHash = agent?.agentProjectHash || metaAgent?.projectHash || metaSess?.projectHash || fallbackProjectHash || null;
+  const subagentPayloadCtx = useMemo(
+    () => ({ sessionId: historySid || null, projectHash: historyHash || null }),
+    [historySid, historyHash],
+  );
   const effParentSid = parentSessionId || agent?.sessionId || metaSess?.sessionId || null;
   const resolvedAgentId = agent?.agentTaskId || agent?.taskId
     || (typeof historySid === 'string' && historySid.startsWith('agent-') ? historySid.slice('agent-'.length) : null);
@@ -515,6 +521,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = null, par
           {/* r244 / r361b:与主会话同一个消息列表组件。data-chat-scroll 让长回复底部的复制按钮按本滚动容器判定(与主会话同一判据)；
               MediaSessionIdContext 注入母会话标准 UUID（服务端子代理产出归属母会话 UUID），SubagentStreamKeyContext 注入稳定子代理流键。 */}
           <TurnStateSessionContext.Provider value={ownSessionKey}>
+          <ToolPayloadContext.Provider value={subagentPayloadCtx}>
           <MediaSessionIdContext.Provider value={effParentSid || null}>
           <SubagentStreamKeyContext.Provider value={ownSessionKey || ''}>
             <MessageList messages={displayMessages} liveHostUuid={liveTurn ? 'streaming' : null} liveHostValue={liveHostValue}
@@ -523,6 +530,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = null, par
               hideCost />
           </SubagentStreamKeyContext.Provider>
           </MediaSessionIdContext.Provider>
+          </ToolPayloadContext.Provider>
           </TurnStateSessionContext.Provider>
           {/* #2 底部状态行:与主会话同一个 LiveStatusLine(r154),状态词由该子代理自己的流式状态推出 ——
               最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认;排版与主会话底部流式行相同(对齐气泡正文列)。
