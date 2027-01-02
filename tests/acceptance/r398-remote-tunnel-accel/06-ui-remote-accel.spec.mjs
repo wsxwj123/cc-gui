@@ -259,16 +259,33 @@ test('T23 [BH-14/15] 远程表单登录零整页 reload()、跳过 5 项本机�
       expect(hits, `远程已登录态绝不得发起仅本机探测请求 ${ep}，实际命中=${JSON.stringify(hits)}`).toEqual([]);
     }
 
-    // 触发登出（优先查找直接可见登出按钮，若收在设置中心则先打开设置）
-    let logoutBtn = page.getByRole('button', { name: /退出登录|登出|Log\s*out|Sign\s*out/i }).first();
-    if (!(await logoutBtn.isVisible().catch(() => false))) {
+    // 触发登出（优先精确匹配真实 <button> 登出控件，排除侧栏会话行 [data-cgui="session-row"]；若收在设置中心则先打开设置）
+    const topbarLogoutBtn = page.locator('button[data-testid="topbar-logout-btn"]');
+    const realButtonScope = page.locator('button:not([data-cgui="session-row"]):not([data-cgui="session-row"] *)');
+    const exactLogoutBtn = realButtonScope.and(
+      page.getByRole('button', { name: /^(退出登录|登出|Log\s*out|Sign\s*out)$/i }),
+    );
+    const fuzzyLogoutBtn = realButtonScope.and(
+      page.getByRole('button', { name: /退出登录|登出|Log\s*out|Sign\s*out/i }),
+    );
+    const pickVisibleLogoutBtn = async () => {
+      for (const candidate of [topbarLogoutBtn, exactLogoutBtn, fuzzyLogoutBtn]) {
+        const visibleBtn = candidate.filter({ visible: true }).first();
+        if (await visibleBtn.isVisible().catch(() => false)) return visibleBtn;
+      }
+      return null;
+    };
+
+    let logoutBtn = await pickVisibleLogoutBtn();
+    if (!logoutBtn) {
       const settingsBtn = page.locator('[data-testid="quick-panel-settings"], [data-cgui="settings-btn"], button[title*="设置"]').first()
         .or(page.getByRole('button', { name: /设置|Settings/i }).first());
       if (await settingsBtn.isVisible().catch(() => false)) {
         await settingsBtn.click();
         await page.waitForTimeout(300);
       }
-      logoutBtn = page.getByRole('button', { name: /退出登录|登出|Log\s*out|Sign\s*out/i }).first();
+      logoutBtn = (await pickVisibleLogoutBtn())
+        || topbarLogoutBtn.or(exactLogoutBtn).or(fuzzyLogoutBtn).filter({ visible: true }).first();
     }
     await expect(logoutBtn, '已登录远程界面须提供可点击的登出按钮').toBeVisible({ timeout: 10_000 });
 
