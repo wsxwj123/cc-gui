@@ -17,24 +17,31 @@ export function userEchoMessageUuids(m) {
   const push = (v) => {
     if (typeof v !== 'string') return;
     const s = v.trim().toLowerCase();
-    if (s && !out.includes(s)) out.push(s);
+    if (s && !s.startsWith('chat-') && !out.includes(s)) out.push(s);
   };
   push(m.messageUuid);
-  if (typeof m.uuid === 'string') {
-    const rawUuid = m.uuid.trim().toLowerCase();
-    if (rawUuid && !rawUuid.startsWith('chat-')) push(rawUuid);
+  push(m.uuid);
+  if (Array.isArray(m.mergedUuids)) {
+    for (let i = 0; i < m.mergedUuids.length; i += 1) {
+      push(m.mergedUuids[i]);
+    }
   }
   return out;
 }
 
 export function isSameSessionSelection(prev, curr) {
   if (!prev || !curr || typeof prev !== 'object' || typeof curr !== 'object') return false;
-  if (prev.projectHash !== curr.projectHash) return false;
-  if (prev.sessionId && curr.sessionId) {
-    return prev.sessionId === curr.sessionId;
+  if (typeof prev.projectHash !== 'string' || !prev.projectHash || prev.projectHash !== curr.projectHash) {
+    return false;
   }
-  if (!prev.sessionId && !curr.sessionId && prev.draftId && curr.draftId) {
-    return prev.draftId === curr.draftId;
+  if (Boolean(prev.sideBranchDraft) !== Boolean(curr.sideBranchDraft)) return false;
+  const prevSid = typeof prev.sessionId === 'string' ? prev.sessionId.trim().toLowerCase() : '';
+  const currSid = typeof curr.sessionId === 'string' ? curr.sessionId.trim().toLowerCase() : '';
+  if (prevSid && currSid) {
+    return prevSid === currSid;
+  }
+  if (!prevSid && !currSid) {
+    return typeof prev.draftId === 'string' && !!prev.draftId && prev.draftId === curr.draftId;
   }
   return false;
 }
@@ -134,12 +141,42 @@ export function dropStaleUserEchoes(localEntries, historyMessages, textOf) {
   const getText = typeof textOf === 'function' ? textOf : defaultTextOf;
   const stale = new Set();
 
-  // 第一轮：一等主键 messageUuid / 非 chat- 真实 uuid 精确匹配，无视历史位置、文本差异与跨端时钟偏差
+  // 按历史下标懒缓存有效 UUID 与归一化/压缩空白文本，避免多条 remaining 重复分配
+  const histUuidsCache = new Array(history.length);
+  const histNormCache = new Array(history.length);
+  const histSquashCache = new Array(history.length);
+  const getHistUuids = (idx) => {
+    let ids = histUuidsCache[idx];
+    if (ids === undefined) {
+      ids = userEchoMessageUuids(history[idx]);
+      histUuidsCache[idx] = ids;
+    }
+    return ids;
+  };
+  const getHistNorm = (idx) => {
+    let val = histNormCache[idx];
+    if (val === undefined) {
+      val = normalize(getText(history[idx]));
+      histNormCache[idx] = val;
+    }
+    return val;
+  };
+  const getHistSquash = (idx) => {
+    let val = histSquashCache[idx];
+    if (val === undefined) {
+      val = squash(getText(history[idx]));
+      histSquashCache[idx] = val;
+    }
+    return val;
+  };
+
+  // 第一轮：一等主键 messageUuid / 非 chat- 真实 uuid / mergedUuids 精确匹配，
+  // 无视历史位置、文本差异与跨端时钟偏差；排除 steered 与全线口径对齐。
   const histIdxByUuid = new Map();
   for (let i = 0; i < history.length; i += 1) {
     const m = history[i];
-    if (m?.type !== 'user') continue;
-    const ids = userEchoMessageUuids(m);
+    if (m?.type !== 'user' || m.steered) continue;
+    const ids = getHistUuids(i);
     for (let j = 0; j < ids.length; j += 1) {
       const id = ids[j];
       let list = histIdxByUuid.get(id);
@@ -174,13 +211,16 @@ export function dropStaleUserEchoes(localEntries, historyMessages, textOf) {
       stale.add(entry);
       continue;
     }
-    remaining.push(entry);
+    remaining.push({ entry, hasRealUuid: entryUuids.length > 0 });
   }
 
-  // 第二轮：同文本归一化/压缩空白 + 连发防误删时间窗兜底（排除 steered 与第一轮已认领的历史下标）
-  for (const entry of remaining) {
-    const text = normalize(getText(entry));
-    const textSquashed = squash(getText(entry));
+  // 第二轮：同文本归一化/压缩空白 + 连发防误删时间窗兜底
+  // （排除 steered、第一轮已认领的历史下标，且禁止拿异 UUID 旧历史误杀带真实 UUID 的新气泡）
+  for (let r = 0; r < remaining.length; r += 1) {
+    const { entry, hasRealUuid } = remaining[r];
+    const entryRaw = getText(entry);
+    const text = normalize(entryRaw);
+    const textSquashed = squash(entryRaw);
     if (!text) continue;
     let hitAt = null;
     let hitIdx = -1;
@@ -188,8 +228,8 @@ export function dropStaleUserEchoes(localEntries, historyMessages, textOf) {
       if (claimedHistoryIndices.has(i)) continue;
       const m = history[i];
       if (m?.type !== 'user' || m.steered) continue;
-      const histRaw = getText(m);
-      if (normalize(histRaw) !== text && (!textSquashed || squash(histRaw) !== textSquashed)) continue;
+      if (hasRealUuid && getHistUuids(i).length > 0) continue;
+      if (getHistNorm(i) !== text && (!textSquashed || getHistSquash(i) !== textSquashed)) continue;
       hitAt = parseTs(m);
       hitIdx = i;
       break;

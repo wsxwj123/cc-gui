@@ -6634,16 +6634,32 @@ const msgTextOf = (m) => (Array.isArray(m?.text) ? m.text.join('') : (m?.text ||
 function makePersistedIndex(persisted) {
   const weak = new Set();
   const userUuids = new Set();
-  const userLatest = new Map();
+  const userLatestAll = { norm: new Map(), squash: new Map() };
+  const userLatestUntracked = { norm: new Map(), squash: new Map() };
+  const recordLatest = (bucket, normText, sqText, ts) => {
+    if (normText && !(bucket.norm.get(normText) >= ts)) bucket.norm.set(normText, ts);
+    if (sqText && !(bucket.squash.get(sqText) >= ts)) bucket.squash.set(sqText, ts);
+  };
+  const hasLatestAtOrAfter = (bucket, normText, sqText, ts) => {
+    const nLatest = normText ? bucket.norm.get(normText) : undefined;
+    if (nLatest !== undefined && nLatest >= ts) return true;
+    const sLatest = sqText ? bucket.squash.get(sqText) : undefined;
+    return sLatest !== undefined && sLatest >= ts;
+  };
   const turnIdentity = makeTurnIdentityIndex(persisted);
   for (const m of persisted || []) {
     const text = msgTextOf(m);
     weak.add(`${m?.type}|${text.slice(0, 80)}`);
     if (m?.type === 'user' && !m.steered) {
-      for (const uid of userEchoMessageUuids(m)) userUuids.add(uid);
+      const ids = userEchoMessageUuids(m);
+      for (const uid of ids) userUuids.add(uid);
       const normText = normalizeUserEchoText(text);
+      const sqText = squashUserEchoText(text);
       const ts = Date.parse(m?.timestamp);
-      if (normText && Number.isFinite(ts) && !(userLatest.get(normText) >= ts)) userLatest.set(normText, ts);
+      if (Number.isFinite(ts) && (normText || sqText)) {
+        recordLatest(userLatestAll, normText, sqText, ts);
+        if (ids.length === 0) recordLatest(userLatestUntracked, normText, sqText, ts);
+      }
     }
   }
   return {
@@ -6653,13 +6669,17 @@ function makePersistedIndex(persisted) {
         return weak.has(`${m?.type}|${text.slice(0, 80)}`) || localTurnTakenOver(m, turnIdentity);
       }
       if (isControlUserBubbleSettled(m, persisted, msgTextOf)) return true;
-      for (const uid of userEchoMessageUuids(m)) {
+      const entryIds = userEchoMessageUuids(m);
+      for (const uid of entryIds) {
         if (userUuids.has(uid)) return true;
       }
-      const normText = normalizeUserEchoText(text);
-      const latest = normText ? userLatest.get(normText) : undefined;
       const ts = Date.parse(m?.timestamp);
-      return latest !== undefined && Number.isFinite(ts) && latest >= ts;
+      if (!Number.isFinite(ts)) return false;
+      const normText = normalizeUserEchoText(text);
+      const sqText = squashUserEchoText(text);
+      if (!normText && !sqText) return false;
+      const bucket = entryIds.length > 0 ? userLatestUntracked : userLatestAll;
+      return hasLatestAtOrAfter(bucket, normText, sqText, ts);
     },
   };
 }
@@ -7977,8 +7997,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     //     !m.steered 后,本回合并入消息直播期间由下方 liveSteerSegments 按切口渲染,回合结束
     //     streamHistCutoff 清空后再由 session-reader 落盘切段历史统一接管;历史旧轮次
     //     (timestamp < cut.sinceTs)的并入消息走前一条保留,不受影响。
-    // r399: 与 userEcho.js 共用 messageUuid 一等主键与归一化/压缩空白口径；兼顾单测独立提取本 memo 执行，
-    // 未注入模块导入时回退为等价内联逻辑。
+    // r399: 与 userEcho.js 共用 messageUuid（含 mergedUuids）一等主键与归一化/压缩空白口径；
+    // 兼顾单测独立提取本 memo 执行，未注入模块导入时回退为等价内联逻辑。
     const normEcho = typeof normalizeUserEchoText === 'function'
       ? normalizeUserEchoText
       : (t) => String(t || '').replace(/\s+/g, ' ').trim();
@@ -7993,12 +8013,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         const push = (v) => {
           if (typeof v !== 'string') return;
           const s = v.trim().toLowerCase();
-          if (s && !out.includes(s)) out.push(s);
+          if (s && !s.startsWith('chat-') && !out.includes(s)) out.push(s);
         };
         push(item.messageUuid);
-        if (typeof item.uuid === 'string') {
-          const raw = item.uuid.trim().toLowerCase();
-          if (raw && !raw.startsWith('chat-')) push(raw);
+        push(item.uuid);
+        if (Array.isArray(item.mergedUuids)) {
+          for (let i = 0; i < item.mergedUuids.length; i += 1) push(item.mergedUuids[i]);
         }
         return out;
       };
@@ -8010,28 +8030,46 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (lm?.type !== 'user') continue;
       for (const uid of echoUuidsOf(lm)) localUserUuids.add(uid);
       const raw = msgTextOf(lm);
-      localUserRawTexts.add(raw);
       const norm = normEcho(raw);
-      if (norm) localUserNormTexts.add(norm);
+      if (norm) {
+        localUserRawTexts.add(raw);
+        localUserNormTexts.add(norm);
+      }
       const sq = squashEcho(raw);
       if (sq) localUserSquashedTexts.add(sq);
     }
     const localUserTexts = {
       has(raw) {
-        if (localUserRawTexts.has(raw)) return true;
         const norm = normEcho(raw);
-        if (norm && localUserNormTexts.has(norm)) return true;
+        if (!norm) return false;
+        if (localUserRawTexts.has(raw) || localUserNormTexts.has(norm)) return true;
         const sq = squashEcho(raw);
         return !!(sq && localUserSquashedTexts.has(sq));
       },
     };
-    const next = messages.filter((m) => {
-      if (!m?.steered && m?.type === 'user' && localUserUuids.size > 0) {
-        for (const uid of echoUuidsOf(m)) {
-          if (localUserUuids.has(uid)) return false;
-        }
+    const hasLocalUuid = (item) => {
+      if (localUserUuids.size === 0) return false;
+      for (const uid of echoUuidsOf(item)) {
+        if (localUserUuids.has(uid)) return true;
       }
+      return false;
+    };
+    // 本轮尾部界线：位于其后的历史记录中不再有 turn 或更晚的非 steered user。
+    // 跨 sinceTs 的 UUID 隐藏仅允许作用于尾部本轮，绝不抽走旧轮次历史（避免残留旧本地气泡打乱时序）。
+    let tailUserBoundaryIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const item = messages[i];
+      if (item?.type === 'turn' || (item?.type === 'user' && !item.steered)) {
+        tailUserBoundaryIdx = i;
+        break;
+      }
+    }
+    const next = messages.filter((m, idx) => {
       const ts = m?.timestamp ? Date.parse(m.timestamp) : NaN;
+      const isPreCut = !Number.isFinite(ts) || ts < cut.sinceTs;
+      if (!m?.steered && m?.type === 'user' && hasLocalUuid(m)) {
+        if (!isPreCut || idx >= tailUserBoundaryIdx) return false;
+      }
       return !Number.isFinite(ts) || ts < cut.sinceTs
         || (!m.steered && m.type === 'user' && !localUserTexts.has(msgTextOf(m)));
     });
