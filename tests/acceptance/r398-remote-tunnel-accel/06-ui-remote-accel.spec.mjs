@@ -454,8 +454,10 @@ test('T24 [BH-21] 远程历史带 compact=1、主/子代理工具卡按需拉取
       '收起再展开已缓存的工具卡不得重发 tool-payload 请求',
     ).toBe(countAfterFirstLoad);
 
-    // 4) 点击展开被截断的 Edit 卡 -> 触发 1 次 tool-payload 并展示完整编辑内容含 EDIT_TAIL
-    const editCardBtn = page.locator('main button, main [role="button"]').filter({ hasText: /Edit|long-module\.js/i }).first();
+    // 4) 点击展开被截断的 Edit 卡 -> 精准命中组内 Edit 工具卡触发器（避开外层工作组折叠头），触发 1 次 tool-payload 并展示 EDIT_TAIL
+    const editCardBtn = page.locator(
+      'main [data-tool-card][data-tool-name="Edit"] [data-tool-card-head], main [data-tool-card][data-tool-name="Edit"] button',
+    ).first();
     await expect(editCardBtn, '须可见 Edit 工具卡触发器').toBeVisible({ timeout: 10_000 });
     await editCardBtn.click();
     await expect(page.locator('main'), '点击展开 Edit 卡后须呈现完整编辑差异/全文含尾部标记').toContainText(EDIT_TAIL, { timeout: 12_000 });
@@ -481,15 +483,43 @@ test('T24 [BH-21] 远程历史带 compact=1、主/子代理工具卡按需拉取
         })
         .toBe(true);
 
-      const subToolBtn = subView.locator('button, [role="button"]').filter({ hasText: /Bash|sub-long-output|子代理超长输出/i }).first();
-      if (await subToolBtn.isVisible().catch(() => false)) {
-        await subToolBtn.click();
-        await expect(subView, '展开子代理工具卡须呈现完整子代理尾部内容').toContainText(SUB_TAIL, { timeout: 12_000 });
-        expect(
-          payloadReqs.some((u) => u.includes(`/sessions/${subAgentId}/tool-payload/${subBashId}`)),
-          '子代理展开须携带子代理实际会话 ID 请求 tool-payload',
-        ).toBe(true);
+      await expect(subView, '子代理视图须渲染完成并呈现子代理正文').toContainText('T24_SUBAGENT_READY', { timeout: 10_000 });
+
+      const subToolBtn = subView.locator(
+        '[data-tool-card][data-tool-name="Bash"] [data-tool-card-head], [data-tool-card][data-tool-name="Bash"] button',
+      ).first();
+      if (!(await subToolBtn.isVisible().catch(() => false))) {
+        const subWorkGroupHeads = subView.locator('[data-work-group-head]');
+        const headCount = await subWorkGroupHeads.count();
+        if (headCount > 0) {
+          for (let i = 0; i < headCount; i += 1) {
+            const h = subWorkGroupHeads.nth(i);
+            if ((await h.getAttribute('aria-expanded')) !== 'true') {
+              await h.click();
+              await page.waitForTimeout(200);
+            }
+          }
+        } else {
+          const subGroupToggle = subView.locator('button, [role="button"]')
+            .filter({ hasText: /工具|步骤|调用|Bash|执行|运行|命令|tool/i })
+            .first();
+          if (await subGroupToggle.isVisible().catch(() => false)) {
+            await subGroupToggle.click();
+            await page.waitForTimeout(300);
+          }
+        }
       }
+
+      await expect(subToolBtn, '子代理视图展开工作组后须可见 Bash 工具卡触发器').toBeVisible({ timeout: 10_000 });
+      await expect(subView, '子代理截断态展开前不应已加载完整尾部').not.toContainText(SUB_TAIL);
+      await subToolBtn.click();
+      await expect(subView, '展开子代理工具卡须呈现完整子代理尾部内容').toContainText(SUB_TAIL, { timeout: 12_000 });
+      await expect
+        .poll(
+          () => payloadReqs.some((u) => u.includes(`/sessions/${subAgentId}/tool-payload/${subBashId}`)),
+          { timeout: 10_000, message: '子代理展开须携带子代理实际会话 ID 请求 tool-payload' },
+        )
+        .toBe(true);
     }
   } finally {
     page.off('request', onReq);

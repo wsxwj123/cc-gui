@@ -32,6 +32,15 @@ function hasLoneSurrogateAtEnd(str) {
   return lastCode >= 0xd800 && lastCode <= 0xdbff;
 }
 
+function hasStringContaining(val, needle) {
+  if (typeof val === 'string') return val.includes(needle);
+  if (Array.isArray(val)) return val.some((item) => hasStringContaining(item, needle));
+  if (val && typeof val === 'object') {
+    return Object.values(val).some((v) => hasStringContaining(v, needle));
+  }
+  return false;
+}
+
 let srv;
 let wsA;
 let wsB;
@@ -210,17 +219,16 @@ test('T10 [BH-16/17] 未传 compact 全量不变；compact=1 精准截断文本/
   assert.ok(!zeroRes.json?.compacted);
   assert.equal(findToolInMessages(zeroRes.json.messages, IDS.bashLong)?.result?.content, BASH_OUTPUT_5000);
 
-  // 2) BH-17: 在本机、公网 standard、公网 readonly-approve 三种形态校验 compact=1
-  const std = await srv.startTunnelAndLogin('standard', 'r398-hist-std', 'R398!Hist#2026', '203.0.113.41');
-  const ro = await srv.startTunnelAndLogin('readonly-approve', 'r398-hist-ro', 'R398!Hist#2026', '203.0.113.42');
-
-  const modes = [
-    ['本机直连', {}],
-    ['公网 standard', std.headers()],
-    ['公网 readonly-approve', ro.headers()],
+  // 2) BH-17: 在本机、公网 standard、公网 readonly-approve 三种形态串行按需启动并校验 compact=1
+  // 单服务端同时仅维护一路活跃托管隧道，完成当前档位全部断言后再切换下一档位
+  const modeSteps = [
+    ['本机直连', async () => ({})],
+    ['公网 standard', async () => (await srv.startTunnelAndLogin('standard', 'r398-hist-std', 'R398!Hist#2026', '203.0.113.41')).headers()],
+    ['公网 readonly-approve', async () => (await srv.startTunnelAndLogin('readonly-approve', 'r398-hist-ro', 'R398!Hist#2026', '203.0.113.42')).headers()],
   ];
 
-  for (const [modeLabel, headers] of modes) {
+  for (const [modeLabel, getHeaders] of modeSteps) {
+    const headers = await getHeaders();
     const r = await httpRaw(srv.port, { path: `${basePath}&compact=1`, headers });
     assert.equal(r.status, 200, `${modeLabel} compact=1 应返 200，实际 ${r.status}: ${r.text}`);
     const j = r.json;
@@ -291,7 +299,8 @@ test('T10 [BH-16/17] 未传 compact 全量不变；compact=1 精准截断文本/
       const t = findToolInMessages(j.messages, tid);
       assert.ok(t, `${modeLabel}: 须保留状态工具 ${label}`);
       assert.equal(t._truncated, undefined, `${modeLabel}: 状态工具 ${label} 严禁截断`);
-      assert.ok(JSON.stringify(t.input).includes(expectedNeedle), `${modeLabel}: ${label} input 须完整保留`);
+      assert.equal(t.result?._truncated, undefined, `${modeLabel}: 状态工具 ${label} result 严禁截断`);
+      assert.ok(hasStringContaining(t.input, expectedNeedle), `${modeLabel}: ${label} input 须完整保留`);
       assert.ok(String(t.result?.content || '').includes(expectedNeedle), `${modeLabel}: ${label} result 须完整保留`);
     }
   }
@@ -336,14 +345,18 @@ test('T11 [BH-18] 非法或重复 compact 返 400 HISTORY_INVALID_INPUT；compac
 // T12 [BH-19] 单工具全文按需读取（主会话 & 子代理，跨档位）、HEAD、304 与并发一致性
 // ===========================================================================
 test('T12 [BH-19] tool-payload 支持主会话与子代理全文读取（含原图）、多形式 304、HEAD 与并发一致', async () => {
-  const std = await srv.startTunnelAndLogin('standard', 'r398-tp-std', 'R398!TP#2026', '203.0.113.45');
-  const ro = await srv.startTunnelAndLogin('readonly-approve', 'r398-tp-ro', 'R398!TP#2026', '203.0.113.46');
-
   const mainBashEp = `/api/sessions/${sessMain.sid}/tool-payload/${IDS.bashLong}?projectHash=${encodeURIComponent(wsA.hash)}`;
   const mainImgEp = `/api/sessions/${sessMain.sid}/tool-payload/${IDS.imgOnly}?projectHash=${encodeURIComponent(wsA.hash)}`;
   const subEp = `/api/sessions/${subAgentId}/tool-payload/${IDS.subBash}?projectHash=${encodeURIComponent(wsA.hash)}`;
 
-  for (const [label, hdrs] of [['本机', {}], ['standard', std.headers()], ['readonly-approve', ro.headers()]]) {
+  const modeSteps = [
+    ['本机', async () => ({})],
+    ['standard', async () => (await srv.startTunnelAndLogin('standard', 'r398-tp-std', 'R398!TP#2026', '203.0.113.45')).headers()],
+    ['readonly-approve', async () => (await srv.startTunnelAndLogin('readonly-approve', 'r398-tp-ro', 'R398!TP#2026', '203.0.113.46')).headers()],
+  ];
+
+  for (const [label, getHeaders] of modeSteps) {
+    const hdrs = await getHeaders();
     const r = await httpRaw(srv.port, { path: mainBashEp, headers: hdrs });
     assert.equal(r.status, 200, `${label} 主会话 tool-payload 应返 200: ${r.text}`);
     assert.equal(r.json?.ok, true);
@@ -379,21 +392,22 @@ test('T12 [BH-19] tool-payload 支持主会话与子代理全文读取（含原�
     assert.equal(rSub.status, 200, `${label} 子代理 tool-payload 应返 200: ${rSub.text}`);
     assert.equal(rSub.json?.sessionId, subAgentId);
     assert.equal(rSub.json?.result?.content, SUB_BASH_OUTPUT, `${label}: 子代理须返回完整未截断输出`);
-  }
 
-  // 含原始 Base64 大图按需完整返回
-  const rImg = await httpRaw(srv.port, { path: mainImgEp, headers: std.headers() });
-  assert.equal(rImg.status, 200);
-  assert.ok(Array.isArray(rImg.json?.result?.images) && rImg.json.result.images.length === 1, 'tool-payload 须返回完整原始 images');
-  assert.equal(rImg.json.result.images[0]?.data, BIG_IMAGE_B64, 'tool-payload 返回的图片 Base64 须逐字符完整');
+    // 在 standard 隧道活跃期间完成原图完整返回与并发 6 路 single-flight 校验
+    if (label === 'standard') {
+      const rImg = await httpRaw(srv.port, { path: mainImgEp, headers: hdrs });
+      assert.equal(rImg.status, 200, `standard 原图 tool-payload 应返 200: ${rImg.text}`);
+      assert.ok(Array.isArray(rImg.json?.result?.images) && rImg.json.result.images.length === 1, 'tool-payload 须返回完整原始 images');
+      assert.equal(rImg.json.result.images[0]?.data, BIG_IMAGE_B64, 'tool-payload 返回的图片 Base64 须逐字符完整');
 
-  // 并发 6 路 single-flight 稳定性
-  const concurrent = await Promise.all(
-    Array.from({ length: 6 }, () => httpRaw(srv.port, { path: mainBashEp, headers: std.headers() })),
-  );
-  for (const res of concurrent) {
-    assert.equal(res.status, 200);
-    assert.equal(res.json?.result?.content, BASH_OUTPUT_5000);
+      const concurrent = await Promise.all(
+        Array.from({ length: 6 }, () => httpRaw(srv.port, { path: mainBashEp, headers: hdrs })),
+      );
+      for (const res of concurrent) {
+        assert.equal(res.status, 200);
+        assert.equal(res.json?.result?.content, BASH_OUTPUT_5000);
+      }
+    }
   }
 });
 
