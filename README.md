@@ -296,6 +296,71 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.525">v0.2.525</a></b>(2027-01-02)· 新增 3 条 · 优化 2 条 · 修复 4 条</summary>
+
+**新增**
+
+<details><summary>会话监控运行态角标与已结束自动折叠（r396）</summary>
+
+输入框上方「会话监控」按钮在有活跃子智能体、后台任务或活跃支线时展示高亮与右上角总运行数角标（防滚动容器裁切）；监控抽屉内活跃项带呼吸灯提示，已结束子智能体与后台任务默认收起至折叠条（支线会话保持直接展示）。
+
+</details>
+
+<details><summary>窄宽文本展示优先级预算与纯图标退化（r396）</summary>
+
+首页底栏、会话底栏与全部 6 枚状态胶囊按优先级与 12px 迟滞防抖依次退化为纯图标，窄窗与分屏下优先保住核心工作区路径与会话标题可读。
+
+</details>
+
+<details><summary>会话顶栏标题优先三档自适应（r395）</summary>
+
+窄宽下优先将上下文用量与右侧操作区折叠为紧凑数字/纯图标，全力保留会话标题空间。
+
+</details>
+
+**优化**
+
+<details><summary>Windows 冷启动提速与侧栏顶区去留白（r395）</summary>
+
+随包内置 `node.exe` 可用时跳过同步 PowerShell 探测，仅在随包缺失或握手失败时惰性回退系统 Node（补齐 UTF-8 编码、`-ExecutionPolicy Bypass`、`cmd /d` 非短路 `where.exe` 兜底与 `CREATE_NO_WINDOW`）；Windows/Linux 及无 macOS 红绿灯避让时将侧栏顶部「新建对话」与收起按钮合并为单行 44px 顶栏。
+
+</details>
+
+<details><summary>托管版 CLI 版本检测与一键更新（r395）</summary>
+
+改用按安装源优先的 4 源封闭 HTTPS npm 镜像回退（`npmmirror`/`tencent`/`huawei`/`npmjs`，12s 总预算），替代返回 HTTP 403 的旧检测地址，并打通侧栏托管版一键更新。
+
+</details>
+
+**修复**
+
+<details><summary>`/compact` 与 `/clear` 排队顺序与气泡结清（r396）</summary>
+
+严格零提前容差结清已落盘控制命令气泡，修复压缩中连续排队导致的消息错序与旧气泡残留。
+
+</details>
+
+<details><summary>回复完成自动收起与入队转后台防误展（r396）</summary>
+
+仅在真正终态或主动停止时结算工作组折叠态（异步刷新复核窗格会话归属防跨会话别名污染），解耦转后台命令与工作组自动展开，消除排队转后台时弹开已折叠工具条的问题。
+
+</details>
+
+<details><summary>自动挡拒绝与熔断提示锚定归位及跨会话隔离（r395 / r396）</summary>
+
+拒绝与熔断提示锚定回对应历史回合下方，不再跨轮永久粘底；全路径执行 `ownerKeys` fail-closed 跨会话隔离并按实时分页截断态防止长会话误裁剪。
+
+</details>
+
+<details><summary>流式 HTTP 压缩断连防护与运行时校验加固</summary>
+
+客户端中途断连时统一摘除 `drain`/`close` 监听并拦截向已销毁 zlib 流写入；`--verify-only` 仅对清单已声明的真实 `git` 与 `node_modules/npm` 目录放行；解除 `App.jsx` 与 `UnifiedSidebar.jsx` 静态循环导入并清理残余裸视口单位。
+
+</details>
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.524">v0.2.524</a></b>(2027-01-01)· 新增 2 条 · 优化 3 条 · 修复 6 条</summary>
 
 **新增**
